@@ -705,6 +705,10 @@
         ".chart-svg .reset-dot,.calm-legend .reset-dot{fill:var(--calm-b);stroke:var(--surface);stroke-width:var(--ring-w)}",
         // A reset in the field has the radius of the token; the legend's sample keeps the 3.5 the script writes in its 10px box.
         ".chart-svg .reset-dot{r:var(--chart-dot-reset)}",
+        // A reported reset of an account not read now (the calendar): a ring, counted in no line; wider than a reset's dot, so the two stand
+        // together at one time.
+        ".chart-svg .cal-dot,.calm-legend .cal-dot{fill:none;stroke:var(--calm-b);stroke-width:var(--ring-w)}",
+        ".chart-svg .cal-dot{r:calc(var(--chart-dot-reset) + var(--ring-w))}",
         ".chart-svg .area-scenario{fill:url(#qa-area);opacity:.4;stroke:none}",
         ".chart-svg .unit-text{fill:var(--text-meta);font-size:var(--type-meta);font-family:inherit}",
         ".tl-joint{display:grid;gap:var(--space-0);margin-top:var(--space-2)}",
@@ -884,6 +888,11 @@
         // On a narrow screen (520px and under) a window of the card stands in two rows: the name (two lines where it needs them, whole, never cut), the meter and the share; under them the reset, the
         // whole width of the card, wrapped at its spaces (a word is broken only when it alone is wider than the card).
         "@media(max-width:520.98px){.acct-lim{grid-template-columns:72px minmax(32px,1fr) 40px;column-gap:var(--space-2);row-gap:var(--space-0)}.acct-lim .k{white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:break-word}.acct-lim .r{grid-column:1/-1;overflow-wrap:break-word}}",
+        // The picked account's card beside the bars (--q-card-w) is that narrow at every width of the window, so its details stand each window in the same two rows. The four columns above
+        // need more room than the card has: there the reason took no width, one letter under another, outside the card and under the bars.
+        ".q-more-body .acct-lim{grid-template-columns:72px minmax(32px,1fr) 40px;column-gap:var(--space-2);row-gap:var(--space-0)}",
+        ".q-more-body .acct-lim .k{white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:break-word}",
+        ".q-more-body .acct-lim .r{grid-column:1/-1;overflow-wrap:break-word}",
         /* capsule: accounts table */
         // The account list: every account, its share left in every limit.
         // The selected account's card stands in this table as one more band of it, as in the limits list (kit: panels and
@@ -1015,9 +1024,12 @@
         ".q-step:hover{background:var(--q-capsule-hover)}",
         ".q-step.on{background:var(--q-sel);color:var(--q-sel-ink)}",
         ".q-step-dot{grid-row:span 2;width:var(--q-mark);height:var(--q-mark);border-radius:50%;background:var(--q-green);justify-self:center}",
+        // A step of the calendar (accounts not read now, their reported date only): the dot hollow, as on the chart.
+        ".q-step.cal .q-step-dot{box-sizing:border-box;border:var(--ring-w) solid var(--q-green);background:none}",
         ".q-step-when{font-size:var(--type-body);font-weight:var(--weight-semibold);line-height:var(--lh-ui);white-space:nowrap;font-variant-numeric:tabular-nums}",
         ".q-step-back{font-size:var(--type-meta);line-height:var(--lh-ui);color:var(--text-meta);white-space:nowrap;font-variant-numeric:tabular-nums}",
         ".q-step.on .q-step-back{color:var(--q-sel-meta)}",
+        ".q-step.cal{max-width:100%;grid-template-columns:var(--space-3) minmax(0,1fr)}.q-step.cal .q-step-back{white-space:normal;overflow-wrap:anywhere}",
         ".q-ladder-more{align-self:flex-start;margin:var(--space-0) 0 0 18px;padding:var(--space-0) var(--space-1h);border:0;border-radius:var(--radius-md);background:none;color:var(--text-meta);font:inherit;font-size:var(--type-meta);cursor:pointer}",
         ".q-ladder-more:hover{color:var(--text-primary);background:var(--q-capsule-hover)}",
         ".q-ladder-none{padding:var(--space-0) var(--space-1h);font-size:var(--type-meta);color:var(--text-meta)}",
@@ -1604,6 +1616,15 @@
         if (isNaN(at.getTime())) return '';
         return dateName('d', at.getDay()) + ' ' + at.getDate() + ' ' + dateName('m', at.getMonth()) + ' '
             + pad2(at.getHours()) + ':' + pad2(at.getMinutes());
+    }
+
+    function calendarWhen(ms) {
+        var at = new Date(ms);
+        return whenWords(at.toISOString()) + (at.getSeconds() || at.getMilliseconds() ? ':' + pad2(at.getSeconds()) : '');
+    }
+
+    function inactiveResetFlag(flag) {
+        return flag === 'disabled' || flag === 'signed_out' || flag === 'auth_failed';
     }
 
     // The whole moment, for a tooltip or a table: "Sat 27 Sep, 14:05".
@@ -2984,6 +3005,7 @@
             return t('bar.unknown', { name: name, row: rowName, why: t(UNKNOWN_WORDS[bar.why] || 'reading.why_not_read') })
                 + (last && typeof last.left === 'number' ? '; ' + t('bar.last_read', {
                     pct: exactPct(last.left * 100, last.left <= 0), when: relTime(last.observed_at) || '' }) : '')
+                + (bar.reported_reset ? ' · ' + t('bar.reported_reset', { when: whenWords(bar.reported_reset) }) : '')
                 + ' — ' + t('bar.not_counted');
         }
         var left = Math.max(0, Math.min(1, bar.left));
@@ -2991,7 +3013,7 @@
         if (bar.state === 'last_known') {
             var then = t('bar.share_last', { name: name, pct: exactPct(left * 100, spent) })
                 + (spent ? ' (' + t('bar.limit_then') + ')' : '') + (bar.restricted ? ' — ' + t('aria_bar.restricted_now') : '');
-            if (bar.resets_at) then += ' · ' + t('bar.reported_reset', { when: whenWords(bar.resets_at) });
+            if (bar.reported_reset) then += ' · ' + t('bar.reported_reset', { when: whenWords(bar.reported_reset) });
             return then + ' · ' + t('bar.dated', { when: relTime(bar.observed_at) || t('reading.time_unknown'), origin: originWords(bar.origin) });
         }
         var words = t('bar.share', { name: name, pct: exactPct(left * 100, spent) })
@@ -4161,31 +4183,45 @@
     // steps with the same countdown label. Its sums are display groups, which can
     // exceed the server's next_reset_returns or individual chart schedule events.
     // The chart and next-reset row retain the server's original grouping.
+    // An account not read now gives only a date: the reset its last reading reported (carried as last known), or the one this answer reports
+    // with no usable share (reported_reset). A step of the calendar of its own (``cal``), which says how many accounts and gives back
+    // nothing, its share being counted in no figure (the chart marks the same dates apart, chart.calendar).
     function ladderOf(g) {
         if (!g || g.cycle) return null;
         var now = Date.now();
-        var rows = [];
+        var counted = [];
+        var calendar = [];
         barsOf(g).forEach(function (b) {
-            if (b.state !== 'current' || !b.account || typeof b.left !== 'number') return;
-            var at = Date.parse(b.resets_at || '');
-            if (isFinite(at) && at >= now - 1000) rows.push({ bar: b, at: at });
+            if (!b.account) return;
+            var countedReset = b.state === 'current' && typeof b.left === 'number' && b.resets_at;
+            var iso = countedReset || b.reported_reset;
+            var at = Date.parse(iso || '');
+            if (!isFinite(at) || at < now - 1000) return;
+            var row = { bar: b, at: at, iso: iso };
+            (countedReset ? counted : calendar).push(row);
         });
+        var steps = ladderSteps(counted, now, false).concat(ladderSteps(calendar, now, true));
+        steps.sort(function (a, b) { return a.at - b.at || (a.cal ? 1 : 0) - (b.cal ? 1 : 0); });
+        return { steps: steps, now: now };
+    }
+
+    function ladderSteps(rows, now, cal) {
         rows.sort(function (a, b) { return a.at - b.at; });
         var steps = [];
         for (var i = 0; i < rows.length;) {
             var first = rows[i];
-            var step = { at: first.at, iso: first.bar.resets_at, accounts: [], back: 0, last: first.at, lastIso: first.bar.resets_at, count: 1 };
-            for (; i < rows.length && rows[i].at - first.at <= RESET_CLUSTER_SEC * 1000; i++) {
+            var step = { at: first.at, iso: first.iso, accounts: [], back: 0, last: first.at, lastIso: first.iso, count: 1, cal: cal };
+            for (; i < rows.length && rows[i].at - first.at <= (cal ? 0 : RESET_CLUSTER_SEC * 1000); i++) {
                 step.accounts.push(rows[i].bar.account);
-                step.back += 1 - Math.max(0, Math.min(1, rows[i].bar.left));
+                if (!cal) step.back += 1 - Math.max(0, Math.min(1, rows[i].bar.left));
                 if (rows[i].at >= step.last) {
                     step.last = rows[i].at;
-                    step.lastIso = rows[i].bar.resets_at;
+                    step.lastIso = rows[i].iso;
                 }
             }
             // The steps come soonest first and the words are the same or longer step by step, so the ones that say the same stand side by side: glued to the step before.
             var before = steps[steps.length - 1];
-            if (before && untilWords(before.at, now) === untilWords(step.at, now)) {
+            if (!cal && before && untilWords(before.at, now) === untilWords(step.at, now)) {
                 step.accounts.forEach(function (key) {
                     if (before.accounts.indexOf(key) < 0) before.accounts.push(key);
                 });
@@ -4199,7 +4235,7 @@
             }
             steps.push(step);
         }
-        return { steps: steps, now: now };
+        return steps;
     }
 
     // The most steps the ladder draws, if the room allows; the rest of the resets (the steps over that number) are counted in "N more".
@@ -4395,7 +4431,7 @@
         var steps = lad ? lad.steps : [];
         // Refresh the selected step from this drawing's ladder, before its bars.
         if (qLit && qLit.limit === g.key) {
-            var picked = steps.find(function (st) { return st.at === qLit.at; });
+            var picked = steps.find(function (st) { return st.at === qLit.at && !!st.cal === !!qLit.cal; });
             if (picked) qLit.accounts = picked.accounts.slice();
             else qLit = null;
         }
@@ -4405,24 +4441,28 @@
         }
         var max = qLadderAll ? steps.length : LADDER_STEPS;
         steps.slice(0, max).forEach(function (st) {
-            var key = 'step:' + g.key + ':' + st.at;
-            var on = !!qLit && qLit.limit === g.key && qLit.at === st.at;
+            // A step is its time and its kind: a counted step and a step of the calendar at one time are two steps, two keys.
+            var key = 'step:' + g.key + ':' + (st.cal ? 'cal:' : '') + st.at;
+            var on = !!qLit && qLit.limit === g.key && qLit.at === st.at && !!qLit.cal === !!st.cal;
             var names = st.accounts.map(function (a) { return accountName(ctx.index, a); });
             var amount = '+' + st.back.toFixed(st.back >= 10 ? 0 : 1);
             var when = untilWords(st.at, lad.now);
-            var b = el('button', 'q-step' + (on ? ' on' : ''));
+            var b = el('button', 'q-step' + (on ? ' on' : '') + (st.cal ? ' cal' : ''));
             b.setAttribute('type', 'button');
             b.setAttribute('aria-pressed', on ? 'true' : 'false');
             b.setAttribute('data-focus', key);
-            var said = t('ladder.step', { when: whenWords(st.iso), accounts: plural(st.accounts.length, 'account'), names: names.join(', '), amount: amount });
+            var said = st.cal
+                ? t('ladder.calendar_step', { when: calendarWhen(st.at), accounts: plural(st.accounts.length, 'account'), names: names.join(', ') })
+                : t('ladder.step', { when: whenWords(st.iso), accounts: plural(st.accounts.length, 'account'), names: names.join(', '), amount: amount });
             b.setAttribute('aria-label', said);
             b.title = said;
             b.appendChild(el('span', 'q-step-dot'));
-            b.appendChild(el('span', 'q-step-when', when));
-            b.appendChild(el('span', 'q-step-back', st.accounts.length > 1 ? t('ladder.back_n', { amount: amount, n: st.accounts.length }) : amount));
+            b.appendChild(el('span', 'q-step-when', st.cal ? tipMoment(st.at / 1000, lad.now / 1000) : when));
+            b.appendChild(el('span', 'q-step-back', st.cal ? t('ladder.calendar_back', { n: st.accounts.length })
+                : st.accounts.length > 1 ? t('ladder.back_n', { amount: amount, n: st.accounts.length }) : amount));
             b.addEventListener('click', function (e) {
                 e.stopPropagation();
-                qLit = on ? null : { limit: g.key, at: st.at, accounts: st.accounts.slice() };
+                qLit = on ? null : { limit: g.key, at: st.at, cal: !!st.cal, accounts: st.accounts.slice() };
                 if (qLit && st.accounts.length === 1) {
                     selectAccount(st.accounts[0], key, g.key);
                 } else {
@@ -4728,7 +4768,14 @@
         card.appendChild(l1);
         var l2 = el('div', 'q-al');
         var at = bar ? Date.parse(bar.resets_at || '') : NaN;
-        if ((k.known || unlimited) && isFinite(at) && at > Date.now() - 1000) {
+        // A calendar date cannot tell this account when it will be available.
+        var reported = bar && (bar.reported_reset || (!k.last && (bar.flags || []).some(inactiveResetFlag) && bar.resets_at));
+        if (!g.cycle && reported && Date.parse(reported) > Date.now() - 1000) {
+            var states = (bar.flags || []).filter(inactiveResetFlag).map(flagWord);
+            l2.textContent = t('bar.reported_reset', { when: calendarWhen(Date.parse(reported)) })
+                + (states.length ? ' · ' + states.join(' · ') : '')
+                + (bar.reported_reset ? ' · ' + t('bar.not_counted') : '');
+        } else if ((k.known || unlimited) && !k.last && isFinite(at) && at > Date.now() - 1000) {
             l2.appendChild(el('span', 'q-u', t(g.cycle ? 'card.cycle_ends_in' : (k.spent ? 'card.back_in' : 'card.resets_in'), { when: untilWords(at) })));
             l2.appendChild(el('span', 'q-ck', ' · ' + clockAt(bar.resets_at)));
             l2.title = whenWords(bar.resets_at);
@@ -4740,7 +4787,9 @@
         card.appendChild(l2);
         var l3 = el('div', 'q-al');
         if (account.plan) l3.appendChild(el('span', 'q-u', t('card.plan', { plan: planWord(account.plan, family) })));
-        var observed = bar && bar.observed_at ? bar.observed_at : quotaObservedAt(account);
+        // The age of the value the card shows: its window's own reading (the account's read for a budget with no time of its own). With no value here the window has no reading to
+        // date, so the time its account was read (its details say it) is not put on it as if it were.
+        var observed = !(k.known || unlimited) ? '' : bar && bar.observed_at ? bar.observed_at : quotaObservedAt(account);
         var ago = agoWords(observed);
         if (ago) {
             if (l3.firstChild) l3.appendChild(document.createTextNode(' · '));
@@ -6102,6 +6151,12 @@
             if (v.unknown_accounts && st !== 'unknown_gap') extra.push(t('verdict.partial_unknown', { n: v.unknown_accounts }));
         }
         if (extra.length) sub = sub + ' · ' + extra.join(' · ');
+        // The first reset the verdict names is the first of the accounts it counts. When the calendar of the accounts not read now has an
+        // earlier date, or the verdict counts none, it says so: those dates are shown, never counted.
+        var cal = calendarFirst(shown);
+        if (cal && cal.accounts && (!v.first_reset_at || cal.at < v.first_reset_at)) {
+            sub = (sub ? sub + ' · ' : '') + calendarLead(cal);
+        }
 
         var head = el('div', 'tl-verdict-head' + (tone === 'muted' ? '' : ' ' + tone));
         head.appendChild(stateDot(tone, false));
@@ -6272,6 +6327,8 @@
             var note = scheduleNote(g, sc, ctx, horizon);
             if (note) front.push(note);
         }
+        var calendarTable = reportedResetTable(shown);
+        if (calendarTable) front.push(calendarTable);
         box.appendChild(detailsBlock(g, shown, sc, ctx, facts.notes, front));
         return box;
     }
@@ -6310,6 +6367,32 @@
 
     // Reported reset events actually plotted on the chart (from the active
     // scenario when drawn, else from No new use so calmLegend and drawChart agree).
+    // The reported resets of the accounts not read now (chart.calendar): a calendar drawn apart from the resets the futures count, whatever
+    // future is drawn or none, never on the combined view or a kept answer. A date only: nothing of it is in any line, figure or verdict.
+    function calendarMarks(chart, fallbackEnd) {
+        if (!chart || chart.kept || chart.mode === 'joint' || !Array.isArray(chart.calendar)) return [];
+        var now = chart.now;
+        var end = typeof chart.end === 'number' && isFinite(chart.end) ? chart.end
+            : (typeof fallbackEnd === 'number' && isFinite(fallbackEnd) ? fallbackEnd : Infinity);
+        return chart.calendar.filter(function (r) {
+            return !!(r && typeof r.at === 'number' && isFinite(r.at) && r.at >= now && r.at <= end);
+        });
+    }
+
+    // Name the first reported-only date even when it falls outside this span.
+    function calendarFirst(chart) {
+        var cal = calendarMarks(chart);
+        if (cal.length) return { at: cal[0].at, accounts: cal.reduce(function (sum, r) { return sum + (r.accounts || 0); }, 0) };
+        var later = chart && !chart.kept && chart.mode !== 'joint' && chart.calendar_later;
+        return later && isFinite(later.at) && later.at > chart.end ? { at: later.at, accounts: later.accounts, later: true } : null;
+    }
+
+    function calendarLead(cal) {
+        return t(cal.later ? 'verdict.calendar_later_note' : 'verdict.calendar_note', {
+            n: cal.accounts, accounts: plural(cal.accounts, 'account'), when: calendarWhen(cal.at * 1000)
+        });
+    }
+
     function drawnResets(chart, sc, fallbackEnd) {
         var resetSrc = hasFutureLine(sc) ? sc : (!chart.kept && chart.scenarios ? chart.scenarios.no_new_use : null);
         if (!resetSrc || !(resetSrc.schedule && resetSrc.schedule.length)) return [];
@@ -6356,12 +6439,13 @@
             item(null, t('chart.no_future'));
         }
         if (drawnResets(chart, sc).length) item(resetSwatch(), t('chart.reported_reset'));
+        if (calendarMarks(chart).length) item(resetSwatch('cal-dot'), t('chart.legend_calendar'));
         return legend;
     }
 
-    function resetSwatch() {
+    function resetSwatch(cls) {
         var svg = svgCanvas('0 0 10 10', 10, 10);
-        svg.appendChild(svgEl('circle', { cx: 5, cy: 5, r: 3.5, 'class': 'reset-dot' }));
+        svg.appendChild(svgEl('circle', { cx: 5, cy: 5, r: 3.5, 'class': cls || 'reset-dot' }));
         return svg;
     }
 
@@ -6589,6 +6673,44 @@
         table.appendChild(body);
         // The table stands in a white card of its own (.schedule-card), the table its only child: caption, head and rows are the card's lines.
         var card = el('div', 'schedule-card tile');
+        card.appendChild(table);
+        return card;
+    }
+
+    // Plot markers can overlap on a week. Give each actual instant its own
+    // readable row in the existing Details, separate from simulated refills.
+    function reportedResetTable(chart) {
+        var rows = calendarMarks(chart);
+        var next = calendarFirst(chart);
+        if (!rows.length && !next) return null;
+        var card = el('div', 'schedule-card tile calendar-card');
+        var table = el('table', 'tbl schedule');
+        table.appendChild(el('caption', null, t('sched.calendar_caption')));
+        var head = el('tr');
+        [t('sched.when'), t('sched.accounts')].forEach(function (label, i) {
+            var th = el('th', i ? 'n' : null, label);
+            th.setAttribute('scope', 'col');
+            head.appendChild(th);
+        });
+        var thead = el('thead');
+        thead.appendChild(head);
+        table.appendChild(thead);
+        var body = el('tbody');
+        rows.forEach(function (row) {
+            var tr = el('tr');
+            tr.appendChild(el('td', null, calendarWhen(row.at * 1000)));
+            tr.appendChild(el('td', 'n', String(row.accounts) + (row.inactive
+                ? ' · ' + t('sched.calendar_inactive', { n: row.inactive }) : '')));
+            body.appendChild(tr);
+        });
+        if (!rows.length) {
+            var tr = el('tr');
+            var td = el('td', null, calendarLead(next));
+            td.setAttribute('colspan', '2');
+            tr.appendChild(td);
+            body.appendChild(tr);
+        }
+        table.appendChild(body);
         card.appendChild(table);
         return card;
     }
@@ -7288,6 +7410,11 @@
         });
 
         var resetEnd = typeof chart.end === 'number' && isFinite(chart.end) ? chart.end : t1;
+        // A date of the calendar is a ring on the axis, with no line up the plot: nothing of it is in the line above. Drawn first and wider
+        // than a counted reset's dot, so at one time both stand: the dot in the ring.
+        calendarMarks(chart, t1).forEach(function (r) {
+            svg.appendChild(svgEl('circle', { cx: x(r.at).toFixed(1), cy: bottom.toFixed(1), r: 6.5, 'class': 'cal-dot' }));
+        });
         drawnResets(chart, sc, t1).forEach(function (r) {
             svg.appendChild(svgEl('line', { x1: x(r.at), x2: x(r.at), y1: pt, y2: bottom, 'class': 'reset-line', 'clip-path': inField }));
             svg.appendChild(svgEl('circle', { cx: x(r.at).toFixed(1), cy: bottom.toFixed(1), r: 4.5, 'class': 'reset-dot' }));
@@ -7503,11 +7630,15 @@
                 : (known ? '' : ' meta')), known ? leftPct(bar.left * 100) + '%' : '?'));
             var rest = el('span', 'r');
             var parts = [];
+            if (bar.reported_reset) {
+                parts.push([t('acc.lim_reported_reset', { when: calendarWhen(Date.parse(bar.reported_reset)) }), '']);
+            }
             if (!known) {
                 parts.push([t(UNKNOWN_WORDS[bar.why] || 'acc.lim_no_usable'), '']);
             } else {
-                if (bar.resets_at) {
-                    parts.push([t(bar.state === 'last_known' ? 'acc.lim_reported_reset' : (bar.at_limit ? 'acc.lim_until' : 'acc.lim_resets'),
+                if (bar.resets_at && bar.state !== 'last_known') {
+                    parts.push([t((bar.flags || []).some(inactiveResetFlag) ? 'acc.lim_reported_reset'
+                        : (bar.at_limit ? 'acc.lim_until' : 'acc.lim_resets'),
                         { when: whenWords(bar.resets_at) }), '']);
                 }
                 if (bar.state === 'last_known') {

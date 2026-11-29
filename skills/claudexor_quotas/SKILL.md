@@ -1,7 +1,7 @@
 ---
 name: claudexor_quotas
 description: "Claudexor quota dashboard and read-only quota_summary: measured reserve, reported resets, watched pace and dated resources. Eligible hosts may show a brief advisory snapshot. No automatic provider refresh or routing changes."
-version: 0.14.0
+version: 0.14.1
 type: extension
 runtime: python3
 entry: plugin.py
@@ -34,7 +34,7 @@ ui_tab:
     page: costs
 ---
 
-# Claudexor Quotas (v0.14.0)
+# Claudexor Quotas (v0.14.1)
 
 The composer quota chip opens this widget. `GET chip` uses the same passive
 cached read as `quotas?reuse=1&chart=0`; it never requests provider refresh.
@@ -84,6 +84,36 @@ it (`api.get_state_dir()`):
 - `quota_collector.lock` — an empty lease file, never removed while the skill
   runs. Its OS lock serializes collector cycles across unload/reload; it holds
   no account or quota data. SQLite may also keep its standard WAL/SHM files.
+
+## What changed in 0.14.1
+
+- **Reported reset times that the forecast cannot count, as a calendar.** The reset
+  marks, the reset ladder and the verdicts came only from the accounts read now,
+  so a pool read in part showed one reset at the end of the week while most of
+  its accounts had reported resets all through it. The chart now carries a
+  calendar (`calendar`, `calendar_later`): explicit future dates, resolved
+  separately from the quota value. A source that says nothing about a date
+  does not contradict another; incompatible dates do not make a known date.
+  Fresh evidence takes precedence over dated history. A time already used by
+  the measured forecast is shown only there. Hollow markers show the other
+  dates, even if Typical has no pace. Details lists the exact times and
+  groups only identical instants, with any disabled or sign-in issues marked.
+  The next reported date and the first reset counted in the calculation can
+  differ, including across horizons. No date is invented from the length of
+  the window. Dates alone change no reserve, curve or downtime estimate.
+- **The opened account's details fit its card.** The card beside the bars is
+  188 px wide at any widget width above 520 px, but its details laid each limit
+  in four columns that need about 232 px. The reason column got no width: it
+  stood one letter per line outside the card, under the bars, and stretched the
+  card down the page. In the card, each limit now takes the two rows it already
+  had on a narrow screen (name, meter, share; the reason across the card under
+  them). Only that card changes: a wider card of the account keeps its columns.
+- **No read time on a limit the card has no value for.** A limit with no usable
+  reading said "Not read" and "Its window is not read", then "Read 2 min ago":
+  the time of a report that carried no usable value for it, not a measurement.
+  The card now dates only the value it shows (its own reading, or the account's
+  read for a budget with no time of its own). When the account was read stays
+  in "Account details" ("Quota observed …").
 
 ## What changed in 0.14.0
 
@@ -324,8 +354,10 @@ also changes one `chip` field.
   reported resets, soonest first: how long to it ("40m", "5h", "2d 5h") and the
   account-windows its accounts give back if unused (one minus the share left,
   added over them); resets within two minutes are one step, neighbouring steps
-  that read the same are glued. Four stand, "N more" shows the rest. A step of
-  one account picks it; a step of several lights their bars and picks none.
+  that read the same are glued. A reported date not counted as a refill is
+  a calendar step: its time and account count, with no amount and a hollow dot.
+  Four stand, "N more" shows the rest. A step of one account picks it; a step
+  of several lights their bars and picks none.
 - **The plate.** The window and its scope said once ("7-day window · Fable
   only"; a limit the engine scopes by model-id prefix is "Gemini models"), the
   stamp ("Read 35 of 40 · just now") and the account-windows left
@@ -348,7 +380,8 @@ also changes one `chip` field.
   and its legend, the details folded.
 - **The account's card.** Its name, its address whole, its share of the limit
   ("31% left", 14 px), when that limit comes back ("Resets in 1d 11h · 03:00"), its
-  plan and the age of the reading, its held state ("Held back", without guessing
+  plan and the age of the value it shows (none for a limit it has no value for),
+  its held state ("Held back", without guessing
   another limit's scope or return time), cooldowns, and its dated bonus resets and credits:
   the offers of `resources.resets` ("2 usable now", "2 granted · not usable now",
   "2 granted · usability unknown" — a count is never "available" by itself; "none
@@ -1108,7 +1141,8 @@ fitted to the lines.
   never a new observation stored in SQLite or taught to the pace estimator.
 - *the future* (`scenarios`) — of the accounts read now, the row's own
   figure (`current_windows`), restricted ones included (measured quota is not
-  a dispatch verdict), drawn from now to the horizon:
+  a dispatch verdict), drawn from now to the horizon. Reported dates in the
+  chart's separate `calendar` do not contribute to these futures:
   - *typical* (`typical`, the default) — continues the selected limit pool's
     48-hour observed pooled hourly burn rate (comparable positive burn over the
     preceding 48 hours divided by the valid hours when the limit had reserve,
