@@ -1107,6 +1107,28 @@ def test_a_measured_shares_corrected_date_is_what_every_list_shows(tmp_path, cor
     assert (qs.iso_exact(N + 72 * H), 1, 0) in [(r["iso"], r["counted"], r["reported"]) for r in base["chart"]["reported_resets"]]
 
 
+def test_a_small_date_correction_is_not_the_forecast_assumption(tmp_path):
+    """One source moves its date by 60 s (inside the sources' own 120 s
+    reconciliation): the resolved fact is a different instant, so the
+    account's own time is the forecast's assumption and every list shows
+    the resolved date."""
+    t1, t2 = N - 1800, N - 900
+    fact = N + 2 * H + 60
+    store = _store_with(tmp_path, [(t1, [readout("reported", t1, .3, N + 2 * H)]),
+                                   (t2, [readout("reported", t2, None, fact)])])
+    now = payload([readout("active", N, .4, N + 60 * H), readout("reported", t1, .3, N + 2 * H)], PROFILES,
+                  harnesses=(HARNESS,))
+    out = plugin.reserve_view(store, now, N, N, harness=HARNESS, horizon="7d", name_accounts=True, analytics=True)
+    bar = _bar(out, "reported")
+    listed = [(r["iso"], r["counted"], r["reported"]) for r in out["chart"]["reported_resets"]]
+    assert bar["reset_assumed"] is True, bar
+    assert bar["reported_reset"] == qs.iso_exact(fact), bar
+    assert dates(out) == [fact], out["chart"]["calendar"]
+    assert (qs.iso_exact(fact), 0, 1) in listed, listed
+    assert (qs.iso_exact(N + 2 * H), 1, 0) not in listed, listed
+    assert out["chart"]["assumed_resets"] == 1
+
+
 def test_a_replayed_date_reads_the_same_with_and_without_the_account_list(tmp_path):
     store = _store_with(tmp_path, [(T, [readout("reported", T, .3, N + 72 * H)]),
                                    (N - 900, [readout("reported", N - 900, None, N + 6 * H)])])

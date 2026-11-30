@@ -3073,6 +3073,14 @@ def own_reset(member: Member) -> Optional[float]:
     return None
 
 
+def _same_moment(a: float, b: float) -> bool:
+    """The very same instant, at the format's own precision. The resolver's
+    RESET_TOLERANCE_SEC reconciles what different sources say about one
+    moment; a forecast's own time and the resolved date are equal only when
+    they are one instant."""
+    return tick(a) == tick(b)
+
+
 def reset_assumed(member: Member, now: float) -> bool:
     """Whether the refill the futures simulate for this account is only their
     assumption: its own reading's reset is ahead, but the resolved date
@@ -3083,7 +3091,7 @@ def reset_assumed(member: Member, now: float) -> bool:
     if own is None or own <= now:
         return False
     fact = member.reported_reset
-    return fact is None or abs(fact - own) > RESET_TOLERANCE_SEC
+    return fact is None or not _same_moment(fact, own)
 
 
 def calendar_date(member: Member, now: float) -> Optional[float]:
@@ -3094,7 +3102,7 @@ def calendar_date(member: Member, now: float) -> Optional[float]:
     if reported is None or reported <= now:
         return None
     own = own_reset(member)
-    return None if own is not None and abs(reported - own) <= RESET_TOLERANCE_SEC else reported
+    return None if own is not None and _same_moment(reported, own) else reported
 
 
 def calendar_events(calc: GroupCalc, now: float, end: float

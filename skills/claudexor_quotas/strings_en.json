@@ -728,7 +728,7 @@
  "card.not_read": "Its window is not read",
  "card.no_reset": "No reset reported",
  "card.reset_conflict": "Reported resets disagree",
- "card.reset_refuted": "A later report ended this cycle",
+ "card.reset_refuted": "No confirmed reset time",
  "card.dates_incomplete": "Reset date unknown: the kept dates are incomplete",
  "card.forecast_assumes": "the forecast assumes a refill {when}",
  "card.plan": "Plan: {plan}",
