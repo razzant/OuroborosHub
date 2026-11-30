@@ -1534,8 +1534,11 @@ def reserve_view(
         # before: the read above could not ask for its range. When the chart
         # opens on one (the one asked for, or the family's default), read
         # once more, bounded the same way, with it as the charted limit.
-        found = qs.pick_chart_group(state.groups, group, harness)
-        if found is not None and (chart_calc is None or found.key != chart_calc.key):
+        found = qs.pick_chart_group(qs.chart_groups(state), group, harness)
+        if found is not None and qs.is_calendar_group(state, found):
+            # Only reported dates: no numerical history is read for it.
+            chart_calc = found
+        elif found is not None and (chart_calc is None or found.key != chart_calc.key):
             chart_calc = found
             norm, groups = qs.prepare(payload, now, cached)
             view = read(norm, groups, chart_calc)
@@ -1549,7 +1552,7 @@ def reserve_view(
         quota_boundary = min(
             [end for group in state.groups for member in group.slots
              if (end := member.prepare_snapshot(now)) is not None]
-            + [date for group in state.groups for member in group.calendar_only
+            + [date for group in qs.chart_groups(state) for member in group.calendar_only
                if (date := qs.calendar_date(member, now)) is not None], default=None,
         )
     out: Dict[str, Any] = {
@@ -1561,7 +1564,10 @@ def reserve_view(
         out["quota_boundary"] = quota_boundary
     if chart:
         out["chart"] = qs.build_chart(state, chart_calc.key if chart_calc else "", harness, horizon)
-        if analytics and out["chart"] is not None:
+        if analytics and out["chart"] is not None and qs.is_calendar_group(state, chart_calc):
+            # A limit of reported dates only has no figure to analyse.
+            out["chart"]["analytics"] = None
+        elif analytics and out["chart"] is not None:
             out["chart"]["analytics"] = qa.build(
                 state, qs.pick_chart_group(state.groups, chart_calc.key if chart_calc else "", harness),
                 horizon, model=model, kind=kind, echo=echo)

@@ -46,7 +46,8 @@ log) above MAX_FILE_BYTES loses its oldest quarter of runs and gives the
 freed pages back: a soft ceiling, checked after the sweep has written, and a
 file still above it shrinks again at the next sweep. What a cap removed is
 recorded as ``capped_before`` so a reader can say the history is shorter
-than 14 days.
+than 14 days; date marks a cap removed are recorded apart as
+``dates_capped_before``, read only as "the calendar may miss dates".
 
 Disk work belongs to the collector worker, with cooperative stop checks and
 explicit atomic-operation admission. Stop request is not settlement; the
@@ -103,6 +104,9 @@ PRUNE_EVERY_SWEEPS = 30
 DATE_PREFIX = "date\x1f"
 DATE_SEP = "\x1f"
 MAX_DATE_MARKS = 20_000
+# Runs one source's pair is looked back over, newest first, for the last
+# explicit date of a file written before date marks.
+LEGACY_DATE_SCAN = 32
 
 _SCHEMA = """
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -246,6 +250,20 @@ def _date_value(text: Any) -> Optional[Tuple[float, float, float, str, str]]:
     return out if all(math.isfinite(v) for v in out[:3]) else None
 
 
+def _dates_capped(conn: sqlite3.Connection, seen: float) -> None:
+    """Record that a cap removed date marks last seen up to ``seen`` before
+    their nominal retention: the calendar's own loss marker, apart from the
+    numerical ``capped_before``."""
+    if not math.isfinite(seen):
+        return
+    previous = conn.execute("SELECT value FROM meta WHERE key='dates_capped_before'").fetchone()
+    try:
+        value = max(seen, float(previous[0])) if previous else seen
+    except ValueError:
+        value = seen
+    conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('dates_capped_before', ?)", (repr(value),))
+
+
 def _fair_quotas(counts: Dict[Tuple[str, str], int], budget: int) -> Dict[Tuple[str, str], int]:
     """Max-min fair allocation of ``budget`` rows across pairs by count.
 
@@ -342,7 +360,10 @@ class HistoryStore:
                 raise HistoryCorrupt("unknown history schema indexes")
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' LIMIT 1").fetchone():
             raise HistoryCorrupt("unknown history schema triggers")
-        meta = dict(conn.execute("SELECT key, value FROM meta"))
+        # Only the keys this skill reads; date marks share the table and are
+        # read by their own bounded ranges, never on every open.
+        meta = dict(conn.execute(
+            "SELECT key, value FROM meta WHERE key IN ('salt', 'capped_before', 'dates_capped_before')"))
         salt = meta.get("salt", "")
         if not isinstance(salt, str) or len(salt) != 32 or any(c not in "0123456789abcdef" for c in salt):
             raise HistoryCorrupt("history file has invalid salt")
@@ -560,7 +581,9 @@ class HistoryStore:
                 kept.append((parsed[2], key))
         if len(kept) > MAX_DATE_MARKS:
             kept.sort()
-            stale.extend(key for _seen, key in kept[:len(kept) - MAX_DATE_MARKS])
+            dropped = kept[:len(kept) - MAX_DATE_MARKS]
+            stale.extend(key for _seen, key in dropped)
+            _dates_capped(conn, dropped[-1][0])
         conn.executemany("DELETE FROM meta WHERE key=?", [(key,) for key in stale])
 
     def _drop_oldest_dates(self, conn: sqlite3.Connection, share: int = 4) -> None:
@@ -568,6 +591,8 @@ class HistoryStore:
         rows = sorted(((_date_value(value) or (0.0, 0.0, -math.inf))[2], key) for key, value in
                       conn.execute("SELECT key, value FROM meta WHERE key>=? AND key<?", _date_range("")))
         drop = rows[:len(rows) // share]
+        if drop:
+            _dates_capped(conn, drop[-1][0])
         conn.executemany("DELETE FROM meta WHERE key=?", [(key,) for _seen, key in drop])
 
     def _prune(self, conn: sqlite3.Connection, now: float) -> int:
@@ -682,6 +707,13 @@ class HistoryStore:
             meta = self._validate(conn)
             salt = str(meta.get("salt") or "")
             view = qs.HistoryView(state="ok", salt=salt)
+            try:
+                lost = float(meta.get("dates_capped_before") or "nan")
+            except ValueError:
+                lost = math.nan
+            # Marks a cap removed within the nominal retention: dates may be
+            # missing from the calendar (never the numerical history's cap).
+            view.calendar_partial = math.isfinite(lost) and lost >= now - RETENTION_SEC
             if meta.get("capped_before"):
                 try:
                     view.capped_before = float(meta["capped_before"])
@@ -882,15 +914,23 @@ class HistoryStore:
                     (subject, MAX_SERIES_PER_SUBJECT + 1))]
                 # A limit the account only ever reported a date for (no
                 # usable ratio) is known to the history too.
+                by_date: List[str] = []
                 for _key, value in conn.execute(
                         "SELECT key, value FROM meta WHERE key>=? AND key<? LIMIT ?",
                         _date_range(subject + DATE_SEP) + (MAX_SERIES_PER_SUBJECT * MAX_SOURCES_PER_PAIR,)):
                     parsed = _date_value(value)
-                    if parsed is not None and parsed[3] not in found:
-                        found.append(parsed[3])
+                    if parsed is not None and parsed[3] not in found and parsed[3] not in by_date:
+                        by_date.append(parsed[3])
+                # The numerical bound is the runs' own, as before; series known
+                # only by dates fill what room is left and, past it, say only
+                # that the calendar may be incomplete.
                 if len(found) > MAX_SERIES_PER_SUBJECT:
                     found = found[:MAX_SERIES_PER_SUBJECT]
                     view.truncated = True
+                room = MAX_SERIES_PER_SUBJECT - len(found)
+                if len(by_date) > room:
+                    view.calendar_partial = True
+                found += by_date[:max(0, room)]
                 view.roster_series.update((subject, series) for series in found)
                 pairs.update((subject, series) for series in found)
             pairs = sorted(pairs)
@@ -904,17 +944,6 @@ class HistoryStore:
                 if len(sources) > MAX_SOURCES_PER_PAIR:
                     sources = sources[:MAX_SOURCES_PER_PAIR]
                     view.truncated = True
-                newest = []
-                for source in sources:
-                    row = conn.execute(
-                        f"SELECT {_RUN_FIELDS} FROM run WHERE subject=? AND series=? AND source=? "
-                        "ORDER BY last_seen DESC, id DESC LIMIT 1",
-                        (subject, series, source),
-                    ).fetchone()
-                    if row is not None:
-                        newest.append(_run_of(row))
-                if newest:
-                    view.latest[(subject, series)] = newest
                 marks = []
                 for key, value in conn.execute(
                         "SELECT key, value FROM meta WHERE key>=? AND key<? LIMIT ?",
@@ -927,9 +956,39 @@ class HistoryStore:
                 if len(marks) > MAX_SOURCES_PER_PAIR:
                     marks.sort(key=lambda m: (-m.observed_at, m.source))
                     marks = marks[:MAX_SOURCES_PER_PAIR]
-                    view.truncated = True
+                    view.calendar_partial = True  # dates only: never the numerical truncation
                 if marks:
                     view.dates[(subject, series)] = marks
+                marked = {m.source for m in marks}
+                newest = []
+                dated = []
+                for source in sources:
+                    rows = conn.execute(
+                        f"SELECT {_RUN_FIELDS} FROM run WHERE subject=? AND series=? AND source=? "
+                        "ORDER BY last_seen DESC, id DESC LIMIT ?",
+                        (subject, series, source,
+                         1 if source in marked else LEGACY_DATE_SCAN),
+                    ).fetchall()
+                    if not rows:
+                        continue
+                    runs = [_run_of(row) for row in rows]
+                    newest.append(runs[0])
+                    if source in marked or runs[0].resets_at is not None:
+                        continue
+                    # A file written before date marks (0.14.0) keeps a
+                    # source's last explicit date only in an older run: its
+                    # newest dated run among the last LEGACY_DATE_SCAN, by the
+                    # same index. Not found there with more runs behind: the
+                    # calendar says it may be incomplete. Dates only.
+                    found = next((run for run in runs[1:] if run.resets_at is not None), None)
+                    if found is not None:
+                        dated.append(found)
+                    elif len(runs) >= LEGACY_DATE_SCAN:
+                        view.calendar_partial = True
+                if newest:
+                    view.latest[(subject, series)] = newest
+                if dated:
+                    view.dated_runs[(subject, series)] = dated
             return view
         except (sqlite3.Error, HistoryCorrupt) as exc:
             return qs.HistoryView(state="unavailable", error=f"history unreadable: {type(exc).__name__}")

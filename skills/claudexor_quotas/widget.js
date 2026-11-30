@@ -1628,6 +1628,17 @@
             + (frac ? '.' + ('00' + frac).slice(-3) : '');
     }
 
+    // A reported instant said exactly as the skill wrote it (ISO, its fraction of a second whole: .000150 and .000200 read apart),
+    // seconds only where it has them. The clock is the reader's; the fraction is the instant's own.
+    function exactWhen(iso) {
+        var ms = isoMs(iso);
+        if (!isFinite(ms)) return '';
+        var m = /:(\d\d)(?:\.(\d+))?(?:Z|[+-]\d\d:?\d\d)$/.exec(String(iso));
+        if (!m) return calendarWhen(ms);
+        var frac = (m[2] || '').replace(/0+$/, '');
+        return whenWords(new Date(ms).toISOString()) + (m[1] !== '00' || frac ? ':' + m[1] : '') + (frac ? '.' + frac : '');
+    }
+
     // The exact instant of an ISO date, or NaN.
     function isoMs(iso) {
         return Date.parse(iso || '');
@@ -2948,6 +2959,8 @@
         if (c.invalid) out.push(t('dv.unreadable', { n: c.invalid }));
         if (c.conflicting) out.push(t('dv.disagree', { n: c.conflicting }));
         if (c.reset_passed) out.push(t('dv.reset_since', { n: c.reset_passed }));
+        // Accounts known here only by a reported date (no amount): their own cause, never also counted above or as "other accounts".
+        if (c.calendar_only) out.push(t('dv.calendar_only', { n: c.calendar_only }));
         var lk = (g.last_known || {}).accounts;
         if (lk) out.push(t('dv.last_known', { n: lk }));
         var other = applicabilityUnknown(g);
@@ -2957,7 +2970,7 @@
 
     function unreadCount(g) {
         var c = g.coverage || {};
-        return (c.stale_only || 0) + (c.invalid || 0) + (c.conflicting || 0) + (c.reset_passed || 0);
+        return (c.stale_only || 0) + (c.invalid || 0) + (c.conflicting || 0) + (c.reset_passed || 0) + (c.calendar_only || 0);
     }
 
     // The accounts of the view by their key, for names.
@@ -3023,7 +3036,7 @@
             return t('bar.unknown', { name: name, row: rowName, why: t(UNKNOWN_WORDS[bar.why] || 'reading.why_not_read') })
                 + (last && typeof last.left === 'number' ? '; ' + t('bar.last_read', {
                     pct: exactPct(last.left * 100, last.left <= 0), when: relTime(last.observed_at) || '' }) : '')
-                + (bar.reported_reset ? ' · ' + t('bar.reported_reset', { when: calendarWhen(isoMs(bar.reported_reset)) }) : '')
+                + (bar.reported_reset ? ' · ' + t('bar.reported_reset', { when: exactWhen(bar.reported_reset) }) : '')
                 + ' — ' + t('bar.not_counted');
         }
         var left = Math.max(0, Math.min(1, bar.left));
@@ -3032,14 +3045,14 @@
             var then = t('bar.share_last', { name: name, pct: exactPct(left * 100, spent) })
                 + (spent ? ' (' + t('bar.limit_then') + ')' : '') + (bar.restricted ? ' — ' + t('aria_bar.restricted_now') : '');
             var lastDate = lastKnownDate(bar);
-            if (lastDate) then += ' · ' + t('bar.reported_reset', { when: calendarWhen(isoMs(lastDate)) });
+            if (lastDate) then += ' · ' + t('bar.reported_reset', { when: exactWhen(lastDate) });
             return then + ' · ' + t('bar.dated', { when: relTime(bar.observed_at) || t('reading.time_unknown'), origin: originWords(bar.origin) });
         }
         var words = t('bar.share', { name: name, pct: exactPct(left * 100, spent) })
             + (spent ? ' — ' + t('aria_bar.at_limit') : '') + (bar.restricted ? ' — ' + t('aria_bar.restricted_now') : '');
         if (bar.resets_at) words += ' · ' + t(spent ? 'bar.until' : 'bar.resets', { when: whenWords(bar.resets_at) });
         // Its share is counted; the date only another report gives is shown, not in the calculation.
-        else if (bar.reported_reset) words += ' · ' + t('bar.counted_reported_reset', { when: calendarWhen(isoMs(bar.reported_reset)) });
+        else if (bar.reported_reset) words += ' · ' + t('bar.counted_reported_reset', { when: exactWhen(bar.reported_reset) });
         if (bar.observed_at) words += ' · ' + t('budget.read', { when: relTime(bar.observed_at) });
         return words;
     }
@@ -4228,6 +4241,10 @@
         return { steps: steps, now: now };
     }
 
+    function sameStep(st, lit) {
+        return !!lit && !!st.cal === !!lit.cal && (st.cal ? st.iso === lit.iso : st.at === lit.at);
+    }
+
     function ladderSteps(rows, now, cal) {
         // The same instant is the same text (the skill writes each exactly): sorted by it too, so equal dates stand together.
         rows.sort(function (a, b) { return a.at - b.at || (a.iso < b.iso ? -1 : a.iso > b.iso ? 1 : 0); });
@@ -4455,7 +4472,7 @@
         var steps = lad ? lad.steps : [];
         // Refresh the selected step from this drawing's ladder, before its bars.
         if (qLit && qLit.limit === g.key) {
-            var picked = steps.find(function (st) { return st.at === qLit.at && !!st.cal === !!qLit.cal; });
+            var picked = steps.find(function (st) { return sameStep(st, qLit); });
             if (picked) qLit.accounts = picked.accounts.slice();
             else qLit = null;
         }
@@ -4466,8 +4483,9 @@
         var max = qLadderAll ? steps.length : LADDER_STEPS;
         steps.slice(0, max).forEach(function (st) {
             // A step is its time and its kind: a counted step and a step of the calendar at one time are two steps, two keys.
-            var key = 'step:' + g.key + ':' + (st.cal ? 'cal:' : '') + st.at;
-            var on = !!qLit && qLit.limit === g.key && qLit.at === st.at && !!qLit.cal === !!st.cal;
+            // A step of the calendar is its exact instant (its ISO, finer than a millisecond); a counted step its time.
+            var key = 'step:' + g.key + ':' + (st.cal ? 'cal:' + st.iso : st.at);
+            var on = !!qLit && qLit.limit === g.key && sameStep(st, qLit);
             var names = st.accounts.map(function (a) { return accountName(ctx.index, a); });
             var amount = '+' + st.back.toFixed(st.back >= 10 ? 0 : 1);
             var when = untilWords(st.at, lad.now);
@@ -4476,7 +4494,7 @@
             b.setAttribute('aria-pressed', on ? 'true' : 'false');
             b.setAttribute('data-focus', key);
             var said = st.cal
-                ? t('ladder.calendar_step', { when: calendarWhen(st.at), accounts: plural(st.accounts.length, 'account'), names: names.join(', ') })
+                ? t('ladder.calendar_step', { when: exactWhen(st.iso), accounts: plural(st.accounts.length, 'account'), names: names.join(', ') })
                 : t('ladder.step', { when: whenWords(st.iso), accounts: plural(st.accounts.length, 'account'), names: names.join(', '), amount: amount });
             b.setAttribute('aria-label', said);
             b.title = said;
@@ -4486,7 +4504,7 @@
                 : st.accounts.length > 1 ? t('ladder.back_n', { amount: amount, n: st.accounts.length }) : amount));
             b.addEventListener('click', function (e) {
                 e.stopPropagation();
-                qLit = on ? null : { limit: g.key, at: st.at, cal: !!st.cal, accounts: st.accounts.slice() };
+                qLit = on ? null : { limit: g.key, at: st.at, iso: st.iso, cal: !!st.cal, accounts: st.accounts.slice() };
                 if (qLit && st.accounts.length === 1) {
                     selectAccount(st.accounts[0], key, g.key);
                 } else {
@@ -4800,11 +4818,11 @@
             var lastAt = isoMs(lastDate);
             l2.appendChild(el('span', 'q-u', t(g.cycle ? 'card.cycle_ends_in' : 'card.resets_in', { when: untilWords(lastAt) })));
             l2.appendChild(el('span', 'q-ck', ' · ' + clockAt(lastDate) + ' · ' + t('card.last_known')));
-            l2.title = calendarWhen(lastAt);
+            l2.title = exactWhen(lastDate);
         } else if (!g.cycle && reported && isoMs(reported) > Date.now() - 1000) {
             var states = (bar.flags || []).filter(inactiveResetFlag).map(flagWord);
             // A share read now with a date only another report gives: the share is counted, the date is not in the calculation.
-            l2.textContent = t('bar.reported_reset', { when: calendarWhen(isoMs(reported)) })
+            l2.textContent = t('bar.reported_reset', { when: exactWhen(reported) })
                 + (states.length ? ' · ' + states.join(' · ') : '')
                 + (!bar.reported_reset ? '' : k.known ? ' · ' + t('card.counted_date_apart') : ' · ' + t('bar.not_counted'));
         } else if ((k.known || unlimited) && !k.last && isFinite(at) && at > Date.now() - 1000) {
@@ -6407,21 +6425,22 @@
         var end = typeof chart.end === 'number' && isFinite(chart.end) ? chart.end
             : (typeof fallbackEnd === 'number' && isFinite(fallbackEnd) ? fallbackEnd : Infinity);
         return chart.calendar.filter(function (r) {
-            return !!(r && typeof r.at === 'number' && isFinite(r.at) && r.at >= now && r.at <= end);
+            // The skill keeps only dates ahead of its exact now; chart.now is rounded (up to half a second later), so it is no bound here.
+            return !!(r && typeof r.at === 'number' && isFinite(r.at) && r.at > now - 1 && r.at <= end);
         });
     }
 
     // Name the first reported-only date even when it falls outside this span.
     function calendarFirst(chart) {
         var cal = calendarMarks(chart);
-        if (cal.length) return { at: cal[0].at, accounts: cal.reduce(function (sum, r) { return sum + (r.accounts || 0); }, 0) };
+        if (cal.length) return { at: cal[0].at, iso: cal[0].iso, accounts: cal.reduce(function (sum, r) { return sum + (r.accounts || 0); }, 0) };
         var later = chart && !chart.kept && chart.mode !== 'joint' && chart.calendar_later;
-        return later && isFinite(later.at) && later.at > chart.end ? { at: later.at, accounts: later.accounts, later: true } : null;
+        return later && isFinite(later.at) && later.at > chart.end ? { at: later.at, iso: later.iso, accounts: later.accounts, later: true } : null;
     }
 
     function calendarLead(cal) {
         return t(cal.later ? 'verdict.calendar_later_note' : 'verdict.calendar_note', {
-            n: cal.accounts, accounts: plural(cal.accounts, 'account'), when: calendarWhen(cal.at * 1000)
+            n: cal.accounts, accounts: plural(cal.accounts, 'account'), when: cal.iso ? exactWhen(cal.iso) : calendarWhen(cal.at * 1000)
         });
     }
 
@@ -6712,6 +6731,7 @@
     // Plot markers can overlap on a week. Give each actual instant its own
     // readable row in the existing Details, separate from simulated refills.
     function reportedResetTable(chart) {
+        if (chart && !chart.kept && chart.mode !== 'joint' && Array.isArray(chart.reported_resets)) return allResetsTable(chart);
         var rows = calendarMarks(chart);
         var next = calendarFirst(chart);
         if (!rows.length && !next) return null;
@@ -6730,7 +6750,7 @@
         var body = el('tbody');
         rows.forEach(function (row) {
             var tr = el('tr');
-            tr.appendChild(el('td', null, calendarWhen(row.at * 1000)));  // calendarWhen rounds to the millisecond
+            tr.appendChild(el('td', null, row.iso ? exactWhen(row.iso) : calendarWhen(row.at * 1000)));
             tr.appendChild(el('td', 'n', String(row.accounts) + (row.inactive
                 ? ' · ' + t('sched.calendar_inactive', { n: row.inactive }) : '')));
             body.appendChild(tr);
@@ -6738,6 +6758,49 @@
         if (!rows.length) {
             var tr = el('tr');
             var td = el('td', null, calendarLead(next));
+            td.setAttribute('colspan', '2');
+            tr.appendChild(td);
+            body.appendChild(tr);
+        }
+        table.appendChild(body);
+        card.appendChild(table);
+        return card;
+    }
+
+    // Every reset time ahead the window's accounts reported (chart.reported_resets, 0.14.1): exact, one row per identical instant,
+    // the accounts whose reset the calculation counts said apart from those whose date is only shown. The plot and both futures keep
+    // their own grouping; this is the list a reader checks a time against. Whether the kept history of dates may miss some is said here.
+    function allResetsTable(chart) {
+        var rows = chart.reported_resets.filter(function (r) {
+            return !!(r && typeof r.at === 'number' && isFinite(r.at) && r.at > chart.now - 1);
+        });
+        if (!rows.length && !chart.calendar_partial) return null;
+        var card = el('div', 'schedule-card tile calendar-card');
+        var table = el('table', 'tbl schedule');
+        table.appendChild(el('caption', null, t('sched.reported_caption')));
+        var head = el('tr');
+        [t('sched.when'), t('sched.accounts')].forEach(function (label, i) {
+            var th = el('th', i ? 'n' : null, label);
+            th.setAttribute('scope', 'col');
+            head.appendChild(th);
+        });
+        var thead = el('thead');
+        thead.appendChild(head);
+        table.appendChild(thead);
+        var body = el('tbody');
+        rows.forEach(function (row) {
+            var tr = el('tr');
+            tr.appendChild(el('td', null, row.iso ? exactWhen(row.iso) : calendarWhen(row.at * 1000)));
+            var said = [String(row.accounts)];
+            if (row.inactive) said.push(t('sched.calendar_inactive', { n: row.inactive }));
+            said.push(row.counted && row.reported ? t('sched.split', { counted: row.counted, reported: row.reported })
+                : row.counted ? t('sched.counted') : t('sched.not_counted'));
+            tr.appendChild(el('td', 'n', said.join(' · ')));
+            body.appendChild(tr);
+        });
+        if (chart.calendar_partial) {
+            var tr = el('tr');
+            var td = el('td', null, t('sched.calendar_partial'));
             td.setAttribute('colspan', '2');
             tr.appendChild(td);
             body.appendChild(tr);
@@ -7665,7 +7728,7 @@
             var tableDate = bar.state === 'last_known' ? lastKnownDate(bar, false) : bar.reported_reset;
             if (tableDate) {
                 parts.push([t(bar.state === 'current' ? 'acc.lim_counted_reported_reset' : 'acc.lim_reported_reset',
-                    { when: calendarWhen(isoMs(tableDate)) }), '']);
+                    { when: exactWhen(tableDate) }), '']);
             }
             if (!known) {
                 parts.push([t(UNKNOWN_WORDS[bar.why] || 'acc.lim_no_usable'), '']);
@@ -8596,6 +8659,7 @@
             scenarios: null,
             no_new_use: null, recent_pace: null, recent_pace_refill_scenario: null, cohort_past: null,
             recent_pace_note: '', resets: [], reset_events: [], calendar: [], calendar_later: null,
+            reported_resets: [], calendar_partial: false,
             recent_pace_scope: { accounts: 0, of: 0, slots: scope.slots, until: null, stops_at_reset: false, excluded: {} },
             table: (chart.table || []).filter(function (row) {
                 return row && row.observed !== undefined && row.event !== 'now';
