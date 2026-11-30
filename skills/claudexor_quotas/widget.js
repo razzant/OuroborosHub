@@ -5049,17 +5049,31 @@
     // says no time is reported; or null. A cell is `pre`, the value `b` (the figure), `post`.
     function limitReset(g) {
         var m = g.measured || {};
-        if (g.next_reset && g.next_reset.at) {
-            var n = g.next_reset.accounts || 0;
-            var back = g.next_reset_returns >= 0.005 ? amountWords(g.next_reset_returns) : '';
-            var when = whenWords(g.next_reset.at);
+        var fact = reportedNext(g);
+        var refill = g.next_reset && g.next_reset.at ? g.next_reset : null;
+        // The forecast's first refill is the reported date only when it is that very instant.
+        var same = !!(fact && refill && isoMs(fact.at) === isoMs(refill.at));
+        var assumes = refill && !same ? { pre: t('card.forecast_assumes', { when: whenWords(refill.at) }) } : null;
+        if (fact) {
+            var n = fact.accounts || 0;
+            var back = same && g.next_reset_returns >= 0.005 ? amountWords(g.next_reset_returns) : '';
+            var when = whenWords(fact.at);
             var cells = [boldAt(t('reset.next', { when: when }), when)];
             if (n > 1) cells.push(boldAt(t('reset.accounts', { n: n }), String(n)));
             if (back) cells.push(boldAt(t('reset.if_unused', { amount: '+' + back }), '+' + back));
+            if (assumes) cells.push(assumes);
             return { cells: cells, title: back ? t('reset.hint_amount', { amount: back }) : t('reset.hint') };
         }
+        if (assumes) return { cells: [{ pre: t('reset.unconfirmed') }, assumes], title: t('reset.hint') };
         if (m.accounts && g.reset_unknown === m.accounts) return { cells: [{ pre: t('reset.none') }], title: '' };
         return null;
+    }
+
+    // The soonest reported date of a limit's accounts (next_reported, as their dates resolve); an older answer without it
+    // has only its forecast's first refill (next_reset), which it called reported. Null when there is none.
+    function reportedNext(g) {
+        var fact = Object.prototype.hasOwnProperty.call(g, 'next_reported') ? g.next_reported : g.next_reset;
+        return fact && fact.at ? fact : null;
     }
 
     function cellText(cell) {
@@ -7003,10 +7017,14 @@
         }
         if (g.possible_duplicates) item(t('detail.shared'), t('dv.shared', { n: g.possible_duplicates }));
         var resets = [];
-        if (g.next_reset && g.next_reset.at) {
-            resets.push(g.next_reset.accounts > 1
-                ? t('dv.next_n', { when: formatResetAt(g.next_reset.at), accounts: plural(g.next_reset.accounts, 'account') })
-                : t('dv.next', { when: formatResetAt(g.next_reset.at) }));
+        var fact = reportedNext(g);
+        if (fact) {
+            resets.push(fact.accounts > 1
+                ? t('dv.next_n', { when: formatResetAt(fact.at), accounts: plural(fact.accounts, 'account') })
+                : t('dv.next', { when: formatResetAt(fact.at) }));
+        }
+        if (g.next_reset && g.next_reset.at && !(fact && isoMs(fact.at) === isoMs(g.next_reset.at))) {
+            resets.push(t('card.forecast_assumes', { when: formatResetAt(g.next_reset.at) }));
         }
         if (g.reset_unknown) resets.push(t('dv.no_reset', { n: g.reset_unknown }));
         item(t('detail.resets'), resets.join(' · '));
@@ -8703,6 +8721,7 @@
             restrictions: {},
             observed: { newest_at: null, oldest_at: null, stale_newest_at: newest || null },
             next_reset: null,
+            next_reported: null,
             next_reset_returns: null,
             reset_unknown: 0,
             pace_to_reset: null,

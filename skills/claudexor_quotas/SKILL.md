@@ -94,11 +94,11 @@ it (`api.get_state_dir()`):
   calendar (`calendar`, `calendar_later`): explicit future dates, resolved
   separately from the quota value. Each source speaks at its newest dated
   observation (ordered to the microsecond), and at one observation of one
-  source its newest delivery speaks: this answer's reading (a quota facet
-  kept from an earlier read speaks at that read's time, not as a new
-  delivery), then a date mark (when it was last seen), then a value's run
-  (when it was last sighted); at one delivery a reading, then a mark, then a
-  run. That moment's dates reduce by one rule, in the collector's writer and
+  source its newest delivery speaks: this answer's reading (when the answer
+  was read, its reuse included; a quota facet kept from an earlier read
+  speaks at that read's time), then a date mark (when it was last seen),
+  then a value's run (when it was last sighted); at one delivery a reading,
+  then a mark, then a run. That moment's dates reduce by one rule, in the collector's writer and
   in every reader alike: the earliest when they agree within two minutes,
   none when they contradict — so an answer means the same before and after
   it is stored. Fresh dated readings of a new
@@ -109,17 +109,27 @@ it (`api.get_state_dir()`):
   against a newer date, and a window a source left out of an answer ends
   nothing. A source whose newest observation contradicts itself gives no
   date of it, nor of anything observed before it; a date reported after it
-  still speaks. Two incompatible future dates make no known date. When such
+  still speaks. Two incompatible future dates make no known date; agreeing
+  ones resolve to the newest observation's, as the reading the numbers count
+  is chosen (that reading's own date when it is among the newest). When such
   a disagreement is the newest thing known, the card says "Reported resets
-  disagree", never "No reset reported" — also for a window with no share. One
+  disagree", never "No reset reported" — also for a window with no share; a
+  share whose own reset (current or last known) no resolved date confirms
+  says "No confirmed reset time". One
   account's window gives every list of dates (calendar, Details, card, ladder)
   one resolved date at most, shown once: as counted when it is the very reset
   its share read now carries, otherwise as a date the forecast does not use.
   A share read now whose own reset a later report moved or ended keeps that
   reset in the forecast's numbers (`reset_assumed`), as the forecast's
-  assumption only: it is no reported time anywhere, the card says "the
-  forecast assumes a refill …", and the plot's reset marks and the schedule
-  read "in the forecast" (`assumed_resets`). Hollow markers show the
+  assumption only: the calendar, Details' reported times, the card, the
+  ladder and the account rows never show it as reported; the card says "the
+  forecast assumes a refill …", and the plot's reset marks, the schedule and
+  its table read "in the forecast" (`assumed_resets`). A limit's "next
+  reported reset" — the plate's row, Details, the chip and the model's
+  summary — is the soonest resolved date of its accounts (`next_reported`,
+  additive); `next_reset`, its amount and the even-use pace stay the
+  forecast's first refill, said as the forecast's where it is another time,
+  and a schedule without a refill in its span says so of the forecast. Hollow markers show the
   calendar's dates, even if Typical has no pace. Details lists every reset
   time ahead the window's accounts reported (`reported_resets`), each said
   as its share's own reading's date or as not used by the forecast, at the
@@ -151,16 +161,20 @@ it (`api.get_state_dir()`):
   (a rollback). The writer keeps the end of the latest such period
   (`dates_unmarked_until`) and its own latest sweep (`dates_through`); a
   history it wrote alone is never looked through. Only among the runs sighted
-  up to there, each source's newest dated run, at most 32 runs, stopping at
-  the first date or at runs older than that source's mark, and 1,024 runs per
-  read beyond the ones the numbers read anyway; a look cut short of its end,
+  up to there, each source's newest dated observation (to the microsecond),
+  then its newest delivery, one sweep's rows of it reduced by the same rule
+  — reading on while rows are within a microsecond of it, as 0.14.0's
+  writer admits such a correction, and stopping at older ones or at that
+  source's mark — at most 32 runs, and 1,024 runs per read beyond the ones
+  the numbers read anyway; a look cut short of its end,
   and a cap that removed marks within their 14 days, make Details say the
   calendar may be incomplete (`calendar_partial`), never the numerical
   history. The look's SQL is limited to what is left of the budget before a
   row is read, and an index-only count says whether runs lie past it. A look
   cut short leaves that account's window's dates up to where it stopped
   unknown, from every source ("Reset date unknown: the kept dates are
-  incomplete"); a date observed after it still speaks. A cap removes date
+  incomplete") — also when it found no date at all; a date observed after it
+  still speaks. A cap removes date
   marks a whole account+window at a time, the one sighted longest ago first,
   so no source's mark outlives the refutation another source's mark of the
   same window held; a run's date observed at or before the newest

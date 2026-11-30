@@ -991,6 +991,17 @@ CHRONOLOGY = {
                                   (W6, "")),
     # A bounded look cut short for this window: what was observed up to its frontier is unknown, a newer date still speaks.
     "behind_a_cut_look_is_unknown": ([], [], [_mark("app", T0, W72)], {"unknown_before": T1}, (None, "unknown")),
+    # A cut look that found no date at all is unknown too, unless something observed after it settles the date.
+    "a_cut_look_with_nothing_after_it_is_unknown": ([], [], [], {"unknown_before": T1}, (None, "unknown")),
+    "a_newer_end_settles_a_cut_look": ([], [], [_mark("cli", T2, ENDED)], {"unknown_before": T1}, (None, "")),
+    # Agreeing sources resolve to the newest observation's date, as the counted reading is chosen; on a tie, its own.
+    "agreeing_sources_take_the_newest_observation": ([_reading("rollout", T2, W6 + .6), _reading("app", T1, W6)], [], [],
+                                                     {}, (W6 + .6, "")),
+    "the_counted_readings_own_date_on_a_tie": ([_reading("app", T1, W6), _reading("cli", T1, W6 + .6)], [], [],
+                                               {"prefer": W6 + .6}, (W6 + .6, "")),
+    # This answer is delivered when it was read: a correction of the same moment the collector saw after it speaks.
+    "a_read_answer_is_its_read_time": ([_reading("app", T1, W72, fresh=False)], [], [_mark("app", T1, W6, seen=T2)],
+                                       {"delivered_at": T1 + 1}, (W6, "")),
     "after_a_cut_look_speaks": ([], [], [_mark("app", T0, W72), _mark("cli", T2, W5D)], {"unknown_before": T1},
                                 (W5D, "")),
 }
@@ -1279,3 +1290,98 @@ def test_node_a_corrected_date_is_reported_and_the_forecasts_refill_is_its_assum
                                  "ASSUMED_FIXTURE": str(fixture)},
                             capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+
+# ---------------------------------------------------------------------------
+# 0.14.1 review 5: the newest observation's date; a factual next reset; delivery; legacy corrections; unknown stays said.
+
+def test_agreeing_sources_a_fraction_apart_keep_the_counted_reset(tmp_path):
+    """Two fresh sources of one account agree on the reset 0.6 s apart, the newer observation with the later instant (the
+    reading the numbers count): no assumption, no calendar date, the reset counted once."""
+    rows = [readout("reported", N - 30, .3, N + 25 * H + .6, "rollout"), readout("reported", N - 200, .3, N + 25 * H, "app")]
+    now = payload([readout("active", N, .4, N + 60 * H)] + rows, PROFILES, harnesses=(HARNESS,))
+    out = plugin.reserve_view(quota_history.HistoryStore(tmp_path), now, N, N, harness=HARNESS, horizon="7d",
+                              name_accounts=True)
+    bar = _bar(out, "reported")
+    assert bar["state"] == "current" and "reset_assumed" not in bar and "reported_reset" not in bar, bar
+    assert dates(out) == [] and out["chart"]["assumed_resets"] == 0
+    assert [(r["counted"], r["reported"]) for r in out["chart"]["reported_resets"]
+            if r["iso"] == qs.iso_exact(N + 25 * H + .6)] == [(1, 0)]
+
+
+def test_a_last_known_share_whose_reset_a_newer_report_ended_has_no_confirmed_time(tmp_path):
+    store = _store_with(tmp_path, [(N - 2 * H, [readout("reported", N - 2 * H, .6, N + 72 * H)]),
+                                   (N - H, [readout("reported", N - H, None, N - H + 60, "cli")])])
+    omitted = payload([readout("active", N, .4, N + 60 * H)], PROFILES, harnesses=(HARNESS,))
+    bar = _bar(plugin.reserve_view(store, omitted, N, N, harness=HARNESS, horizon="7d", name_accounts=True), "reported")
+    assert bar["state"] == "last_known" and "reported_reset" not in bar and bar["reset_assumed"] is True, bar
+
+
+def test_a_cut_look_with_no_date_keeps_the_current_share_s_date_unknown(tmp_path):
+    """A file 0.14.0 wrote: one dated run, then 33 without a date. The share read now (50%, no date) is counted; its date
+    is unknown (the look stopped short of the dated run), never "no reset reported"."""
+    store = quota_history.HistoryStore(tmp_path)
+    _old_writer(store, [readout("reported", N - 5 * H, .2, N + 72 * H)], N - 5 * H)
+    for k in range(33):
+        _old_writer(store, [readout("reported", N - 3 * H + k * 120, .3 + k / 1000, None)], N - 3 * H + k * 120)
+    now = payload([readout("active", N, .4, N + 60 * H), readout("reported", N - 15, .5, None)], PROFILES,
+                  harnesses=(HARNESS,))
+    out = plugin.reserve_view(quota_history.HistoryStore(tmp_path), now, N, N, harness=HARNESS, horizon="7d",
+                              name_accounts=True)
+    bar = _bar(out, "reported")
+    assert bar["state"] == "current" and bar["left"] == pytest.approx(.5) and bar.get("dates_incomplete") is True, bar
+    assert out["chart"]["calendar_partial"] is True
+
+
+def test_the_next_reported_reset_is_the_resolved_date_and_the_refill_stays_the_forecast_s(tmp_path):
+    """A 70%/+72 h reading, then a 60 s later date from the same source: the summary's next reported reset is the later
+    date; the forecast's first refill and its amount stay the reading's own, said as the forecast's."""
+    t1, t2 = N - 1800, N - 900
+    store = _store_with(tmp_path, [(t1, [readout("reported", t1, .3, N + 72 * H)]),
+                                   (t2, [readout("reported", t2, None, N + 72 * H + 60)])])
+    now = payload([readout("reported", t1, .3, N + 72 * H)], PROFILES, harnesses=(HARNESS,))
+    out = plugin.reserve_view(store, now, N, N, harness=HARNESS, horizon="7d", name_accounts=True)
+    group = out["summary"]["groups"][0]
+    assert group["next_reset"]["at"] == qs.iso_exact(N + 72 * H) and group["next_reset_returns"] == pytest.approx(.3)
+    assert group["next_reported"] == {"at": qs.iso_exact(N + 72 * H + 60), "accounts": 1}
+    text = qs._headline(group, {})
+    assert "next reported reset " + qs.iso_exact(N + 72 * H + 60) in text
+    assert "the forecast's first refill " + qs.iso_exact(N + 72 * H) in text
+
+
+@pytest.mark.parametrize("read_at, fact", [(N - 2, N + 6 * H), (N, N + 72 * H)], ids=["read_before_the_sweep", "read_after"])
+def test_this_answer_is_delivered_when_it_was_read(tmp_path, read_at, fact):
+    """The answer read at N-2 says +72 h for observation T1; at N-1 the collector stored that moment's correction (+6 h):
+    the later delivery speaks. Read after the sweep, the answer is the newer delivery."""
+    store = _store_with(tmp_path, [(N - 1, [readout("reported", T, None, N + 6 * H)])])
+    now = payload([readout("active", N, .4, N + 60 * H), readout("reported", T, .3, N + 72 * H)], PROFILES,
+                  harnesses=(HARNESS,))
+    out = plugin.reserve_view(store, now, read_at, N, harness=HARNESS, horizon="7d", name_accounts=True)
+    bar = _bar(out, "reported")
+    assert ([qs.parse_instant(bar["reported_reset"])] if bar.get("reported_reset") else [N + 72 * H]) == [fact], bar
+    assert bar.get("reset_assumed", False) is (fact != N + 72 * H)
+
+
+@pytest.mark.parametrize("undated_after", [False, True], ids=["first_dated", "undated_newer"])
+def test_an_old_writer_s_replay_a_microsecond_older_does_not_outrank_the_newer_observation(tmp_path, undated_after):
+    """0.14.0 admitted a replay one microsecond older (+72 h) after the newer observation (+6 h) as a correction."""
+    store = quota_history.HistoryStore(tmp_path)
+    t = N - 3 * H
+    _old_writer(store, [readout("reported", t, .3, N + 6 * H)], t)
+    _old_writer(store, [readout("reported", t - 0.000001, .35, N + 72 * H)], t + 120)
+    if undated_after:
+        _old_writer(store, [readout("reported", t + 600, .4, None)], t + 600)
+    omitted = payload([readout("active", N, .4, N + 60 * H)], PROFILES, harnesses=(HARNESS,))
+    out = plugin.reserve_view(quota_history.HistoryStore(tmp_path), omitted, N, N, harness=HARNESS, horizon="7d",
+                              name_accounts=True)
+    assert dates(out) == [N + 6 * H], out["chart"]["calendar"]
+
+
+def test_an_old_writer_s_one_sweep_contradiction_is_no_date(tmp_path):
+    store = quota_history.HistoryStore(tmp_path)
+    _old_writer(store, [readout("reported", T, .3, N + 6 * H), readout("reported", T, .3, N + 72 * H)], T)
+    omitted = payload([readout("active", N, .4, N + 60 * H)], PROFILES, harnesses=(HARNESS,))
+    out = plugin.reserve_view(quota_history.HistoryStore(tmp_path), omitted, N, N, harness=HARNESS, horizon="7d",
+                              name_accounts=True)
+    assert dates(out) == [] and _bar(out, "reported").get("reset_conflict") is True

@@ -1532,7 +1532,7 @@ def reserve_view(
     family = harness or (group.split("|", 1)[0] if group else "")
     chart_calc = qs.pick_chart_group(groups, group, family) if chart else None
     view = read(norm, groups, chart_calc)
-    state = qs.finish(norm, groups, view, now)
+    state = qs.finish(norm, groups, view, now, read_at=status_read_at)
     if chart and store is not None:
         # A limit known only from the history exists after finish, not
         # before: the read above could not ask for its range. When the chart
@@ -1546,7 +1546,7 @@ def reserve_view(
             chart_calc = found
             norm, groups = qs.prepare(payload, now, cached)
             view = read(norm, groups, chart_calc)
-            state = qs.finish(norm, groups, view, now)
+            state = qs.finish(norm, groups, view, now, read_at=status_read_at)
     quota_boundary = None
     if for_snapshot:
         # Apply the file's validity policy before projecting the same members,

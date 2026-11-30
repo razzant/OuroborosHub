@@ -1804,8 +1804,8 @@ const paths = (env) => walk(env.root).filter((n) => n.tagName === 'PATH').map((n
   assert.match(text, /1 cooldown reported \(0\.86\)/);
   assert.match(text, /Recent pace: /);
   assert.match(text, /Even use/);
-  assert.match(text, /to each account’s reported reset/);
-  assert.match(text, /Only each account’s next reported reset is applied/);
+  assert.match(text, /to the reset each account’s own reading reports/);
+  assert.match(text, /Only the next reset each account’s own reading reports is applied/);
   // The notes describe the futures drawn, never the older cohort line that
   // stopped at the first reset (kept apart, by field, and not shown).
   assert.match(text, /Typical divides this limit’s comparable burn over the preceding 48 hours by its valid hours/);

@@ -285,7 +285,11 @@ def test_conflicting_current_sources_bound_snapshot_not_next_reset(tmp_path, sec
     assert before["coverage"]["conflicting"] == 1 and before["next_reset"] is None
     first = publish(data, tmp_path)
     assert first["valid_until"] == qs.iso_exact(end)
-    assert "0.50 aw" in first["text"] and "next reported reset" not in first["details"]
+    assert "0.50 aw" in first["text"]
+    # No forecast refill is claimed for b; the date its one dated source reports is a reported date (a silent source
+    # refutes nothing), and two dates that disagree are none.
+    assert ("next reported reset" in first["details"]) is (second_reset is None), first["details"]
+    assert "the forecast's first refill" not in first["details"]
     [after] = answer(data, end)["groups"]
     assert after["remaining_windows"] == 1.4 and after["of_accounts"] == 2
     second = publish(data, tmp_path, end)

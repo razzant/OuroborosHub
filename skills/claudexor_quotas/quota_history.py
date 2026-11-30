@@ -75,6 +75,7 @@ from __future__ import annotations
 
 import json
 import math
+from dataclasses import replace
 import os
 import secrets
 import sqlite3
@@ -1091,7 +1092,9 @@ class HistoryStore:
                         view.date_unknown_before[pair] = max(cut, view.date_unknown_before.get(pair, cut))
                     if first is not None:
                         newest.append(first)
-                    if found is not None and found is not first:
+                    if isinstance(found, qs.DateMark):
+                        view.dates.setdefault((subject, series), []).append(found)  # its own dates contradict
+                    elif found is not None:
                         dated.append(found)
                 if newest:
                     view.latest[(subject, series)] = newest
@@ -1111,30 +1114,36 @@ class HistoryStore:
     @staticmethod
     def _source_runs(conn: sqlite3.Connection, subject: str, series: str, source: str,
                      boundary: Optional[float], unmarked: Optional[float], numeric: bool,
-                     scan: Dict[str, int]) -> Tuple[Optional[qs.Run], Optional[qs.Run], Optional[float]]:
-        """(newest run, newest dated run no mark holds, where the look was cut) of one source.
+                     scan: Dict[str, int]) -> Tuple[Optional[qs.Run], Any, Optional[float]]:
+        """(newest run, the source's dated evidence no mark holds, where the look was cut) of one source.
 
-        The newest run is 0.14.0's own read of a numerical pair (``latest``);
-        a date-only pair has none, and a dated newest run speaks for itself.
-        Otherwise, only among runs sighted up to ``unmarked`` (_date_watermark:
-        none in a history this writer wrote alone), the source's newest run
-        with an explicit date, read lazily newest sighting first, stopping at
-        it, and where runs get older than the source's own date mark
-        (``boundary``: a source's runs never go back in observation time, and
-        the mark decides). At most LEGACY_DATE_SCAN rows per source and
-        LEGACY_DATE_BUDGET per read beyond 0.14.0's own: the SQL is limited to
-        what is left before any row is read, and one index-only count says
-        whether runs lie past it. A look cut short of them gives the newest
-        observation it could not see past (the oldest it read, or the
-        watermark itself when it read none): this account's window's dates up
-        to there are unknown, never another's. Dates only."""
+        The newest run is 0.14.0's own read of a numerical pair (``latest``),
+        unchanged; a date-only pair has none. A dated newest run sighted after
+        any period this writer did not write speaks for itself (a mark holds
+        anything newer). Otherwise, only among runs sighted up to ``unmarked``
+        (_date_watermark: none in a history this writer wrote alone), read
+        lazily newest sighting first: the dated rows of the source's newest
+        observation (to the microsecond), its newest delivery among them, and
+        one_moment over the rows of that one delivery. The 0.14.0 writer
+        admits a row up to a microsecond older than the one before it as a
+        correction, so the look goes on while rows are within a microsecond
+        of the newest dated observation, and stops where rows are older than
+        that, or than the source's own date mark (``boundary``: that mark
+        decides). Their date is a Run (dates agreeing) or a DateMark without a
+        date (they contradict each other). At most LEGACY_DATE_SCAN rows per
+        source and LEGACY_DATE_BUDGET per read beyond 0.14.0's own: the SQL is
+        limited to what is left before any row is read, and one index-only
+        count says whether runs lie past it. A look cut short before it could
+        settle gives the newest observation it could not see past (the oldest
+        it read, or the watermark itself when it read none): this account's
+        window's dates up to there are unknown, never another's. Dates only."""
         first: Optional[qs.Run] = None
         if numeric:
             row = conn.execute(
                 f"SELECT {_RUN_FIELDS} FROM run WHERE subject=? AND series=? AND source=? "
                 "ORDER BY last_seen DESC, id DESC LIMIT 1", (subject, series, source)).fetchone()
             first = _run_of(row) if row is not None else None
-            if first is not None and first.resets_at is not None:
+            if first is not None and first.resets_at is not None and (unmarked is None or first.last_seen > unmarked):
                 return first, None, None
         if unmarked is None:
             return first, None, None
@@ -1146,6 +1155,9 @@ class HistoryStore:
             return first, None, None
         read = 0
         oldest: Optional[float] = None
+        settled = False
+        best: Optional[Tuple[int, float]] = None  # (observation tick, delivery) of the newest dated rows
+        rows_of_best: List[qs.Run] = []
         if take:
             for row in conn.execute(
                     f"SELECT {_RUN_FIELDS} FROM run WHERE subject=? AND series=? AND source=? AND last_seen<=? "
@@ -1154,13 +1166,27 @@ class HistoryStore:
                 scan["budget"] -= 1
                 run = _run_of(row)
                 oldest = run.last_obs
-                if boundary is not None and qs.tick(run.last_obs) < qs.tick(boundary):
-                    return first, None, None
-                if run.resets_at is not None:
-                    return first, run, None
-        if there > read:
+                at = qs.tick(run.last_obs)
+                if (boundary is not None and at < qs.tick(boundary)) or (best is not None and at < best[0] - 1):
+                    settled = True
+                    break
+                if run.resets_at is None:
+                    continue
+                key = (at, run.last_seen)
+                if best is None or key > best:
+                    best, rows_of_best = key, [run]
+                elif key == best:
+                    rows_of_best.append(run)
+        if not settled and there > read:
             return first, None, oldest if oldest is not None else unmarked
-        return first, None, None
+        if not rows_of_best:
+            return first, None, None
+        date = qs.one_moment([run.resets_at for run in rows_of_best])
+        newest = rows_of_best[0]
+        if date is None:
+            return first, qs.DateMark(source=source, observed_at=newest.last_obs, resets_at=None,
+                                      seen_at=newest.last_seen), None
+        return first, replace(newest, resets_at=date), None
 
     @staticmethod
     def _unbroken_watch(conn: sqlite3.Connection, now: float) -> Tuple[Optional[float], bool]:

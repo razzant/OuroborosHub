@@ -1435,16 +1435,23 @@ def one_moment(dates: Sequence[Optional[float]]) -> Optional[float]:
 def resolve_reset(readings: Sequence[Reading], runs: Sequence[Run],
                   marks: Sequence[DateMark], now: float, *,
                   cached_at: Optional[float] = None,
+                  delivered_at: Optional[float] = None,
                   lost_observed: Optional[float] = None,
-                  unknown_before: Optional[float] = None) -> Tuple[Optional[float], str]:
+                  unknown_before: Optional[float] = None,
+                  prefer: Optional[float] = None) -> Tuple[Optional[float], str]:
     """(date, why none). Resolve only explicit dates; a reading or run
     without one is no evidence about the date, so it neither speaks nor
     silences. Each source speaks at its newest dated observation (to the
     microsecond), and at one observation its newest delivery speaks: this
-    answer (or, for a quota facet kept from an earlier read, that read's
-    time ``cached_at``), a date mark (when the collector last saw it), a run
-    (when it was last sighted); at one delivery a reading, then a mark, then
-    a run. That moment's dates are reduced by one_moment. Fresh dated
+    answer (when it was read, ``delivered_at``; for a quota facet kept from
+    an earlier read, that read's time ``cached_at``), a date mark (when the
+    collector last saw it), a run (when it was last sighted); at one delivery
+    a reading, then a mark, then a run. That moment's dates are reduced by
+    one_moment. Agreeing dates resolve to the newest observation's, as the
+    reading the numbers count is chosen (resolve_member): among observations
+    within SAME_INSTANT_SEC of the newest, ``prefer`` (that reading's own
+    date) when it is one of them, else the newest's (the earliest of a tie).
+    Fresh dated
     readings of a new answer set everything observed before them aside; what
     was observed after them still speaks. A date that has passed (a cycle
     reported ended) refutes only a future date observed before it and
@@ -1456,11 +1463,13 @@ def resolve_reset(readings: Sequence[Reading], runs: Sequence[Run],
     changed out of sight — a run's date at or before ``lost_observed`` (a cap
     removed date marks up to there), anything at or before
     ``unknown_before`` (a bounded look stopped short of older runs) — is no
-    evidence; when that leaves nothing standing the answer is "unknown"."""
+    evidence; when that leaves nothing standing, or the look was cut and
+    nothing observed after it settles the date, the answer is "unknown"."""
     def placed(at: Optional[float]) -> bool:
         return at is not None and at <= now + FUTURE_SKEW_SEC
 
-    delivered = math.inf if cached_at is None else cached_at
+    delivered = (cached_at if cached_at is not None
+                 else delivered_at if delivered_at is not None else math.inf)
     lost = None if lost_observed is None else tick(lost_observed)
     hidden = None if unknown_before is None else tick(unknown_before)
     # (observation tick, delivery time, rank, source, date or None)
@@ -1507,10 +1516,17 @@ def resolve_reset(readings: Sequence[Reading], runs: Sequence[Run],
         standing = [(at, reset) for at, reset in standing if at > broken]
         unresolved = not spoken or max(at for at, _ in spoken) <= broken
     if not standing:
-        return None, "conflict" if unresolved else "unknown" if dropped else ""
+        settled = hidden is not None and any(at > hidden for at, _ in spoken)
+        unknown = dropped or (hidden is not None and not settled)
+        return None, "conflict" if unresolved else "unknown" if unknown else ""
     dates = [reset for _at, reset in standing]
-    first = min(dates)
-    return (first, "") if max(dates) - first <= RESET_TOLERANCE_SEC else (None, "conflict")
+    if max(dates) - min(dates) > RESET_TOLERANCE_SEC:
+        return None, "conflict"
+    newest_at = max(at for at, _ in standing)
+    recent = [reset for at, reset in standing if newest_at - at <= tick(SAME_INSTANT_SEC)]
+    if prefer is not None and any(tick(reset) == tick(prefer) for reset in recent):
+        return prefer, ""
+    return min(reset for at, reset in standing if at == newest_at), ""
 
 
 def resolve_member(readings: List[Reading], now: float) -> Member:
@@ -1976,8 +1992,8 @@ def _bars(calc: GroupCalc, now: float, named: bool = False) -> List[Dict[str, An
         if date is not None:
             # Exact: two instants of one second are two dates (the calendar groups by identical instants).
             entry["reported_reset"] = iso_exact(date)
-        if reset_assumed(member, now):
-            entry["reset_assumed"] = True  # its resets_at is the futures' assumption, not the reported date
+        if reset_assumed(member, now) or _last_known_unconfirmed(member, now):
+            entry["reset_assumed"] = True  # its own resets_at is no confirmed date (the futures' assumption, or last known)
         if date is None and member.reset_conflict:
             entry["reset_conflict"] = True  # its reported dates disagree: none is shown, none is "not reported"
         if date is None and member.dates_incomplete:
@@ -2084,6 +2100,14 @@ def _group_output(calc: GroupCalc, now: float, named: bool = False) -> Dict[str,
         # event ends inside the chart's span (horizon_events).
         next_returns = round(sum(1.0 - m.remaining for at, m in fixed
                                  if at - soonest <= RESET_TOLERANCE_SEC), 4)
+    # The soonest date the window's accounts reported, as their dates resolve
+    # (reported_resets: confirmed own resets and dates the forecast does not
+    # use, of every account the window has): what a "next reported reset"
+    # says. ``next_reset`` stays the forecast's first refill and its amount.
+    resolved = [parse_instant(row["iso"]) for row in reported_resets(calc, now)]
+    next_reported = ({"at": iso_exact(resolved[0]),
+                      "accounts": sum(1 for at in resolved if at - resolved[0] <= RESET_TOLERANCE_SEC)}
+                     if resolved else None)
     pace_to_reset = None
     if fixed:
         pace_to_reset = {
@@ -2211,6 +2235,9 @@ def _group_output(calc: GroupCalc, now: float, named: bool = False) -> Dict[str,
             "stale_newest_at": iso(max(stale_seen)) if stale_seen else None,
         },
         "next_reset": next_reset,
+        # Additive in 0.14.1: the soonest reported (resolved) date of the
+        # window's accounts; ``next_reset`` is the forecast's first refill.
+        "next_reported": next_reported,
         # Additive since 0.8.0 (widget only; the tool's next_reset is
         # unchanged): the share those accounts use now, which a full refill at
         # that reset gives back if nothing more is used before it.
@@ -2452,14 +2479,16 @@ def _history_group(norm: Normalized, key: str, harness: str) -> Optional[GroupCa
 
 
 def finish(norm: Normalized, groups: List[GroupCalc], view: Optional[HistoryView],
-           now: float) -> SummaryState:
+           now: float, read_at: Optional[float] = None) -> SummaryState:
     salt = view.salt if view is not None else ""
     latest = view.latest if view is not None else {}
     dates = view.dates if view is not None else {}
     dated_runs = view.dated_runs if view is not None else {}
     # A quota facet kept from an earlier read is that read's delivery, not
     # this answer's; dates a cap lost bound what a run may still say.
-    when = {"cached_at": norm.cached.get("quota"),
+    # ``read_at``: when this answer was read (its readings' delivery), apart
+    # from whether its quota facet is fresh at all.
+    when = {"cached_at": norm.cached.get("quota"), "delivered_at": read_at,
             "lost_observed": view.dates_lost_observed if view is not None else None}
     hidden = view.date_unknown_before if view is not None else {}
     readings: Dict[Tuple[str, str, str], List[Reading]] = {}
@@ -2506,7 +2535,9 @@ def finish(norm: Normalized, groups: List[GroupCalc], view: Optional[HistoryView
                 readings.get((member.harness, member.subject_id, calc.key), ()),
                 list(runs) + dated_runs.get((member.pseudo, calc.key), []),
                 dates.get((member.pseudo, calc.key), ()), now,
-                unknown_before=hidden.get((member.pseudo, calc.key)), **when)
+                unknown_before=hidden.get((member.pseudo, calc.key)),
+                prefer=member.reading.resets_at if member.status == "measured" and member.reading else None,
+                **when)
             member.reset_conflict = why == "conflict"
             member.dates_incomplete = why == "unknown"
             if member.status == "measured":
@@ -3094,6 +3125,17 @@ def reset_assumed(member: Member, now: float) -> bool:
     return fact is None or not _same_moment(fact, own)
 
 
+def _last_known_unconfirmed(member: Member, now: float) -> bool:
+    """A carried last-known share whose own reset is ahead but is not the
+    resolved date (a newer report moved or ended it): no confirmed reset time."""
+    last = member.last_known
+    if member.status == "measured" or last is None or not last.carried or last.resets_at is None:
+        return False
+    if last.resets_at <= now:
+        return False
+    return member.reported_reset is None or not _same_moment(member.reported_reset, last.resets_at)
+
+
 def calendar_date(member: Member, now: float) -> Optional[float]:
     """The resolved date of this account's window when it is ahead and not
     the very refill the futures count (that one is shown once, as counted):
@@ -3360,6 +3402,8 @@ def build_chart(state: SummaryState, key: str = "", harness: str = "",
     # the table and both scenarios' schedules (horizon_events: split at the
     # horizon, then grouped): first -> (the last reset of the event, how many
     # accounts).
+    assumed_at = {at for at, group in horizon_events(members, now, end)[0]
+                  if any(reset_assumed(m, now) for m in group)}
     events = {at: (max(m.reading.resets_at for m in group), len(group))
               for at, group in horizon_events(members, now, end)[0]}
     resets: Dict[float, int] = {at: count for at, (_last, count) in events.items()}
@@ -3510,7 +3554,8 @@ def build_chart(state: SummaryState, key: str = "", harness: str = "",
             "at": iso_exact(moment),
             "no_new_use": at_time(hold, moment + 1),
             "recent_pace": at_time(pace, moment + 1),
-            "event": f"reported reset · {count} account{'s' if count != 1 else ''}",
+            "event": f"{'reset in the forecast' if moment in assumed_at else 'reported reset'} · "
+                     f"{count} account{'s' if count != 1 else ''}",
         }
         if last != moment:
             row["until"] = iso_exact(last)
@@ -3746,8 +3791,11 @@ def _headline(group: Dict[str, Any], row: Dict[str, Any]) -> str:
     if m.get("at_limit"):
         parts.append(f"{m['at_limit']} at the limit")
     reset = (group.get("next_reset") or {}).get("at")
-    if reset:
-        parts.append(f"next reported reset {reset}")
+    reported = (group.get("next_reported") or {}).get("at") if "next_reported" in group else reset
+    if reported:
+        parts.append(f"next reported reset {reported}")
+    if reset and reset != reported:
+        parts.append(f"the forecast's first refill {reset}, its reading's own reset")
     pace = group.get("recent_pace") or {}
     if pace.get("accounts_known"):
         parts.append(f"recent pace known for {pace['accounts_known']} of {pace.get('of')}")
@@ -3820,6 +3868,7 @@ def compact(summary: Dict[str, Any], harness: str = "", detail: bool = False, *,
             "newest_observed_at": group["observed"]["newest_at"],
             "oldest_observed_at": group["observed"]["oldest_at"],
             "next_reset": group["next_reset"],
+            "next_reported": group.get("next_reported"),
             "pace_to_reset": group["pace_to_reset"],
             "recent_pace": _compact_pace(pace, detail),
         }
