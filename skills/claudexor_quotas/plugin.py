@@ -1520,13 +1520,17 @@ def reserve_view(
         return store.read(
             requests, now,
             latest=lambda salt: qs.latest_requests(norm, groups, salt),
+            date_pairs=lambda salt: qs.date_requests(norm, groups, salt, now),
             roster=lambda salt: qs.roster_requests(norm, salt),
             chart_series=(chart_for.key, qs.chart_history_since(now, horizon))
             if chart_for is not None else None,
         )
 
     norm, groups = qs.prepare(payload, now, cached)
-    chart_calc = qs.pick_chart_group(groups, group, harness) if chart else None
+    # A limit asked for that exists only after finish (restored from the
+    # history) still names its family: the first read is that family's.
+    family = harness or (group.split("|", 1)[0] if group else "")
+    chart_calc = qs.pick_chart_group(groups, group, family) if chart else None
     view = read(norm, groups, chart_calc)
     state = qs.finish(norm, groups, view, now)
     if chart and store is not None:
@@ -1565,8 +1569,14 @@ def reserve_view(
     if chart:
         out["chart"] = qs.build_chart(state, chart_calc.key if chart_calc else "", harness, horizon)
         if analytics and out["chart"] is not None and qs.is_calendar_group(state, chart_calc):
-            # A limit of reported dates only has no figure to analyse.
-            out["chart"]["analytics"] = None
+            # A limit of reported dates only has no figure of its own: no
+            # window analytics. The family's Combined is the one its own
+            # numerical limits give (as computed for its default limit), so
+            # the switch to it stays; nothing of another limit is drawn as
+            # this one's.
+            own = qs.default_group(state.groups, chart_calc.harness)
+            built = qa.build(state, own, horizon, model=model, kind=kind, echo=echo) if own is not None else None
+            out["chart"]["analytics"] = dict(built, window=None) if built is not None else None
         elif analytics and out["chart"] is not None:
             out["chart"]["analytics"] = qa.build(
                 state, qs.pick_chart_group(state.groups, chart_calc.key if chart_calc else "", harness),

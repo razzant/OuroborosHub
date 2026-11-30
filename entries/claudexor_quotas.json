@@ -3,7 +3,7 @@
     "ouroboros"
   ],
   "description": "Claudexor quota dashboard and read-only quota_summary: measured reserve, reported resets, watched pace and dated resources. Eligible hosts may show a brief advisory snapshot. No automatic provider refresh or routing changes.",
-  "digest": "d2c39e361acc4b5418f31c3f6adae2aaa02a48c4c65cda7eaa3d202f40479a48",
+  "digest": "d7e441b323f8d259e44afcb127f0cd397337f637685735a97d618d3839b95457",
   "mark": "linked account",
   "name": "claudexor_quotas",
   "needs": "needs an account already connected to Claudexor",

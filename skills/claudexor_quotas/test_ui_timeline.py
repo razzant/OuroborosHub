@@ -448,7 +448,9 @@ function indexOf(root, cls) { return walk(root).findIndex((n) => String(n.classN
     }
     assert.ok(classes(how(), 'chart-notes').length, 'the notes are in the fold');
     assert.equal(classes(outer(), 'chart-notes').filter((n) => !walk(how()).includes(n)).length, 0, 'none of them outside');
-    const tables = all.filter((n) => n.tagName === 'TABLE' && !String(n.className).split(/\s+/).includes('schedule'));
+    // The schedule of the drawn future and the table of reported reset times (0.14.1) are facts before the fold.
+    const tables = all.filter((n) => n.tagName === 'TABLE'
+      && !String(n.className).split(/\s+/).some((c) => c === 'schedule' || c === 'reported-times'));
     assert.ok(tables.length >= 1, 'the data table is there');
     assert.ok(tables.every((n) => walk(how()).includes(n)), 'and in the fold');
     assert.match(text(how()), /recorded changes/);

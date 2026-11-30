@@ -432,12 +432,13 @@
         // is drawn inside the Details, where a cell is both and the later rule wins.
         ".tbl{width:100%;border-collapse:collapse;font-size:var(--type-meta);font-variant-numeric:tabular-nums}",
         ".tbl th,.tbl td{border-top:var(--border-w) solid var(--edge);text-align:left;color:var(--text-meta);vertical-align:top}",
-        ".schedule th,.schedule td{padding:5px var(--space-2) 5px 0}",
+        // The schedule of the drawn future and the table of reported reset times are one table part; only their role differs.
+        ".schedule th,.schedule td,.reported-times th,.reported-times td{padding:5px var(--space-2) 5px 0}",
         ".emph,.tbl th{font-weight:var(--weight-medium);color:var(--text-primary)}",
         ".tbl caption{text-align:left;font-weight:var(--weight-medium);color:var(--text-primary)}",
-        ".schedule caption{padding-bottom:var(--space-1);font-size:var(--type-body)}",
-        ".schedule td.n{text-align:right;color:var(--text-primary)}",
-        ".schedule th.n{text-align:right}",
+        ".schedule caption,.reported-times caption{padding-bottom:var(--space-1);font-size:var(--type-body)}",
+        ".schedule td.n,.reported-times td.n{text-align:right;color:var(--text-primary)}",
+        ".schedule th.n,.reported-times th.n{text-align:right}",
         /* kit: legend */
         // The quiet line, in the meta size and the meta ink: a legend, the notes under a table, the facts of a graph or of an
         // account, a stamp or a note. A part wears .meta-line and adds only its own layout (flex or grid, gap, margin); the
@@ -1637,6 +1638,37 @@
         if (!m) return calendarWhen(ms);
         var frac = (m[2] || '').replace(/0+$/, '');
         return whenWords(new Date(ms).toISOString()) + (m[1] !== '00' || frac ? ':' + m[1] : '') + (frac ? '.' + frac : '');
+    }
+
+    // Each instant's exact label (exactWhen); two different instants the local clock writes alike (a daylight-saving change
+    // repeats an hour) are told apart by their UTC offset, only then. iso -> label.
+    function exactLabels(isos) {
+        var labels = {};
+        var seen = {};
+        isos.forEach(function (iso) {
+            var label = exactWhen(iso);
+            labels[iso] = label;
+            (seen[label] = seen[label] || []).push(iso);
+        });
+        Object.keys(seen).forEach(function (label) {
+            var same = seen[label].filter(function (iso, i, all) { return all.indexOf(iso) === i; });
+            if (same.length > 1) same.forEach(function (iso) { labels[iso] = label + ' (' + utcOffsetWords(isoMs(iso)) + ')'; });
+        });
+        return labels;
+    }
+
+    function utcOffsetWords(ms) {
+        var off = -new Date(ms).getTimezoneOffset();
+        var abs = Math.abs(off);
+        return t('time.utc_offset', { offset: (off < 0 ? '\u2212' : '+') + pad2(Math.floor(abs / 60)) + ':' + pad2(abs % 60) });
+    }
+
+    // An exact instant as the reader sees it, its full ISO kept on it (a <time> element: datetime and title), so it can always be recovered.
+    function instantEl(iso, label) {
+        var node = el('time', null, label);
+        node.setAttribute('datetime', iso);
+        node.title = iso;
+        return node;
     }
 
     // The exact instant of an ISO date, or NaN.
@@ -4481,6 +4513,7 @@
             return box;
         }
         var max = qLadderAll ? steps.length : LADDER_STEPS;
+        var calLabels = exactLabels(steps.filter(function (st) { return st.cal; }).map(function (st) { return st.iso; }));
         steps.slice(0, max).forEach(function (st) {
             // A step is its time and its kind: a counted step and a step of the calendar at one time are two steps, two keys.
             // A step of the calendar is its exact instant (its ISO, finer than a millisecond); a counted step its time.
@@ -4494,7 +4527,7 @@
             b.setAttribute('aria-pressed', on ? 'true' : 'false');
             b.setAttribute('data-focus', key);
             var said = st.cal
-                ? t('ladder.calendar_step', { when: exactWhen(st.iso), accounts: plural(st.accounts.length, 'account'), names: names.join(', ') })
+                ? t('ladder.calendar_step', { when: calLabels[st.iso] || exactWhen(st.iso), accounts: plural(st.accounts.length, 'account'), names: names.join(', ') })
                 : t('ladder.step', { when: whenWords(st.iso), accounts: plural(st.accounts.length, 'account'), names: names.join(', '), amount: amount });
             b.setAttribute('aria-label', said);
             b.title = said;
@@ -4831,6 +4864,9 @@
             l2.title = whenWords(bar.resets_at);
         } else if (!k.known && !unlimited) {
             l2.textContent = !bar ? t('acc.lim_none') : account.signed_in === false ? t('card.signed_out') : t('card.not_read');
+        } else if (bar && bar.reset_conflict) {
+            // Its reported dates disagree: none is shown, and it is not a window that reports none.
+            l2.textContent = t('card.reset_conflict');
         } else {
             l2.textContent = t('card.no_reset');
         }
@@ -6736,7 +6772,7 @@
         var next = calendarFirst(chart);
         if (!rows.length && !next) return null;
         var card = el('div', 'schedule-card tile calendar-card');
-        var table = el('table', 'tbl schedule');
+        var table = el('table', 'tbl reported-times');
         table.appendChild(el('caption', null, t('sched.calendar_caption')));
         var head = el('tr');
         [t('sched.when'), t('sched.accounts')].forEach(function (label, i) {
@@ -6776,7 +6812,7 @@
         });
         if (!rows.length && !chart.calendar_partial) return null;
         var card = el('div', 'schedule-card tile calendar-card');
-        var table = el('table', 'tbl schedule');
+        var table = el('table', 'tbl reported-times');
         table.appendChild(el('caption', null, t('sched.reported_caption')));
         var head = el('tr');
         [t('sched.when'), t('sched.accounts')].forEach(function (label, i) {
@@ -6788,9 +6824,13 @@
         thead.appendChild(head);
         table.appendChild(thead);
         var body = el('tbody');
+        var labels = exactLabels(rows.filter(function (row) { return !!row.iso; }).map(function (row) { return row.iso; }));
         rows.forEach(function (row) {
             var tr = el('tr');
-            tr.appendChild(el('td', null, row.iso ? exactWhen(row.iso) : calendarWhen(row.at * 1000)));
+            var cell = el('td');
+            if (row.iso) cell.appendChild(instantEl(row.iso, labels[row.iso]));
+            else cell.textContent = calendarWhen(row.at * 1000);
+            tr.appendChild(cell);
             var said = [String(row.accounts)];
             if (row.inactive) said.push(t('sched.calendar_inactive', { n: row.inactive }));
             said.push(row.counted && row.reported ? t('sched.split', { counted: row.counted, reported: row.reported })
@@ -8592,9 +8632,11 @@
                 last_reading: left === null ? null : { left: left, observed_at: b.observed_at,
                                                        resets_at: b.resets_at || null, origin: origin } });
         }
-        // The date the card may keep, marked last known: a current bar's own reset, or a last-known bar's resolved date.
-        var keptDate = b.state === 'current' ? b.resets_at : b.reported_reset;
+        // The date the card may keep, marked last known: a current bar's own reset, else the date it was shown with from another report
+        // (reported_reset: a share read without a date), or a last-known bar's resolved date. Only while it is ahead; no future is drawn.
+        var keptDate = (b.state === 'current' && b.resets_at) || b.reported_reset;
         if (keptDate && isoMs(keptDate) > nowMs) base.reported_reset = keptDate;
+        if (b.reset_conflict) base.reset_conflict = true;  // still disagreeing dates, never "no reset reported"
         return Object.assign(base, { state: 'last_known', left: left, at_limit: !!b.at_limit,
             resets_at: b.resets_at || null, origin: origin,
             age_seconds: isFinite(observed) ? Math.max(0, Math.round((nowMs - observed) / 1000)) : null });

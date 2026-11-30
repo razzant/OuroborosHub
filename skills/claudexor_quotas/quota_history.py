@@ -24,10 +24,15 @@ date that source reported (DATE_PREFIX keys; a date mark): its observation
 time, the date and the last sweep that saw it. A reading without a usable
 ratio still says when its cycle ends, so a later answer that omits the window
 cannot revive an older date from the runs; a reading without a date leaves
-the mark as it is (silence is not a refutation). Marks are dates only — never
-a value, a run, or an input of pace or forecast — and live in the existing v2
-key space, so an older skill reading this file ignores them. Nothing else is
-written: no raw response, no detail text, no identity, no credential.
+the mark as it is (silence is not a refutation). An answer whose own reports
+of one moment contradict each other marks that moment without a date (JSON
+null): nothing older comes back for it, until a later delivery of it agrees.
+Marks are dates only — never a value, a run, or an input of pace or forecast
+— and live in the existing v2 key space, so an older skill reading this file
+ignores them; the writer's date watermark (``dates_through``,
+``dates_unmarked_until``: the end of any sweeps it did not write, where a run
+may hold a date no mark does) is kept there too. Nothing else is written: no
+raw response, no detail text, no identity, no credential.
 
 A repeated cached reading (same source observation time and content) only moves
 ``last_seen`` while the watch of that source is unbroken; after a gap
@@ -47,7 +52,10 @@ freed pages back: a soft ceiling, checked after the sweep has written, and a
 file still above it shrinks again at the next sweep. What a cap removed is
 recorded as ``capped_before`` so a reader can say the history is shorter
 than 14 days; date marks a cap removed are recorded apart as
-``dates_capped_before``, read only as "the calendar may miss dates".
+``dates_capped_before`` (the newest sighting lost: "the calendar may miss
+dates") and ``dates_capped_observed`` (the newest observation lost: a run's
+date at or before it is no longer evidence, since a lost mark may have refuted
+it).
 
 Disk work belongs to the collector worker, with cooperative stop checks and
 explicit atomic-operation admission. Stop request is not settlement; the
@@ -104,9 +112,11 @@ PRUNE_EVERY_SWEEPS = 30
 DATE_PREFIX = "date\x1f"
 DATE_SEP = "\x1f"
 MAX_DATE_MARKS = 20_000
-# Runs one source's pair is looked back over, newest first, for the last
-# explicit date of a file written before date marks.
+# Runs one source's pair is looked back over, newest first, for its newest
+# explicit date that a date mark does not hold (a file written before marks,
+# or by 0.14.0 since), and the rows one read may spend on that in all.
 LEGACY_DATE_SCAN = 32
+LEGACY_DATE_BUDGET = 1_024
 
 _SCHEMA = """
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -235,33 +245,66 @@ def _date_range(prefix: str) -> Tuple[str, str]:
     return low, low + "\U0010ffff"
 
 
-def _date_json(observed: float, reset: float, seen: float, series: str, source: str) -> str:
+def _date_json(observed: float, reset: Optional[float], seen: float, series: str, source: str) -> str:
     return json.dumps([observed, reset, seen, series, source], separators=(",", ":"))
 
 
-def _date_value(text: Any) -> Optional[Tuple[float, float, float, str, str]]:
+def _date_value(text: Any) -> Optional[Tuple[float, Optional[float], float, str, str]]:
     """A date mark's value, or None when it is not one this skill wrote (it
-    is then ignored and pruned, never read as corruption of the history)."""
+    is then ignored and pruned, never read as corruption of the history).
+    Its date is None when that observation of the source reported dates that
+    contradict each other: no date, kept so that no older one comes back."""
     try:
         observed, reset, seen, series, source = json.loads(str(text))
-        out = (float(observed), float(reset), float(seen), str(series), str(source))
+        out = (float(observed), None if reset is None else float(reset), float(seen), str(series), str(source))
     except (TypeError, ValueError):
         return None
-    return out if all(math.isfinite(v) for v in out[:3]) else None
+    finite = math.isfinite(out[0]) and math.isfinite(out[2]) and (out[1] is None or math.isfinite(out[1]))
+    return out if finite else None
 
 
-def _dates_capped(conn: sqlite3.Connection, seen: float) -> None:
-    """Record that a cap removed date marks last seen up to ``seen`` before
-    their nominal retention: the calendar's own loss marker, apart from the
-    numerical ``capped_before``."""
-    if not math.isfinite(seen):
-        return
-    previous = conn.execute("SELECT value FROM meta WHERE key='dates_capped_before'").fetchone()
+def _dates_capped(conn: sqlite3.Connection, dropped: List[Tuple[float, str, float]]) -> None:
+    """Record that a cap removed date marks before their nominal retention:
+    the newest sighting among them (``dates_capped_before``: the calendar may
+    miss dates) and the newest observation (``dates_capped_observed``: a run's
+    date observed at or before it may have been refuted by a lost mark). The
+    calendar's own loss markers, apart from the numerical ``capped_before``."""
+    for name, value in (("dates_capped_before", max((seen for seen, _k, _o in dropped), default=math.nan)),
+                        ("dates_capped_observed", max((obs for _s, _k, obs in dropped), default=math.nan))):
+        if not math.isfinite(value):
+            continue
+        previous = conn.execute("SELECT value FROM meta WHERE key=?", (name,)).fetchone()
+        try:
+            value = max(value, float(previous[0])) if previous else value
+        except ValueError:
+            pass
+        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (name, repr(value)))
+
+
+def _meta_float(text: Any) -> Optional[float]:
     try:
-        value = max(seen, float(previous[0])) if previous else seen
-    except ValueError:
-        value = seen
-    conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('dates_capped_before', ?)", (repr(value),))
+        value = float(text)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _answer_dates(readings: Iterable[qs.Reading], swept_at: float
+                  ) -> List[Tuple[Tuple[str, str, str, str, float], Optional[float]]]:
+    """One answer's explicit dates, one per (account, limit, source,
+    observation), whatever the order of its rows: their date when they agree
+    (within RESET_TOLERANCE_SEC, the earliest), None when they contradict
+    each other — no date of that moment, as the reader would resolve it."""
+    found: Dict[Tuple[str, str, str, str, float], List[float]] = {}
+    for reading in readings:
+        if reading.resets_at is None or reading.observed_at is None:
+            continue
+        observed, reset = float(reading.observed_at), float(reading.resets_at)
+        if not (math.isfinite(observed) and math.isfinite(reset)) or observed > swept_at + qs.FUTURE_SKEW_SEC:
+            continue
+        found.setdefault((reading.harness, reading.subject_id, reading.key, reading.source, observed), []).append(reset)
+    return [(moment, min(resets) if max(resets) - min(resets) <= qs.RESET_TOLERANCE_SEC else None)
+            for moment, resets in sorted(found.items())]
 
 
 def _fair_quotas(counts: Dict[Tuple[str, str], int], budget: int) -> Dict[Tuple[str, str], int]:
@@ -363,7 +406,8 @@ class HistoryStore:
         # Only the keys this skill reads; date marks share the table and are
         # read by their own bounded ranges, never on every open.
         meta = dict(conn.execute(
-            "SELECT key, value FROM meta WHERE key IN ('salt', 'capped_before', 'dates_capped_before')"))
+            "SELECT key, value FROM meta WHERE key IN ('salt', 'capped_before', 'dates_capped_before', "
+            "'dates_capped_observed', 'dates_through', 'dates_unmarked_until')"))
         salt = meta.get("salt", "")
         if not isinstance(salt, str) or len(salt) != 32 or any(c not in "0123456789abcdef" for c in salt):
             raise HistoryCorrupt("history file has invalid salt")
@@ -463,12 +507,13 @@ class HistoryStore:
                     "SELECT max(at) FROM sweep WHERE at<?", (swept_at,),
                 ).fetchone()[0]
                 last_sweep = None if earlier is None else float(earlier)
+                self._date_watermark(conn, last_sweep, swept_at)
                 for reading in readings:
                     control.check()
                     self._upsert(conn, salt, reading, swept_at, last_sweep, counts)
-                for reading in dates or ():
+                for moment, reset in _answer_dates(dates or (), swept_at):
                     control.check()
-                    self._mark_date(conn, salt, reading, swept_at, counts)
+                    self._mark_date(conn, salt, moment, reset, swept_at, counts)
                 conn.execute("INSERT OR REPLACE INTO sweep (at, ok, reason) VALUES (?, ?, ?)",
                              (swept_at, 1 if ok else 0, str(reason or "")[:64]))
                 self._sweeps_until_prune -= 1
@@ -542,58 +587,72 @@ class HistoryStore:
         )
         counts["inserted"] += 1
 
-    def _mark_date(self, conn: sqlite3.Connection, salt: str, reading: qs.Reading,
+    def _mark_date(self, conn: sqlite3.Connection, salt: str,
+                   moment: Tuple[str, str, str, str, float], reset: Optional[float],
                    swept_at: float, counts: Dict[str, int]) -> None:
         """Keep the newest explicit date of this source: an older observation
-        never replaces a newer one; the same observation and date only moves
-        ``seen_at``; a reading without a date is not passed here."""
-        if reading.resets_at is None or reading.observed_at is None:
-            return
-        observed, reset = float(reading.observed_at), float(reading.resets_at)
-        if not (math.isfinite(observed) and math.isfinite(reset)):
-            return
-        if observed > swept_at + qs.FUTURE_SKEW_SEC:
-            return
-        subject = qs.pseudo_id(salt, reading.harness, reading.subject_id)
-        key = _date_key(subject, reading.key, reading.source)
+        never replaces a newer one; this sweep's delivery of the same
+        observation replaces it (a correction, or the same date seen again);
+        ``reset`` None says this answer's reports of that moment contradict
+        each other (_answer_dates). A reading without a date is never passed."""
+        harness, subject_id, series, source, observed = moment
+        subject = qs.pseudo_id(salt, harness, subject_id)
+        key = _date_key(subject, series, source)
         row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
         prev = _date_value(row[0]) if row is not None else None
-        if prev is not None and prev[3] == reading.key and prev[4] == reading.source:
-            if observed < prev[0] - 1e-6:
-                return
-            if abs(observed - prev[0]) <= 1e-6 and abs(reset - prev[1]) <= 1e-6:
-                swept_at = max(swept_at, prev[2])
+        if prev is not None and prev[3] == series and prev[4] == source and observed < prev[0] - 1e-6:
+            return
         conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
-                     (key, _date_json(observed, reset, swept_at, reading.key, reading.source)))
+                     (key, _date_json(observed, reset, swept_at, series, source)))
         counts["dated"] += 1
+
+    @staticmethod
+    def _date_watermark(conn: sqlite3.Connection, last_sweep: Optional[float], swept_at: float) -> None:
+        """Where a run's date may be held by no mark. This writer marks every
+        dated reading it records, so only sweeps it did not write — the
+        history's before it, or an older skill's since (a rollback) — can
+        leave one: ``dates_through`` is this writer's latest sweep, and a
+        sweep found after it moves ``dates_unmarked_until`` to that sweep."""
+        found = dict(conn.execute("SELECT key, value FROM meta WHERE key IN "
+                                  "('dates_through', 'dates_unmarked_until')"))
+        through, unmarked = _meta_float(found.get("dates_through")), _meta_float(found.get("dates_unmarked_until"))
+        if last_sweep is not None and (through is None or last_sweep > through + 1e-6):
+            unmarked = last_sweep if unmarked is None else max(unmarked, last_sweep)
+            conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('dates_unmarked_until', ?)",
+                         (repr(unmarked),))
+        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('dates_through', ?)",
+                     (repr(swept_at if through is None else max(through, swept_at)),))
 
     def _prune_dates(self, conn: sqlite3.Connection, cutoff: float) -> None:
         """Date marks last seen before ``cutoff`` (or unreadable) go, then the
         oldest beyond MAX_DATE_MARKS."""
         stale: List[str] = []
-        kept: List[Tuple[float, str]] = []
+        kept: List[Tuple[float, str, float]] = []
         for key, value in conn.execute(
                 "SELECT key, value FROM meta WHERE key>=? AND key<?", _date_range("")):
             parsed = _date_value(value)
             if parsed is None or parsed[2] < cutoff:
                 stale.append(key)
             else:
-                kept.append((parsed[2], key))
+                kept.append((parsed[2], key, parsed[0]))
         if len(kept) > MAX_DATE_MARKS:
             kept.sort()
             dropped = kept[:len(kept) - MAX_DATE_MARKS]
-            stale.extend(key for _seen, key in dropped)
-            _dates_capped(conn, dropped[-1][0])
+            stale.extend(key for _seen, key, _obs in dropped)
+            _dates_capped(conn, dropped)
         conn.executemany("DELETE FROM meta WHERE key=?", [(key,) for key in stale])
 
     def _drop_oldest_dates(self, conn: sqlite3.Connection, share: int = 4) -> None:
         """The file cap's share of the date marks: the oldest quarter."""
-        rows = sorted(((_date_value(value) or (0.0, 0.0, -math.inf))[2], key) for key, value in
-                      conn.execute("SELECT key, value FROM meta WHERE key>=? AND key<?", _date_range("")))
+        rows = []
+        for key, value in conn.execute("SELECT key, value FROM meta WHERE key>=? AND key<?", _date_range("")):
+            parsed = _date_value(value)
+            rows.append((parsed[2], key, parsed[0]) if parsed else (-math.inf, key, -math.inf))
+        rows.sort()
         drop = rows[:len(rows) // share]
         if drop:
-            _dates_capped(conn, drop[-1][0])
-        conn.executemany("DELETE FROM meta WHERE key=?", [(key,) for _seen, key in drop])
+            _dates_capped(conn, drop)
+        conn.executemany("DELETE FROM meta WHERE key=?", [(key,) for _seen, key, _obs in drop])
 
     def _prune(self, conn: sqlite3.Connection, now: float) -> int:
         cutoff = now - RETENTION_SEC
@@ -672,7 +731,8 @@ class HistoryStore:
              now: float, *, max_rows: Optional[int] = None,
              latest: Optional[Callable[[str], Iterable[Tuple[str, str]]]] = None,
              roster: Optional[Callable[[str], Iterable[str]]] = None,
-             chart_series: Optional[Tuple[str, float]] = None) -> qs.HistoryView:
+             chart_series: Optional[Tuple[str, float]] = None,
+             date_pairs: Optional[Callable[[str], Iterable[Tuple[str, str]]]] = None) -> qs.HistoryView:
         """A read-only view. ``requests(salt)`` names the (subject, series)
         pairs wanted and the oldest last sighting worth reading for each;
         ``latest(salt)`` names pairs whose newest kept run per source is
@@ -681,7 +741,9 @@ class HistoryStore:
         reading names its limits). Both are bounded: at most MAX_LATEST_PAIRS
         pairs, MAX_SOURCES_PER_PAIR sources each, MAX_SERIES_PER_SUBJECT
         series per roster subject, every row an indexed lookup.
-        Never creates, repairs or writes the file."""
+        ``date_pairs(salt)`` names pairs wanted for their date evidence only
+        (date marks, the newest dated run per source; never ``latest``), in
+        the MAX_LATEST_PAIRS left over. Never creates, repairs or writes the file."""
         if not self.path.is_file():
             return qs.HistoryView(state="empty")
         try:
@@ -714,6 +776,11 @@ class HistoryStore:
             # Marks a cap removed within the nominal retention: dates may be
             # missing from the calendar (never the numerical history's cap).
             view.calendar_partial = math.isfinite(lost) and lost >= now - RETENTION_SEC
+            try:
+                lost_observed = float(meta.get("dates_capped_observed") or "nan")
+            except ValueError:
+                lost_observed = math.nan
+            view.dates_lost_observed = lost_observed if math.isfinite(lost_observed) else None
             if meta.get("capped_before"):
                 try:
                     view.capped_before = float(meta["capped_before"])
@@ -728,6 +795,13 @@ class HistoryStore:
                 view.last_sweep_reason = str(last[2] or "")
             first = conn.execute("SELECT min(at) FROM sweep").fetchone()[0]
             view.collecting_since = None if first is None else float(first)
+            # Runs sighted up to here may hold a date no mark does: sweeps this
+            # skill's writer did not write (_date_watermark), including any
+            # an older skill wrote after this writer's latest one.
+            unmarked = _meta_float(meta.get("dates_unmarked_until"))
+            through = _meta_float(meta.get("dates_through"))
+            if view.last_sweep_at is not None and (through is None or view.last_sweep_at > through + 1e-6):
+                unmarked = view.last_sweep_at if unmarked is None else max(unmarked, view.last_sweep_at)
             failed = conn.execute("SELECT at FROM sweep WHERE ok=0 ORDER BY at DESC LIMIT 1").fetchone()
             view.last_failed_at = None if failed is None else float(failed[0])
             oldest = conn.execute("SELECT min(first_obs) FROM run").fetchone()[0]
@@ -907,7 +981,13 @@ class HistoryStore:
                             budget -= 1
                     if seeds:
                         view.runs[(subject, series)] = seeds + view.runs[(subject, series)]
+            # The pairs 0.14.0 read (latest(salt) and every series the runs
+            # know for a roster subject) keep its whole budget and its
+            # ``truncated``; pairs wanted for their dates alone (date_pairs,
+            # series only date marks know) take what is left, and past it the
+            # calendar only says it may be incomplete.
             pairs = set(latest(salt)) if (latest is not None and salt) else set()
+            dated_pairs = set(date_pairs(salt)) if (date_pairs is not None and salt) else set()
             for subject in sorted(set(roster(salt))) if (roster is not None and salt) else []:
                 found = [str(s) for (s,) in conn.execute(
                     "SELECT DISTINCT series FROM run WHERE subject=? LIMIT ?",
@@ -930,20 +1010,32 @@ class HistoryStore:
                 room = MAX_SERIES_PER_SUBJECT - len(found)
                 if len(by_date) > room:
                     view.calendar_partial = True
-                found += by_date[:max(0, room)]
-                view.roster_series.update((subject, series) for series in found)
+                by_date = by_date[:max(0, room)]
+                view.roster_series.update((subject, series) for series in found + by_date)
                 pairs.update((subject, series) for series in found)
+                dated_pairs.update((subject, series) for series in by_date)
             pairs = sorted(pairs)
             if len(pairs) > MAX_LATEST_PAIRS:
                 pairs = pairs[:MAX_LATEST_PAIRS]
                 view.truncated = True
-            for subject, series in pairs:
+            numeric = set(pairs)
+            dated_pairs = sorted(dated_pairs - numeric)
+            room = MAX_LATEST_PAIRS - len(pairs)
+            if len(dated_pairs) > room:
+                dated_pairs = dated_pairs[:max(0, room)]
+                view.calendar_partial = True
+            scan = {"budget": LEGACY_DATE_BUDGET}
+            for subject, series in pairs + dated_pairs:
+                own = (subject, series) in numeric
                 sources = [str(s) for (s,) in conn.execute(
                     "SELECT DISTINCT source FROM run WHERE subject=? AND series=? LIMIT ?",
                     (subject, series, MAX_SOURCES_PER_PAIR + 1))]
                 if len(sources) > MAX_SOURCES_PER_PAIR:
                     sources = sources[:MAX_SOURCES_PER_PAIR]
-                    view.truncated = True
+                    if own:
+                        view.truncated = True
+                    else:
+                        view.calendar_partial = True
                 marks = []
                 for key, value in conn.execute(
                         "SELECT key, value FROM meta WHERE key>=? AND key<? LIMIT ?",
@@ -959,32 +1051,17 @@ class HistoryStore:
                     view.calendar_partial = True  # dates only: never the numerical truncation
                 if marks:
                     view.dates[(subject, series)] = marks
-                marked = {m.source for m in marks}
+                boundary = {m.source: m.observed_at for m in marks}
                 newest = []
                 dated = []
                 for source in sources:
-                    rows = conn.execute(
-                        f"SELECT {_RUN_FIELDS} FROM run WHERE subject=? AND series=? AND source=? "
-                        "ORDER BY last_seen DESC, id DESC LIMIT ?",
-                        (subject, series, source,
-                         1 if source in marked else LEGACY_DATE_SCAN),
-                    ).fetchall()
-                    if not rows:
-                        continue
-                    runs = [_run_of(row) for row in rows]
-                    newest.append(runs[0])
-                    if source in marked or runs[0].resets_at is not None:
-                        continue
-                    # A file written before date marks (0.14.0) keeps a
-                    # source's last explicit date only in an older run: its
-                    # newest dated run among the last LEGACY_DATE_SCAN, by the
-                    # same index. Not found there with more runs behind: the
-                    # calendar says it may be incomplete. Dates only.
-                    found = next((run for run in runs[1:] if run.resets_at is not None), None)
-                    if found is not None:
+                    first, found, ran_out = self._source_runs(
+                        conn, subject, series, source, boundary.get(source), unmarked, own, scan)
+                    view.calendar_partial = view.calendar_partial or ran_out
+                    if first is not None:
+                        newest.append(first)
+                    if found is not None and found is not first:
                         dated.append(found)
-                    elif len(runs) >= LEGACY_DATE_SCAN:
-                        view.calendar_partial = True
                 if newest:
                     view.latest[(subject, series)] = newest
                 if dated:
@@ -999,6 +1076,48 @@ class HistoryStore:
                 except sqlite3.Error:
                     pass
             conn.close()
+
+    @staticmethod
+    def _source_runs(conn: sqlite3.Connection, subject: str, series: str, source: str,
+                     boundary: Optional[float], unmarked: Optional[float], numeric: bool,
+                     scan: Dict[str, int]) -> Tuple[Optional[qs.Run], Optional[qs.Run], bool]:
+        """(newest run, newest dated run no mark holds, whether the look was cut) of one source.
+
+        The newest run is 0.14.0's own read of a numerical pair (``latest``);
+        a date-only pair has none, and a dated newest run speaks for itself.
+        Otherwise, only among runs sighted up to ``unmarked`` (_date_watermark:
+        none in a history this writer wrote alone), the source's newest run
+        with an explicit date, read lazily newest sighting first, stopping at
+        it, and where runs get older than the source's own date mark
+        (``boundary``: a source's runs never go back in observation time, and
+        the mark decides). At most LEGACY_DATE_SCAN rows per source and
+        LEGACY_DATE_BUDGET per read beyond 0.14.0's own, and a look cut
+        short of its end says so (the third value): the calendar may be
+        incomplete, never the numbers. Dates only."""
+        first: Optional[qs.Run] = None
+        if numeric:
+            row = conn.execute(
+                f"SELECT {_RUN_FIELDS} FROM run WHERE subject=? AND series=? AND source=? "
+                "ORDER BY last_seen DESC, id DESC LIMIT 1", (subject, series, source)).fetchone()
+            first = _run_of(row) if row is not None else None
+            if first is not None and first.resets_at is not None:
+                return first, None, False
+        if unmarked is None:
+            return first, None, False
+        read = 0
+        for row in conn.execute(
+                f"SELECT {_RUN_FIELDS} FROM run WHERE subject=? AND series=? AND source=? AND last_seen<=? "
+                "ORDER BY last_seen DESC, id DESC LIMIT ?", (subject, series, source, unmarked, LEGACY_DATE_SCAN + 1)):
+            if read >= LEGACY_DATE_SCAN or scan["budget"] <= 0:
+                return first, None, True  # cut with runs left: a date may lie past it
+            read += 1
+            scan["budget"] -= 1
+            run = _run_of(row)
+            if boundary is not None and run.last_obs < boundary - 1e-6:
+                break
+            if run.resets_at is not None:
+                return first, run, False
+        return first, None, False
 
     @staticmethod
     def _unbroken_watch(conn: sqlite3.Connection, now: float) -> Tuple[Optional[float], bool]:
