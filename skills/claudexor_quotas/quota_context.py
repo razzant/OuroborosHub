@@ -281,7 +281,7 @@ def _limit_line(row: Dict[str, Any]) -> str:
         parts.append(f"{row['applicability_unknown_accounts']} other accounts: applicability unknown")
     # The reported (resolved) date, and the forecast's first refill only where it is another time.
     numeric = row.get("next_reset") or {}
-    factual = row.get("next_reported") or {} if "next_reported" in row else numeric
+    factual = row.get("_next_reported") or {} if "_next_reported" in row else numeric
     if factual.get("at"):
         parts.append(f"next reported reset {_second(factual['at'])} ({factual.get('accounts')} accounts)")
     if numeric.get("at") and numeric.get("at") != factual.get("at"):
@@ -731,7 +731,7 @@ def earliest_reset(answer: Dict[str, Any]) -> Optional[str]:
     # The snapshot says both the forecast's first refill and the reported date: it is valid until either passes.
     resets = [
         str((r.get(name) or {}).get("at")) for r in answer.get("groups") or []
-        for name in ("next_reset", "next_reported") if (r.get(name) or {}).get("at")
+        for name in ("next_reset", "_next_reported") if (r.get(name) or {}).get("at")
     ]
     # Current monetary/resource facts have cycle boundaries too, and a reset
     # offer's usable grants their expiry (quota_resources.boundaries).

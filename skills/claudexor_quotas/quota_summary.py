@@ -3868,7 +3868,6 @@ def compact(summary: Dict[str, Any], harness: str = "", detail: bool = False, *,
             "newest_observed_at": group["observed"]["newest_at"],
             "oldest_observed_at": group["observed"]["oldest_at"],
             "next_reset": group["next_reset"],
-            "next_reported": group.get("next_reported"),
             "pace_to_reset": group["pace_to_reset"],
             "recent_pace": _compact_pace(pace, detail),
         }
@@ -3914,6 +3913,9 @@ def compact(summary: Dict[str, Any], harness: str = "", detail: bool = False, *,
         if group.get("applicability_unknown"):
             row["applicability_unknown_accounts"] = group["applicability_unknown"]
         row["headline"] = _headline(group, row)
+        if for_snapshot and "next_reported" in group:
+            # The snapshot's factual date; the tool row keeps its frozen keys and says it in the headline.
+            row["_next_reported"] = group["next_reported"]
         if not for_snapshot:
             row.pop("_unrestricted_has_room", None)
             row.pop("_last_known_at_limit", None)

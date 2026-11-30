@@ -1684,8 +1684,20 @@ const paths = (env) => walk(env.root).filter((n) => n.tagName === 'PATH').map((n
   assert.match(describedBy(env.root, tightName), /1 stale/);
   assert.match(describedBy(env.root, tightName), /1 cooldown reported \(0\.86\)/);
   assert.match(text, /cooling down/);
-  // The next reported reset is the first step of the ladder in the rail, and the plate's spoken summary says it with what it gives back.
-  assert.match(describedBy(env.root, tightName), new RegExp('next reset .*\\+' + tight.next_reset_returns.toFixed(2) + ' if unused'));
+  // The plate's spoken summary says the next reported reset, then the forecast's first refill in its own words with what that
+  // refill gives back if unused. Here the carried c3 reports the earlier date; the counted refill is a current account's own.
+  const said = describedBy(env.root, tightName);
+  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const DAY3 = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const MON3 = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const p2 = (n) => (n < 10 ? '0' : '') + n;
+  const sayAt = (iso) => { const d = new Date(iso); return DAY3[d.getDay()] + ' ' + d.getDate() + ' ' + MON3[d.getMonth()] + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes()); };
+  assert.ok(Date.parse(tight.next_reported.at) < Date.parse(tight.next_reset.at) && tight.next_reset_returns >= 0.005,
+    'the carried account reports a reset before the counted refill, and that refill gives something back');
+  const reported = 'next reset ' + esc(sayAt(tight.next_reported.at)) + '(?: · \\d+ accounts)?';
+  const back = esc('+' + tight.next_reset_returns.toFixed(2) + ' if unused');
+  assert.match(said, new RegExp(reported + ' · the forecast assumes a refill ' + esc(sayAt(tight.next_reset.at)) + ' · ' + back + '(?: —|$)'), said);
+  assert.doesNotMatch(said, new RegExp(reported + ' · ' + back), 'the amount is the refill’s, not the earlier reported date’s');
   assert.ok(classes(env.root, 'q-step').length >= 1, 'the ladder has the next reset');
 
   // 2. The timeline: the record behind now and one future ahead of it.

@@ -5053,18 +5053,19 @@
         var refill = g.next_reset && g.next_reset.at ? g.next_reset : null;
         // The forecast's first refill is the reported date only when it is that very instant.
         var same = !!(fact && refill && isoMs(fact.at) === isoMs(refill.at));
-        var assumes = refill && !same ? { pre: t('card.forecast_assumes', { when: whenWords(refill.at) }) } : null;
+        // What that refill gives back follows the refill: the reported date's when it is that instant, else the forecast's own words.
+        var back = refill && g.next_reset_returns >= 0.005 ? amountWords(g.next_reset_returns) : '';
+        var amount = back ? [boldAt(t('reset.if_unused', { amount: '+' + back }), '+' + back)] : [];
+        var assumes = refill && !same ? [{ pre: t('card.forecast_assumes', { when: whenWords(refill.at) }) }].concat(amount) : [];
         if (fact) {
             var n = fact.accounts || 0;
-            var back = same && g.next_reset_returns >= 0.005 ? amountWords(g.next_reset_returns) : '';
             var when = whenWords(fact.at);
             var cells = [boldAt(t('reset.next', { when: when }), when)];
             if (n > 1) cells.push(boldAt(t('reset.accounts', { n: n }), String(n)));
-            if (back) cells.push(boldAt(t('reset.if_unused', { amount: '+' + back }), '+' + back));
-            if (assumes) cells.push(assumes);
-            return { cells: cells, title: back ? t('reset.hint_amount', { amount: back }) : t('reset.hint') };
+            return { cells: cells.concat(same ? amount : assumes),
+                title: same && back ? t('reset.hint_amount', { amount: back }) : t('reset.hint') };
         }
-        if (assumes) return { cells: [{ pre: t('reset.unconfirmed') }, assumes], title: t('reset.hint') };
+        if (assumes.length) return { cells: [{ pre: t('reset.unconfirmed') }].concat(assumes), title: t('reset.hint') };
         if (m.accounts && g.reset_unknown === m.accounts) return { cells: [{ pre: t('reset.none') }], title: '' };
         return null;
     }

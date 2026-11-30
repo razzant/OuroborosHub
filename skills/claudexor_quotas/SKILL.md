@@ -125,9 +125,10 @@ it (`api.get_state_dir()`):
   ladder and the account rows never show it as reported; the card says "the
   forecast assumes a refill …", and the plot's reset marks, the schedule and
   its table read "in the forecast" (`assumed_resets`). A limit's "next
-  reported reset" — the plate's row, Details, the chip and the model's
-  summary — is the soonest resolved date of its accounts (`next_reported`,
-  additive); `next_reset`, its amount and the even-use pace stay the
+  reported reset" — the plate's row, Details, the chip, the tool's headline
+  and the context snapshot — is the soonest resolved date of its accounts
+  (`next_reported`, additive to the widget's summary; the tool's row keeps
+  its fields); `next_reset`, its amount and the even-use pace stay the
   forecast's first refill, said as the forecast's where it is another time,
   and a schedule without a refill in its span says so of the forecast. Hollow markers show the
   calendar's dates, even if Typical has no pace. Details lists every reset
@@ -1374,7 +1375,8 @@ group the family, limit, duration, remaining account-windows and measured
 accounts, average, unrestricted windows, coverage, restrictions (by kind:
 `cooling`, `model_exhausted`, `other_limit_spent`, `disabled`, `signed_out`,
 `auth_failed`, `account_state_unknown`), observation
-times, next reported reset, even pace to reset and recent pace, and
+times, next reset (the forecast's first refill; the headline names the next
+reported reset, and this refill too where it is another time), even pace to reset and recent pace, and
 `tightest_in_family` on the limit the overview marks "lowest left"; plus the
 history state. Additive `passive_read` reports the selected view and read diagnostics.
 Its `unbroken_watch` is `{since, exact, lookback_seconds}`:
