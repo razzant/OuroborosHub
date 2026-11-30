@@ -613,10 +613,10 @@ const plot = (env) => walk(classes(env.root, 'tl-block')[0]).find((n) => n.getAt
   const rows = classes(env.root, 'calendar-card').map((c) => c.textContent).join(' | ');
   for (const part of ['.125', '.25', '.875', '.00015', '.0002', '.821']) assert.ok(rows.includes(part), part + ' in ' + rows);
   assert.match(rows, /Reported reset times/);
-  // What each account has, never that a refill or a line was calculated.
-  assert.match(rows, /1 · with a current share/);
-  assert.match(rows, /1 · date only/);
-  assert.doesNotMatch(rows, /counted/);
+  // The role of each date, never the state of a share and never that a refill or a line was calculated.
+  assert.match(rows, /1 · its own reading's date/);
+  assert.match(rows, /1 · not used by the forecast/);
+  assert.doesNotMatch(rows, /counted|date only/);
   // The plot keeps every date the skill sent, the one less than a second ahead of its rounded now too.
   assert.equal(walk(plot(env)).filter((n) => n.getAttribute('class') === 'cal-dot').length, chart.calendar.length);
   // Two dates 50 microseconds apart: two steps, two keys, two labels.
@@ -835,10 +835,11 @@ def test_a_reading_with_no_date_of_its_own_finds_its_kept_date_without_the_accou
     bar = _bar(out, "reported")
     assert bar["state"] == "unknown" and bar["left"] is None, bar
     assert bar["reported_reset"] == qs.iso_exact(N + 12 * H), bar
-    # Only that exact pair is asked for its dates.
+    # Only the exact attributed pairs are asked for their dates (each account this answer reads, never a roster guess).
     norm, groups = qs.prepare(now, N)
     salt = "f" * 32
-    assert qs.date_requests(norm, groups, salt, N) == [(qs.pseudo_id(salt, HARNESS, "reported"), groups[0].key)]
+    assert sorted(qs.date_requests(norm, groups, salt)) == sorted(
+        (qs.pseudo_id(salt, HARNESS, sid), groups[0].key) for sid in ("active", "reported"))
 
 
 def test_a_date_only_tab_keeps_the_familys_combined(tmp_path):
@@ -874,6 +875,9 @@ def test_a_conflict_of_dates_reads_as_one_not_as_no_reset(tmp_path):
 
 
 NODE_DST = r"""
+// Both clocks anchored before the change of hour, as the fixture was read.
+const FIXED_NOW = Number(process.env.FIXED_NOW_MS);
+Date.now = () => FIXED_NOW;
 (async () => {
   const view = JSON.parse(require('fs').readFileSync(process.env.DST_FIXTURE, 'utf8'));
   const env = await boot(view);
@@ -903,7 +907,7 @@ NODE_DST = r"""
 def test_node_a_repeated_local_hour_keeps_two_exact_times_apart(tmp_path):
     node = _node()
     assert node is not None, "a Node runtime is required for widget tests"
-    now = float(int(time.time()))
+    now = qs.parse_instant("2027-11-01T12:00:00Z")   # a fixed clock a week before New York's change of hour
     early, late = qs.parse_instant("2027-11-07T05:30:00Z"), qs.parse_instant("2027-11-07T06:30:00Z")
     profiles = [profile(HARNESS, sid) for sid in ("active", "early", "late")]
     rows = [readout("active", now - 15, .4, now + 50 * H), readout("early", now - 15, None, early),
@@ -916,8 +920,9 @@ def test_node_a_repeated_local_hour_keeps_two_exact_times_apart(tmp_path):
     fixture.write_text(json.dumps(view), encoding="utf-8")
     harness = test_quotas.NODE_WIDGET_MATRIX.split("(async () => {")[0]
     result = subprocess.run([str(node), "-e", harness + NODE_DST], cwd=Path(__file__).parent,
-                            env={**os.environ, "TZ": "America/New_York", "WIDGET_PATH": str(Path(os.environ.get(
-                                "QUOTAS_REVIEW_WIDGET_PATH", Path(__file__).with_name("widget.js")))),
+                            env={**os.environ, "TZ": "America/New_York", "FIXED_NOW_MS": str(int(now * 1000)),
+                                 "WIDGET_PATH": str(Path(os.environ.get(
+                                     "QUOTAS_REVIEW_WIDGET_PATH", Path(__file__).with_name("widget.js")))),
                                  "DST_FIXTURE": str(fixture)},
                             capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -973,8 +978,21 @@ CHRONOLOGY = {
     "older_date_behind_a_contradiction": ([], [], [_mark("app", T1, None), _mark("cli", T0, W5D)], {}, (None, "conflict")),
     "newer_end_after_a_contradiction": ([], [], [_mark("app", T0, None), _mark("cli", T1, ENDED)], {}, (None, "")),
     # A run's date no mark of it outlived a cap: not evidence any more.
-    "a_lost_marks_older_run_is_not_evidence": ([], [_run("app", T0, W72)], [], {"lost_observed": T0}, (None, "")),
+    "a_lost_marks_older_run_is_not_evidence": ([], [_run("app", T0, W72)], [], {"lost_observed": T0}, (None, "unknown")),
     "a_run_newer_than_the_loss_is": ([], [_run("app", T1, W72)], [], {"lost_observed": T0}, (W72, "")),
+    # One moment is reduced by the writer's own rule: within tolerance its earliest date, ended or not.
+    "one_moment_within_tolerance": ([_reading("app", T1, N + 21600), _reading("app", T1, N + 21710),
+                                     _reading("cli", T1, N + 21490)], [], [], {}, (N + 21490, "")),
+    # ... so an ended and a future date of one moment within tolerance are its earliest: ended, refuting an older future.
+    "one_moment_ended_at_the_boundary": ([_reading("app", T1, N - 30, fresh=False), _reading("app", T1, N + 60, fresh=False)],
+                                         [], [_mark("cli", T0, W72)], {}, (None, "")),
+    # Ordered to the microsecond: a report a microsecond newer is newer, whatever was delivered later.
+    "a_microsecond_is_an_order": ([], [_run("app", T1, W72, seen=T2)], [_mark("app", T1 + 0.000001, W6, seen=T1)], {},
+                                  (W6, "")),
+    # A bounded look cut short for this window: what was observed up to its frontier is unknown, a newer date still speaks.
+    "behind_a_cut_look_is_unknown": ([], [], [_mark("app", T0, W72)], {"unknown_before": T1}, (None, "unknown")),
+    "after_a_cut_look_speaks": ([], [], [_mark("app", T0, W72), _mark("cli", T2, W5D)], {"unknown_before": T1},
+                                (W5D, "")),
 }
 
 
@@ -1007,6 +1025,7 @@ NODE_CONFLICT = r"""
   };
   const live = await open();
   assert.match(live, /Reported resets disagree/, live);
+  assert.match(byFocus(env.root, key).getAttribute('aria-label'), /Reported resets disagree/);
   assert.doesNotMatch(live, /No reset reported/, live);
   assert.equal(classes(env.root, 'q-step').filter((n) => n.className.split(' ').includes('cal')).length, 0,
     'no date of a disagreement in the ladder');
@@ -1022,14 +1041,19 @@ NODE_CONFLICT = r"""
 """
 
 
-def test_node_a_real_conflict_of_dates_says_so_live_and_kept(tmp_path):
+@pytest.mark.parametrize("share", [True, False], ids=["share_read_now", "no_share"])
+def test_node_a_real_conflict_of_dates_says_so_live_and_kept(tmp_path, share):
     node = _node()
     assert node is not None, "a Node runtime is required for widget tests"
     now = float(int(time.time()))
-    store = _store_with(tmp_path / "h", [(now - 1800, [readout("reported", now - 1800, .5, now + 12 * H),
-                                                      readout("reported", now - 1800, .5, now + 30 * H, "cli")])])
-    current = payload([readout("active", now - 15, .4, now + 50 * H), readout("reported", now - 15, .3, None)],
-                      PROFILES, harnesses=(HARNESS,))
+    if share:   # a share read now without a date; its window's kept dates disagree
+        store = _store_with(tmp_path / "h", [(now - 1800, [readout("reported", now - 1800, .5, now + 12 * H),
+                                                          readout("reported", now - 1800, .5, now + 30 * H, "cli")])])
+        rows = [readout("reported", now - 15, .3, None)]
+    else:       # no share at all; two sources of this answer disagree on its date
+        store = quota_history.HistoryStore(tmp_path / "h")
+        rows = [readout("reported", now - 15, None, now + 18 * H), readout("reported", now - 15, None, now + 36 * H, "cli")]
+    current = payload([readout("active", now - 15, .4, now + 50 * H)] + rows, PROFILES, harnesses=(HARNESS,))
     plugin.persist_sweep(store, current, "", now - 15)
     view = plugin.build_view(current, "")
     view["reserve"] = plugin.reserve_view(quota_history.HistoryStore(tmp_path / "h"), current, now, now, harness=HARNESS,
@@ -1043,5 +1067,193 @@ def test_node_a_real_conflict_of_dates_says_so_live_and_kept(tmp_path):
                             env={**os.environ, "WIDGET_PATH": str(Path(os.environ.get(
                                 "QUOTAS_REVIEW_WIDGET_PATH", Path(__file__).with_name("widget.js")))),
                                  "CONFLICT_FIXTURE": str(fixture)},
+                            capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+
+# ---------------------------------------------------------------------------
+# 0.14.1 review 4: every list of dates shows the resolved fact; the forecast's assumption is labelled as one.
+
+def _replayed(tmp_path, correction):
+    """A share read at 70% with +72 h, then — without a share — the same source moves its date (+6 h), ends the cycle, or
+    (control: None) says nothing; the answer replays the 70%/+72 h reading."""
+    t1, t2 = N - 1800, N - 900
+    store = _store_with(tmp_path, [(t1, [readout("reported", t1, .3, N + 72 * H)]),
+                                   (t2, [readout("reported", t2, None, correction)])])
+    now = payload([readout("active", N, .4, N + 60 * H), readout("reported", t1, .3, N + 72 * H)], PROFILES,
+                  harnesses=(HARNESS,))
+    return plugin.reserve_view(store, now, N, N, harness=HARNESS, horizon="7d", name_accounts=True, analytics=True)
+
+
+@pytest.mark.parametrize("correction, fact", [(N + 6 * H, N + 6 * H), (N - 60, None)], ids=["moved", "ended"])
+def test_a_measured_shares_corrected_date_is_what_every_list_shows(tmp_path, correction, fact):
+    out, base = _replayed(tmp_path / "c", correction), _replayed(tmp_path / "n", None)
+    chart, bar = out["chart"], _bar(out, "reported")
+    assert bar["state"] == "current" and bar["left"] == pytest.approx(.7) and bar["reset_assumed"] is True, bar
+    assert [e["at"] for e in chart["calendar"]] == ([fact] if fact else [])
+    listed = [(r["iso"], r["counted"], r["reported"]) for r in chart["reported_resets"]]
+    assert qs.iso_exact(N + 72 * H) not in [iso for iso, _c, _r in listed], listed   # an assumption is no reported time
+    if fact:
+        assert (qs.iso_exact(fact), 0, 1) in listed and bar["reported_reset"] == qs.iso_exact(fact)
+    else:
+        assert "reported_reset" not in bar
+    assert chart["assumed_resets"] == 1 and base["chart"]["assumed_resets"] == 0
+    # The numbers are the forecast's own, with or without the correction.
+    for field in ("scenarios", "reset_events", "y_max", "analytics"):
+        assert chart[field] == base["chart"][field], field
+    assert out["summary"]["groups"][0]["measured"] == base["summary"]["groups"][0]["measured"]
+    # Control: confirmed, the reading's own date is listed once, as counted.
+    assert (qs.iso_exact(N + 72 * H), 1, 0) in [(r["iso"], r["counted"], r["reported"]) for r in base["chart"]["reported_resets"]]
+
+
+def test_a_replayed_date_reads_the_same_with_and_without_the_account_list(tmp_path):
+    store = _store_with(tmp_path, [(T, [readout("reported", T, .3, N + 72 * H)]),
+                                   (N - 900, [readout("reported", N - 900, None, N + 6 * H)])])
+    replay = [readout("active", N, .4, N + 60 * H), readout("reported", T, .3, N + 72 * H)]
+    seen = []
+    for profiles, reads in ((PROFILES, None), ((), {"catalog": "ok", "accounts": "unavailable", "quota": "ok"})):
+        now = payload(replay, profiles, harnesses=(HARNESS,), reads=reads)
+        out = plugin.reserve_view(quota_history.HistoryStore(tmp_path), now, N, N, harness=HARNESS, horizon="7d",
+                                  name_accounts=True)
+        bar = _bar(out, "reported")
+        seen.append((bar.get("reported_reset"), bar.get("reset_assumed"), dates(out)))
+    assert seen[0] == seen[1] == (qs.iso_exact(N + 6 * H), True, [N + 6 * H]), seen
+
+
+def test_a_replay_a_microsecond_older_never_overwrites_the_correction(tmp_path):
+    t1 = N - 900.0
+    store = _store_with(tmp_path, [(N - 1800, [readout("reported", N - 1800, .3, N + 72 * H)]),
+                                   (N - 600, [readout("reported", t1, None, N + 6 * H)]),
+                                   (N - 300, [readout("reported", t1 - 0.000001, None, N + 72 * H)])])
+    omitted = payload([readout("active", N, .4, N + 60 * H)], PROFILES, harnesses=(HARNESS,))
+    out = plugin.reserve_view(quota_history.HistoryStore(tmp_path), omitted, N, N, harness=HARNESS, horizon="7d",
+                              name_accounts=True)
+    assert dates(out) == [N + 6 * H], out["chart"]["calendar"]
+    # The same instant delivered again with another date still corrects it.
+    plugin.persist_sweep(store, payload([readout("reported", t1, None, N + 5 * H)], PROFILES, harnesses=(HARNESS,)),
+                         "", N - 120)
+    out = plugin.reserve_view(quota_history.HistoryStore(tmp_path), omitted, N, N, harness=HARNESS, horizon="7d",
+                              name_accounts=True)
+    assert dates(out) == [N + 5 * H], out["chart"]["calendar"]
+
+
+def test_a_moment_means_the_same_before_and_after_it_is_stored(tmp_path):
+    """app reports +21 600 s and +21 710 s at one observation, cli +21 490 s: read from the answer, and read back after the
+    window is omitted, the same date."""
+    rows = [readout("reported", T, .3, N + 21600), readout("reported", T, .3, N + 21710),
+            readout("reported", T, .3, N + 21490, "cli")]
+    store = quota_history.HistoryStore(tmp_path)
+    live = payload([readout("active", N, .4, N + 60 * H)] + rows, PROFILES, harnesses=(HARNESS,))
+    before = dates(plugin.reserve_view(store, live, N, N, harness=HARNESS, horizon="7d", name_accounts=True))
+    plugin.persist_sweep(store, payload(rows, PROFILES, harnesses=(HARNESS,)), "", T)
+    omitted = payload([readout("active", N, .4, N + 60 * H)], PROFILES, harnesses=(HARNESS,))
+    after = dates(plugin.reserve_view(quota_history.HistoryStore(tmp_path), omitted, N, N, harness=HARNESS,
+                                      horizon="7d", name_accounts=True))
+    assert before == after == [N + 21490], (before, after)
+
+
+def test_a_cut_look_back_leaves_the_window_unknown_never_an_overruled_date(tmp_path):
+    """0.14.1 marked +72 h; 0.14.0 then corrected it to +6 h and wrote 33 shares without a date, more than one look reads.
+    That window's date is unknown — neither the overruled +72 h nor another source's older date — and a newer read wins."""
+    store = _store_with(tmp_path, [(N - 5 * H, [readout("reported", N - 5 * H, .2, N + 72 * H),
+                                                readout("reported", N - 5 * H, None, N + 72 * H, "cli")])])
+    _old_writer(store, [readout("reported", N - 4 * H, .25, N + 6 * H)], N - 4 * H)
+    for k in range(33):
+        _old_writer(store, [readout("reported", N - 3 * H + k * 120, .3 + k / 1000, None)], N - 3 * H + k * 120)
+    now = payload([readout("active", N, .4, N + 60 * H)], PROFILES, harnesses=(HARNESS,))
+    out = widget_reserve(quota_history.HistoryStore(tmp_path), now, N, N, harness=HARNESS, name_accounts=True)
+    bar = _bar(out, "reported")
+    assert dates(out) == [] and out["chart"]["calendar_partial"] is True, out["chart"]["calendar"]
+    assert bar.get("dates_incomplete") is True and "reported_reset" not in bar, bar
+    assert out["summary"]["history"]["truncated"] is False
+    plugin.persist_sweep(store, payload([readout("reported", N - 60, None, N + 9 * H, "rollout")], PROFILES,
+                                        harnesses=(HARNESS,)), "", N - 60)
+    out = widget_reserve(quota_history.HistoryStore(tmp_path), now, N, N, harness=HARNESS, name_accounts=True)
+    assert dates(out) == [N + 9 * H], out["chart"]["calendar"]
+
+
+def test_a_cap_removes_a_whole_window_so_no_peer_outlives_its_refutation(tmp_path, monkeypatch):
+    """cli ended the cycle; app then repeated its older +72 h. A cap that must remove one mark removes that window's two
+    (not the other account's newer one), and the +72 h does not come back."""
+    store = _store_with(tmp_path, [(N - 3 * H, [readout("reported", N - 3 * H, .5, N + 72 * H)]),
+                                   (N - 2 * H, [readout("reported", N - 2 * H, None, N - 2 * H + 60, "cli")]),
+                                   (N - H, [readout("reported", N - 3 * H, None, N + 72 * H)]),
+                                   (N - 1800, [readout("active", N - 1800, .4, N + 60 * H)])])
+    omitted = payload([readout("active", N, .4, N + 60 * H)], PROFILES, harnesses=(HARNESS,))
+    assert dates(plugin.reserve_view(quota_history.HistoryStore(tmp_path), omitted, N, N, harness=HARNESS,
+                                     horizon="7d", name_accounts=True)) == []
+    monkeypatch.setattr(quota_history, "MAX_DATE_MARKS", 2)
+    store._sweeps_until_prune = 0
+    plugin.persist_sweep(store, payload([], PROFILES, harnesses=(HARNESS,)), "", N - 900)
+    assert [v[1] for v in marks(tmp_path).values()] == [N + 60 * H], "the other account's mark stays"
+    out = plugin.reserve_view(quota_history.HistoryStore(tmp_path), omitted, N, N, harness=HARNESS, horizon="7d",
+                              name_accounts=True)
+    assert dates(out) == [] and out["chart"]["calendar_partial"] is True, out["chart"]["calendar"]
+
+
+def test_the_look_never_pulls_more_rows_than_its_budget(tmp_path):
+    store = quota_history.HistoryStore(tmp_path)
+    for k, ratio in enumerate((.55, .6, .65)):
+        _old_writer(store, [readout("reported", N - 3 * H + k * 600, ratio, None)], N - 3 * H + k * 600)
+    salt = store.read(lambda s: {}, N).salt
+    subject, series = qs.pseudo_id(salt, HARNESS, "reported"), next(iter(marks_free_series(tmp_path)))
+    conn = store._connect(create=False)
+    try:
+        scan = {"budget": 1}
+        first, found, cut = quota_history.HistoryStore._source_runs(conn, subject, series, "app", None, N, False, scan)
+        assert first is None and found is None and scan["budget"] == 0, "one row read, no more"
+        assert cut == pytest.approx(N - 3 * H + 1200), "the window is unknown up to the one row it saw"
+        scan = {"budget": 0}
+        _first, _found, cut = quota_history.HistoryStore._source_runs(conn, subject, series, "app", None, N, False, scan)
+        assert cut == N and scan["budget"] == 0, "nothing left to read: unknown up to the watermark"
+    finally:
+        conn.close()
+
+
+NODE_ASSUMED = r"""
+const click = (env, key) => byFocus(env.root, key).listeners.click[0]({ stopPropagation() {} });
+(async () => {
+  const view = JSON.parse(require('fs').readFileSync(process.env.ASSUMED_FIXTURE, 'utf8'));
+  const group = view.reserve.summary.groups[0];
+  const key = 'bar:' + group.key + ':codex:reported';
+  const env = await boot(view);
+  await settle();
+  if (byFocus(env.root, key).getAttribute('aria-pressed') !== 'true') click(env, key);
+  await settle();
+  const card = classes(env.root, 'q-card').map((n) => n.textContent).join(' | ');
+  // The card states the reported fact, and the forecast's refill only as its assumption.
+  assert.match(card, /reported reset .*the forecast assumes a refill/, card);
+  assert.doesNotMatch(card, /Resets in/, card);
+  assert.match(byFocus(env.root, key).getAttribute('aria-label'), /the forecast assumes a refill/);
+  // The ladder lists the reported date as a date (no amount), not the assumed refill as a reported step.
+  const steps = classes(env.root, 'q-step');
+  const mine = steps.filter((n) => /reported/.test(n.getAttribute('aria-label')));
+  assert.ok(mine.length === 1 && mine[0].className.split(' ').includes('cal'), mine.map((n) => n.getAttribute('aria-label')).join(' | '));
+  // The plot's reset marks are the forecast's: never called reported while one of them is an assumption.
+  if (byFocus(env.root, 'scenario:no_new_use').getAttribute('aria-pressed') !== 'true') click(env, 'scenario:no_new_use');
+  await settle();
+  const legend = classes(env.root, 'calm-legend').map((n) => n.textContent).join(' | ');
+  assert.match(legend, /reset in the forecast/, legend);
+  assert.doesNotMatch(legend, /reported reset(?! · not counted)/, legend);   // the calendar's own legend item stays
+  env.disposeHooks[0]();
+})().catch((e) => { console.error(e && e.stack ? e.stack : e); process.exitCode = 1; });
+"""
+
+
+def test_node_a_corrected_date_is_reported_and_the_forecasts_refill_is_its_assumption(tmp_path):
+    node = _node()
+    assert node is not None, "a Node runtime is required for widget tests"
+    view = plugin.build_view(payload([readout("active", N, .4, N + 60 * H), readout("reported", N - 1800, .3, N + 72 * H)],
+                                     PROFILES, harnesses=(HARNESS,)), "")
+    view["reserve"] = _replayed(tmp_path / "c", N + 6 * H)
+    fixture = tmp_path / "view.json"
+    fixture.write_text(json.dumps(view), encoding="utf-8")
+    harness = test_quotas.NODE_WIDGET_MATRIX.split("(async () => {")[0]
+    result = subprocess.run([str(node), "-e", "Date.now = () => %d;\n" % int(N * 1000) + harness + NODE_ASSUMED],
+                            cwd=Path(__file__).parent,
+                            env={**os.environ, "WIDGET_PATH": str(Path(os.environ.get(
+                                "QUOTAS_REVIEW_WIDGET_PATH", Path(__file__).with_name("widget.js")))),
+                                 "ASSUMED_FIXTURE": str(fixture)},
                             capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr

@@ -1676,6 +1676,14 @@
         return Date.parse(iso || '');
     }
 
+    // What a window's resolved date is when it has none to show: its reports disagree, they may have changed out of the kept
+    // history's sight, or a later report ended the cycle its reading's own date belonged to. '' when none of these.
+    function dateState(bar, lead) {
+        var words = bar.reset_conflict ? t('card.reset_conflict') : bar.dates_incomplete ? t('card.dates_incomplete')
+            : bar.reset_assumed ? t('card.reset_refuted') : '';
+        return words ? (lead || '') + words : '';
+    }
+
     function inactiveResetFlag(flag) {
         return flag === 'disabled' || flag === 'signed_out' || flag === 'auth_failed';
     }
@@ -3068,7 +3076,7 @@
             return t('bar.unknown', { name: name, row: rowName, why: t(UNKNOWN_WORDS[bar.why] || 'reading.why_not_read') })
                 + (last && typeof last.left === 'number' ? '; ' + t('bar.last_read', {
                     pct: exactPct(last.left * 100, last.left <= 0), when: relTime(last.observed_at) || '' }) : '')
-                + (bar.reported_reset ? ' · ' + t('bar.reported_reset', { when: exactWhen(bar.reported_reset) }) : '')
+                + (bar.reported_reset ? ' · ' + t('bar.reported_reset', { when: exactWhen(bar.reported_reset) }) : dateState(bar, ' · '))
                 + ' — ' + t('bar.not_counted');
         }
         var left = Math.max(0, Math.min(1, bar.left));
@@ -3078,13 +3086,17 @@
                 + (spent ? ' (' + t('bar.limit_then') + ')' : '') + (bar.restricted ? ' — ' + t('aria_bar.restricted_now') : '');
             var lastDate = lastKnownDate(bar);
             if (lastDate) then += ' · ' + t('bar.reported_reset', { when: exactWhen(lastDate) });
+            else then += dateState(bar, ' · ');
             return then + ' · ' + t('bar.dated', { when: relTime(bar.observed_at) || t('reading.time_unknown'), origin: originWords(bar.origin) });
         }
         var words = t('bar.share', { name: name, pct: exactPct(left * 100, spent) })
             + (spent ? ' — ' + t('aria_bar.at_limit') : '') + (bar.restricted ? ' — ' + t('aria_bar.restricted_now') : '');
-        if (bar.resets_at) words += ' · ' + t(spent ? 'bar.until' : 'bar.resets', { when: whenWords(bar.resets_at) });
+        // Its own reading's reset, unless no report confirms it any more: then it is only the forecast's assumption.
+        if (bar.resets_at && !bar.reset_assumed) words += ' · ' + t(spent ? 'bar.until' : 'bar.resets', { when: whenWords(bar.resets_at) });
+        else if (bar.resets_at) words += ' · ' + t('card.forecast_assumes', { when: whenWords(bar.resets_at) });
         // Its share is counted; the date only another report gives is shown, not in the calculation.
-        else if (bar.reported_reset) words += ' · ' + t('bar.counted_reported_reset', { when: exactWhen(bar.reported_reset) });
+        if (bar.reported_reset) words += ' · ' + t('bar.counted_reported_reset', { when: exactWhen(bar.reported_reset) });
+        else words += dateState(bar, ' · ');
         if (bar.observed_at) words += ' · ' + t('budget.read', { when: relTime(bar.observed_at) });
         return words;
     }
@@ -4261,7 +4273,7 @@
         var calendar = [];
         barsOf(g).forEach(function (b) {
             if (!b.account) return;
-            var countedReset = b.state === 'current' && typeof b.left === 'number' && b.resets_at;
+            var countedReset = b.state === 'current' && typeof b.left === 'number' && !b.reset_assumed && b.resets_at;
             var iso = countedReset || b.reported_reset;
             var at = isoMs(iso);
             if (!isFinite(at) || at < now - 1000) return;
@@ -4845,7 +4857,11 @@
         var at = bar ? Date.parse(bar.resets_at || '') : NaN;
         var lastDate = k.last ? lastKnownDate(bar, g.cycle) : '';
         // A calendar date cannot tell this account when it will be available.
-        var reported = bar && !k.last && (bar.reported_reset || ((bar.flags || []).some(inactiveResetFlag) && bar.resets_at));
+        var reported = bar && !k.last && (bar.reported_reset
+            || ((bar.flags || []).some(inactiveResetFlag) && !bar.reset_assumed && bar.resets_at));
+        // The refill the forecast simulates for a share read now whose own reset no report confirms any more.
+        var assumed = bar && !k.last && bar.reset_assumed && bar.resets_at
+            ? ' · ' + t('card.forecast_assumes', { when: whenWords(bar.resets_at) }) : '';
         if (lastDate) {
             // A last-known value keeps the date it knows while it is ahead, said as last known as its value is.
             var lastAt = isoMs(lastDate);
@@ -4857,16 +4873,21 @@
             // A share read now with a date only another report gives: the share is counted, the date is not in the calculation.
             l2.textContent = t('bar.reported_reset', { when: exactWhen(reported) })
                 + (states.length ? ' · ' + states.join(' · ') : '')
-                + (!bar.reported_reset ? '' : k.known ? ' · ' + t('card.counted_date_apart') : ' · ' + t('bar.not_counted'));
+                + (!bar.reported_reset ? '' : k.known ? ' · ' + t('card.counted_date_apart') : ' · ' + t('bar.not_counted'))
+                + assumed;
+        } else if (assumed && k.known) {
+            l2.textContent = dateState(bar) + assumed;
         } else if ((k.known || unlimited) && !k.last && isFinite(at) && at > Date.now() - 1000) {
             l2.appendChild(el('span', 'q-u', t(g.cycle ? 'card.cycle_ends_in' : (k.spent ? 'card.back_in' : 'card.resets_in'), { when: untilWords(at) })));
             l2.appendChild(el('span', 'q-ck', ' · ' + clockAt(bar.resets_at)));
             l2.title = whenWords(bar.resets_at);
         } else if (!k.known && !unlimited) {
-            l2.textContent = !bar ? t('acc.lim_none') : account.signed_in === false ? t('card.signed_out') : t('card.not_read');
-        } else if (bar && bar.reset_conflict) {
-            // Its reported dates disagree: none is shown, and it is not a window that reports none.
-            l2.textContent = t('card.reset_conflict');
+            // No share; what its dates say stays said (they disagree, or the kept ones are incomplete).
+            l2.textContent = (!bar ? t('acc.lim_none') : account.signed_in === false ? t('card.signed_out') : t('card.not_read'))
+                + (bar ? dateState(bar, ' · ') : '');
+        } else if (bar && dateState(bar)) {
+            // Its reported dates disagree, may be incomplete, or ended: none is shown, and it is not a window that reports none.
+            l2.textContent = dateState(bar);
         } else {
             l2.textContent = t('card.no_reset');
         }
@@ -6525,7 +6546,7 @@
         } else {
             item(null, t('chart.no_future'));
         }
-        if (drawnResets(chart, sc).length) item(resetSwatch(), t('chart.reported_reset'));
+        if (drawnResets(chart, sc).length) item(resetSwatch(), t(chart.assumed_resets ? 'chart.reset_in_forecast' : 'chart.reported_reset'));
         if (calendarMarks(chart).length) item(resetSwatch('cal-dot'), t('chart.legend_calendar'));
         return legend;
     }
@@ -6699,7 +6720,8 @@
     // what each event gives back in this scenario, and the total after it.
     function scheduleTable(sc, chart, horizon) {
         var table = el('table', 'tbl schedule');
-        table.appendChild(el('caption', null, t('sched.caption', { name: scenarioName(scenario).toLowerCase() })));
+        table.appendChild(el('caption', null, t(chart && chart.assumed_resets ? 'sched.caption_forecast' : 'sched.caption',
+            { name: scenarioName(scenario).toLowerCase() })));
         var head = el('tr');
         [[t('sched.when'), ''], [t('sched.accounts'), 'n'], [t('sched.back'), 'n'], [t('sched.total_after'), 'n']].forEach(function (h) {
             var th = el('th', h[1] || null, h[0]);
@@ -7769,11 +7791,15 @@
             if (tableDate) {
                 parts.push([t(bar.state === 'current' ? 'acc.lim_counted_reported_reset' : 'acc.lim_reported_reset',
                     { when: exactWhen(tableDate) }), '']);
+            } else if (dateState(bar)) {
+                parts.push([dateState(bar), '']);
             }
             if (!known) {
                 parts.push([t(UNKNOWN_WORDS[bar.why] || 'acc.lim_no_usable'), '']);
             } else {
-                if (bar.resets_at && bar.state !== 'last_known') {
+                if (bar.resets_at && bar.state !== 'last_known' && bar.reset_assumed) {
+                    parts.push([t('card.forecast_assumes', { when: whenWords(bar.resets_at) }), 'est']);
+                } else if (bar.resets_at && bar.state !== 'last_known') {
                     parts.push([t((bar.flags || []).some(inactiveResetFlag) ? 'acc.lim_reported_reset'
                         : (bar.at_limit ? 'acc.lim_until' : 'acc.lim_resets'),
                         { when: whenWords(bar.resets_at) }), '']);
@@ -8634,9 +8660,12 @@
         }
         // The date the card may keep, marked last known: a current bar's own reset, else the date it was shown with from another report
         // (reported_reset: a share read without a date), or a last-known bar's resolved date. Only while it is ahead; no future is drawn.
-        var keptDate = (b.state === 'current' && b.resets_at) || b.reported_reset;
+        var keptDate = (b.state === 'current' && !b.reset_assumed && b.resets_at) || b.reported_reset;
         if (keptDate && isoMs(keptDate) > nowMs) base.reported_reset = keptDate;
-        if (b.reset_conflict) base.reset_conflict = true;  // still disagreeing dates, never "no reset reported"
+        // Still disagreeing, incomplete or ended dates: never "no reset reported", and no forecast of a kept screen.
+        if (b.reset_conflict) base.reset_conflict = true;
+        if (b.dates_incomplete) base.dates_incomplete = true;
+        if (b.reset_assumed) base.reset_assumed = true;
         return Object.assign(base, { state: 'last_known', left: left, at_limit: !!b.at_limit,
             resets_at: b.resets_at || null, origin: origin,
             age_seconds: isFinite(observed) ? Math.max(0, Math.round((nowMs - observed) / 1000)) : null });

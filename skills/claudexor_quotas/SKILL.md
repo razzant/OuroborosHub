@@ -93,11 +93,15 @@ it (`api.get_state_dir()`):
   its accounts had reported resets all through it. The chart now carries a
   calendar (`calendar`, `calendar_later`): explicit future dates, resolved
   separately from the quota value. Each source speaks at its newest dated
-  observation, and at one observation of one source its newest delivery
-  speaks: this answer's reading (a quota facet kept from an earlier read
-  speaks at that read's time, not as a new delivery), then a date mark (when
-  it was last seen), then a value's run (when it was last sighted); at one
-  delivery a reading, then a mark, then a run. Fresh dated readings of a new
+  observation (ordered to the microsecond), and at one observation of one
+  source its newest delivery speaks: this answer's reading (a quota facet
+  kept from an earlier read speaks at that read's time, not as a new
+  delivery), then a date mark (when it was last seen), then a value's run
+  (when it was last sighted); at one delivery a reading, then a mark, then a
+  run. That moment's dates reduce by one rule, in the collector's writer and
+  in every reader alike: the earliest when they agree within two minutes,
+  none when they contradict — so an answer means the same before and after
+  it is stored. Fresh dated readings of a new
   answer set aside whatever was observed before the oldest of them; what
   was observed after still speaks. A report without a date says nothing
   about it and silences no other. A date that has passed refutes only an
@@ -107,14 +111,20 @@ it (`api.get_state_dir()`):
   date of it, nor of anything observed before it; a date reported after it
   still speaks. Two incompatible future dates make no known date. When such
   a disagreement is the newest thing known, the card says "Reported resets
-  disagree", never "No reset reported". One account's window gives the calendar
-  at most one date, and none when the measured forecast already counts that
-  window's own reset (then it is shown only there). Hollow markers show the
+  disagree", never "No reset reported" — also for a window with no share. One
+  account's window gives every list of dates (calendar, Details, card, ladder)
+  one resolved date at most, shown once: as counted when it is the very reset
+  its share read now carries, otherwise as a date the forecast does not use.
+  A share read now whose own reset a later report moved or ended keeps that
+  reset in the forecast's numbers (`reset_assumed`), as the forecast's
+  assumption only: it is no reported time anywhere, the card says "the
+  forecast assumes a refill …", and the plot's reset marks and the schedule
+  read "in the forecast" (`assumed_resets`). Hollow markers show the
   calendar's dates, even if Typical has no pace. Details lists every reset
-  time ahead the window's accounts reported (`reported_resets`), the accounts
-  with a share read now told apart from those with a date only, at the exact
-  instant to the microsecond and grouped only by identical instants, with any
-  disabled or sign-in issues marked. It is a list of facts beside, not of, the
+  time ahead the window's accounts reported (`reported_resets`), each said
+  as its share's own reading's date or as not used by the forecast, at the
+  exact instant to the microsecond and grouped only by identical instants,
+  with any disabled or sign-in issues marked. It is a list of facts beside, not of, the
   drawn future's schedule: the plot and both futures keep their own grouping,
   and it says nothing of a refill or a line being calculated. Where the
   local clock repeats an hour, the two times carry their UTC offset, and
@@ -146,14 +156,21 @@ it (`api.get_state_dir()`):
   read beyond the ones the numbers read anyway; a look cut short of its end,
   and a cap that removed marks within their 14 days, make Details say the
   calendar may be incomplete (`calendar_partial`), never the numerical
-  history. A run's date observed at or before the newest observation a cap
-  removed (`dates_capped_observed`) is not used: a lost mark may have refuted
-  it. A share read now without a date also finds its own kept date when the
-  account list was not read, as does a window whose reading gives neither
-  share nor date, whose sources disagree or whose own reset has passed — its
-  exact account and window only, and never a share. The pairs 0.14.0 reads
-  for its numbers keep its whole read budget and `truncated`; pairs wanted
-  only for their dates take what is left. A limit known only by dates — its accounts' values conflict
+  history. The look's SQL is limited to what is left of the budget before a
+  row is read, and an index-only count says whether runs lie past it. A look
+  cut short leaves that account's window's dates up to where it stopped
+  unknown, from every source ("Reset date unknown: the kept dates are
+  incomplete"); a date observed after it still speaks. A cap removes date
+  marks a whole account+window at a time, the one sighted longest ago first,
+  so no source's mark outlives the refutation another source's mark of the
+  same window held; a run's date observed at or before the newest
+  observation a cap removed (`dates_capped_observed`) is not used either.
+  Every account an answer reads asks its exact account and window's kept
+  dates, whatever its own reading says (a dated reading can be a replay of
+  one the history saw corrected), so the account list being read or not
+  never changes what a date reads as — and never a share. The pairs 0.14.0
+  reads for its numbers keep its whole read budget and `truncated`; pairs
+  wanted only for their dates take what is left. A limit known only by dates — its accounts' values conflict
   ("sources disagree") or there never was one ("no reading in this answer") —
   is a display group after every numerical limit, in a slot the limits' one
   bound (64) leaves free, never evicting one: it has
@@ -1112,7 +1129,8 @@ than reuse a read from before the Refresh. No Refresh is ever issued for it.
   14 days (its first sighting, and its first observation when a later one
   repeats the value, move up to the cutoff; a single observation keeps its own
   time), as are date marks last seen more than 14 days ago; then at most
-  200 000 runs, 20 000 sweeps and 20 000 date marks are kept. After every
+  200 000 runs, 20 000 sweeps and 20 000 date marks (removed a whole account
+  and window at a time) are kept. After every
   sweep a file (with its write-ahead log) over 64 MiB drops its oldest quarter
   of runs and of date marks and returns the freed pages: a soft ceiling, checked after the
   sweep has written, and a file still above it shrinks again next sweep. A

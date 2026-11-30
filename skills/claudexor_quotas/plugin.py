@@ -1520,7 +1520,7 @@ def reserve_view(
         return store.read(
             requests, now,
             latest=lambda salt: qs.latest_requests(norm, groups, salt),
-            date_pairs=lambda salt: qs.date_requests(norm, groups, salt, now),
+            date_pairs=lambda salt: qs.date_requests(norm, groups, salt),
             roster=lambda salt: qs.roster_requests(norm, salt),
             chart_series=(chart_for.key, qs.chart_history_since(now, horizon))
             if chart_for is not None else None,

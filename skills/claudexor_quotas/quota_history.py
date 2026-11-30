@@ -46,7 +46,8 @@ Bounds, exactly: every PRUNE_EVERY_SWEEPS sweeps, runs last sighted more than
 RETENTION_SEC ago are deleted and a longer run is trimmed to that window (its
 first sighting, and its first observation when a later one repeats the value,
 move up to the cutoff), as are sweeps and date marks; then at most MAX_RUNS runs,
-MAX_SWEEPS sweeps and MAX_DATE_MARKS date marks are kept. After every sweep a file (with its write-ahead
+MAX_SWEEPS sweeps and MAX_DATE_MARKS date marks are kept (marks removed a
+whole account+window at a time, so no peer outlives a refutation it lost). After every sweep a file (with its write-ahead
 log) above MAX_FILE_BYTES loses its oldest quarter of runs and gives the
 freed pages back: a soft ceiling, checked after the sweep has written, and a
 file still above it shrinks again at the next sweep. What a cap removed is
@@ -263,14 +264,39 @@ def _date_value(text: Any) -> Optional[Tuple[float, Optional[float], float, str,
     return out if finite else None
 
 
-def _dates_capped(conn: sqlite3.Connection, dropped: List[Tuple[float, str, float]]) -> None:
+def _date_pair(key: str, parsed: Tuple[Any, ...]) -> Tuple[str, str]:
+    """(subject, series) of a date mark: the account and window it dates."""
+    return key[len(DATE_PREFIX):].split(DATE_SEP, 1)[0], str(parsed[3])
+
+
+def _whole_pairs(marks: List[Tuple[float, str, float, Tuple[str, str]]], at_least: int
+                 ) -> List[Tuple[float, str, float, Tuple[str, str]]]:
+    """At least ``at_least`` of ``marks`` (sighting, key, observation, pair)
+    to remove, a whole account+window at a time, the one sighted longest ago
+    first: one source's mark never outlives the refutation another source's
+    mark of the same window held, so nothing a cap removed is overruled by a
+    peer it left behind."""
+    if at_least <= 0:
+        return []
+    pairs: Dict[Tuple[str, str], List[Tuple[float, str, float, Tuple[str, str]]]] = {}
+    for mark in marks:
+        pairs.setdefault(mark[3], []).append(mark)
+    out: List[Tuple[float, str, float, Tuple[str, str]]] = []
+    for _seen, pair in sorted((max(m[0] for m in group), pair) for pair, group in pairs.items()):
+        if len(out) >= at_least:
+            break
+        out.extend(pairs[pair])
+    return out
+
+
+def _dates_capped(conn: sqlite3.Connection, dropped: List[Tuple[Any, ...]]) -> None:
     """Record that a cap removed date marks before their nominal retention:
     the newest sighting among them (``dates_capped_before``: the calendar may
     miss dates) and the newest observation (``dates_capped_observed``: a run's
     date observed at or before it may have been refuted by a lost mark). The
     calendar's own loss markers, apart from the numerical ``capped_before``."""
-    for name, value in (("dates_capped_before", max((seen for seen, _k, _o in dropped), default=math.nan)),
-                        ("dates_capped_observed", max((obs for _s, _k, obs in dropped), default=math.nan))):
+    for name, value in (("dates_capped_before", max((mark[0] for mark in dropped), default=math.nan)),
+                        ("dates_capped_observed", max((mark[2] for mark in dropped), default=math.nan))):
         if not math.isfinite(value):
             continue
         previous = conn.execute("SELECT value FROM meta WHERE key=?", (name,)).fetchone()
@@ -292,19 +318,22 @@ def _meta_float(text: Any) -> Optional[float]:
 def _answer_dates(readings: Iterable[qs.Reading], swept_at: float
                   ) -> List[Tuple[Tuple[str, str, str, str, float], Optional[float]]]:
     """One answer's explicit dates, one per (account, limit, source,
-    observation), whatever the order of its rows: their date when they agree
-    (within RESET_TOLERANCE_SEC, the earliest), None when they contradict
-    each other — no date of that moment, as the reader would resolve it."""
-    found: Dict[Tuple[str, str, str, str, float], List[float]] = {}
+    observation to the microsecond), whatever the order of its rows, reduced
+    by the readers' own rule (qs.one_moment): the date they agree on, None
+    when they contradict each other — so a stored moment means what the
+    answer meant before it was stored."""
+    found: Dict[Tuple[str, str, str, str, int], List[float]] = {}
+    observed_at: Dict[Tuple[str, str, str, str, int], float] = {}
     for reading in readings:
         if reading.resets_at is None or reading.observed_at is None:
             continue
         observed, reset = float(reading.observed_at), float(reading.resets_at)
         if not (math.isfinite(observed) and math.isfinite(reset)) or observed > swept_at + qs.FUTURE_SKEW_SEC:
             continue
-        found.setdefault((reading.harness, reading.subject_id, reading.key, reading.source, observed), []).append(reset)
-    return [(moment, min(resets) if max(resets) - min(resets) <= qs.RESET_TOLERANCE_SEC else None)
-            for moment, resets in sorted(found.items())]
+        moment = (reading.harness, reading.subject_id, reading.key, reading.source, qs.tick(observed))
+        found.setdefault(moment, []).append(reset)
+        observed_at.setdefault(moment, observed)
+    return [(moment[:4] + (observed_at[moment],), qs.one_moment(resets)) for moment, resets in sorted(found.items())]
 
 
 def _fair_quotas(counts: Dict[Tuple[str, str], int], budget: int) -> Dict[Tuple[str, str], int]:
@@ -600,8 +629,8 @@ class HistoryStore:
         key = _date_key(subject, series, source)
         row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
         prev = _date_value(row[0]) if row is not None else None
-        if prev is not None and prev[3] == series and prev[4] == source and observed < prev[0] - 1e-6:
-            return
+        if prev is not None and prev[3] == series and prev[4] == source and qs.tick(observed) < qs.tick(prev[0]):
+            return  # older to the microsecond: a replay never overwrites a newer moment
         conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
                      (key, _date_json(observed, reset, swept_at, series, source)))
         counts["dated"] += 1
@@ -627,18 +656,17 @@ class HistoryStore:
         """Date marks last seen before ``cutoff`` (or unreadable) go, then the
         oldest beyond MAX_DATE_MARKS."""
         stale: List[str] = []
-        kept: List[Tuple[float, str, float]] = []
+        kept: List[Tuple[float, str, float, Tuple[str, str]]] = []
         for key, value in conn.execute(
                 "SELECT key, value FROM meta WHERE key>=? AND key<?", _date_range("")):
             parsed = _date_value(value)
             if parsed is None or parsed[2] < cutoff:
                 stale.append(key)
             else:
-                kept.append((parsed[2], key, parsed[0]))
+                kept.append((parsed[2], key, parsed[0], _date_pair(key, parsed)))
         if len(kept) > MAX_DATE_MARKS:
-            kept.sort()
-            dropped = kept[:len(kept) - MAX_DATE_MARKS]
-            stale.extend(key for _seen, key, _obs in dropped)
+            dropped = _whole_pairs(kept, len(kept) - MAX_DATE_MARKS)
+            stale.extend(key for _seen, key, _obs, _pair in dropped)
             _dates_capped(conn, dropped)
         conn.executemany("DELETE FROM meta WHERE key=?", [(key,) for key in stale])
 
@@ -647,12 +675,12 @@ class HistoryStore:
         rows = []
         for key, value in conn.execute("SELECT key, value FROM meta WHERE key>=? AND key<?", _date_range("")):
             parsed = _date_value(value)
-            rows.append((parsed[2], key, parsed[0]) if parsed else (-math.inf, key, -math.inf))
-        rows.sort()
-        drop = rows[:len(rows) // share]
+            rows.append((parsed[2], key, parsed[0], _date_pair(key, parsed)) if parsed
+                        else (-math.inf, key, -math.inf, (key, "")))
+        drop = _whole_pairs(rows, len(rows) // share)
         if drop:
             _dates_capped(conn, drop)
-        conn.executemany("DELETE FROM meta WHERE key=?", [(key,) for _seen, key, _obs in drop])
+        conn.executemany("DELETE FROM meta WHERE key=?", [(key,) for _seen, key, _obs, _pair in drop])
 
     def _prune(self, conn: sqlite3.Connection, now: float) -> int:
         cutoff = now - RETENTION_SEC
@@ -1055,9 +1083,12 @@ class HistoryStore:
                 newest = []
                 dated = []
                 for source in sources:
-                    first, found, ran_out = self._source_runs(
+                    first, found, cut = self._source_runs(
                         conn, subject, series, source, boundary.get(source), unmarked, own, scan)
-                    view.calendar_partial = view.calendar_partial or ran_out
+                    if cut is not None:
+                        view.calendar_partial = True
+                        pair = (subject, series)
+                        view.date_unknown_before[pair] = max(cut, view.date_unknown_before.get(pair, cut))
                     if first is not None:
                         newest.append(first)
                     if found is not None and found is not first:
@@ -1080,8 +1111,8 @@ class HistoryStore:
     @staticmethod
     def _source_runs(conn: sqlite3.Connection, subject: str, series: str, source: str,
                      boundary: Optional[float], unmarked: Optional[float], numeric: bool,
-                     scan: Dict[str, int]) -> Tuple[Optional[qs.Run], Optional[qs.Run], bool]:
-        """(newest run, newest dated run no mark holds, whether the look was cut) of one source.
+                     scan: Dict[str, int]) -> Tuple[Optional[qs.Run], Optional[qs.Run], Optional[float]]:
+        """(newest run, newest dated run no mark holds, where the look was cut) of one source.
 
         The newest run is 0.14.0's own read of a numerical pair (``latest``);
         a date-only pair has none, and a dated newest run speaks for itself.
@@ -1091,9 +1122,12 @@ class HistoryStore:
         it, and where runs get older than the source's own date mark
         (``boundary``: a source's runs never go back in observation time, and
         the mark decides). At most LEGACY_DATE_SCAN rows per source and
-        LEGACY_DATE_BUDGET per read beyond 0.14.0's own, and a look cut
-        short of its end says so (the third value): the calendar may be
-        incomplete, never the numbers. Dates only."""
+        LEGACY_DATE_BUDGET per read beyond 0.14.0's own: the SQL is limited to
+        what is left before any row is read, and one index-only count says
+        whether runs lie past it. A look cut short of them gives the newest
+        observation it could not see past (the oldest it read, or the
+        watermark itself when it read none): this account's window's dates up
+        to there are unknown, never another's. Dates only."""
         first: Optional[qs.Run] = None
         if numeric:
             row = conn.execute(
@@ -1101,23 +1135,32 @@ class HistoryStore:
                 "ORDER BY last_seen DESC, id DESC LIMIT 1", (subject, series, source)).fetchone()
             first = _run_of(row) if row is not None else None
             if first is not None and first.resets_at is not None:
-                return first, None, False
+                return first, None, None
         if unmarked is None:
-            return first, None, False
+            return first, None, None
+        take = max(0, min(LEGACY_DATE_SCAN, scan["budget"]))
+        there = conn.execute(
+            "SELECT count(*) FROM (SELECT 1 FROM run WHERE subject=? AND series=? AND source=? "
+            "AND last_seen<=? LIMIT ?)", (subject, series, source, unmarked, take + 1)).fetchone()[0]
+        if not there:
+            return first, None, None
         read = 0
-        for row in conn.execute(
-                f"SELECT {_RUN_FIELDS} FROM run WHERE subject=? AND series=? AND source=? AND last_seen<=? "
-                "ORDER BY last_seen DESC, id DESC LIMIT ?", (subject, series, source, unmarked, LEGACY_DATE_SCAN + 1)):
-            if read >= LEGACY_DATE_SCAN or scan["budget"] <= 0:
-                return first, None, True  # cut with runs left: a date may lie past it
-            read += 1
-            scan["budget"] -= 1
-            run = _run_of(row)
-            if boundary is not None and run.last_obs < boundary - 1e-6:
-                break
-            if run.resets_at is not None:
-                return first, run, False
-        return first, None, False
+        oldest: Optional[float] = None
+        if take:
+            for row in conn.execute(
+                    f"SELECT {_RUN_FIELDS} FROM run WHERE subject=? AND series=? AND source=? AND last_seen<=? "
+                    "ORDER BY last_seen DESC, id DESC LIMIT ?", (subject, series, source, unmarked, take)):
+                read += 1
+                scan["budget"] -= 1
+                run = _run_of(row)
+                oldest = run.last_obs
+                if boundary is not None and qs.tick(run.last_obs) < qs.tick(boundary):
+                    return first, None, None
+                if run.resets_at is not None:
+                    return first, run, None
+        if there > read:
+            return first, None, oldest if oldest is not None else unmarked
+        return first, None, None
 
     @staticmethod
     def _unbroken_watch(conn: sqlite3.Connection, now: float) -> Tuple[Optional[float], bool]:
