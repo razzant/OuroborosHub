@@ -1594,7 +1594,7 @@ const has = (c, name) => String(c.className).split(/\s+/).includes(name);
 const paths = (env) => walk(env.root).filter((n) => n.tagName === 'PATH').map((n) => n.getAttribute('class'));
 
 (async () => {
-  const fixture = JSON.parse(process.env.RESERVE_FIXTURE);
+  const fixture = JSON.parse(require('fs').readFileSync(process.env.RESERVE_FIXTURE_FILE, 'utf8'));
   const PREFIX = process.env.WIDGET_ROUTE_PREFIX;
   const groups = fixture.view.reserve.summary.groups.filter((x) => x.harness === 'codex');
   const tight = groups.find((x) => x.tightest);
@@ -1684,8 +1684,20 @@ const paths = (env) => walk(env.root).filter((n) => n.tagName === 'PATH').map((n
   assert.match(describedBy(env.root, tightName), /1 stale/);
   assert.match(describedBy(env.root, tightName), /1 cooldown reported \(0\.86\)/);
   assert.match(text, /cooling down/);
-  // The next reported reset is the first step of the ladder in the rail, and the plate's spoken summary says it with what it gives back.
-  assert.match(describedBy(env.root, tightName), new RegExp('next reset .*\\+' + tight.next_reset_returns.toFixed(2) + ' if unused'));
+  // The plate's spoken summary says the next reported reset, then the forecast's first refill in its own words with what that
+  // refill gives back if unused. Here the carried c3 reports the earlier date; the counted refill is a current account's own.
+  const said = describedBy(env.root, tightName);
+  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const DAY3 = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const MON3 = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const p2 = (n) => (n < 10 ? '0' : '') + n;
+  const sayAt = (iso) => { const d = new Date(iso); return DAY3[d.getDay()] + ' ' + d.getDate() + ' ' + MON3[d.getMonth()] + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes()); };
+  assert.ok(Date.parse(tight.next_reported.at) < Date.parse(tight.next_reset.at) && tight.next_reset_returns >= 0.005,
+    'the carried account reports a reset before the counted refill, and that refill gives something back');
+  const reported = 'next reset ' + esc(sayAt(tight.next_reported.at)) + '(?: · \\d+ accounts)?';
+  const back = esc('+' + tight.next_reset_returns.toFixed(2) + ' if unused');
+  assert.match(said, new RegExp(reported + ' · the forecast assumes a refill ' + esc(sayAt(tight.next_reset.at)) + ' · ' + back + '(?: —|$)'), said);
+  assert.doesNotMatch(said, new RegExp(reported + ' · ' + back), 'the amount is the refill’s, not the earlier reported date’s');
   assert.ok(classes(env.root, 'q-step').length >= 1, 'the ladder has the next reset');
 
   // 2. The timeline: the record behind now and one future ahead of it.
@@ -1694,7 +1706,9 @@ const paths = (env) => walk(env.root).filter((n) => n.tagName === 'PATH').map((n
   assert.ok(paths(env).includes('line-observed'));
   assert.ok(!paths(env).includes('line-scenario'), 'insufficient Typical draws no future line');
   assert.equal(classes(env.root, 'checkpoints').length, 0);
-  assert.equal(classes(env.root, 'schedule').length, 0);
+  // No refill schedule; the calendar of reported times not counted (0.14.1) may stand in Details, a table of dates only.
+  const calendarTables = classes(env.root, 'calendar-card').reduce((all, c) => all.concat(classes(c, 'schedule')), []);
+  assert.equal(classes(env.root, 'schedule').length - calendarTables.length, 0);
   assert.match(classes(env.root, 'chart-legend')[0].textContent,
                /typical · Needs at least 12h of valid pool history in the last 48 h/);
   click(env, 'scenario:no_new_use');
@@ -1802,8 +1816,8 @@ const paths = (env) => walk(env.root).filter((n) => n.tagName === 'PATH').map((n
   assert.match(text, /1 cooldown reported \(0\.86\)/);
   assert.match(text, /Recent pace: /);
   assert.match(text, /Even use/);
-  assert.match(text, /to each account’s reported reset/);
-  assert.match(text, /Only each account’s next reported reset is applied/);
+  assert.match(text, /to the reset each account’s own reading reports/);
+  assert.match(text, /Only the next reset each account’s own reading reports is applied/);
   // The notes describe the futures drawn, never the older cohort line that
   // stopped at the first reset (kept apart, by field, and not shown).
   assert.match(text, /Typical divides this limit’s comparable burn over the preceding 48 hours by its valid hours/);
@@ -2009,6 +2023,13 @@ def _scoped_view(folder, now):
     return view
 
 
+def _fixture_file(tmp_path, data):
+    """A widget fixture as a JSON file the Node harness reads, never a giant environment variable."""
+    path = Path(tmp_path) / "reserve-fixture.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return str(path)
+
+
 def test_real_widget_renders_the_skill_numbers_and_asks_for_charts_once(tmp_path):
     import test_quotas
 
@@ -2021,7 +2042,7 @@ def test_real_widget_renders_the_skill_numbers_and_asks_for_charts_once(tmp_path
         cwd=widget_path.parent,
         env={**dict(os.environ), "WIDGET_PATH": str(widget_path),
              "WIDGET_ROUTE_PREFIX": test_quotas._widget_route_prefix(widget_path),
-             "RESERVE_FIXTURE": json.dumps(_widget_fixture(tmp_path))},
+             "RESERVE_FIXTURE_FILE": _fixture_file(tmp_path, _widget_fixture(tmp_path))},
         text=True, capture_output=True, timeout=60, check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
@@ -2946,7 +2967,7 @@ async function bootThemed(view) {
 }
 
 (async () => {
-  const fixture = JSON.parse(process.env.RESERVE_FIXTURE);
+  const fixture = JSON.parse(require('fs').readFileSync(process.env.RESERVE_FIXTURE_FILE, 'utf8'));
   const view = fixture.view;
   const groups = view.reserve.summary.groups.filter((g) => g.harness === 'codex');
   const tight = groups.find((g) => g.tightest);
@@ -3109,7 +3130,7 @@ def test_real_widget_repair_matrix(tmp_path):
         [str(node), "-e", textwrap.dedent(harness + NODE_REPAIR_MATRIX)],
         cwd=widget_path.parent,
         env={**dict(os.environ), "WIDGET_PATH": str(widget_path),
-             "RESERVE_FIXTURE": json.dumps(_widget_fixture(tmp_path))},
+             "RESERVE_FIXTURE_FILE": _fixture_file(tmp_path, _widget_fixture(tmp_path))},
         text=True, capture_output=True, timeout=60, check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr

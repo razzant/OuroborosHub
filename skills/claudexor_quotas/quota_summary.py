@@ -284,6 +284,21 @@ class Run:
 
 
 @dataclass
+class DateMark:
+    """The newest explicit reset date one source reported for one account's
+    limit, kept apart from the numerical runs: a reading without a usable
+    ratio still says when its cycle ends. ``observed_at`` is the source's own
+    observation time; ``seen_at`` the last sweep that saw it (retention)."""
+
+    source: str
+    observed_at: float
+    # None: that observation of the source reported dates that contradict
+    # each other — no date of that moment, and none older comes back.
+    resets_at: Optional[float]
+    seen_at: float
+
+
+@dataclass
 class HistoryView:
     state: str = "empty"  # ok | empty | unavailable
     salt: str = ""
@@ -321,6 +336,26 @@ class HistoryView:
     # resolved as a current reading's are (last_known_from_runs): two that
     # disagree give none, never the newest by chance.
     latest: Dict[Tuple[str, str], List[Run]] = field(default_factory=dict)
+    # The newest explicit reset date each source reported for a pair read in
+    # ``latest`` (DateMark), with or without a usable ratio. Dates only: never
+    # a value, a run or a pace input.
+    dates: Dict[Tuple[str, str], List["DateMark"]] = field(default_factory=dict)
+    # Per pair, the newest run with an explicit date of a source whose newest
+    # run has none and that has no date mark (a file written before 0.14.1),
+    # found within a bounded look-back. Date evidence only, never a value.
+    dated_runs: Dict[Tuple[str, str], List[Run]] = field(default_factory=dict)
+    # The calendar may miss dates: a date-mark cap removed some within their
+    # retention, or a bounded look-back ended first. Never the numerical
+    # ``truncated``/``capped_before``.
+    calendar_partial: bool = False
+    # The newest observation among date marks a cap removed: a run's date
+    # observed at or before it may have been refuted by a mark that is gone,
+    # so it no longer counts as date evidence (dates only).
+    dates_lost_observed: Optional[float] = None
+    # Per pair, the newest observation a bounded look-back stopped short of
+    # (older runs it did not read): this account's window's date evidence up
+    # to there may have been changed by them, so it is no evidence. Dates only.
+    date_unknown_before: Dict[Tuple[str, str], float] = field(default_factory=dict)
     # The (subject, series) pairs found for roster subjects (HistoryStore.read
     # ``roster``): the limits the history knows for accounts no reading names.
     roster_series: Set[Tuple[str, str]] = field(default_factory=set)
@@ -1160,6 +1195,17 @@ def recordable(norm: Normalized, now: float) -> List[Reading]:
     return out
 
 
+def date_evidence(norm: Normalized, now: float) -> List[Reading]:
+    """The readings whose explicit reset date the collector keeps apart from
+    the runs (quota_history date marks): every reading placed in time that
+    reports a date, with or without a usable ratio, fresh or not, including
+    one whose date has passed (a cycle reported ended refutes an older future
+    date). A reading without a date is no evidence about it and is not kept."""
+    return [r for r in norm.readings
+            if r.resets_at is not None and r.observed_at is not None
+            and r.observed_at <= now + FUTURE_SKEW_SEC]
+
+
 # ---------------------------------------------------------------------------
 # Per-group resolution
 
@@ -1191,6 +1237,15 @@ class Member:
     hold_until: Optional[float] = None
     # Earliest known end of a competing current source; not a reset prediction.
     conflict_boundary: Optional[float] = None
+    # Explicit date evidence, resolved independently of the quota value.
+    # It can supply a calendar mark, never a share or a simulated refill.
+    reported_reset: Optional[float] = None
+    # The reported dates of this account's window contradict each other:
+    # no date is shown, and the window does not read as reporting none.
+    reset_conflict: bool = False
+    # Its date may have changed out of the bounded history's sight (a cut
+    # look-back, marks a cap removed): unknown, never "no reset reported".
+    dates_incomplete: bool = False
 
     def prepare_snapshot(self, now: float) -> Optional[float]:
         """Apply the file's exclusive validity bound to this publication-only member."""
@@ -1315,6 +1370,9 @@ class GroupCalc:
     # in this answer but whose last reading of it the local history keeps
     # (status history_only). Never counted as measured.
     extra: List[Member] = field(default_factory=list)
+    # Historical sources can agree on a date while their numeric readings
+    # are refused. Keep these accounts out of every numerical cohort.
+    calendar_only: List[Member] = field(default_factory=list)
 
     @property
     def measured(self) -> List[Member]:
@@ -1347,6 +1405,128 @@ def _resolve_sources(candidates: List[Tuple[float, Optional[float], float, str, 
     if max(ratios) - min(ratios) > VALUE_TOLERANCE + RATIO_EPS:
         return None, "sources_disagree_on_value"
     return max(newest, key=lambda r: (r[0], r[2], r[3]))[4], ""
+
+
+def _reported_reset(readings: Sequence[Reading], runs: Sequence[Run],
+                    marks: Sequence[DateMark], now: float, **kwargs: Any) -> Optional[float]:
+    """The date resolve_reset gives (its reason dropped)."""
+    return resolve_reset(readings, runs, marks, now, **kwargs)[0]
+
+
+def tick(stamp: float) -> int:
+    """An observation time as the exact microsecond it was reported to:
+    readings and marks are ordered at the format's own precision, so a replay
+    a microsecond older is older and the same instant is the same."""
+    return int(round(stamp * 1_000_000))
+
+
+def one_moment(dates: Sequence[Optional[float]]) -> Optional[float]:
+    """The one date a source's reports of one observation give: the earliest
+    when they agree within RESET_TOLERANCE_SEC, None when they contradict each
+    other (or one of them is a mark kept as contradicted). The collector's
+    writer and every reader reduce a moment by this one rule, so what an
+    answer means does not change once it is stored."""
+    if not dates or any(date is None for date in dates):
+        return None
+    first = min(dates)
+    return first if max(dates) - first <= RESET_TOLERANCE_SEC else None
+
+
+def resolve_reset(readings: Sequence[Reading], runs: Sequence[Run],
+                  marks: Sequence[DateMark], now: float, *,
+                  cached_at: Optional[float] = None,
+                  delivered_at: Optional[float] = None,
+                  lost_observed: Optional[float] = None,
+                  unknown_before: Optional[float] = None,
+                  prefer: Optional[float] = None) -> Tuple[Optional[float], str]:
+    """(date, why none). Resolve only explicit dates; a reading or run
+    without one is no evidence about the date, so it neither speaks nor
+    silences. Each source speaks at its newest dated observation (to the
+    microsecond), and at one observation its newest delivery speaks: this
+    answer (when it was read, ``delivered_at``; for a quota facet kept from
+    an earlier read, that read's time ``cached_at``), a date mark (when the
+    collector last saw it), a run (when it was last sighted); at one delivery
+    a reading, then a mark, then a run. That moment's dates are reduced by
+    one_moment. Agreeing dates resolve to the newest observation's, as the
+    reading the numbers count is chosen (resolve_member): among observations
+    within SAME_INSTANT_SEC of the newest, ``prefer`` (that reading's own
+    date) when it is one of them, else the newest's (the earliest of a tie).
+    Fresh dated
+    readings of a new answer set everything observed before them aside; what
+    was observed after them still speaks. A date that has passed (a cycle
+    reported ended) refutes only a future date observed before it and
+    incompatible with it — an older ended report never votes against a newer
+    date. A source whose newest moment contradicts itself gives no date of
+    it, nor of anything observed before it: a date reported after it still
+    speaks, and when nothing after it does the answer is "conflict" (two
+    incompatible future dates too). What this account's window may have
+    changed out of sight — a run's date at or before ``lost_observed`` (a cap
+    removed date marks up to there), anything at or before
+    ``unknown_before`` (a bounded look stopped short of older runs) — is no
+    evidence; when that leaves nothing standing, or the look was cut and
+    nothing observed after it settles the date, the answer is "unknown"."""
+    def placed(at: Optional[float]) -> bool:
+        return at is not None and at <= now + FUTURE_SKEW_SEC
+
+    delivered = (cached_at if cached_at is not None
+                 else delivered_at if delivered_at is not None else math.inf)
+    lost = None if lost_observed is None else tick(lost_observed)
+    hidden = None if unknown_before is None else tick(unknown_before)
+    # (observation tick, delivery time, rank, source, date or None)
+    evidence = [(tick(r.observed_at), delivered, 2, r.source, r.resets_at) for r in readings
+                if r.resets_at is not None and placed(r.observed_at)]
+    evidence += [(tick(run.last_obs), run.last_seen, 0, run.source, run.resets_at) for run in runs
+                 if run.resets_at is not None and placed(run.last_obs)]
+    evidence += [(tick(m.observed_at), m.seen_at, 1, m.source, m.resets_at) for m in marks if placed(m.observed_at)]
+    kept = [item for item in evidence
+            if not (hidden is not None and item[0] <= hidden)
+            and not (lost is not None and item[2] == 0 and item[0] <= lost)]
+    dropped = len(kept) < len(evidence)
+    evidence = kept
+    fresh = [tick(r.observed_at) for r in readings
+             if cached_at is None and r.fresh and r.resets_at is not None and placed(r.observed_at)]
+    if fresh:
+        since = min(fresh)
+        evidence = [item for item in evidence if item[0] >= since]
+    newest: Dict[str, Tuple[int, float, int]] = {}
+    for at, when, rank, source, _ in evidence:
+        newest[source] = max((at, when, rank), newest.get(source, (at, when, rank)))
+    by_source: Dict[str, List[Optional[float]]] = {}
+    for at, when, rank, source, reset in evidence:
+        if (at, when, rank) == newest[source]:
+            by_source.setdefault(source, []).append(reset)
+    spoken: List[Tuple[int, float]] = []
+    broken: Optional[int] = None  # the newest moment a source contradicted itself at
+    for source, resets in by_source.items():
+        at = newest[source][0]
+        date = one_moment(resets)
+        if date is None:
+            broken = at if broken is None else max(broken, at)
+        else:
+            spoken.append((at, date))
+    future = [(at, reset) for at, reset in spoken if reset > now]
+    standing = [(at, reset) for at, reset in future
+                if not any(later > at and abs(other - reset) > RESET_TOLERANCE_SEC
+                           for later, other in spoken if other <= now)]
+    # A contradicted moment takes what was observed at or before it: a date
+    # reported after it still speaks; a newer report that ended the cycle
+    # leaves nothing disagreeing.
+    unresolved = False
+    if broken is not None:
+        standing = [(at, reset) for at, reset in standing if at > broken]
+        unresolved = not spoken or max(at for at, _ in spoken) <= broken
+    if not standing:
+        settled = hidden is not None and any(at > hidden for at, _ in spoken)
+        unknown = dropped or (hidden is not None and not settled)
+        return None, "conflict" if unresolved else "unknown" if unknown else ""
+    dates = [reset for _at, reset in standing]
+    if max(dates) - min(dates) > RESET_TOLERANCE_SEC:
+        return None, "conflict"
+    newest_at = max(at for at, _ in standing)
+    recent = [reset for at, reset in standing if newest_at - at <= tick(SAME_INSTANT_SEC)]
+    if prefer is not None and any(tick(reset) == tick(prefer) for reset in recent):
+        return prefer, ""
+    return min(reset for at, reset in standing if at == newest_at), ""
 
 
 def resolve_member(readings: List[Reading], now: float) -> Member:
@@ -1801,13 +1981,23 @@ def _bars(calc: GroupCalc, now: float, named: bool = False) -> List[Dict[str, An
     the widget's account key (account_key); without it nothing names one."""
     known: List[Dict[str, Any]] = []
     unknown: List[Dict[str, Any]] = []
-    for member in calc.slots:
+    for member in calc.slots + calc.calendar_only:
         entry: Dict[str, Any] = {
             "_key": account_key(member.harness, member.subject_id),
             "restricted": bool(member.flags),
             "flags": list(member.flags),
         }
         lk = member.last_known
+        date = calendar_date(member, now)
+        if date is not None:
+            # Exact: two instants of one second are two dates (the calendar groups by identical instants).
+            entry["reported_reset"] = iso_exact(date)
+        if reset_assumed(member, now) or _last_known_unconfirmed(member, now):
+            entry["reset_assumed"] = True  # its own resets_at is no confirmed date (the futures' assumption, or last known)
+        if date is None and member.reset_conflict:
+            entry["reset_conflict"] = True  # its reported dates disagree: none is shown, none is "not reported"
+        if date is None and member.dates_incomplete:
+            entry["dates_incomplete"] = True  # its date may have changed out of the kept history's sight
         if member.status == "measured":
             entry.update({
                 "state": "current", "left": round(member.remaining, 4),
@@ -1910,6 +2100,14 @@ def _group_output(calc: GroupCalc, now: float, named: bool = False) -> Dict[str,
         # event ends inside the chart's span (horizon_events).
         next_returns = round(sum(1.0 - m.remaining for at, m in fixed
                                  if at - soonest <= RESET_TOLERANCE_SEC), 4)
+    # The soonest date the window's accounts reported, as their dates resolve
+    # (reported_resets: confirmed own resets and dates the forecast does not
+    # use, of every account the window has): what a "next reported reset"
+    # says. ``next_reset`` stays the forecast's first refill and its amount.
+    resolved = [parse_instant(row["iso"]) for row in reported_resets(calc, now)]
+    next_reported = ({"at": iso_exact(resolved[0]),
+                      "accounts": sum(1 for at in resolved if at - resolved[0] <= RESET_TOLERANCE_SEC)}
+                     if resolved else None)
     pace_to_reset = None
     if fixed:
         pace_to_reset = {
@@ -2023,6 +2221,9 @@ def _group_output(calc: GroupCalc, now: float, named: bool = False) -> Dict[str,
             "invalid": counts.get("invalid", 0),
             "conflicting": counts.get("conflicting", 0),
             "reset_passed": counts.get("reset_passed", 0),
+            # Additive in 0.14.1: roster accounts known here only by a
+            # reported date (no value counted); they are bars and slots.
+            "calendar_only": len(calc.calendar_only),
             "other_family_accounts": calc.other_family_accounts,
         },
         "unrestricted_windows": _round(unrestricted),
@@ -2034,6 +2235,9 @@ def _group_output(calc: GroupCalc, now: float, named: bool = False) -> Dict[str,
             "stale_newest_at": iso(max(stale_seen)) if stale_seen else None,
         },
         "next_reset": next_reset,
+        # Additive in 0.14.1: the soonest reported (resolved) date of the
+        # window's accounts; ``next_reset`` is the forecast's first refill.
+        "next_reported": next_reported,
         # Additive since 0.8.0 (widget only; the tool's next_reset is
         # unchanged): the share those accounts use now, which a full refill at
         # that reset gives back if nothing more is used before it.
@@ -2053,7 +2257,7 @@ def _group_output(calc: GroupCalc, now: float, named: bool = False) -> Dict[str,
         },
         # Roster accounts of the family with no reading of this limit in this
         # answer and none in the history: the limit may not apply to them.
-        "applicability_unknown": max(0, calc.other_family_accounts - len(calc.extra)),
+        "applicability_unknown": max(0, calc.other_family_accounts - len(calc.extra) - len(calc.calendar_only)),
         # What the widget may show beside the current figure: current plus
         # carried last-known windows. Not "available now": it includes
         # readings that are not current, and says so.
@@ -2104,6 +2308,12 @@ class SummaryState:
     view: Optional[HistoryView]
     now: float
     typical_cache: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    # Display only (0.14.1): limits restored from the history for which no
+    # roster account has a value, only an explicitly reported date. Never in
+    # ``groups``: no figure, Combined, Typical, No new use, binding sibling,
+    # tightest limit or history read sees them, and they take only the
+    # MAX_GROUPS slots the numerical groups leave, so they never evict one.
+    calendar_groups: List[GroupCalc] = field(default_factory=list)
 
 
 def rate_since(now: float) -> float:
@@ -2208,6 +2418,20 @@ def latest_requests(norm: Normalized, groups: Sequence[GroupCalc],
     return wanted
 
 
+def date_requests(norm: Normalized, groups: Sequence[GroupCalc], salt: str) -> List[Tuple[str, str]]:
+    """(pseudonymous subject, limit) pairs wanted for their kept dates alone:
+    every account of a limit this answer reads, its exact attributed subject
+    and limit — whatever its own reading says, since a date it carries may be
+    a replay of one the history has seen corrected — so a missing account
+    list never changes what a date reads as. Its numbers are never read from
+    the history for it (latest_requests decides those), and these pairs only
+    take what the numerical pairs leave of the read's bound."""
+    if not salt:
+        return []
+    return [(pseudo_id(salt, member.harness, member.subject_id), calc.key)
+            for calc in groups for member in calc.members if member.status != "stale_only"]
+
+
 def roster_requests(norm: Normalized, salt: str) -> List[str]:
     """The pseudonymous subjects of the roster (current or kept) whose every
     recorded limit is wanted, so the history can say which limits those
@@ -2255,9 +2479,21 @@ def _history_group(norm: Normalized, key: str, harness: str) -> Optional[GroupCa
 
 
 def finish(norm: Normalized, groups: List[GroupCalc], view: Optional[HistoryView],
-           now: float) -> SummaryState:
+           now: float, read_at: Optional[float] = None) -> SummaryState:
     salt = view.salt if view is not None else ""
     latest = view.latest if view is not None else {}
+    dates = view.dates if view is not None else {}
+    dated_runs = view.dated_runs if view is not None else {}
+    # A quota facet kept from an earlier read is that read's delivery, not
+    # this answer's; dates a cap lost bound what a run may still say.
+    # ``read_at``: when this answer was read (its readings' delivery), apart
+    # from whether its quota facet is fresh at all.
+    when = {"cached_at": norm.cached.get("quota"), "delivered_at": read_at,
+            "lost_observed": view.dates_lost_observed if view is not None else None}
+    hidden = view.date_unknown_before if view is not None else {}
+    readings: Dict[Tuple[str, str, str], List[Reading]] = {}
+    for reading in norm.readings:
+        readings.setdefault((reading.harness, reading.subject_id, reading.key), []).append(reading)
     restored: Set[str] = set()
     shadowed: Set[Tuple[str, str, int, str, str]] = set()
     if salt and view is not None:
@@ -2294,6 +2530,16 @@ def finish(norm: Normalized, groups: List[GroupCalc], view: Optional[HistoryView
     for calc in groups:
         for member in calc.members:
             member.pseudo = pseudo_id(salt, member.harness, member.subject_id) if salt else ""
+            runs = latest.get((member.pseudo, calc.key)) or []
+            member.reported_reset, why = resolve_reset(
+                readings.get((member.harness, member.subject_id, calc.key), ()),
+                list(runs) + dated_runs.get((member.pseudo, calc.key), []),
+                dates.get((member.pseudo, calc.key), ()), now,
+                unknown_before=hidden.get((member.pseudo, calc.key)),
+                prefer=member.reading.resets_at if member.status == "measured" and member.reading else None,
+                **when)
+            member.reset_conflict = why == "conflict"
+            member.dates_incomplete = why == "unknown"
             if member.status == "measured":
                 member.rate = member_rate(view, member, now)
                 continue
@@ -2301,7 +2547,6 @@ def finish(norm: Normalized, groups: List[GroupCalc], view: Optional[HistoryView
                 # Every quota reading of this answer was kept from an earlier one.
                 member.last_known = replace(member.last_known, origin="cached")
             if member.status == "stale_only" and member.pseudo:
-                runs = latest.get((member.pseudo, calc.key))
                 found = last_known_from_runs(runs, calc.window, now) if runs else None
                 # The history stands in only for a newer reading than this
                 # answer's own evidence: its last known, or the stale
@@ -2315,31 +2560,63 @@ def finish(norm: Normalized, groups: List[GroupCalc], view: Optional[HistoryView
         # history says whether it had one. None found keeps it out of the
         # limit — its applicability is unknown, never a zero.
         calc.extra = []
+        calc.calendar_only = []
         if salt:
             for harness, subject_id in _roster_missing(norm, calc):
                 if shadowed and _series_id(calc.key) + (subject_id,) in shadowed:
                     continue  # this account reads the limit under its new scope now
                 pseudo = pseudo_id(salt, harness, subject_id)
-                runs = latest.get((pseudo, calc.key))
+                runs = latest.get((pseudo, calc.key)) or []
                 found = last_known_from_runs(runs, calc.window, now) if runs else None
-                if found is None:
+                reported, why = resolve_reset((), list(runs) + dated_runs.get((pseudo, calc.key), []),
+                                              dates.get((pseudo, calc.key), ()), now,
+                                              unknown_before=hidden.get((pseudo, calc.key)), **when)
+                if found is None and reported is None:
                     continue
+                # Refused numbers say "sources disagree"; a date mark alone (no
+                # usable numeric run at all) is the absence of a reading.
+                refused = found is None and any(run.last_obs <= now + FUTURE_SKEW_SEC for run in runs)
                 extra = Member(harness=harness, subject_id=subject_id, status="history_only",
-                               reason="no_reading_in_answer", observed_at=found.observed_at,
-                               pseudo=pseudo, last_known=found)
+                               reason="sources_disagree" if refused else "no_reading_in_answer",
+                               observed_at=found.observed_at if found else None,
+                               pseudo=pseudo, last_known=found, reported_reset=reported,
+                               reset_conflict=why == "conflict", dates_incomplete=why == "unknown")
                 hold = quota_scope.hold_key(calc.scope_info) if calc.scope_info is not None else calc.scope
                 _decorate(norm, extra, calc.key, hold, calc.scope_info)
-                calc.extra.append(extra)
+                (calc.extra if found is not None else calc.calendar_only).append(extra)
         if calc.key in restored:
             # No account reads this limit in this answer: the whole family is
             # "other", as resolve_groups counts it; the accounts the history
             # restores are taken off once, in _group_output.
             calc.other_family_accounts = sum(1 for (h, _s) in norm.accounts if h == calc.harness)
+    display: List[GroupCalc] = []
     if restored:
+        # A restored limit stays while some roster account still gives it a
+        # last-known value (0.14.0's rule, unchanged). One restored only by
+        # explicit dates (calendar_only) is a display group apart: the date
+        # is shown, no number of it exists anywhere.
+        display = [calc for calc in groups
+                   if calc.key in restored and not calc.extra and calc.calendar_only]
         groups[:] = [calc for calc in groups if calc.key not in restored or calc.extra]
         groups.sort(key=lambda calc: _order_key(norm, calc))
         del groups[MAX_GROUPS:]
-    return SummaryState(norm=norm, groups=groups, view=view, now=now)
+        # The one MAX_GROUPS bound covers both: every numerical group first,
+        # date-only groups only in the slots left.
+        display.sort(key=lambda calc: _order_key(norm, calc))
+        del display[max(0, MAX_GROUPS - len(groups)):]
+    return SummaryState(norm=norm, groups=groups, view=view, now=now, calendar_groups=display)
+
+
+def is_calendar_group(state: "SummaryState", calc: Optional[GroupCalc]) -> bool:
+    """Whether ``calc`` is one of the display-only groups of reported dates."""
+    return calc is not None and any(calc is g for g in state.calendar_groups)
+
+
+def chart_groups(state: "SummaryState") -> List[GroupCalc]:
+    """What a chart may open on: the numerical groups first (the default
+    stays one of them whenever the family has one), then the display-only
+    groups of reported dates."""
+    return list(state.groups) + list(state.calendar_groups)
 
 
 def compute(payload: Any, view: Optional[HistoryView], now: float) -> SummaryState:
@@ -2372,7 +2649,8 @@ def build_summary(payload: Any, view: Optional[HistoryView], now: float,
     some facets were answered from an earlier read (``cached``)."""
     state = state or compute(payload, view, now)
     norm = state.norm
-    groups = [_group_output(calc, now, name_accounts) for calc in state.groups]
+    # Display-only groups of reported dates come after every numerical one.
+    groups = [_group_output(calc, now, name_accounts) for calc in chart_groups(state)]
     tight = set(tightest_keys(state.groups).values())
     for group in groups:
         group["tightest"] = group["key"] in tight
@@ -2818,6 +3096,109 @@ def reset_events(members: Sequence[Member], now: float) -> List[Tuple[float, Lis
     return events
 
 
+def own_reset(member: Member) -> Optional[float]:
+    """The reset a measured account's own current reading carries: the refill
+    the futures simulate (unchanged), whatever later reports say of it."""
+    if member.status == "measured" and member.reading is not None:
+        return member.reading.resets_at
+    return None
+
+
+def _same_moment(a: float, b: float) -> bool:
+    """The very same instant, at the format's own precision. The resolver's
+    RESET_TOLERANCE_SEC reconciles what different sources say about one
+    moment; a forecast's own time and the resolved date are equal only when
+    they are one instant."""
+    return tick(a) == tick(b)
+
+
+def reset_assumed(member: Member, now: float) -> bool:
+    """Whether the refill the futures simulate for this account is only their
+    assumption: its own reading's reset is ahead, but the resolved date
+    (member.reported_reset) is another one, or none (a later report ended
+    the cycle, the dates disagree, or they are unknown). It is never shown as
+    a reported date; the numbers keep it."""
+    own = own_reset(member)
+    if own is None or own <= now:
+        return False
+    fact = member.reported_reset
+    return fact is None or not _same_moment(fact, own)
+
+
+def _last_known_unconfirmed(member: Member, now: float) -> bool:
+    """A carried last-known share whose own reset is ahead but is not the
+    resolved date (a newer report moved or ended it): no confirmed reset time."""
+    last = member.last_known
+    if member.status == "measured" or last is None or not last.carried or last.resets_at is None:
+        return False
+    if last.resets_at <= now:
+        return False
+    return member.reported_reset is None or not _same_moment(member.reported_reset, last.resets_at)
+
+
+def calendar_date(member: Member, now: float) -> Optional[float]:
+    """The resolved date of this account's window when it is ahead and not
+    the very refill the futures count (that one is shown once, as counted):
+    a date to show, never a refill."""
+    reported = member.reported_reset
+    if reported is None or reported <= now:
+        return None
+    own = own_reset(member)
+    return None if own is not None and _same_moment(reported, own) else reported
+
+
+def calendar_events(calc: GroupCalc, now: float, end: float
+                    ) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Exact reported dates that were not used as numerical refills. Combine
+    only identical instants, keeping distinct times readable in Details."""
+    counts: Dict[float, Counter] = {}
+    for member in calc.slots + calc.calendar_only:
+        at = calendar_date(member, now)
+        if at is None:
+            continue
+        row = counts.setdefault(at, Counter())
+        row["accounts"] += 1
+        row["inactive"] += bool(set(member.flags) & {"disabled", "signed_out", "auth_failed"})
+
+    def event(at: float) -> Dict[str, Any]:
+        stamp = _instant(at)
+        return {"at": stamp, "last": stamp, "iso": iso_exact(at), **counts[at]}
+
+    events = [event(at) for at in sorted(counts) if at <= end]
+    after = [at for at in sorted(counts) if at > end]
+    later = ({**event(after[0]), "more_events": len(after) - 1,
+              "more_accounts": sum(counts[at]["accounts"] for at in after[1:])} if after else None)
+    return events, later
+
+
+_INACTIVE = {"disabled", "signed_out", "auth_failed"}
+
+
+def reported_resets(calc: GroupCalc, now: float) -> List[Dict[str, Any]]:
+    """Every reset time ahead that the window's accounts reported, as their
+    dates resolve (resolve_reset), one row per identical instant and one
+    instant per account: ``counted`` accounts whose own current reading's
+    reset is that date (the one the calculation uses), ``reported`` accounts
+    whose date the calculation does not use (calendar_date). Display only;
+    the futures, the plot's grouping and the schedule are untouched."""
+    rows: Dict[float, Counter] = {}
+    for member in calc.slots + calc.calendar_only:
+        own = own_reset(member)
+        # The resolved fact only: a measured reading's own reset is listed
+        # (as counted) when the fact confirms it; one only assumed is not a
+        # reported time, and its account's fact, if any, is listed instead.
+        counted = own is not None and own > now and not reset_assumed(member, now)
+        at, kind = (own, "counted") if counted else (calendar_date(member, now), "reported")
+        if at is None:
+            continue
+        row = rows.setdefault(at, Counter())
+        row[kind] += 1
+        row["inactive"] += bool(set(member.flags) & _INACTIVE)
+    return [{"at": _instant(at), "iso": iso_exact(at), "accounts": row["counted"] + row["reported"],
+             "counted": row["counted"], "reported": row["reported"], "inactive": row["inactive"]}
+            for at, row in sorted(rows.items())]
+
+
 def horizon_events(members: Sequence[Member], now: float, end: float
                    ) -> Tuple[List[Tuple[float, List[Member]]], List[Tuple[float, List[Member]]]]:
     """The reset events up to ``end`` (inclusive) and those after it. The
@@ -2989,7 +3370,7 @@ def build_chart(state: SummaryState, key: str = "", harness: str = "",
     a forecast."""
     if horizon not in HORIZONS:
         horizon = "24h"
-    calc = pick_chart_group(state.groups, key, harness)
+    calc = pick_chart_group(chart_groups(state), key, harness)
     if calc is None:
         return None
     now = state.now
@@ -3021,9 +3402,12 @@ def build_chart(state: SummaryState, key: str = "", harness: str = "",
     # the table and both scenarios' schedules (horizon_events: split at the
     # horizon, then grouped): first -> (the last reset of the event, how many
     # accounts).
+    assumed_at = {at for at, group in horizon_events(members, now, end)[0]
+                  if any(reset_assumed(m, now) for m in group)}
     events = {at: (max(m.reading.resets_at for m in group), len(group))
               for at, group in horizon_events(members, now, end)[0]}
     resets: Dict[float, int] = {at: count for at, (_last, count) in events.items()}
+    calendar, calendar_later = calendar_events(calc, now, end)
 
     hold_breaks = [m.reading.resets_at for m in members if m.reading.resets_at is not None]
     hold = _vertices(members, now, end, lambda m, t, r: _hold_value(m, t, r), hold_breaks) if members else []
@@ -3170,7 +3554,8 @@ def build_chart(state: SummaryState, key: str = "", harness: str = "",
             "at": iso_exact(moment),
             "no_new_use": at_time(hold, moment + 1),
             "recent_pace": at_time(pace, moment + 1),
-            "event": f"reported reset · {count} account{'s' if count != 1 else ''}",
+            "event": f"{'reset in the forecast' if moment in assumed_at else 'reported reset'} · "
+                     f"{count} account{'s' if count != 1 else ''}",
         }
         if last != moment:
             row["until"] = iso_exact(last)
@@ -3196,7 +3581,9 @@ def build_chart(state: SummaryState, key: str = "", harness: str = "",
         "end": round(end),
         # The scale is every account this limit is known to apply to (see
         # GroupCalc.slots), so it does not move when a reading goes stale.
-        "y_max": max(len(calc.slots), len(members), history["max_accounts"]),
+        # Accounts known only by a reported date (calendar_only) stand on the
+        # scale as their bars do, so it agrees with the group's ``slots``.
+        "y_max": max(len(calc.slots) + len(calc.calendar_only), len(members), history["max_accounts"]),
         "accounts": len(members),
         # The row's figure, unrounded: where both scenarios start at now.
         "current_windows": round(current, 4) if members else None,
@@ -3236,7 +3623,7 @@ def build_chart(state: SummaryState, key: str = "", harness: str = "",
         "recent_pace_scope": {
             "accounts": len(known),
             "of": len(members),
-            "slots": max(len(calc.slots), len(members)),
+            "slots": max(len(calc.slots) + len(calc.calendar_only), len(members)),
             "until": round(until) if pace else None,
             "stops_at_reset": bool(pace) and first_reset is not None,
             "excluded": dict(sorted(excluded.items())),
@@ -3250,6 +3637,19 @@ def build_chart(state: SummaryState, key: str = "", harness: str = "",
         # RESET_TOLERANCE_SEC of the first are one event).
         "reset_events": [{"at": round(t), "last": round(events[t][0]), "accounts": n}
                          for t, n in sorted(resets.items())],
+        # Additive in 0.14.1: the reported resets of the limit's accounts not
+        # read now, up to the horizon and the first past it (calendar_events):
+        # dates to show, never counted in the futures above.
+        "calendar": calendar,
+        "calendar_later": calendar_later,
+        # Additive in 0.14.1, Details only: every reset time ahead the
+        # window's accounts reported, exact, counted ones marked apart; and
+        # whether the calendar may miss dates (a bounded history of dates).
+        "reported_resets": reported_resets(calc, now),
+        # Accounts read now whose simulated refill is the futures' assumption
+        # only (reset_assumed): the plot's reset marks and the schedule say so.
+        "assumed_resets": sum(1 for m in calc.measured if reset_assumed(m, now)),
+        "calendar_partial": bool(state.view is not None and state.view.calendar_partial),
         "table": table,
         # What the record and the two drawn ``scenarios`` assume — the notes
         # the widget shows. The older lines' own wording is apart, in
@@ -3259,7 +3659,8 @@ def build_chart(state: SummaryState, key: str = "", harness: str = "",
             "failed readings retain its dated last known value, dashed with age and source. "
             "Passing a reported reset retains the pre-reset value; it does not prove a refill. "
             "Membership changes break the line and are not consumption. The current figure and "
-            "future use only fresh readings; carry never enters measured pace.",
+            "future use only fresh readings; carry never enters measured pace. Reported dates "
+            "the futures do not count are shown apart (calendar).",
             history["membership_note"],
             "Typical: continues the 48-hour observed pooled hourly burn rate "
             "(this limit's comparable burn over the preceding 48 hours divided "
@@ -3390,8 +3791,11 @@ def _headline(group: Dict[str, Any], row: Dict[str, Any]) -> str:
     if m.get("at_limit"):
         parts.append(f"{m['at_limit']} at the limit")
     reset = (group.get("next_reset") or {}).get("at")
-    if reset:
-        parts.append(f"next reported reset {reset}")
+    reported = (group.get("next_reported") or {}).get("at") if "next_reported" in group else reset
+    if reported:
+        parts.append(f"next reported reset {reported}")
+    if reset and reset != reported:
+        parts.append(f"the forecast's first refill {reset}, its reading's own reset")
     pace = group.get("recent_pace") or {}
     if pace.get("accounts_known"):
         parts.append(f"recent pace known for {pace['accounts_known']} of {pace.get('of')}")
@@ -3509,6 +3913,9 @@ def compact(summary: Dict[str, Any], harness: str = "", detail: bool = False, *,
         if group.get("applicability_unknown"):
             row["applicability_unknown_accounts"] = group["applicability_unknown"]
         row["headline"] = _headline(group, row)
+        if for_snapshot and "next_reported" in group:
+            # The snapshot's factual date; the tool row keeps its frozen keys and says it in the headline.
+            row["_next_reported"] = group["next_reported"]
         if not for_snapshot:
             row.pop("_unrestricted_has_room", None)
             row.pop("_last_known_at_limit", None)

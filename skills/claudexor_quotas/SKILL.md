@@ -1,7 +1,7 @@
 ---
 name: claudexor_quotas
 description: "Claudexor quota dashboard and read-only quota_summary: measured reserve, reported resets, watched pace and dated resources. Eligible hosts may show a brief advisory snapshot. No automatic provider refresh or routing changes."
-version: 0.14.0
+version: 0.14.1
 type: extension
 runtime: python3
 entry: plugin.py
@@ -34,7 +34,7 @@ ui_tab:
     page: costs
 ---
 
-# Claudexor Quotas (v0.14.0)
+# Claudexor Quotas (v0.14.1)
 
 The composer quota chip opens this widget. `GET chip` uses the same passive
 cached read as `quotas?reuse=1&chart=0`; it never requests provider refresh.
@@ -84,6 +84,135 @@ it (`api.get_state_dir()`):
 - `quota_collector.lock` — an empty lease file, never removed while the skill
   runs. Its OS lock serializes collector cycles across unload/reload; it holds
   no account or quota data. SQLite may also keep its standard WAL/SHM files.
+
+## What changed in 0.14.1
+
+- **Reported reset times that the forecast cannot count, as a calendar.** The reset
+  marks, the reset ladder and the verdicts came only from the accounts read now,
+  so a pool read in part showed one reset at the end of the week while most of
+  its accounts had reported resets all through it. The chart now carries a
+  calendar (`calendar`, `calendar_later`): explicit future dates, resolved
+  separately from the quota value. Each source speaks at its newest dated
+  observation (ordered to the microsecond), and at one observation of one
+  source its newest delivery speaks: this answer's reading (when the answer
+  was read, its reuse included; a quota facet kept from an earlier read
+  speaks at that read's time), then a date mark (when it was last seen),
+  then a value's run (when it was last sighted); at one delivery a reading,
+  then a mark, then a run. That moment's dates reduce by one rule, in the collector's writer and
+  in every reader alike: the earliest when they agree within two minutes,
+  none when they contradict — so an answer means the same before and after
+  it is stored. Fresh dated readings of a new
+  answer set aside whatever was observed before the oldest of them; what
+  was observed after still speaks. A report without a date says nothing
+  about it and silences no other. A date that has passed refutes only an
+  older-observed, incompatible future date — an older end never votes
+  against a newer date, and a window a source left out of an answer ends
+  nothing. A source whose newest observation contradicts itself gives no
+  date of it, nor of anything observed before it; a date reported after it
+  still speaks. Two incompatible future dates make no known date; agreeing
+  ones resolve to the newest observation's, as the reading the numbers count
+  is chosen (that reading's own date when it is among the newest). When such
+  a disagreement is the newest thing known, the card says "Reported resets
+  disagree", never "No reset reported" — also for a window with no share; a
+  share whose own reset (current or last known) no resolved date confirms
+  says "No confirmed reset time". One
+  account's window gives every list of dates (calendar, Details, card, ladder)
+  one resolved date at most, shown once: as counted when it is the very reset
+  its share read now carries, otherwise as a date the forecast does not use.
+  A share read now whose own reset a later report moved or ended keeps that
+  reset in the forecast's numbers (`reset_assumed`), as the forecast's
+  assumption only: the calendar, Details' reported times, the card, the
+  ladder and the account rows never show it as reported; the card says "the
+  forecast assumes a refill …", and the plot's reset marks, the schedule and
+  its table read "in the forecast" (`assumed_resets`). A limit's "next
+  reported reset" — the plate's row, Details, the chip, the tool's headline
+  and the context snapshot — is the soonest resolved date of its accounts
+  (`next_reported`, additive to the widget's summary; the tool's row keeps
+  its fields); `next_reset`, its amount and the even-use pace stay the
+  forecast's first refill, said as the forecast's where it is another time,
+  and a schedule without a refill in its span says so of the forecast. Hollow markers show the
+  calendar's dates, even if Typical has no pace. Details lists every reset
+  time ahead the window's accounts reported (`reported_resets`), each said
+  as its share's own reading's date or as not used by the forecast, at the
+  exact instant to the microsecond and grouped only by identical instants,
+  with any disabled or sign-in issues marked. It is a list of facts beside, not of, the
+  drawn future's schedule: the plot and both futures keep their own grouping,
+  and it says nothing of a refill or a line being calculated. Where the
+  local clock repeats an hour, the two times carry their UTC offset, and
+  every time keeps its full ISO instant. An answer without that list shows
+  the calendar's dates as before. An account
+  whose share is read now but whose date only another report gives counts
+  its share; its card, bar and table say the date is not in the calculation.
+  The next reported date and the first reset counted in the calculation can
+  differ, including across horizons. No date is invented from the length of
+  the window. Dates alone change no reserve, curve or downtime estimate.
+- **A reported date survives a gap, a newer one replaces it.** A reading
+  without a usable share still reports when its cycle ends, but only readings
+  with a share were kept, so after a later answer that omitted the window the
+  history brought back the older date. The history now keeps each source's
+  newest explicit date apart (a date mark, below), in the same transaction and
+  retention as the runs, in the existing file format: no migration, and 0.14.0
+  reading the file ignores the marks. One answer whose own reports of one
+  observation contradict each other is kept as a mark without a date, so no
+  older date comes back for that moment; a later delivery of the same
+  observation that agrees replaces it. Opening the file reads only its salt
+  and cap markers, never every date mark. Every dated reading this writer
+  records has a mark, so a date held only by a value's run can come only from
+  sweeps it did not write: the history's before it, or an older skill's since
+  (a rollback). The writer keeps the end of the latest such period
+  (`dates_unmarked_until`) and its own latest sweep (`dates_through`); a
+  history it wrote alone is never looked through. Only among the runs sighted
+  up to there, each source's newest dated observation (to the microsecond),
+  then its newest delivery, one sweep's rows of it reduced by the same rule
+  — reading on while rows are within a microsecond of it, as 0.14.0's
+  writer admits such a correction, and stopping at older ones or at that
+  source's mark — at most 32 runs, and 1,024 runs per read beyond the ones
+  the numbers read anyway; a look cut short of its end,
+  and a cap that removed marks within their 14 days, make Details say the
+  calendar may be incomplete (`calendar_partial`), never the numerical
+  history. The look's SQL is limited to what is left of the budget before a
+  row is read, and an index-only count says whether runs lie past it. A look
+  cut short leaves that account's window's dates up to where it stopped
+  unknown, from every source ("Reset date unknown: the kept dates are
+  incomplete") — also when it found no date at all; a date observed after it
+  still speaks. A cap removes date
+  marks a whole account+window at a time, the one sighted longest ago first,
+  so no source's mark outlives the refutation another source's mark of the
+  same window held; a run's date observed at or before the newest
+  observation a cap removed (`dates_capped_observed`) is not used either.
+  Every account an answer reads asks its exact account and window's kept
+  dates, whatever its own reading says (a dated reading can be a replay of
+  one the history saw corrected), so the account list being read or not
+  never changes what a date reads as — and never a share. The pairs 0.14.0
+  reads for its numbers keep its whole read budget and `truncated`; pairs
+  wanted only for their dates take what is left. A limit known only by dates — its accounts' values conflict
+  ("sources disagree") or there never was one ("no reading in this answer") —
+  is a display group after every numerical limit, in a slot the limits' one
+  bound (64) leaves free, never evicting one: it has
+  no figure, Typical, No new use or window analytics, binds no sibling and
+  reads no numerical history; its tab keeps the family's Combined as its
+  numerical limits give it (nothing of another limit is drawn as its own).
+  Its accounts stand on its chart's scale, in
+  `slots` and in `coverage.calendar_only`, and the snapshot file for the
+  model stops being valid when the date passes. Dates added to a numerical
+  limit change none of its numbers.
+- **A kept screen keeps the dates it knew.** After a failed read a last-known
+  share shows the reset it was known with (its own, or the date another
+  report gave it), as last known and only while it is ahead; nothing of a
+  kept screen is drawn as a future.
+- **The opened account's details fit its card.** The card beside the bars is
+  188 px wide at any widget width above 520 px, but its details laid each limit
+  in four columns that need about 232 px. The reason column got no width: it
+  stood one letter per line outside the card, under the bars, and stretched the
+  card down the page. In the card, each limit now takes the two rows it already
+  had on a narrow screen (name, meter, share; the reason across the card under
+  them). Only that card changes: a wider card of the account keeps its columns.
+- **No read time on a limit the card has no value for.** A limit with no usable
+  reading said "Not read" and "Its window is not read", then "Read 2 min ago":
+  the time of a report that carried no usable value for it, not a measurement.
+  The card now dates only the value it shows (its own reading, or the account's
+  read for a budget with no time of its own). When the account was read stays
+  in "Account details" ("Quota observed …").
 
 ## What changed in 0.14.0
 
@@ -324,8 +453,10 @@ also changes one `chip` field.
   reported resets, soonest first: how long to it ("40m", "5h", "2d 5h") and the
   account-windows its accounts give back if unused (one minus the share left,
   added over them); resets within two minutes are one step, neighbouring steps
-  that read the same are glued. Four stand, "N more" shows the rest. A step of
-  one account picks it; a step of several lights their bars and picks none.
+  that read the same are glued. A reported date not counted as a refill is
+  a calendar step: its time and account count, with no amount and a hollow dot.
+  Four stand, "N more" shows the rest. A step of one account picks it; a step
+  of several lights their bars and picks none.
 - **The plate.** The window and its scope said once ("7-day window · Fable
   only"; a limit the engine scopes by model-id prefix is "Gemini models"), the
   stamp ("Read 35 of 40 · just now") and the account-windows left
@@ -348,7 +479,8 @@ also changes one `chip` field.
   and its legend, the details folded.
 - **The account's card.** Its name, its address whole, its share of the limit
   ("31% left", 14 px), when that limit comes back ("Resets in 1d 11h · 03:00"), its
-  plan and the age of the reading, its held state ("Held back", without guessing
+  plan and the age of the value it shows (none for a limit it has no value for),
+  its held state ("Held back", without guessing
   another limit's scope or return time), cooldowns, and its dated bonus resets and credits:
   the offers of `resources.resets` ("2 usable now", "2 granted · not usable now",
   "2 granted · usability unknown" — a count is never "available" by itself; "none
@@ -997,18 +1129,33 @@ than reuse a read from before the Refresh. No Refresh is ever issued for it.
   store; not the profile id, name or e-mail), the limit key, source name, plan
   evidence (the reading's own plan label and the account list's plan, both as
   reported), raw ratio, reported reset, first/last source observation times,
-  first/last collector sightings, break and correction marks. No raw response,
-  detail text, identity or credential is written.
+  first/last collector sightings, break and correction marks. Beside the runs,
+  one row of the existing key-value table per account, limit and source (a
+  date mark) keeps the newest explicit reset date that source reported, with
+  or without a usable share, and even when it has passed: its observation
+  time, the date (none where one answer contradicted itself at that moment)
+  and the last sweep that saw it. An older observation never replaces a
+  newer one; a reading without a date leaves the mark as it is. Marks are
+  dates only, never a value, a run or an input of pace or forecast. Dates
+  are kept to the microsecond.
+  No raw response, detail text, identity or credential is written.
 - Bounds, exactly: every 30 sweeps, runs last sighted more than 14 days ago
   and older sweeps are deleted, and a run still sighted is trimmed to the last
   14 days (its first sighting, and its first observation when a later one
   repeats the value, move up to the cutoff; a single observation keeps its own
-  time); then at most 200 000 runs and 20 000 sweeps are kept. After every
+  time), as are date marks last seen more than 14 days ago; then at most
+  200 000 runs, 20 000 sweeps and 20 000 date marks (removed a whole account
+  and window at a time) are kept. After every
   sweep a file (with its write-ahead log) over 64 MiB drops its oldest quarter
-  of runs and returns the freed pages: a soft ceiling, checked after the
+  of runs and of date marks and returns the freed pages: a soft ceiling, checked after the
   sweep has written, and a file still above it shrinks again next sweep. A
   cap that removed data is recorded (`capped_before`) and the widget says the
-  history is shorter than 14 days. Reads are capped at 50 000 rows per call
+  history is shorter than 14 days; a cap that removed date marks is recorded
+  apart (`dates_capped_before`, the newest sighting removed, and
+  `dates_capped_observed`, the newest observation) and says only that the
+  calendar may miss dates, never shortens the numbers. The writer's own
+  watermark (`dates_through`, `dates_unmarked_until`) is kept the same way.
+  Reads are capped at 50 000 rows per call
   (and at the 20 000 sweep rows a continuity check can need). The widget says
   where the record begins: the first sweep still kept.
 - A selected chart additionally reads at most 2 000 retained subjects of its
@@ -1108,7 +1255,8 @@ fitted to the lines.
   never a new observation stored in SQLite or taught to the pace estimator.
 - *the future* (`scenarios`) — of the accounts read now, the row's own
   figure (`current_windows`), restricted ones included (measured quota is not
-  a dispatch verdict), drawn from now to the horizon:
+  a dispatch verdict), drawn from now to the horizon. Reported dates in the
+  chart's separate `calendar` do not contribute to these futures:
   - *typical* (`typical`, the default) — continues the selected limit pool's
     48-hour observed pooled hourly burn rate (comparable positive burn over the
     preceding 48 hours divided by the valid hours when the limit had reserve,
@@ -1227,7 +1375,8 @@ group the family, limit, duration, remaining account-windows and measured
 accounts, average, unrestricted windows, coverage, restrictions (by kind:
 `cooling`, `model_exhausted`, `other_limit_spent`, `disabled`, `signed_out`,
 `auth_failed`, `account_state_unknown`), observation
-times, next reported reset, even pace to reset and recent pace, and
+times, next reset (the forecast's first refill; the headline names the next
+reported reset, and this refill too where it is another time), even pace to reset and recent pace, and
 `tightest_in_family` on the limit the overview marks "lowest left"; plus the
 history state. Additive `passive_read` reports the selected view and read diagnostics.
 Its `unbroken_watch` is `{since, exact, lookback_seconds}`:

@@ -65,7 +65,9 @@ def chip(view):
         label = {"codex": "Codex", "claude": "Claude"}.get(label, label)
         measured = group["measured"]
         share = measured["average_remaining_pct"] if group.get("tightest") else None
-        reset = local_reset((group.get("next_reset") or {}).get("at"))
+        # The reported (resolved) date; an older answer has only the forecast's first refill.
+        reset = local_reset(((group.get("next_reported") if "next_reported" in group
+                              else group.get("next_reset")) or {}).get("at"))
         if share is None:
             value = "remaining unknown"
         else:
