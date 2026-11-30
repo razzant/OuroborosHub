@@ -158,6 +158,9 @@ def test_from_521_up_the_tiles_keep_their_row_and_their_text(browser, base_view,
     page.close()
 
 
+# The reset schedule's card. The calendar of reported times not counted (0.14.1) is the same part beside it (.calendar-card).
+SCHED = ".schedule-card:not(.calendar-card)"
+
 CARD = """(sel) => { const node = document.querySelector(sel), style = getComputedStyle(node);
   return { bg: style.backgroundColor, radius: style.borderTopLeftRadius + '|' + style.borderTopRightRadius + '|' + style.borderBottomRightRadius + '|' + style.borderBottomLeftRadius,
            shadow: style.boxShadow, parent: node.parentElement.className }; }"""
@@ -165,30 +168,30 @@ CARD = """(sel) => { const node = document.querySelector(sel), style = getComput
 
 def test_the_reset_table_stands_in_a_white_card_and_the_button_opens_and_folds_the_rest(browser, base_view):
     page = _open(browser, _variant(base_view, resets=5), 1120)
-    assert page.locator(".schedule-card > table.schedule").count() == 1
-    assert page.locator(".schedule-card").evaluate("n => n.children.length") == 1, "the table is the card's only child"
-    card, tile = page.evaluate(CARD, ".schedule-card"), page.evaluate(CARD, ".cp-tile")
+    assert page.locator(SCHED + " > table.schedule").count() == 1
+    assert page.locator(SCHED).evaluate("n => n.children.length") == 1, "the table is the card's only child"
+    card, tile = page.evaluate(CARD, SCHED), page.evaluate(CARD, ".cp-tile")
     assert card["radius"] == "14px|14px|14px|14px" and card["shadow"] != "none"
     assert card["bg"] == tile["bg"], "the card is white as the tiles are"
     # the table's caption and head are in the card, the table fits in it
-    inside = page.evaluate("""() => { const c = document.querySelector('.schedule-card').getBoundingClientRect(), t = document.querySelector('.schedule').getBoundingClientRect();
-      return t.left >= c.left - .5 && t.right <= c.right + .5 && t.top >= c.top - .5 && t.bottom <= c.bottom + .5; }""")
+    inside = page.evaluate("""(sel) => { const c = document.querySelector(sel).getBoundingClientRect(), t = document.querySelector(sel + ' .schedule').getBoundingClientRect();
+      return t.left >= c.left - .5 && t.right <= c.right + .5 && t.top >= c.top - .5 && t.bottom <= c.bottom + .5; }""", SCHED)
     assert inside
-    rows = lambda: page.locator(".schedule tbody tr").count()
-    button = page.locator(".schedule .schedule-more")
+    rows = lambda: page.locator(SCHED + " .schedule tbody tr").count()
+    button = page.locator(SCHED + " .schedule .schedule-more")
     assert button.count() == 1 and rows() == 2 + 1, "two events and the row of the button"
     assert button.get_attribute("aria-expanded") == "false" and "3 more resets" in button.inner_text()
     # a capsule with a soft shadow in place of a frame
     style = button.evaluate("n => { const s = getComputedStyle(n); return { shadow: s.boxShadow, radius: s.borderTopLeftRadius, w: s.borderTopWidth, c: s.borderTopColor }; }")
     assert style["shadow"] != "none" and float(style["radius"].rstrip("px")) >= 14 and style["c"] == "rgba(0, 0, 0, 0)", style
     button.click()
-    button = page.locator(".schedule .schedule-more")
+    button = page.locator(SCHED + " .schedule .schedule-more")
     assert rows() == 5 + 1 and button.get_attribute("aria-expanded") == "true" and "Show the first 2" in button.inner_text()
     button.click()
-    button = page.locator(".schedule .schedule-more")
+    button = page.locator(SCHED + " .schedule .schedule-more")
     assert rows() == 2 + 1 and button.get_attribute("aria-expanded") == "false"
     # the last row has no line under it (the lines are the cells' tops)
-    below = page.evaluate("() => [...document.querySelectorAll('.schedule tbody tr:last-child td')].map((c) => getComputedStyle(c).borderBottomWidth)")
+    below = page.evaluate("() => [...document.querySelectorAll('.schedule-card:not(.calendar-card) .schedule tbody tr:last-child td')].map((c) => getComputedStyle(c).borderBottomWidth)")
     assert set(below) == {"0px"}, below
     page.close()
 
@@ -199,10 +202,11 @@ def test_on_a_narrow_screen_the_table_reads_as_before_and_the_page_does_not_go_s
     fits = page.evaluate(PAGE_FITS)
     assert fits["doc"] <= fits["view"], ("the page goes sideways", fits)
     # the card carries the table: it scrolls by itself where the table is wider than the screen, the table's head is still there
-    assert page.locator(".schedule-card").evaluate("n => getComputedStyle(n).overflowX") == "auto"
-    assert page.locator(".schedule thead th").count() == 4
-    cards = page.evaluate("() => { const b = document.querySelector('.schedule-card').getBoundingClientRect(); return [b.left, b.right]; }")
-    assert cards[0] >= 0 and cards[1] <= width + .5
+    assert page.locator(SCHED).evaluate("n => getComputedStyle(n).overflowX") == "auto"
+    assert page.locator(SCHED + " .schedule thead th").count() == 4
+    # Both cards of Details, the reset schedule and the calendar of reported times (the same part), stand inside the screen.
+    cards = page.evaluate("() => [...document.querySelectorAll('.schedule-card')].map((n) => { const b = n.getBoundingClientRect(); return [b.left, b.right]; })")
+    assert cards and all(c[0] >= 0 and c[1] <= width + .5 for c in cards), cards
     page.close()
 
 

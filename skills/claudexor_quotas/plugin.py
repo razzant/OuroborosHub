@@ -1544,9 +1544,13 @@ def reserve_view(
     if for_snapshot:
         # Apply the file's validity policy before projecting the same members,
         # including history-only slots. No additional history or status read.
+        # An account known only by a reported date counts among the
+        # snapshot's accounts until that date passes, then leaves them.
         quota_boundary = min(
-            (end for group in state.groups for member in group.slots
-             if (end := member.prepare_snapshot(now)) is not None), default=None,
+            [end for group in state.groups for member in group.slots
+             if (end := member.prepare_snapshot(now)) is not None]
+            + [date for group in state.groups for member in group.calendar_only
+               if (date := qs.calendar_date(member, now)) is not None], default=None,
         )
     out: Dict[str, Any] = {
         "summary": qs.build_summary(payload, view, now, status_read_at=status_read_at, state=state,
@@ -1592,9 +1596,12 @@ def persist_sweep(
     that it saw nothing (a gap in the record, never a zero)."""
     ok, reason = sweep_state(payload, error)
     readings: List[qs.Reading] = []
+    dates: List[qs.Reading] = []
     if ok:
-        readings = qs.recordable(qs.normalize(payload, read_at), read_at)
-    return store.record_sweep(readings, read_at, ok, reason, control=control)
+        norm = qs.normalize(payload, read_at)
+        readings = qs.recordable(norm, read_at)
+        dates = qs.date_evidence(norm, read_at)
+    return store.record_sweep(readings, read_at, ok, reason, control=control, dates=dates)
 
 
 # The collector's cycle lease: an empty file whose OS lock, taken without

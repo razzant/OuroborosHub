@@ -92,15 +92,33 @@ it (`api.get_state_dir()`):
   so a pool read in part showed one reset at the end of the week while most of
   its accounts had reported resets all through it. The chart now carries a
   calendar (`calendar`, `calendar_later`): explicit future dates, resolved
-  separately from the quota value. A source that says nothing about a date
-  does not contradict another; incompatible dates do not make a known date.
-  Fresh evidence takes precedence over dated history. A time already used by
-  the measured forecast is shown only there. Hollow markers show the other
-  dates, even if Typical has no pace. Details lists the exact times and
-  groups only identical instants, with any disabled or sign-in issues marked.
+  separately from the quota value. Each source speaks at its newest dated
+  report; a report without a date says nothing about it and silences no
+  other, while a newer report that the cycle ends earlier (or has ended)
+  replaces an older date — an older ended report never vetoes a newer date.
+  Two incompatible future dates make no known date. Fresh dated reports take
+  precedence over dated history. One account's window gives the calendar
+  at most one date, and none when the measured forecast already counts that
+  window's own reset (then it is shown only there). Hollow markers show the
+  calendar's dates, even if Typical has no pace. Details lists the exact
+  times (to the millisecond when a time has a fraction) and groups only
+  identical instants, with any disabled or sign-in issues marked. An account
+  whose share is read now but whose date only another report gives counts
+  its share; its card, bar and table say the date is not in the calculation.
   The next reported date and the first reset counted in the calculation can
   differ, including across horizons. No date is invented from the length of
   the window. Dates alone change no reserve, curve or downtime estimate.
+- **A reported date survives a gap, a newer one replaces it.** A reading
+  without a usable share still reports when its cycle ends, but only readings
+  with a share were kept, so after a later answer that omitted the window the
+  history brought back the older date. The history now keeps each source's
+  newest explicit date apart (a date mark, below), in the same transaction and
+  retention as the runs, in the existing file format: no migration, and 0.14.0
+  reading the file ignores the marks. A limit restored from the history for an
+  account whose sources agree only on its date (their values conflict) is kept
+  with that date and no value; it stands on the chart's scale, in the recent
+  pace scope's `slots` and in `coverage.calendar_only`, and the snapshot file
+  for the model stops being valid when that date passes.
 - **The opened account's details fit its card.** The card beside the bars is
   188 px wide at any widget width above 520 px, but its details laid each limit
   in four columns that need about 232 px. The reason column got no width: it
@@ -1030,15 +1048,22 @@ than reuse a read from before the Refresh. No Refresh is ever issued for it.
   store; not the profile id, name or e-mail), the limit key, source name, plan
   evidence (the reading's own plan label and the account list's plan, both as
   reported), raw ratio, reported reset, first/last source observation times,
-  first/last collector sightings, break and correction marks. No raw response,
-  detail text, identity or credential is written.
+  first/last collector sightings, break and correction marks. Beside the runs,
+  one row of the existing key-value table per account, limit and source (a
+  date mark) keeps the newest explicit reset date that source reported, with
+  or without a usable share, and even when it has passed: its observation
+  time, the date and the last sweep that saw it. An older observation never
+  replaces a newer one; a reading without a date leaves the mark as it is.
+  Marks are dates only, never a value, a run or an input of pace or forecast.
+  No raw response, detail text, identity or credential is written.
 - Bounds, exactly: every 30 sweeps, runs last sighted more than 14 days ago
   and older sweeps are deleted, and a run still sighted is trimmed to the last
   14 days (its first sighting, and its first observation when a later one
   repeats the value, move up to the cutoff; a single observation keeps its own
-  time); then at most 200 000 runs and 20 000 sweeps are kept. After every
+  time), as are date marks last seen more than 14 days ago; then at most
+  200 000 runs, 20 000 sweeps and 20 000 date marks are kept. After every
   sweep a file (with its write-ahead log) over 64 MiB drops its oldest quarter
-  of runs and returns the freed pages: a soft ceiling, checked after the
+  of runs and of date marks and returns the freed pages: a soft ceiling, checked after the
   sweep has written, and a file still above it shrinks again next sweep. A
   cap that removed data is recorded (`capped_before`) and the widget says the
   history is shorter than 14 days. Reads are capped at 50 000 rows per call

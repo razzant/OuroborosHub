@@ -1594,7 +1594,7 @@ const has = (c, name) => String(c.className).split(/\s+/).includes(name);
 const paths = (env) => walk(env.root).filter((n) => n.tagName === 'PATH').map((n) => n.getAttribute('class'));
 
 (async () => {
-  const fixture = JSON.parse(process.env.RESERVE_FIXTURE);
+  const fixture = JSON.parse(require('fs').readFileSync(process.env.RESERVE_FIXTURE_FILE, 'utf8'));
   const PREFIX = process.env.WIDGET_ROUTE_PREFIX;
   const groups = fixture.view.reserve.summary.groups.filter((x) => x.harness === 'codex');
   const tight = groups.find((x) => x.tightest);
@@ -1694,7 +1694,9 @@ const paths = (env) => walk(env.root).filter((n) => n.tagName === 'PATH').map((n
   assert.ok(paths(env).includes('line-observed'));
   assert.ok(!paths(env).includes('line-scenario'), 'insufficient Typical draws no future line');
   assert.equal(classes(env.root, 'checkpoints').length, 0);
-  assert.equal(classes(env.root, 'schedule').length, 0);
+  // No refill schedule; the calendar of reported times not counted (0.14.1) may stand in Details, a table of dates only.
+  const calendarTables = classes(env.root, 'calendar-card').reduce((all, c) => all.concat(classes(c, 'schedule')), []);
+  assert.equal(classes(env.root, 'schedule').length - calendarTables.length, 0);
   assert.match(classes(env.root, 'chart-legend')[0].textContent,
                /typical · Needs at least 12h of valid pool history in the last 48 h/);
   click(env, 'scenario:no_new_use');
@@ -2009,6 +2011,13 @@ def _scoped_view(folder, now):
     return view
 
 
+def _fixture_file(tmp_path, data):
+    """A widget fixture as a JSON file the Node harness reads, never a giant environment variable."""
+    path = Path(tmp_path) / "reserve-fixture.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return str(path)
+
+
 def test_real_widget_renders_the_skill_numbers_and_asks_for_charts_once(tmp_path):
     import test_quotas
 
@@ -2021,7 +2030,7 @@ def test_real_widget_renders_the_skill_numbers_and_asks_for_charts_once(tmp_path
         cwd=widget_path.parent,
         env={**dict(os.environ), "WIDGET_PATH": str(widget_path),
              "WIDGET_ROUTE_PREFIX": test_quotas._widget_route_prefix(widget_path),
-             "RESERVE_FIXTURE": json.dumps(_widget_fixture(tmp_path))},
+             "RESERVE_FIXTURE_FILE": _fixture_file(tmp_path, _widget_fixture(tmp_path))},
         text=True, capture_output=True, timeout=60, check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
@@ -2946,7 +2955,7 @@ async function bootThemed(view) {
 }
 
 (async () => {
-  const fixture = JSON.parse(process.env.RESERVE_FIXTURE);
+  const fixture = JSON.parse(require('fs').readFileSync(process.env.RESERVE_FIXTURE_FILE, 'utf8'));
   const view = fixture.view;
   const groups = view.reserve.summary.groups.filter((g) => g.harness === 'codex');
   const tight = groups.find((g) => g.tightest);
@@ -3109,7 +3118,7 @@ def test_real_widget_repair_matrix(tmp_path):
         [str(node), "-e", textwrap.dedent(harness + NODE_REPAIR_MATRIX)],
         cwd=widget_path.parent,
         env={**dict(os.environ), "WIDGET_PATH": str(widget_path),
-             "RESERVE_FIXTURE": json.dumps(_widget_fixture(tmp_path))},
+             "RESERVE_FIXTURE_FILE": _fixture_file(tmp_path, _widget_fixture(tmp_path))},
         text=True, capture_output=True, timeout=60, check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr

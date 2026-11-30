@@ -490,8 +490,17 @@ const groupsOf = (view) => view.reserve.summary.groups;
     assert.equal(text(classes(env.root, 'q-ladder-more')[0]), 'less');
     done(env);
     const none = await boot(views.reading_none);
-    assert.equal(text(classes(none.root, 'q-ladder-none')[0]), 'not reported', 'no reset to come: said, not drawn empty');
+    // No account read now: no counted reset. Their last readings' dates still ahead are the calendar's steps (0.14.1), no amount.
+    const noneSteps = classes(none.root, 'q-step');
+    assert.ok(noneSteps.length > 0 && noneSteps.every((s) => has(s, 'cal')), 'the dates of the accounts not read now');
+    assert.ok(noneSteps.every((s) => /not counted$/.test(text(classes(s, 'q-step-back')[0])) && !/\+\d/.test(text(s))));
     done(none);
+    // With no date ahead at all, the ladder says so rather than drawing empty.
+    const bare = JSON.parse(JSON.stringify(views.reading_none));
+    groupsOf(bare).forEach((g) => (g.bars || []).forEach((b) => { delete b.reported_reset; delete b.resets_at; }));
+    const empty = await boot(bare);
+    assert.equal(text(classes(empty.root, 'q-ladder-none')[0]), 'not reported', 'no reset to come: said, not drawn empty');
+    done(empty);
   } else if (mode === 'ladder_poll') {
     let view = JSON.parse(JSON.stringify(views.claude_many));
     const g = groupsOf(view)[0];
