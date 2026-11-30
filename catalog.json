@@ -1,7 +1,7 @@
 {
   "description": "Official Ouroboros skills catalog.",
   "name": "OuroborosHub",
-  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/c9d8213fa00d9b717e1343c2af2baa4b4bb23ee7",
+  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/818ea7c42b2c7db550c915a703c3b28d9e30d053",
   "schema_version": 1,
   "skills": [
     {
@@ -1143,8 +1143,8 @@
       "files": [
         {
           "path": "SKILL.md",
-          "sha256": "50cac9ea7511517f5fd6ccd54858fd06bf06b01a65a51c92c5d16d959d7fda72",
-          "size": 106080
+          "sha256": "951f978b57d792520ab98c2cce5591afe2d3bb12c64614fc8f9b88b0c229aef1",
+          "size": 116797
         },
         {
           "path": "conftest.py",
@@ -1153,8 +1153,8 @@
         },
         {
           "path": "plugin.py",
-          "sha256": "682e6e7f48071b442be6da32c3616b1048f2cf3e960de1c9892b358593ab84d7",
-          "size": 113212
+          "sha256": "73afa576773ee50114d4947179c0bb76b55a9f6bbe53ccb2a0a7b9e6301f6669",
+          "size": 114843
         },
         {
           "path": "quota_analytics.py",
@@ -1163,13 +1163,13 @@
         },
         {
           "path": "quota_chip.py",
-          "sha256": "b88ba4c821a66a1d01518f5d5c26682171c263f19e2def64517e2d84a39700bc",
-          "size": 4475
+          "sha256": "d3238c1d30a0b6a5a692e73ee27b6655791f2f1401dbf744310089246623bdf3",
+          "size": 4661
         },
         {
           "path": "quota_context.py",
-          "sha256": "ae5994c4bf7842b7741492006fbef38a4de517b05bb46bfaf4f8db7b3a4e640c",
-          "size": 40639
+          "sha256": "786a50861bb275547bfd9f0af0164502a03a5db3c3e89ff33160873c7c1647b7",
+          "size": 41191
         },
         {
           "path": "quota_forecast.py",
@@ -1178,8 +1178,8 @@
         },
         {
           "path": "quota_history.py",
-          "sha256": "0d30ce5474c2e2764111fd2f72c29dcc923c522d3034973645fd09c82d90e4ab",
-          "size": 42356
+          "sha256": "3dd468bff017a4e648f1863eac82d716747cf8c28cda2757620fee8100dc61d2",
+          "size": 64431
         },
         {
           "path": "quota_joint.py",
@@ -1198,13 +1198,13 @@
         },
         {
           "path": "quota_summary.py",
-          "sha256": "30ca70d13581d3a38aed651181763025ced010dc03b1ccffe2f07247176a54d9",
-          "size": 175478
+          "sha256": "a316cade93acfa24717862da224055d442b71829b39100913e5c4dd85c655cfa",
+          "size": 199281
         },
         {
           "path": "strings_en.json",
-          "sha256": "88f37558138f8a7e404a61b64c66bf5c7f4f2942d24e50e7184c67d382b7c569",
-          "size": 50244
+          "sha256": "a2f90ae7833803f7aa2ca29e2f23ebb1281d7db85d54c59972ed0fab3d17081c",
+          "size": 52187
         },
         {
           "path": "test_account_list.py",
@@ -1228,13 +1228,18 @@
         },
         {
           "path": "test_card.py",
-          "sha256": "6864300fac89ca44de17368fd1a12d555b9d178d6e7544e027644444c71834a5",
-          "size": 27981
+          "sha256": "94e81350efcbc2fe97835f2471b8e9879c189b33c8a9e0db21b634d533307114",
+          "size": 34834
+        },
+        {
+          "path": "test_carried_resets.py",
+          "sha256": "f12d2b75fe7d2eefef10d1ce4c0ba07b05d7bea615cf117e54a1fe5a95cbff77",
+          "size": 23133
         },
         {
           "path": "test_chart_polish.py",
-          "sha256": "70e486e9fa02c6b91dd1cf71541efa6f186aa2d320c3b28b07f55d6f2672aac2",
-          "size": 22500
+          "sha256": "c6af093b6d027ab0b167cbb75cb50a2dc003ba0b83a35b96e440b4db6323412c",
+          "size": 22893
         },
         {
           "path": "test_chip.py",
@@ -1260,6 +1265,11 @@
           "path": "test_constraint_freshness.py",
           "sha256": "b8165c51013c5a575d0428d7413841b6e22e64f8088e167b618d83f210895205",
           "size": 22322
+        },
+        {
+          "path": "test_date_marks.py",
+          "sha256": "c498033ff362d4f0d2649a279b617ff63569370af3b93a5cd2320f9e255feb3d",
+          "size": 89409
         },
         {
           "path": "test_family_tabs.py",
@@ -1358,8 +1368,8 @@
         },
         {
           "path": "test_repair_r2.py",
-          "sha256": "24218dd6da3202cdb0625ba30cfc3e1adb3f2e8d1773bc80f806136a0af5821f",
-          "size": 17565
+          "sha256": "1450c8f05b8b3893580b88beb19d595ee736aedd221bd40ab205196bbc6522a9",
+          "size": 17930
         },
         {
           "path": "test_repair_r3.py",
@@ -1373,8 +1383,8 @@
         },
         {
           "path": "test_reserve.py",
-          "sha256": "dfaab5d52ba80c0c39822dd9083518a7aa07cf65909a4cafda8d01b1a55cf73b",
-          "size": 231288
+          "sha256": "413dd466386ace28da314f3e8d263dbda49e4bbb114be9908e66b2e278338202",
+          "size": 233144
         },
         {
           "path": "test_reset_credits.py",
@@ -1413,8 +1423,8 @@
         },
         {
           "path": "test_snapshot_boundaries.py",
-          "sha256": "bde3cc3604cb0f84d491b66aaf66a87c059bf32520974534d77b208f9d4eec9a",
-          "size": 28839
+          "sha256": "ab8133914781c6a6935e6b9137df8e13cb2fa243be5e104a4ea5e0039adf1c76",
+          "size": 29132
         },
         {
           "path": "test_steady_snapshot_text.py",
@@ -1458,24 +1468,24 @@
         },
         {
           "path": "test_ui_timeline.py",
-          "sha256": "450f4c49cae9f82d3006a5ee3ec8201bbc76ca5a2fad3d7d2d044dab7acddc2b",
-          "size": 34185
+          "sha256": "3a64a82374ca64c1723a1220ae61b48bbaea346692e1f4f43fa8166f5c60fc31",
+          "size": 34340
         },
         {
           "path": "test_window_tabs.py",
-          "sha256": "79ff4fd8ac14c803f50339245f88f76b8cefb50a1fef0de0515e2a5be441d35c",
-          "size": 46040
+          "sha256": "859d8693ea3374943b528c509a4e9b0d8b8498a819b9b8dba1d0c706ccd0b34d",
+          "size": 46779
         },
         {
           "path": "widget.js",
-          "sha256": "284a57fbd4eb92b817e900185dfd7d0c1c64a8c743f290f9c45aa827e29cdbe4",
-          "size": 554398
+          "sha256": "6113cbb584f1305e28bdfb998e41e7f90b801dc4f474d6a472e0e514c9eeea81",
+          "size": 575968
         }
       ],
       "name": "claudexor_quotas",
       "slug": "claudexor_quotas",
       "type": "extension",
-      "version": "0.14.0",
+      "version": "0.14.1",
       "when_to_use": "The owner wants quota windows, resets and remaining reserve of the authorized Claudexor accounts; or, before choosing executors, the model wants measured reserve by family and limit. Advisory only: never a dispatch guarantee or a pin change."
     },
     {
