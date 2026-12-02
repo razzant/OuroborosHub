@@ -1,7 +1,7 @@
 ---
 name: slack-bridge
 description: Slack presence transport with durable delivery, directory discovery, provider updates, file transfer, message actions, and provider context.
-version: 1.13.0
+version: 1.13.1
 type: extension
 entry: plugin.py
 plugin_api: "2.0"
@@ -351,12 +351,18 @@ received), `acknowledged_length`, the byte outcome (`not_sent`, `sending`,
 attempt's outcome and a failure class with its provider error code. They are
 observations, recorded before each next phase but not atomically with provider
 answers: a delivered receipt can follow an attempt whose bytes are unknown, and
-an attempt cut short by a crash shows its last recorded phase. Upload URLs and
-response bodies are neither stored nor logged; the request log masks any URL
-that is not a Slack Web API method. A recorded file can be inspected with
-`slack_api` (`effect="read"`, `files.info`). The staged copy is removed when its
-current worker records a terminal state, and the caller's original file is never
-touched. A crash-recovered uncertain row can retain its staged copy for inspection.
+an attempt cut short by a crash shows its last recorded phase. When Slack
+answers slot allocation or completion with `missing_scope`, that attempt's
+`failure` also keeps the `needed` and `provided` scope lists Slack sent, under
+the read tools' names, and a short `hint`. A list that is absent, or holds
+anything but scope names, is omitted and never filled from the app manifest or
+settings. Outcomes and retries are the same, and earlier attempts stay as
+recorded. Upload URLs and whole response bodies are neither stored nor logged;
+the request log masks any URL that is not a Slack Web API method. A recorded
+file can be inspected with `slack_api` (`effect="read"`, `files.info`). The
+staged copy is removed when its current worker records a terminal state, and the
+caller's original file is never touched. A crash-recovered uncertain row can
+retain its staged copy for inspection.
 Completion without a requested channel keeps the file private at Slack;
 `completed` describes that API outcome, not evidence of sharing into a conversation.
 Each staged copy gets its own random file name: `request_id` stays an opaque

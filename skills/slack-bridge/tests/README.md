@@ -72,6 +72,9 @@ bridge's attempt boundary, not Slack exactly-once delivery.
 
 `test_upload_completion.py` owns completion response loss, 429, connection failure
 and explicit refusal, including fresh slot identities, phase facts and Retry-After.
+`test_upload_scope_diagnostics.py` goes from the registered upload tool to
+`slack_receipt`: which `missing_scope` facts are kept per phase, what is dropped
+from a refusal body, and that outcomes, retries and earlier rows are unchanged.
 `test_upload_recovery.py` sends `slack_file_upload` through the store, the
 outbound worker and the real client to a real local upload host
 (`slack_upload_host.py`). The host's small socket buffers and paced reads make
