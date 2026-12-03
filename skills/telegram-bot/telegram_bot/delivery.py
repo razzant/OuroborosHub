@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from . import forwarding
 from .events import _reaction_values
 
 
@@ -109,6 +110,13 @@ def delivery_report(delivery_id, payload, *, part_id, state, receipt=None, text=
         return None
     receipt = receipt or {}
     wire = receipt.get("_delivery") or {}
+    if payload.get("kind") == forwarding.FORWARD_KIND:
+        # A repost's words and media are its senders', kept attributed in ``chosen``; its ``text`` is only what this
+        # bot itself wrote there (a copy's new caption, given as ``text``), "" otherwise.
+        message = forwarding.report_message(payload, receipt, part_id)
+        if error:
+            message.update(error=error, confirmed_parts=len((stored_answers(payload) or ([], []))[0]))
+        return _report(delivery_id, payload, reporting, part_id, state, text, fmt if text else "", message)
     message = {"kind": payload.get("kind", "message")}
     for key in ("message_id", "date", "entities", "caption_entities", "photo", "document", "video", "audio", "voice",
                 "animation", "media_group_id"):
@@ -131,11 +139,16 @@ def delivery_report(delivery_id, payload, *, part_id, state, receipt=None, text=
     if error:
         # Only stored answers that name their message count; an earlier version's empty answer stays in the row.
         message.update(error=error, confirmed_parts=len((stored_answers(payload) or ([], []))[0]))
+    operation = payload.get("kind") == "operation"
+    return _report(delivery_id, payload, reporting, part_id, state, "" if operation else wire.get("text", text),
+                   "" if operation else wire.get("format", fmt), message)
+
+
+def _report(delivery_id, payload, reporting, part_id, state, text, fmt, message):
     return {
         "schema_version": 1, "delivery_id": delivery_id, "part_id": str(part_id),
         "state": state, "provider": "telegram", "account_id": str(reporting.get("account_id") or ""),
         "conversation_id": str(payload["chat_id"]), "thread_id": str(payload.get("topic_id") or ""),
-        "text": "" if payload.get("kind") == "operation" else wire.get("text", text),
-        "format": "" if payload.get("kind") == "operation" else wire.get("format", fmt),
+        "text": text, "format": fmt,
         "message": message, "origin": reporting.get("origin") or {"kind": "automatic"},
     }

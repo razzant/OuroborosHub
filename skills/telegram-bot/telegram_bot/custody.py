@@ -16,7 +16,7 @@ from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Sequence, Any, Dict, Iterator, List, Optional, Tuple
 
-from . import discovery, outbox_files
+from . import discovery, forwarding, outbox_files
 from .delivery import stored_answers
 from .events import ALBUM_POSITION_KEY, TelegramEvent
 from .formatting import prepare_text
@@ -121,8 +121,14 @@ CREATE TABLE IF NOT EXISTS telegram_messages(
     is_self INTEGER NOT NULL DEFAULT 0,
     text TEXT NOT NULL DEFAULT '',
     media_group_id TEXT NOT NULL DEFAULT '',
+    source_json TEXT NOT NULL DEFAULT '',
+    source_recorded_at REAL NOT NULL DEFAULT 0,
     PRIMARY KEY(account_id, chat_id, message_id)
 )"""
+# 0.15.0: what a repost of the message would repeat (forwarding.py), as this bot last saw it, and when that was recorded.
+# Every earlier version writes rows with _REMEMBER_MESSAGE, whose REPLACE leaves both at their defaults: a message an
+# earlier version recorded again has no description and cannot be reposted until this version records it again.
+_MESSAGE_SOURCE_COLUMNS = (("source_json", "TEXT NOT NULL DEFAULT ''"), ("source_recorded_at", "REAL NOT NULL DEFAULT 0"))
 # A private message outside a topic records no forum fact, so the newest row that does is found without reading those.
 _MESSAGES_FORUM_INDEX = """
 CREATE INDEX IF NOT EXISTS telegram_messages_forum
@@ -138,6 +144,22 @@ _REMEMBER_MESSAGE = """
 INSERT OR REPLACE INTO telegram_messages(
     account_id, chat_id, message_id, topic_id, chat_forum, author_id, author_name, is_self, text, media_group_id
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
+_REMEMBER_SOURCE = """
+INSERT OR REPLACE INTO telegram_messages(
+    account_id, chat_id, message_id, topic_id, chat_forum, author_id, author_name, is_self, text, media_group_id,
+    source_json, source_recorded_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
+# The bot's own edits of one message (telegram_operation editMessageText), found by their delivery ids' prefix.
+_EDITS_OF_MESSAGE = (
+    "SELECT state, delivered_at, failed_at, IFNULL(json_extract(payload_json,'$._terminal_outcome'),'') AS outcome, "
+    f"json_extract(payload_json,'$.{forwarding.EDIT_REFRESHED}') AS refreshed FROM outbox "
+    "WHERE delivery_id>='telegram-operation:' AND delivery_id<'telegram-operation;' "
+    "AND json_extract(payload_json,'$.method')='editMessageText' "
+    "AND CAST(json_extract(payload_json,'$.parameters.chat_id') AS TEXT)=? "
+    "AND json_extract(payload_json,'$.parameters.message_id')=? "
+    "AND IFNULL(json_extract(payload_json,'$.account_id'),'') IN ('', ?)")
+_ALBUM_MEMBERS = ("SELECT message_id FROM telegram_messages WHERE account_id=? AND chat_id=? AND media_group_id=? "
+                  "AND media_group_id<>'' ORDER BY message_id")
 # One row per attachment whose download failed: how often while Telegram answered the bot (own_failures, from
 # first_failed_at) and the newest failure of any kind. The runtime turns it into a terminal record (runtime.py).
 _DOWNLOAD_FAILURES_TABLE = """
@@ -202,9 +224,10 @@ _LEGACY_FILE_PREFLIGHT_FAILURE = re.compile(
 _LEGACY_FILE_BUILD_FAILURE = re.compile(
     r"Telegram(?:ApiError|RequestNotSent): Telegram upload failed \(transport\): "
     r"|(?:FileNotFoundError|IsADirectoryError|NotADirectoryError|PermissionError): ")
-# The rows whose calls are recorded before they are made: text, every file kind (api.MEDIA_METHODS) and albums.
+# The rows whose calls are recorded before they are made: text, every file kind (api.MEDIA_METHODS), albums and
+# reposts (forwarding.py).
 _FILE_SEND_KINDS = frozenset({"photo", "document", "video", "audio", "voice", "animation", "album"})
-_SEND_KINDS = _FILE_SEND_KINDS | {"message"}
+_SEND_KINDS = _FILE_SEND_KINDS | {"message", forwarding.FORWARD_KIND}
 # An inbox row kept on a Host that cannot hold it as context-only; it is never submitted later.
 REACTION_WITHHELD = "reaction_host_context_unavailable"
 # An owner-bot inbox row that came through a bot the bridge no longer reads: the bridge confirmed another bot since, so
@@ -357,13 +380,29 @@ def _unproven_file_attempt(payload: Dict[str, Any], attempts: int, last_error: s
 def _remember_event(conn: sqlite3.Connection, event: TelegramEvent) -> None:
     actor = event.actor
     name = " ".join(part for part in (str(actor.get("first_name") or ""), str(actor.get("last_name") or "")) if part)
-    conn.execute(_REMEMBER_MESSAGE, (
+    conn.execute(_REMEMBER_SOURCE, (
         event.account_id, event.conversation_id, int(event.message["message_id"]), event.thread_id,
         _chat_forum(event.conversation.get("chat_type"), event.conversation.get("is_forum"), event.thread_id),
         str(actor.get("platform_actor_id") or ""),
         name or str((actor.get("sender_chat") or {}).get("title") or ""), 0, event.text,
         str(event.message.get("media_group_id") or ""),
+        forwarding.snapshot_json(forwarding.snapshot_from_event(event)), time.time(),
     ))
+
+
+def _edit_state(conn: sqlite3.Connection, account_id: str, chat_id: str, message_id: int, recorded_at: float) -> str:
+    """Whether this bot's own edits leave the message's recorded description current: ``settled``, ``changing`` (an edit
+    is queued or being sent) or ``unknown`` (one ended uncertain, or was confirmed by a version that did not record
+    the result, after the description was recorded)."""
+    state = "settled"
+    for edit in conn.execute(_EDITS_OF_MESSAGE, (str(chat_id), int(message_id), str(account_id))):
+        if edit["state"] not in ("delivered", "failed"):
+            return "changing"
+        if edit["state"] == "delivered" and not edit["refreshed"] and (edit["delivered_at"] or 0) >= recorded_at:
+            state = "unknown"
+        if edit["state"] == "failed" and edit["outcome"] == "uncertain" and (edit["failed_at"] or 0) >= recorded_at:
+            state = "unknown"
+    return state
 
 
 def _with_album_position(conn: sqlite3.Connection, event: TelegramEvent) -> TelegramEvent:
@@ -1280,7 +1319,11 @@ class CustodyStore:
                 # A missing marker settles only attempts whose reader used the applicable record protocol.
                 # Do not stamp an uncertain prior attempt: a crash before settlement must not authorize a retry.
                 file_send = payload.get("kind") in _FILE_SEND_KINDS
-                if file_send:
+                if payload.get("kind") == forwarding.FORWARD_KIND:
+                    # Only 0.15.0 and later call Telegram for a repost, each attempt storing its marker first. An
+                    # earlier version (after a rollback) refuses the unknown kind before asking Telegram anything.
+                    unrecorded = False
+                elif file_send:
                     unrecorded = _unproven_file_attempt(payload, row["attempts"], row["last_error"])
                 else:
                     unrecorded = _unproven_earlier_attempt(
@@ -1423,13 +1466,17 @@ class CustodyStore:
             return updated.rowcount == 1
 
     def checkpoint_outbox(self, delivery_id: str, payload: Dict[str, Any], *, report=None,
-                          sent: Optional[Sequence[Any]] = None, attempts: Optional[int] = None) -> bool:
+                          sent: Optional[Sequence[Any]] = None, attempts: Optional[int] = None,
+                          refresh: Optional[Sequence[Any]] = None) -> bool:
         """Retain confirmed text chunks before attempting the next provider call.
 
         ``sent`` remembers a just-confirmed own message: its exact creation receipt is what
         later identifies a reaction on it as a reaction on this bot's words. An album confirms
         several at once: then ``report`` and ``sent`` are lists, one entry per message. With
         ``attempts`` nothing at all is stored unless that attempt holds the row (``False``).
+        A ``sent`` row of 12 values also records the message's description for reposts
+        (forwarding.py). ``refresh`` is ``(account_id, chat_id, message_id, description)``: a
+        confirmed edit's new description of the message it changed, stored in the same commit.
         """
         reports = report if isinstance(report, list) else [report] if report else []
         rows = sent if isinstance(sent, list) else [sent] if sent else []
@@ -1445,7 +1492,12 @@ class CustodyStore:
                 return False
             for row in rows:
                 if row:
-                    conn.execute(_REMEMBER_MESSAGE, row)
+                    conn.execute(_REMEMBER_SOURCE if len(row) == 12 else _REMEMBER_MESSAGE, row)
+            if refresh:
+                account, chat, message, description = refresh
+                conn.execute("UPDATE telegram_messages SET source_json=?, source_recorded_at=? "
+                             "WHERE account_id=? AND chat_id=? AND message_id=?",
+                             (description, time.time(), str(account), str(chat), int(message)))
             self._add_reports(conn, delivery_id, [entry for entry in reports if entry])
             conn.commit()
             return updated.rowcount == 1
@@ -1523,6 +1575,34 @@ class CustodyStore:
             scope = SimpleNamespace(account_id=account_id, conversation_id=chat_id)
             return {"retained": False, "forum": _newest_chat_forum(conn, scope)}
 
+    def forward_sources(self, account_id: str, chat_id: str,
+                        message_ids: Sequence[int]) -> Dict[int, Optional[Dict[str, Any]]]:
+        """forwarding.assess's records of these messages of one chat under one bot, read in one transaction.
+
+        Per message: ``None`` when this bot retains no row for it, else its ``topic_id``, its ``snapshot`` (``None``
+        when no current description is recorded), ``edits`` (_edit_state) and ``album_known``, the members of its album
+        this bot knows.
+        """
+        records: Dict[int, Optional[Dict[str, Any]]] = {}
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            for message_id in message_ids:
+                row = _retained_message(conn, account_id, chat_id, message_id)
+                if row is None:
+                    records[int(message_id)] = None
+                    continue
+                album = str(row["media_group_id"] or "")
+                records[int(message_id)] = {
+                    "topic_id": str(row["topic_id"] or ""),
+                    "snapshot": forwarding.read_snapshot(row["source_json"]),
+                    "edits": _edit_state(conn, account_id, chat_id, int(message_id),
+                                         float(row["source_recorded_at"] or 0)),
+                    "album_known": [int(member[0]) for member in conn.execute(
+                        _ALBUM_MEMBERS, (str(account_id), str(chat_id), album))] if album else [],
+                }
+            conn.execute("COMMIT")
+        return records
+
     def outbox_request_record(self, delivery_id: str) -> Optional[tuple[Dict[str, Any], bool]]:
         with self._connect() as conn:
             row = conn.execute(
@@ -1553,6 +1633,9 @@ class CustodyStore:
         # accepted album's that ended uncertain, are in this same record. An answer stored without its message id (an
         # earlier version kept any ok) is shown apart, as stored, and confirms nothing.
         answers = stored_answers(payload)
+        if answers is not None and payload.get("kind") == forwarding.FORWARD_KIND:
+            # A repost's new messages as its receipt names them: never the repeated words or the files' handles again.
+            answers = ([forwarding.receipt_message(answer) for answer in answers[0]], answers[1])
         # The bytes a file send was queued with (0.12.1); a row queued earlier names only its path, unproven.
         files = [{"file_name": pathlib.PurePath(str(item["path"])).name, "source_path": str(item.get("source") or ""),
                   "copy_path": str(item["path"]), "sha256": str(item.get("sha256") or ""),
@@ -1826,6 +1909,10 @@ class CustodyStore:
                                  ("place_binding_json", "TEXT NOT NULL DEFAULT ''")):
                 if column not in inbox_columns:
                     conn.execute(f"ALTER TABLE inbox ADD COLUMN {column} {kind}")
+            message_columns = {r[1] for r in conn.execute("PRAGMA table_info(telegram_messages)")}
+            for column, kind in _MESSAGE_SOURCE_COLUMNS:
+                if column not in message_columns:
+                    conn.execute(f"ALTER TABLE telegram_messages ADD COLUMN {column} {kind}")
             typing_columns = {r[1] for r in conn.execute("PRAGMA table_info(typing_requests)")}
             if "place_binding_json" not in typing_columns:
                 conn.execute("ALTER TABLE typing_requests ADD COLUMN place_binding_json TEXT NOT NULL DEFAULT ''")

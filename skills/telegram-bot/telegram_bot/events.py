@@ -207,7 +207,9 @@ def parse_telegram_update(
     }
     if raw_thread_id is not None and topic_id is None:
         message_fact["reply_chain_id"] = raw_thread_id
-    for key in ("entities", "caption_entities", "quote", "forward_origin", "is_automatic_forward", "media_group_id"):
+    # has_protected_content is set only when true: Telegram then lets nobody forward or save the message.
+    for key in ("entities", "caption_entities", "quote", "forward_origin", "is_automatic_forward", "media_group_id",
+                "has_protected_content"):
         if key in message:
             message_fact[key] = deepcopy(message[key])
     if described:

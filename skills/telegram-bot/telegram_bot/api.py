@@ -31,6 +31,8 @@ _MAX_UPLOAD_BYTES = CLOUD_UPLOAD_LIMIT
 # Message kinds a file is sent as, by Bot API method; the multipart file field is the kind itself.
 MEDIA_METHODS = {"photo": "sendPhoto", "document": "sendDocument", "video": "sendVideo", "audio": "sendAudio",
                  "voice": "sendVoice", "animation": "sendAnimation"}
+# The calls that repeat messages Telegram already holds (forwarding.provider_method).
+REPOST_METHODS = frozenset({"forwardMessage", "forwardMessages", "copyMessage", "copyMessages"})
 # getFile's words that this file can never be served: above the server's limit, or a file_id that cannot be
 # read at all. Decided by Telegram's description, never by its status code: getFile also answers a generic 400
 # "wrong file_id or the file is temporarily unavailable", which usually passes and stays a retry.
@@ -521,6 +523,15 @@ class TelegramClient:
                 is_big=bool(parameters.get("is_big", False)),
             )}
         raise ValueError("unsupported Telegram operation")
+
+    async def repost(self, method: str, fields: Dict[str, Any]) -> Any:
+        """One forwardMessage(s) or copyMessage(s) call with exactly ``fields`` (forwarding.provider_fields), read
+        strictly: only Telegram's own whole answer says what it did. Nothing is downloaded or uploaded."""
+        if method not in REPOST_METHODS:
+            raise ValueError(f"unsupported Telegram repost method: {method}")
+        if not callable(getattr(self._transport, "post_json_strict", None)):
+            raise TelegramRequestNotSent(method, "this transport cannot read a repost's answer strictly")
+        return await self._call(method, dict(fields), strict=True)
 
     async def send_media(
         self,

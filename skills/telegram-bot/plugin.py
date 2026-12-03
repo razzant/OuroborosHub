@@ -35,6 +35,7 @@ from .telegram_bot.tools import (
     discard_unqueued,
     enforce_source_chat_policy,
     frozen_caption,
+    make_forward_tool,
     make_moderation_tool,
     make_operation_tool,
     make_react_tool,
@@ -47,8 +48,10 @@ from .telegram_bot.tools import (
     upload_path,
     ALBUM_KINDS,
     MODERATION_SCHEMA,
+    RECEIPT_OPERATIONS,
     SEND_KINDS,
     SendRefused,
+    TELEGRAM_FORWARD_SCHEMA,
     TELEGRAM_OPERATION_SCHEMA,
     TELEGRAM_REACT_SCHEMA,
     TELEGRAM_TYPING_SCHEMA,
@@ -608,6 +611,23 @@ def register(api: Any) -> None:
         },
     )
     api.register_tool(
+        "telegram_forward",
+        make_forward_tool(api, **source_kwargs),
+        description=(
+            "Repost exact Telegram messages that the separate bot knows (it received them, or put them into a chat "
+            "itself) into an exact numeric chat and optional topic, through Telegram itself: no file is downloaded or "
+            "uploaded, so a video too large for the bot to download still goes. mode=forward (default) keeps "
+            "Telegram's \"Forwarded from\" header; mode=copy, only when a copy was asked for, repeats without it and "
+            "can keep (omit caption), remove (\"\") or replace (one media message) a caption. Name one post, or the "
+            "chosen parts of one album (up to 10 IDs from one chat and topic); nothing else is added. A first call "
+            "queues nothing and answers needs_arguments with retry_arguments: the bot, both conversations and "
+            "the chosen messages' recorded description (source). Retry with exactly those. Protected messages, "
+            "messages this bot does not know and the owner's bot are refused. Queued is not sent: read "
+            "telegram_receipt(operation=\"forward\", request_id=...)."
+        ),
+        schema=TELEGRAM_FORWARD_SCHEMA,
+    )
+    api.register_tool(
         "telegram_moderate",
         make_moderation_tool(api, **source_kwargs),
         description="Queue a Telegram delete/restrict/ban/unban operation with exact provider IDs. Reuse request_id when retrying; queued is not delivered.",
@@ -663,7 +683,8 @@ def register(api: Any) -> None:
         "telegram_receipt",
         make_receipt_tool(api),
         description=(
-            "Read durable delivery state, provider receipt or error for a Telegram send/moderation request. For a "
+            "Read durable delivery state, provider receipt or error for a Telegram send, moderation, operation or "
+            "repost (operation=\"forward\") request. For a "
             "file send, `transfer` is this process's newest saved observation of the upload — its phase "
             "(connecting, uploading, awaiting_response), the file bytes written of the total (the last saved lower "
             "bound of completed local writes; an interrupted socket write may have emitted part of an uncounted "
@@ -677,7 +698,7 @@ def register(api: Any) -> None:
             "type": "object",
             "properties": {
                 "request_id": {"type": "string"},
-                "operation": {"type": "string", "enum": ["send", "moderate", "operation"]},
+                "operation": {"type": "string", "enum": list(RECEIPT_OPERATIONS)},
                 "account_id": ACCOUNT_ID_SCHEMA,
             },
             "required": ["request_id"],
