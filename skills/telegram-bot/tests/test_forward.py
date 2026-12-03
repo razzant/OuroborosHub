@@ -892,6 +892,95 @@ def test_a_live_location_moving_records_its_new_description_and_wakes_no_one(tmp
         assert db.execute("SELECT value FROM metadata WHERE key='telegram_offset'").fetchone()[0] == "32"
 
 
+@pytest.mark.parametrize("chat,topic,edit_at", [(CHANNEL, None, 1_700_000_100), (CHANNEL, None, 1_700_000_000),
+                                               (FORUM, 21, 1_700_000_100)])
+def test_full_edit_before_the_original_records_content_author_and_topic(tmp_path, chat, topic, edit_at):
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    chat_id = str(chat["id"])
+    original = {"message_id": 7, "date": 1_700_000_000, "chat": chat, "text": "Draft programme",
+                **({"sender_chat": chat} if chat == CHANNEL else {"from": ANN}),
+                **({"is_topic_message": True, "message_thread_id": topic} if topic else {})}
+    # The channel's sender remains the channel even though an administrator bot performed the edit.
+    edited = {**original, "text": "Final programme", "edit_date": edit_at}
+    edit = make_operation_tool(SimpleNamespace(get_state_dir=lambda: str(tmp_path)), lambda: BOT)
+    assert edit(method="editMessageText", chat_id=chat_id, message_id=7, text=edited["text"],
+                request_id="edit-first")["ok"]
+    assert value.store.forward_sources(BOT, chat_id, [7])[7] is None
+    wire.answer("editMessageText", edited)
+    drain(value)
+    assert value.store.outbox_payload("telegram-operation:edit-first")[forwarding.EDIT_REFRESHED] is True
+    current = value.store.forward_sources(BOT, chat_id, [7])[7]
+    assert (current["topic_id"], current["edits"]) == (str(topic or ""), "settled")
+    assert current["snapshot"]["sender"]["id"] == str(chat["id"] if chat == CHANNEL else ANN["id"])
+    assert "self" not in current["snapshot"]["sender"] and current["snapshot"]["edited_at"]
+    heard(value.store, {"update_id": 20, "channel_post" if chat == CHANNEL else "message": original})
+    call = queue(forward_tool(tmp_path), account_id=BOT, chat_id=DM, from_chat_id=chat_id, from_topic_id=topic,
+                 message_ids=[7], request_id="repost")
+    assert call["source"]["messages"][0]["text"] == "Final programme"
+    drain(value)
+    assert wire.sent("forwardMessage") == [{"chat_id": DM, "from_chat_id": chat_id, "message_id": 7}]
+
+
+@pytest.mark.parametrize("indication", ["attempt_account", "legacy_report", "no_account"])
+def test_a_lost_private_edit_only_scopes_to_its_bot_when_known(tmp_path, indication):
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    chat = {"id": int(DM), "type": "private"}
+    incoming = said(20, 7, chat=chat, text="Original message")
+    heard(value.store, incoming)
+    payload = {"kind": "operation", "method": "editMessageText", "chat_id": DM,
+               "parameters": {"chat_id": DM, "message_id": 7, "text": "Replacement"},
+               "_reporting": {"version": 1 if indication != "attempt_account" else 0}}
+    edit_id = "telegram-operation:private-edit"
+    assert value.store.enqueue_outbox(edit_id, payload)
+    wire.answer("editMessageText", TelegramApiError("editMessageText", "test response incomplete"))
+    drain(value)
+    assert value.store.delivery_receipt(edit_id)["state"] == "uncertain"
+    assert value.store.delivery_receipt(edit_id)["account_id"] == BOT
+    if indication != "attempt_account":
+        # Upgrade an unpinned terminal row without the new attempt stamp, with or without an earlier report.
+        with sqlite3.connect(value.store.path) as db:
+            paths = [f"$.{forwarding.EDIT_ACCOUNT}"]
+            if indication == "no_account":
+                paths.append("$._reporting.account_id")
+                db.execute("UPDATE outbox SET reports_json='[]' WHERE delivery_id=?", (edit_id,))
+            db.execute(f"UPDATE outbox SET payload_json=json_remove(payload_json,{','.join('?' * len(paths))}) "
+                       "WHERE delivery_id=?", (*paths, edit_id))
+    incoming = said(21, 7, chat=chat, text="New bot's message")
+    event = parse_telegram_update(incoming, bot_account_id="19", places=True)
+    assert event is not None
+    value.store.commit_update(21, event)
+    assert value.store.forward_sources(BOT, DM, [7])[7]["edits"] == "unknown"
+    call = {"account_id": "19", "chat_id": "-200", "from_chat_id": DM, "message_ids": [7], "request_id": "new"}
+    answer = forward_tool(tmp_path, account="19")(**call)
+    assert answer["code"] == ("source_content_unknown" if indication == "no_account" else "canonical_content_required")
+    if indication != "no_account":
+        assert answer["retry_arguments"]["source"]["messages"][0]["text"] == "New bot's message"
+
+
+def test_a_private_edit_with_an_open_attempt_is_not_retargeted_after_bot_rotation(tmp_path):
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    payload = {"kind": "operation", "method": "editMessageText", "chat_id": DM,
+               "parameters": {"chat_id": DM, "message_id": 7, "text": "Replacement"},
+               "_reporting": {"version": 0}}
+    edit_id = "telegram-operation:interrupted"
+    assert value.store.enqueue_outbox(edit_id, payload)
+    wire.answer("editMessageText", Crash())
+    with pytest.raises(Crash):
+        asyncio.run(value.process_one_outbox())
+    assert value.store.outbox_payload(edit_id)[forwarding.EDIT_ACCOUNT] == BOT
+    old_wire = wire
+    wire = Wire()
+    rotated = restart(tmp_path, wire)
+    rotated._bot_id = "19"
+    drain(rotated)
+    assert len(old_wire.sent("editMessageText")) == 1 and not wire.sent("editMessageText")
+    receipt = rotated.store.delivery_receipt(edit_id)
+    assert (receipt["state"], receipt["account_id"]) == ("uncertain", BOT)
+
+
 def test_an_edit_queued_after_a_repost_in_its_destination_waits_for_it(tmp_path):
     wire = Wire()
     value = worker(tmp_path, wire)

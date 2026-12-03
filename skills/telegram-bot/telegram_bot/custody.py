@@ -169,7 +169,12 @@ _EDITS_OF_MESSAGES = (
     f"FROM outbox WHERE {_EDIT_ROWS} "
     "AND CAST(json_extract(payload_json,'$.parameters.chat_id') AS TEXT)=? "
     "AND json_extract(payload_json,'$.parameters.message_id') IN ({marks}) "
-    "AND IFNULL(json_extract(payload_json,'$.account_id'),'') IN ('', ?)")
+    # Only a private chat's message IDs are bot-local. Keep the existing explicit-account scope for groups/channels.
+    "AND COALESCE(CASE WHEN ? THEN COALESCE("
+    f"NULLIF(json_extract(payload_json,'$.{forwarding.EDIT_ACCOUNT}'),''), "
+    "NULLIF(json_extract(payload_json,'$.account_id'),''), "
+    "NULLIF(json_extract(payload_json,'$._reporting.account_id'),'')) "
+    "ELSE json_extract(payload_json,'$.account_id') END,'') IN ('', ?)")
 _ALBUM_MEMBERS = ("SELECT message_id FROM telegram_messages WHERE account_id=? AND chat_id=? AND media_group_id=? "
                   "AND media_group_id<>'' ORDER BY message_id")
 # One row per attachment whose download failed: how often while Telegram answered the bot (own_failures, from
@@ -462,6 +467,32 @@ def _retained_message(conn: sqlite3.Connection, account_id: str, chat_id: str, m
         "SELECT * FROM telegram_messages WHERE account_id=? AND chat_id=? AND message_id=?",
         (str(account_id), str(chat_id), int(message_id)),
     ).fetchone()
+
+
+def _remember_confirmed_edit(conn: sqlite3.Connection, refresh: Sequence[Any]) -> bool:
+    account, chat, message, topic, forum, description = refresh
+    snapshot = forwarding.read_snapshot(description)
+    if snapshot is None:
+        return False
+    held = _retained_message(conn, account, chat, message)
+    previous = forwarding.read_snapshot(held["source_json"]) if held is not None else None
+    if not forwarding.supersedes(snapshot, previous):
+        return True  # a newer description is already retained; don't advance its direct confirmation time
+    sender = snapshot["sender"]
+    if not sender["id"] and previous is not None:
+        sender = snapshot["sender"] = dict(previous["sender"])
+    author_id, author_name = sender["id"], str(sender.get("name") or "")
+    words = snapshot["text"]
+    # A channel sender (or an absent sender) does not say who published the message. Preserve the independent
+    # evidence of our own send, and its exact words for the reaction history.
+    is_self = bool(sender.get("is_bot") and not sender.get("is_chat") and author_id == account)
+    if held is not None and held["is_self"]:
+        author_id, author_name, words, is_self = held["author_id"], held["author_name"], held["text"], True
+    if is_self:
+        sender["self"] = True
+    conn.execute(_REMEMBER_SOURCE, (account, chat, message, topic, forum, author_id, author_name, int(is_self),
+                                    words, snapshot.get("album", ""), forwarding.snapshot_json(snapshot), time.time()))
+    return True
 
 
 def _newest_chat_forum(conn: sqlite3.Connection, event: Any) -> Optional[int]:
@@ -1518,7 +1549,7 @@ class CustodyStore:
         several at once: then ``report`` and ``sent`` are lists, one entry per message. With
         ``attempts`` nothing at all is stored unless that attempt holds the row (``False``).
         A ``sent`` row of 12 values also records the message's description for reposts
-        (forwarding.py). ``refresh`` is ``(account_id, chat_id, message_id, description)``: a
+        (forwarding.py). ``refresh`` is ``(account_id, chat_id, message_id, topic_id, forum, description)``: a
         confirmed edit's new description of the message it changed, stored in the same commit
         unless the recorded one is newer by Telegram's times. The owner bot's store keeps
         neither (it never reposts).
@@ -1528,30 +1559,20 @@ class CustodyStore:
         held, args = _held_by(attempts)
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if refresh:
+                if not self.owner_bot and _remember_confirmed_edit(conn, refresh):
+                    payload = {**payload, forwarding.EDIT_REFRESHED: True}
             updated = conn.execute(
                 f"UPDATE outbox SET payload_json=? WHERE delivery_id=? AND {held}",
                 (_json(payload), delivery_id, *args),
             )
-            if attempts is not None and updated.rowcount != 1:
+            if (attempts is not None or refresh) and updated.rowcount != 1:
                 conn.rollback()
                 return False
             for row in rows:
                 if row:
                     described = len(row) == 12 and not self.owner_bot
                     conn.execute(_REMEMBER_SOURCE if described else _REMEMBER_MESSAGE, row if described else row[:10])
-            if refresh and not self.owner_bot:
-                account, chat, message, description = refresh
-                held = _retained_message(conn, account, chat, message)
-                snapshot = forwarding.read_snapshot(description)
-                previous = forwarding.read_snapshot(held["source_json"]) if held is not None else None
-                if held is not None and snapshot is not None and forwarding.supersedes(snapshot, previous):
-                    if not snapshot["sender"]["id"] and previous is not None:
-                        snapshot["sender"] = dict(previous["sender"])
-                    if held["is_self"]:
-                        snapshot["sender"]["self"] = True
-                    conn.execute("UPDATE telegram_messages SET source_json=?, source_recorded_at=? "
-                                 "WHERE account_id=? AND chat_id=? AND message_id=?",
-                                 (forwarding.snapshot_json(snapshot), time.time(), str(account), str(chat), int(message)))
             self._add_reports(conn, delivery_id, [entry for entry in reports if entry])
             conn.commit()
             return updated.rowcount == 1
@@ -1650,7 +1671,8 @@ class CustodyStore:
                 f"FROM telegram_messages WHERE account_id=? AND chat_id=? AND message_id IN ({marks})",
                 (str(account_id), str(chat_id), *ids))}
             edits: Dict[int, List[sqlite3.Row]] = {}
-            for edit in conn.execute(_EDITS_OF_MESSAGES.format(marks=marks), (str(chat_id), *ids, str(account_id))):
+            for edit in conn.execute(_EDITS_OF_MESSAGES.format(marks=marks),
+                                     (str(chat_id), *ids, str(chat_id).isdigit(), str(account_id))):
                 edits.setdefault(int(edit["message_id"]), []).append(edit)
             after = None
             if queued:
@@ -1726,14 +1748,14 @@ class CustodyStore:
         files = [{"file_name": pathlib.PurePath(str(item["path"])).name, "source_path": str(item.get("source") or ""),
                   "copy_path": str(item["path"]), "sha256": str(item.get("sha256") or ""),
                   "size_bytes": item.get("size")} for item in outbox_files.records(payload)]
-        pinned_account = str(payload.get("account_id") or "").strip()
+        recorded_account = canonical_bot_id(payload.get(forwarding.EDIT_ACCOUNT) or payload.get("account_id"))
         return {
             # -1: the outbox has not yet asked this Host.
             **({"history_limitation": "Host history for reactions is unavailable: this receipt stays local."}
                if reaction and (reporting.get("version") != -1 or state != "pending")
                and reporting.get("explicit_completion") != 1
                and not any(entry["acked"] for entry in json.loads(row["reports_json"])) else {}),
-            **({"account_id": pinned_account} if pinned_account else {}),
+            **({"account_id": recorded_account} if recorded_account else {}),
             "state": ("held" if state == "pending" and str(row["last_error"]).startswith("Held:")
                       else "uncertain" if payload.get("_terminal_outcome") == "uncertain" else state),
             "attempts": int(row["attempts"]),

@@ -41,6 +41,8 @@ EDIT_REFRESHED = "_forward_source_refreshed"
 # call may be out, EDIT_UNKNOWN once an attempt began without its answer being stored, so Telegram may hold the edit.
 EDIT_BEGUN = "_edit_begun"
 EDIT_UNKNOWN = "_edit_unknown"
+# The separate bot that actually began the edit, even when Host reporting was not available.
+EDIT_ACCOUNT = "_edit_account_id"
 # Telegram's final refusal (400, 403) of a repost, stored in the commit that removes the call's marker.
 REFUSED_KEY = "_forward_refused"
 # Media that carries a caption (https://core.telegram.org/bots/api#copymessage: "New caption for media").
@@ -194,8 +196,11 @@ def observed_at(snapshot: Any) -> Optional[float]:
 
 def supersedes(new: Any, old: Any) -> bool:
     """Whether a description may replace the one recorded: not when Telegram's own times show it older, as a delayed
-    update of an earlier edit is."""
+    update of an earlier edit is. A delayed original cannot replace an edit at the same timestamp."""
     then, now = observed_at(old), observed_at(new)
+    if old and (old.get("edited_at") or old.get("known_as") == EDITED):
+        if not (new.get("edited_at") or new.get("known_as") == EDITED) and (now is None or now == then):
+            return False
     return then is None or now is None or now >= then
 
 

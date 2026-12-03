@@ -233,11 +233,16 @@ place may not act (Silent, Paused or unread), or at any Telegram refusal, includ
 first three are checked again just before each call. The model may ask again after an intermediate message. A
 restart discards requests. Turns that do not ask show nothing; no Host capability is needed.
 
-Large files: `telegram_send`'s registered description, the only connector text every Telegram focus receives
-whatever its notes say, lets the model ask a `too_large` or `failed` file's sender to share a download link
-there, open to no more people than had the file, never to publish private or work files or pass them beyond
-that audience, with fetch recipes for Yandex.Disk, Google Drive (confirm token over 100 MB) and Dropbox
-(`dl=1`). No own Bot API server runs.
+Large files: `too_large` or `failed` means the file did not reach the model. As the registered `telegram_send`
+description says, ask the sender for a download link only in the source conversation and only for the people
+who already had the file. Never ask them to publish private or work files openly or pass the file or link outside
+that audience; if the sender cannot share it that way, say so and leave it there. The tool description gives fetch
+recipes for Yandex.Disk, Google Drive (confirm token over 100 MB) and Dropbox (`dl=1`). No own Bot API server runs.
+
+If the original Telegram message is already public and its repost to the exact destination was explicitly requested,
+use `telegram_forward`. Telegram forwards the message itself without the model reading, downloading or uploading
+the file or obtaining a link. Source and destination permissions and Telegram's content protection still apply;
+private messages have no automatic permission for that transfer.
 
 ## Sending once (0.12.1)
 

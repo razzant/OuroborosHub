@@ -216,6 +216,10 @@ class ForwardEnded(RuntimeError):
     failed with these words; what Telegram confirmed stays delivered in its record, and nothing is tried again."""
 
 
+class EditAccountUncertain(RuntimeError):
+    """An unanswered private edit cannot be retried on a different or unestablished bot."""
+
+
 class LeaseLost(RuntimeError):
     """This attempt no longer holds its outbox row: another claim took it (a reload's runtime, or a claim after this
     lease expired). The row is the other attempt's to change. ``message_ids`` names the messages Telegram confirmed to
@@ -1821,11 +1825,20 @@ class TelegramTransportRuntime:
                 client = await self._owner_dm_client()
             if client is None:
                 raise self._unready()
+            private_edit = (lease.payload.get("method") == "editMessageText"
+                            and str(lease.payload.get("chat_id", "")).isdigit())
+            if (private_edit
+                    and (lease.payload.get(forwarding.EDIT_BEGUN) or lease.payload.get(forwarding.EDIT_UNKNOWN))):
+                past = (lease.payload.get(forwarding.EDIT_ACCOUNT) or lease.payload.get("account_id")
+                        or (lease.payload.get("_reporting") or {}).get("account_id"))
+                if not past or canonical_bot_id(past) != canonical_bot_id(self._bot_id):
+                    raise EditAccountUncertain("An earlier edit may have reached Telegram; the same bot cannot be "
+                                               "confirmed for a retry. Nothing is sent again.")
             account = self._ensure_pinned_account(lease.payload)
             thread_id = str(lease.payload.get("topic_id") or "")
             owner_binding = self._owner_place_binding(lease.payload, thread_id=thread_id)
             send_client = self._bound_owner_client(client, owner_binding) if owner_binding is not None else client
-            reporting = await self._resolved_reporting(lease.payload, account if condition is not None else "")
+            reporting = await self._resolved_reporting(lease.payload, account if condition is not None or private_edit else "")
             lease = replace(lease, payload={**lease.payload, "_reporting": reporting})
             calls.checkpoint(lease.payload)
 
@@ -1894,7 +1907,7 @@ class TelegramTransportRuntime:
             )
             return True
         except Exception as exc:
-            if isinstance(exc, AlbumIncomplete) or calls.open is not None or (
+            if isinstance(exc, (AlbumIncomplete, EditAccountUncertain)) or calls.open is not None or (
                     lease.payload.get("kind") == "operation" and isinstance(exc, TelegramApiError)
                     and not isinstance(exc, TelegramRequestNotSent) and exc.error_code == 0):
                 # Telegram may have performed the open send call or this mutation before the answer was lost, and
@@ -1906,6 +1919,10 @@ class TelegramTransportRuntime:
                 return True
             if lease.attempts >= _MAX_OUTBOX_ATTEMPTS:
                 payload = self.store.outbox_payload(lease.delivery_id)
+                if (payload.get("method") == "editMessageText" and str(payload.get("chat_id", "")).isdigit()
+                        and (payload.get(forwarding.EDIT_BEGUN) or payload.get(forwarding.EDIT_UNKNOWN))):
+                    self._end_uncertain(lease.delivery_id, _error(exc), attempts=lease.attempts)
+                    return True
                 # A recorded-call row gets here only through failures before a call and answers that Telegram did
                 # nothing; standalone B edits and moderation keep their earlier rule.
                 state = ("failed" if lease.conditional or _record_outbox_calls(payload, is_owner_bot=self.is_owner_bot)
@@ -2791,7 +2808,7 @@ async def _deliver(
             # never takes the message's recorded description for current while Telegram may hold this edit
             # (custody._edit_state): EDIT_BEGUN while it may be out; EDIT_UNKNOWN once an earlier attempt began and
             # left no answer. Telegram's answer that it did nothing removes EDIT_BEGUN only.
-            begun = {**payload, forwarding.EDIT_BEGUN: True,
+            begun = {**payload, forwarding.EDIT_BEGUN: True, forwarding.EDIT_ACCOUNT: account_id,
                      **({forwarding.EDIT_UNKNOWN: True} if forwarding.EDIT_BEGUN in payload else {})}
             if not store.start_outbox_call(lease.delivery_id, lease.attempts, begun):
                 raise LeaseLost("this attempt no longer holds the outbox row; nothing was sent")
@@ -2800,8 +2817,9 @@ async def _deliver(
             result = await client.operation(method, dict(parameters))
         except Exception as exc:
             if journal and _not_performed(exc):
-                store.checkpoint_outbox(lease.delivery_id, _without(payload, forwarding.EDIT_BEGUN),
-                                        attempts=lease.attempts)
+                keys = (forwarding.EDIT_BEGUN,) if payload.get(forwarding.EDIT_UNKNOWN) else (
+                    forwarding.EDIT_BEGUN, forwarding.EDIT_ACCOUNT)
+                store.checkpoint_outbox(lease.delivery_id, _without(payload, *keys), attempts=lease.attempts)
             raise
         report = delivery_report(
             lease.delivery_id, payload, part_id="0", state="delivered",
@@ -2809,7 +2827,9 @@ async def _deliver(
         )
         answered, refresh = _edit_refresh(_without(payload, forwarding.EDIT_BEGUN, forwarding.EDIT_UNKNOWN), method,
                                           parameters, result, account_id)
-        store.checkpoint_outbox(lease.delivery_id, answered, report=report, refresh=refresh)
+        if not store.checkpoint_outbox(lease.delivery_id, answered, report=report, refresh=refresh,
+                                      attempts=lease.attempts if journal else None) and journal:
+            raise LeaseLost("this attempt no longer holds the outbox row; its edit result was not stored")
         return {"kind": kind, "method": method, "result": result}
     if kind == forwarding.FORWARD_KIND:
         return await _deliver_forward(client, lease, store, before_send=before_send, account_id=account_id,
@@ -2922,11 +2942,15 @@ def _edit_refresh(payload: Dict[str, Any], method: str, parameters: Dict[str, An
     chat = result.get("chat")
     chat_id = chat.get("id") if isinstance(chat, dict) else None
     if (type(chat_id) is not int or str(chat_id) != str(parameters.get("chat_id"))
-            or str(result["message_id"]) != str(parameters.get("message_id")) or type(result.get("date")) is not int):
+            or str(result["message_id"]) != str(parameters.get("message_id")) or type(result.get("date")) is not int
+            or result["date"] <= 0 or not isinstance(result.get("text"), str)):
+        return answered, None
+    topic = result.get("message_thread_id") if result.get("is_topic_message") is True else None
+    if result.get("is_topic_message") is True and (type(topic) is not int or topic <= 0):
         return answered, None
     description = forwarding.snapshot_from_message(result, account_id, forwarding.EDITED)
-    answered[forwarding.EDIT_REFRESHED] = True
-    return answered, (account_id, str(chat_id), result["message_id"],
+    return answered, (account_id, str(chat_id), result["message_id"], str(topic or ""),
+                      _chat_forum(chat.get("type"), chat.get("is_forum"), topic),
                       forwarding.snapshot_json(description))
 
 
