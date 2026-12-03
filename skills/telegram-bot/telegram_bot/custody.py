@@ -344,14 +344,15 @@ def recorded_caption_edit(payload: Dict[str, Any]) -> bool:
     return payload.get("kind") == "operation" and payload.get("method") == "editMessageCaption"
 
 
-def caption_recorded_end(payload: Dict[str, Any]) -> Tuple[str, Any]:
+def caption_recorded_end(payload: Dict[str, Any], *, terminal_error: str = "") -> Tuple[str, Any]:
     """What the durable caption evidence says, even if a rolled-back worker wrote a different outcome."""
     if isinstance(payload.get("_operation_result"), dict):
         return "delivered", {"kind": "operation", "method": "editMessageCaption", "result": payload["_operation_result"]}
     if CALL_STARTED in payload:
-        return "uncertain", "Telegram editMessageCaption has no confirmed answer; nothing is sent again."
+        reason = terminal_error if payload.get("_terminal_outcome") == "uncertain" else ""
+        return "uncertain", reason or "Telegram editMessageCaption has no confirmed answer; nothing is sent again."
     if payload.get(forwarding.CAPTION_REFUSED):
-        return "failed", payload[forwarding.CAPTION_REFUSED]
+        return "failed", str(payload[forwarding.CAPTION_REFUSED])[:500]
     return "", None
 
 
@@ -1759,34 +1760,51 @@ class CustodyStore:
                         continue
                     report = entry["payload"]
                     if (report.get("message") or {}).get("method") == "editMessageCaption":
-                        payload = conn.execute("SELECT payload_json FROM outbox WHERE delivery_id=?", (delivery_id,)).fetchone()
-                        report = self._caption_report(delivery_id, json.loads(payload[0]), entries, index)
+                        return self._caption_report(conn, delivery_id, index, now)
                     return delivery_id, index, report
         return None
 
-    @staticmethod
-    def _caption_report(delivery_id, payload, entries, index):
-        """Project a rolled-back worker's pending report from the same evidence as the public receipt."""
-        report = entries[index]["payload"]
-        end, value = caption_recorded_end(payload)
-        if not end or end == "failed" or (end == "uncertain" and report["state"] == end):
-            return report  # preserve ordinary refusals and the actual failure if the capable worker wrote it
-        if report["state"] != end and any(e["payload"]["state"] == end for e in entries):
-            return None  # a contradictory status gets no Host submission, even if the correct report already landed
-        if end == "delivered":
-            return delivery_report(delivery_id, payload, part_id="0", state=end, receipt=value["result"])
-        return delivery_report(delivery_id, payload, part_id="status", state=end, error=value)
+    def _caption_report(self, conn, delivery_id, index, now):
+        """Reconcile an obsolete pending report before handing any payload to the Host."""
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT payload_json,last_error,reports_json FROM outbox WHERE delivery_id=?",
+                           (delivery_id,)).fetchone()
+        entries = json.loads(row["reports_json"])
+        entry = entries[index]
+        if entry["acked"] or entry.get("superseded") or entry["available_at"] > now:
+            return delivery_id, index, None
+        payload = json.loads(row["payload_json"])
+        end, value = caption_recorded_end(payload, terminal_error=row["last_error"])
+        report = entry["payload"]
+        if not end:
+            return delivery_id, index, report
+        desired = (delivery_report(delivery_id, payload, part_id="0", state=end, receipt=value["result"])
+                   if end == "delivered" else delivery_report(delivery_id, payload, part_id="status", state=end, error=value))
+        if desired == report:
+            return delivery_id, index, report
+        entry["superseded"] = True
+        # An acknowledged Host key is immutable, even if it has an obsolete reason. Never claim we corrected it.
+        host_key = ("account_id", "part_id", "state")  # delivery_id is shared by all entries of this row
+        if desired and not any(
+            e["payload"] == desired and not e.get("superseded")
+            or e["acked"] and all(e["payload"][key] == desired[key] for key in host_key)
+            for e in entries
+        ):
+            entries.append({"payload": desired, "acked": False, "attempts": 0, "available_at": now, "error": ""})
+            index, report = len(entries) - 1, desired
+        else:
+            report = None
+        self._write_reports(conn, delivery_id, entries)
+        conn.commit()
+        return delivery_id, index, report
 
-    def finish_delivery_report(self, delivery_id, index, *, error="", superseded=False):
+    def finish_delivery_report(self, delivery_id, index, *, error=""):
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             entries = json.loads(conn.execute("SELECT reports_json FROM outbox WHERE delivery_id=?", (delivery_id,)).fetchone()[0])
             entry = entries[index]
-            if superseded:
-                entry["superseded"] = True
-            else:
-                entry["attempts"] += 1
-                entry.update(acked=not error, error=error, available_at=time.time() + min(300, 2 ** min(entry["attempts"], 8)))
+            entry["attempts"] += 1
+            entry.update(acked=not error, error=error, available_at=time.time() + min(300, 2 ** min(entry["attempts"], 8)))
             self._write_reports(conn, delivery_id, entries)
             conn.commit()
 
@@ -1910,16 +1928,16 @@ class CustodyStore:
                         provider_receipt = provider_receipt or outcome
                     state, error = recorded, cause
         elif recorded_caption_edit(payload) and state in ("delivered", "failed"):
-            recorded, outcome = caption_recorded_end(payload)
+            recorded, outcome = caption_recorded_end(payload, terminal_error=error)
             if recorded == "delivered":
                 provider_receipt = outcome
                 if state != recorded:
                     note = "Read from this caption edit's confirmed answer; nothing is sent again."
                 state, error = recorded, ""
-            elif recorded == "uncertain" and payload.get("_terminal_outcome") != "uncertain":
+            elif recorded == "uncertain":
                 state, error = recorded, outcome
             elif recorded == "failed":
-                state, error = recorded, str(outcome)[:500]
+                state, error = recorded, outcome
         # The bytes a file send was queued with (0.12.1); a row queued earlier names only its path, unproven.
         files = [{"file_name": pathlib.PurePath(str(item["path"])).name, "source_path": str(item.get("source") or ""),
                   "copy_path": str(item["path"]), "sha256": str(item.get("sha256") or ""),

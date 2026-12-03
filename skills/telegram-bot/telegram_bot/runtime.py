@@ -1775,8 +1775,7 @@ class TelegramTransportRuntime:
             return False
         delivery_id, index, payload = pending
         if payload is None:
-            self.store.finish_delivery_report(delivery_id, index, superseded=True)
-            return True
+            return True  # custody retired an obsolete report without calling the Host
         try:
             if is_reaction_report(payload):
                 # Whatever froze this report, it reaches only a Host that will not count it as speech.
@@ -2989,8 +2988,13 @@ def _caption_refusal(exc: BaseException, parameters: Dict[str, Any], target: Dic
             and "message is not modified" in exc.description.casefold()):
         return None
     snapshot = target["snapshot"] or {}
-    contradicted = not snapshot or not forwarding.caption_matches(parameters, snapshot.get("text", ""))
-    return {forwarding.CAPTION_REFUSED: str(exc), **({forwarding.EDIT_UNKNOWN: True} if contradicted else {})}
+    wire, mode = parameters["caption"], parameters.get("parse_mode", "")
+    # A 400 returns no Message. Preserve the snapshot only for provably plain equality, without guessing entities
+    # from rendered HTML. Literal angle brackets in Markdown text were escaped before it was queued.
+    unchanged = (target["edits"] == "settled" and not snapshot.get("entities")
+                 and (mode == "" or (mode == "HTML" and "<" not in wire))
+                 and forwarding.caption_visible(wire, mode) == snapshot.get("text"))
+    return {forwarding.CAPTION_REFUSED: str(exc), **({forwarding.EDIT_UNKNOWN: True} if not unchanged else {})}
 
 
 def _caption_edit_matches(payload: Dict[str, Any], parameters: Dict[str, Any], result: Dict[str, Any],

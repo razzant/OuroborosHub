@@ -9,8 +9,9 @@
   prior caption if observed. Delivered history shows the caption Telegram returned.
 - `telegram_forward` refuses a repost while a caption edit is pending or its outcome is unknown. After a confirmed edit
   it reads the updated description. A lost answer, a 5xx or a crash after the recorded call starts ends the edit
-  `uncertain`, without another call. 0.15.0 cannot call the new method; after re-upgrade durable answers and call markers
-  govern the receipt even if the older worker wrote a failure.
+  `uncertain`, without another call. A “message is not modified” refusal preserves a known identical plain caption,
+  but does not certify unseen formatting or link targets. After rollback, durable answers, refusals and call markers
+  govern the receipt and replace obsolete pending reports without changing acknowledged reports.
 
 ## 0.15.0
 

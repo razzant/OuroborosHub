@@ -987,16 +987,18 @@ follows the text edit's order and place check, and records the provider call bef
 ([Sending once](#sending-once-0121)). A whole Telegram answer that it did nothing (400, 401, 403, 404, 429) or a
 provably unsent call allows a bounded retry. A lost or invalid answer, 5xx, crash or expired lease with an open call
 ends `uncertain` without another edit. Telegram can answer 400 when the requested caption is already present. That
-refusal is final; if it contradicts the recorded caption, reposts are refused until a fresh confirmation. Only a full
-answer matching the message, topic, media and expected visible caption confirms the edit. The description updates in the same commit as that answer, subject to
+refusal is final. Reposts can keep using an identical plain caption; if the text differs or formatting and links cannot
+be verified from the saved description and the request, the source stays unknown until a fresh confirmation. Only a
+full answer matching the message, topic, media and expected visible caption confirms the edit. The description updates in the same commit as that answer, subject to
 the same Telegram edit-date check as text. A pending or unconfirmed edit blocks reposts of the old description
 (`source_changing` or `source_content_unknown`).
 
 **Upgrade.** The same tables and rows remain readable; the text-only edit index is replaced with one that also finds
 caption edits. After a rollback 0.15.0 cannot issue a queued caption edit or account for one when checking a repost's
-source. Back on 0.15.1 a saved confirmed answer or a still-open call controls both the receipt and unsent reports,
-even if 0.15.0 marked the row `failed`. Neither is asked again; an earlier claim without a call marker is not evidence
-that Telegram was asked.
+source. Back on 0.15.1 a saved answer, refusal or still-open call controls both the receipt and unsent reports,
+even if 0.15.0 marked the row `failed`. An obsolete pending report is superseded before a correction is submitted;
+acknowledged reports remain as sent. There is no new Telegram edit. An earlier claim without a call marker is not
+evidence that Telegram was asked.
 
 ## Earlier upgrades
 

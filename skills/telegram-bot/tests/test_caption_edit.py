@@ -638,6 +638,40 @@ def test_not_modified_with_different_retained_words_invalidates_repost_until_a_c
     assert source["messages"][0]["text"] == "newer"
 
 
+@pytest.mark.parametrize(("caption", "retained_link", "edit_args", "current"), [
+    ("Guide", True, {"text": "[Guide](https://new.example)"}, False),
+    ("Guide", False, {"text": "[Guide](https://new.example)"}, False),
+    ("Guide", True, {"text": "Guide", "markdown": False}, False),
+    ("A & < B", False, {"text": "A & < B"}, True),
+    ("Guide", False, {"text": "Guide", "markdown": False}, True),
+    ("", False, {"clear_caption": True}, True),
+])
+def test_not_modified_certifies_only_a_matching_plain_description(tmp_path, caption, retained_link, edit_args, current):
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    if retained_link or caption == "A & < B":
+        wire.answer("sendVideo", {"message_id": 91, "date": 1_800_000_000, "chat": {"id": int(DM), "type": "private"},
+                                  "from": BOT_USER, "video": {"file_id": "video", "file_unique_id": "u-own"},
+                                  "caption": caption, **({"caption_entities": [
+                                      {"type": "text_link", "offset": 0, "length": 5, "url": "https://old.example"}]}
+                                      if retained_link else {})})
+    message = own_video(tmp_path, value, caption=caption)
+    before = value.store.caption_edit_target(BOT, DM, message)["snapshot"]
+    assert before["text"] == caption and bool(before.get("entities")) is retained_link
+    wire.answer("editMessageCaption", TelegramApiError("editMessageCaption", "Bad Request: message is not modified", 400))
+    assert edit_tool(tmp_path)(**call(message, **edit_args))["ok"]
+    drain(value)
+    receipt = value.store.delivery_receipt("telegram-operation:cap")
+    assert receipt["state"] == "failed" and "message is not modified" in receipt["error"]
+    assert len(wire.sent("editMessageCaption")) == 1
+    assert value.store.caption_edit_target(BOT, DM, message)["snapshot"] == before
+    repost = forward_tool(tmp_path)(account_id=BOT, chat_id="-200", from_chat_id=DM, message_ids=[message], request_id="f")
+    if current:
+        assert repost["retry_arguments"]["source"]["messages"][0]["text"] == caption
+    else:
+        assert repost["code"] == "source_content_unknown"
+
+
 def test_unmarked_rollback_claims_are_not_evidence_of_a_caption_call(tmp_path):
     wire = Wire()
     value = worker(tmp_path, wire)
@@ -651,8 +685,11 @@ def test_unmarked_rollback_claims_are_not_evidence_of_a_caption_call(tmp_path):
     assert value.store.delivery_receipt("telegram-operation:cap")["state"] == "delivered"
 
 
-@pytest.mark.parametrize("answered", [False, True])
-def test_rollback_failure_does_not_override_caption_receipt_or_host_report(tmp_path, monkeypatch, answered):
+@pytest.mark.parametrize(("evidence", "old_acked"), [
+    ("open", False), ("answered", False), ("answered_no_report", False),
+    ("refused", False), ("refused", True),
+])
+def test_rollback_failure_does_not_override_caption_receipt_or_host_report(tmp_path, monkeypatch, evidence, old_acked):
     from test_forward import Crash
     from telegram_bot.custody import CALL_STARTED
     from telegram_bot.delivery import delivery_report
@@ -663,6 +700,7 @@ def test_rollback_failure_does_not_override_caption_receipt_or_host_report(tmp_p
     assert edit_tool(tmp_path)(**call(message, text="**after**"))["ok"]
     delivery_id = "telegram-operation:cap"
 
+    answered = evidence.startswith("answered")
     if answered:
         def crashed(*args, **kwargs):
             raise Crash()  # Telegram's answer and its report are already checkpointed, before final state moves.
@@ -675,26 +713,51 @@ def test_rollback_failure_does_not_override_caption_receipt_or_host_report(tmp_p
         assert "_operation_result" in payload
     else:
         payload = value.store.outbox_payload(delivery_id)
-        payload[CALL_STARTED] = {"part": 0, "method": "editMessageCaption"}
+        if evidence == "refused":
+            payload[forwarding.CAPTION_REFUSED] = "Telegram rejected the caption (400): message is not modified"
+        else:
+            payload[CALL_STARTED] = {"part": 0, "method": "editMessageCaption"}
         payload["_reporting"]["version"] = 1
 
-    # A 0.15.0 worker could not finish this row after its bot identity changed. Keep its pending failure report too.
+    # A 0.15.0 worker could not finish this row after its bot identity changed. Keep its report as evidence.
     old_failure = delivery_report(delivery_id, payload, part_id="status", state="failed", error="bot changed")
+    obsolete = {"payload": old_failure, "available_at": 1, "acked": old_acked, "attempts": int(old_acked)}
     with sqlite3.connect(value.store.path) as db:
         prior = json.loads(db.execute("SELECT reports_json FROM outbox WHERE delivery_id=?", (delivery_id,)).fetchone()[0])
+        if evidence == "answered_no_report":
+            prior = []
         db.execute("UPDATE outbox SET state='failed',failed_at=created_at,last_error='bot changed',"
-                   "payload_json=?,reports_json=?,report_due_at=1 WHERE delivery_id=?",
-                   (json.dumps(payload), json.dumps([{"payload": old_failure, "available_at": 1, "acked": False,
-                                                      "attempts": 0}, *prior]), delivery_id))
+                   "payload_json=?,reports_json=?,report_due_at=? WHERE delivery_id=?",
+                   (json.dumps(payload), json.dumps([obsolete, *prior]), int(not old_acked), delivery_id))
 
     drain(value)
-    expected = "delivered" if answered else "uncertain"
+    expected = "delivered" if answered else "failed" if evidence == "refused" else "uncertain"
     receipt = value.store.delivery_receipt(delivery_id)
     assert receipt["state"] == expected and "bot changed" not in receipt["error"]
-    (report,) = [r for r in reports(value) if r["delivery_id"] == delivery_id]
-    assert report["state"] == expected and len(wire.sent("editMessageCaption")) == int(answered)
+    submit = value.submitter.report_delivery
+
+    async def check_pending(report):
+        if report["delivery_id"] == delivery_id:
+            old, current = value.store.delivery_receipt(delivery_id)["history_reports"]
+            assert old["superseded"] and not current["acked"] and current["payload"] == report
+        await submit(report)
+
+    monkeypatch.setattr(value.submitter, "report_delivery", check_pending)
+    sent = [r for r in reports(value) if r["delivery_id"] == delivery_id]
+    history = value.store.delivery_receipt(delivery_id)["history_reports"]
+    assert len(wire.sent("editMessageCaption")) == int(answered)
+    if old_acked:
+        assert not sent and history == [obsolete]
+        assert receipt["error"] == payload[forwarding.CAPTION_REFUSED]
+        return
+    (report,) = sent
+    assert report["state"] == expected
+    assert history[0] == {**obsolete, "superseded": True}
+    assert len(history) == 2 and history[1]["acked"] and history[1]["payload"] == report
     if answered:
         assert report["message"]["replacement_caption"] == "after"
+    else:
+        assert report["message"]["error"] == receipt["error"]
 
 
 def test_caption_and_neighbor_operations_refuse_cross_method_request_id_reuse(tmp_path):
