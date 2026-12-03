@@ -1840,6 +1840,8 @@ class TelegramTransportRuntime:
                 if repost:
                     # Likewise only the messages as checked are repeated (also after the place).
                     await self._recheck_repost(lease.payload, account, lease.delivery_id)
+                    if not self._client_is_current(client, account):
+                        raise PlaceHeld(PLACE_POLICY_UNREAD)
 
             receipt = await _deliver(
                 send_client, lease, self.store, before_send=before_send, account_id=account,
@@ -2095,8 +2097,7 @@ class TelegramTransportRuntime:
                     place_binding=owner_binding,
                 )
                 # The client/identity can change while the place is read. Do not show with the old or new bot.
-                if (self._client is not client or canonical_bot_id(self._bot_id) != account
-                        or (not self.is_owner_bot and str(self.token_provider() or "").strip() != self._client_token)):
+                if not self._client_is_current(client, account):
                     ended.extend(rows)
                     continue
                 # A reply delivered, the turn's end or the cap met during those awaits ends a request unsent.
@@ -2123,6 +2124,15 @@ class TelegramTransportRuntime:
             for key in {(str(row["chat_id"]), str(row["topic_id"] or "")) for row in ended} - live_conv_keys:
                 self._typing_sent_at.pop(key, None)
         return sent
+
+    def _client_is_current(self, client: TelegramClient, account: str) -> bool:
+        """This attempt still uses the locally authenticated client for the current configuration (no provider call)."""
+        if self._client is not client or not account or canonical_bot_id(self._bot_id) != account:
+            return False
+        if self.is_owner_bot:
+            return True
+        token = str(self.token_provider() or "").strip()
+        return bool(token) and token == self._client_token
 
     async def _resolved_reporting(self, payload: Dict[str, Any], account_id: str = "") -> Dict[str, Any]:
         reporting = dict(payload.get("_reporting") or {"version": 0})
@@ -2608,16 +2618,7 @@ def _recorded_end(payload: Dict[str, Any]) -> Tuple[str, Any]:
     """
     kind = str(payload.get("kind") or "message")
     if kind == forwarding.FORWARD_KIND:
-        if forwarding.REFUSED_KEY in payload:
-            return "failed", forwarding.refused_words(payload)
-        if "_sent_media" not in payload:
-            return "", None
-        end, messages = forwarding.answer_end(payload, payload["_sent_media"])
-        if end == "delivered":
-            return "delivered", forwarding.forward_receipt(payload, messages)
-        if end == "uncertain":
-            return "uncertain", _error(UnconfirmedSend(forwarding.provider_method(payload)))
-        return "failed", forwarding.outcome_words(payload, end, len(messages))  # as ForwardEnded's words
+        return forwarding.recorded_end(payload, call_open=CALL_STARTED in payload)
     if kind == "moderation":
         if "_moderation_result" not in payload:
             return "", None
@@ -2916,12 +2917,16 @@ def _edit_refresh(payload: Dict[str, Any], method: str, parameters: Dict[str, An
     forwarding.EDIT_REFRESHED). Any other answer refreshes nothing, so a repost of that message is refused until a
     description is current again (custody._edit_state)."""
     answered = {**payload, "_operation_result": result}
-    if (method != "editMessageText" or not account_id or not names_message(result)
-            or not isinstance(result.get("chat"), dict) or type(result.get("date")) is not int):
+    if method != "editMessageText" or not account_id or not names_message(result):
+        return answered, None
+    chat = result.get("chat")
+    chat_id = chat.get("id") if isinstance(chat, dict) else None
+    if (type(chat_id) is not int or str(chat_id) != str(parameters.get("chat_id"))
+            or str(result["message_id"]) != str(parameters.get("message_id")) or type(result.get("date")) is not int):
         return answered, None
     description = forwarding.snapshot_from_message(result, account_id, forwarding.EDITED)
     answered[forwarding.EDIT_REFRESHED] = True
-    return answered, (account_id, str(parameters.get("chat_id") or ""), int(result["message_id"]),
+    return answered, (account_id, str(chat_id), result["message_id"],
                       forwarding.snapshot_json(description))
 
 

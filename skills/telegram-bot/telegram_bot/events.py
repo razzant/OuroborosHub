@@ -6,7 +6,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 import re
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 from .api import CLOUD_DOWNLOAD_LIMIT
 
@@ -89,6 +89,8 @@ class TelegramEvent:
     message: Dict[str, Any]
     text: str
     facts: Optional[list[str]] = None
+    # Repost custody needs the exact contact, not the ordinary ingress summary.
+    forward_contact: Optional[Dict[str, Any]] = None
 
     def in_thread(self, thread_id: str) -> TelegramEvent:
         """Keep all three route projections of a resolved topic in sync."""
@@ -100,6 +102,7 @@ class TelegramEvent:
 
     def to_dict(self) -> Dict[str, Any]:
         result = asdict(self)
+        result.pop("forward_contact")
         if self.facts is None:
             result.pop("facts")
         return result
@@ -236,6 +239,7 @@ def parse_telegram_update(
         message=message_fact,
         text=text,
         facts=telegram_wake_facts(message, bot_id, bot_username, words) if places else None,
+        forward_contact=_contact_facts(message) if not group_only else None,
     )
 
 
@@ -520,6 +524,15 @@ def _paid_media(paid: Dict[str, Any]) -> str:
             items.append(str(item.get("type") or "item"))
     stars = f"for {paid['star_count']} Telegram Stars" if paid.get("star_count") is not None else ""
     return _join("paid media", stars, f"({len(items)} items: {', '.join(items)})" if items else "")
+
+
+def _contact_facts(message: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """Exact Bot API Contact fields, including the raw, possibly multiline vCard."""
+    contact = message.get("contact")
+    if not isinstance(contact, dict):
+        return None
+    return {key: contact[key] for key in ("phone_number", "first_name", "last_name", "user_id", "vcard")
+            if key in contact}
 
 
 def _non_text(message: Dict[str, Any]) -> list:

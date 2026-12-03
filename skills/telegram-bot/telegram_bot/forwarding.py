@@ -21,7 +21,7 @@ import json
 from datetime import datetime
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
-from .events import _AUDIO_SUFFIXES, _VIDEO_SUFFIXES, _attachments, _non_text, _time_facts
+from .events import _AUDIO_SUFFIXES, _VIDEO_SUFFIXES, _attachments, _contact_facts, _non_text, _time_facts
 
 FORWARD_KIND = "forward"
 MODES = ("forward", "copy")
@@ -104,7 +104,7 @@ def _media(attachments: Any) -> list:
 
 
 def _snapshot(*, known_as: str, sender: Dict[str, Any], times: Mapping[str, Any], text: str, entities: Any,
-              media: list, other: Any, message: Mapping[str, Any]) -> Dict[str, Any]:
+              media: list, other: Any, contact: Optional[Dict[str, Any]], message: Mapping[str, Any]) -> Dict[str, Any]:
     # ``sender`` posted it in this chat; on a forward, ``forward_origin`` names whose words they first were.
     snapshot: Dict[str, Any] = {"v": _VERSION, "known_as": known_as, "sender": sender}
     snapshot.update({key: times[key] for key in ("sent_at", "edited_at") if times.get(key)})
@@ -117,6 +117,8 @@ def _snapshot(*, known_as: str, sender: Dict[str, Any], times: Mapping[str, Any]
         snapshot["media"] = media
     if isinstance(other, list) and other:
         snapshot["other_content"] = other
+    if contact is not None:
+        snapshot["contact"] = contact
     if isinstance(message.get("forward_origin"), dict):
         snapshot["forward_origin"] = message["forward_origin"]
     if message.get("is_automatic_forward") is True:
@@ -143,16 +145,19 @@ def snapshot_from_event(event: Any) -> Dict[str, Any]:
     message = event.message if isinstance(event.message, Mapping) else {}
     entities = message.get("entities") if message.get("entities") else message.get("caption_entities")
     return _snapshot(known_as=RECEIVED, sender=sender, times=message, text=event.text, entities=entities,
-                     media=_media(message.get("attachments")), other=message.get("non_text"), message=message)
+                     media=_media(message.get("attachments")), other=message.get("non_text"),
+                     contact=event.forward_contact, message=message)
 
 
 def snapshot_from_message(result: Mapping[str, Any], account_id: str, known_as: str) -> Dict[str, Any]:
-    """A message this bot put into a chat, from Telegram's own answer to that call (a whole Message). This bot is its
-    sender; a forward's words stay their origin's (``forward_origin``), never this bot's."""
+    """A whole Message from the provider. An edit's sender need not be the bot that edited it."""
     chat = result.get("sender_chat") if isinstance(result.get("sender_chat"), Mapping) else None
     user = result.get("from") if isinstance(result.get("from"), Mapping) else {}
     who = chat or user
-    sender: Dict[str, Any] = {"id": str(who.get("id") or account_id), "self": True}
+    sending = known_as != EDITED
+    sender: Dict[str, Any] = {"id": str(who.get("id") or (account_id if sending else ""))}
+    if sending:
+        sender["self"] = True
     name = _name(who.get("first_name"), who.get("last_name")) or str(who.get("title") or "")
     if name:
         sender["name"] = name
@@ -160,7 +165,7 @@ def snapshot_from_message(result: Mapping[str, Any], account_id: str, known_as: 
         sender["username"] = str(who["username"])
     if chat is not None:
         sender["is_chat"] = True
-    else:
+    elif user.get("is_bot") is True or (sending and not user):
         sender["is_bot"] = True
     date = result.get("date") if type(result.get("date")) is int else None
     edited = result.get("edit_date") if type(result.get("edit_date")) is int else None
@@ -168,7 +173,7 @@ def snapshot_from_message(result: Mapping[str, Any], account_id: str, known_as: 
     return _snapshot(known_as=known_as, sender=sender, times=_time_facts(date, edited),
                      text=str(result.get("text") or result.get("caption") or ""), entities=entities,
                      media=_media([item.to_dict() for item in _attachments(dict(result))]),
-                     other=_non_text(dict(result)), message=result)
+                     other=_non_text(dict(result)), contact=_contact_facts(result), message=result)
 
 
 def snapshot_json(snapshot: Mapping[str, Any]) -> str:
@@ -452,6 +457,22 @@ def outcome_words(payload: Mapping[str, Any], state: str, confirmed: int) -> str
             "Nothing is sent again.")
 
 
+def recorded_end(payload: Mapping[str, Any], *, call_open: bool) -> tuple[str, Any]:
+    """Interpret a repost's stored evidence for both the worker and a terminal receipt after rollback."""
+    end, messages = answer_end(payload, payload["_sent_media"]) if "_sent_media" in payload else ("", None)
+    if end == "uncertain":
+        return "uncertain", f"Telegram {provider_method(payload)} did not return a usable answer. Nothing is sent again."
+    if call_open:
+        return "uncertain", f"No answer was recorded for the open {provider_method(payload)} call. Nothing is sent again."
+    if REFUSED_KEY in payload:
+        return "failed", refused_words(payload)
+    if end == "delivered":
+        return "delivered", forward_receipt(payload, messages)
+    if end:
+        return "failed", outcome_words(payload, end, len(messages))
+    return "", None
+
+
 def receipt_message(answer: Mapping[str, Any], *, words: bool = False) -> Dict[str, Any]:
     """One message a repeat created, as Telegram's answer names it: its id, and from a whole Message (forwardMessage)
     its time, album, forward_origin (origin_facts) and media, never a file id; with ``words``, also what it says
@@ -477,6 +498,9 @@ def receipt_message(answer: Mapping[str, Any], *, words: bool = False) -> Dict[s
             other = _non_text(dict(answer))
             if other:
                 repeated["other_content"] = other
+            contact = _contact_facts(answer)
+            if contact is not None:
+                repeated["contact"] = contact
             message["repeated"] = repeated
     return message
 

@@ -27,6 +27,7 @@ BOT = "9"
 BOT_USER = {"id": 9, "is_bot": True, "username": "presence_bot", "first_name": "Presence"}
 GROUP = {"id": -200, "type": "supergroup", "title": "Plain"}
 FORUM = {"id": -100, "type": "supergroup", "title": "Forum", "is_forum": True}
+CHANNEL = {"id": -300, "type": "channel", "title": "Reading Club"}
 ANN = {"id": 55, "first_name": "Ann", "last_name": "Lee", "username": "ann"}
 DM = "55"
 # Above the 20 MiB a bot may download: such a file never reaches the bot, but Telegram can still repeat it.
@@ -323,6 +324,40 @@ def test_a_forward_shows_who_posted_it_here_and_whose_words_they_first_were(tmp_
     assert "sent_at" in origin and "-1009" not in json.dumps(shown)  # the origin's numeric ids stay in custody
 
 
+def test_contact_in_repost_source_and_full_forward_answer_preserves_exact_vcard(tmp_path):
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    contact = {"phone_number": "+12025550101", "first_name": "Fictional", "last_name": "Reader",
+               "vcard": "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Fictional Reader\r\nNOTE:" + "x" * 4100
+               + "\r\nEMAIL:reader@example.invalid\r\nEND:VCARD\r\n"}
+    update = said(20, 7, text="")
+    update["message"]["contact"] = contact
+    event = parse_telegram_update(update, bot_account_id=BOT, places=True)
+    assert event.to_dict()["message"]["non_text"] == [
+        {"kind": "contact", "description": "Fictional Reader +12025550101"}]
+    assert "vcard" not in json.dumps(event.to_dict())
+    heard(value.store, update)
+    tool = forward_tool(tmp_path)
+    call = {"account_id": BOT, "chat_id": DM, "from_chat_id": "-200", "message_ids": [7], "request_id": "contact"}
+    first = tool(**call)["retry_arguments"]
+    assert first["source"]["messages"][0]["contact"] == contact
+
+    changed = {**contact, "vcard": contact["vcard"].replace("reader@", "library@")}
+    heard(value.store, {"update_id": 21, "message": {**update["message"], "contact": changed}})
+    current = tool(**first)["retry_arguments"]
+    assert current["source"]["messages"][0]["contact"] == changed
+    assert current["source"]["revision"] != first["source"]["revision"]
+    assert tool(**current)["state"] == "queued"
+    # Only Telegram's full reply proves what appeared. Deliberately return a third exact card.
+    returned = {**contact, "vcard": contact["vcard"].replace("reader@", "desk@")}
+    wire.answer("forwardMessage", wire._message(DM, contact=returned))
+    drain(value)
+    assert wire.sent("forwardMessage") == [{"chat_id": DM, "from_chat_id": "-200", "message_id": 7}]
+    (report,) = reports(value)
+    assert report["message"]["repeated"]["contact"] == returned
+    assert report["text"] == ""
+
+
 def test_a_file_name_the_parser_may_have_made_up_is_not_shown_as_the_senders(tmp_path):
     value = worker(tmp_path, Wire())
 
@@ -560,12 +595,18 @@ def test_after_a_rollback_and_back_the_receipt_reads_the_reposts_own_record(tmp_
     queue(tool, account_id=BOT, chat_id=DM, from_chat_id="-200", message_ids=[7], request_id="answered")
     queue(tool, account_id=BOT, chat_id=DM, from_chat_id="-200", message_ids=[8], request_id="open")
     queue(tool, account_id=BOT, chat_id=DM, from_chat_id="-200", message_ids=[7], request_id="untouched")
+    queue(tool, account_id=BOT, chat_id=DM, from_chat_id="-200", message_ids=[7], request_id="refused")
+    heard(value.store, video(22, 10, album="sample"), video(23, 11, album="sample"))
+    queue(tool, account_id=BOT, chat_id=DM, from_chat_id="-200", message_ids=[10, 11], request_id="partial")
     answer = {"message_id": 950, "date": 1_800_000_000, "chat": {"id": 55, "type": "private"}, "from": BOT_USER}
     # 0.15.0 stored an answer or an open call, then 0.14.1 (which never reposts) ended each row failed.
     with sqlite3.connect(tmp_path / "custody.sqlite3") as db:
         for request_id, extra in (("answered", {"_sent_media": answer}),
                                   ("open", {CALL_STARTED: {"part": 0, "method": "forwardMessage"}}),
-                                  ("untouched", {})):
+                                  ("untouched", {}),
+                                  ("refused", {forwarding.REFUSED_KEY: {"method": "forwardMessage", "error_code": 403,
+                                                                        "description": DESCRIPTIONS[403]}}),
+                                  ("partial", {"_sent_media": [{"message_id": 951}]})):
             delivery_id = f"telegram-forward:{request_id}"
             (stored,) = db.execute("SELECT payload_json FROM outbox WHERE delivery_id=?", (delivery_id,)).fetchone()
             db.execute("UPDATE outbox SET state='failed', attempts=5, failed_at=1, lease_until=0, last_error=?, "
@@ -578,10 +619,19 @@ def test_after_a_rollback_and_back_the_receipt_reads_the_reposts_own_record(tmp_
     read = make_receipt_tool(SimpleNamespace(get_state_dir=lambda: str(tmp_path)))
     answered = read(request_id="answered", operation="forward")
     assert answered["state"] == "delivered" and "own record" in answered["note"]
+    assert not answered["error"]
     assert answered["provider_receipt"]["messages"] == [{"message_id": 950, "date": 1_800_000_000}]
     assert read(request_id="open", operation="forward")["state"] == "uncertain"
     untouched = read(request_id="untouched", operation="forward")
     assert untouched["state"] == "failed" and "note" not in untouched
+    refused = read(request_id="refused", operation="forward")
+    assert refused["state"] == "failed" and f"(403): {DESCRIPTIONS[403]}" in refused["error"]
+    partial = read(request_id="partial", operation="forward")
+    assert partial["state"] == "failed" and "forwarded 1 of the 2 messages" in partial["error"]
+    assert partial["confirmed_messages"] == [{"message_id": 951}]
+    with sqlite3.connect(tmp_path / "custody.sqlite3") as db:
+        assert {r[0] for r in db.execute("SELECT last_error FROM outbox")} == {
+            "unsupported Telegram outbox kind: forward"}
 
 
 @pytest.mark.parametrize("outcome", [TelegramApiError("request", "TimeoutError"), Crash()])
@@ -687,6 +737,37 @@ def test_a_newer_description_after_queueing_ends_the_repost_unsent(tmp_path):
     assert fresh["retry_arguments"]["source"]["messages"][0]["text"] == "second words"
 
 
+@pytest.mark.parametrize("where", ["place", "source"])
+def test_repost_waits_when_local_config_changes_during_async_dispatch_checks(tmp_path, monkeypatch, where):
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    heard(value.store, said(20, 7))
+    queue(forward_tool(tmp_path), account_id=BOT, chat_id=DM, from_chat_id="-200", message_ids=[7],
+          mode="copy", request_id="config")
+    token = "fake-token"
+    monkeypatch.setattr(value, "token_provider", lambda: token)
+    target, name = ((value.submitter, "place_hold") if where == "place" else (value, "_recheck_repost"))
+    original = getattr(target, name)
+
+    async def change_during_check(*args, **kwargs):
+        nonlocal token
+        await asyncio.sleep(0)
+        token = ""
+        return await original(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(target, name, change_during_check)
+        assert asyncio.run(value.process_one_outbox())
+    key = "telegram-forward:config"
+    assert not wire.calls and CALL_STARTED not in value.store.outbox_payload(key)
+    receipt = value.store.delivery_receipt(key)
+    assert receipt["state"] == "held" and receipt["attempts"] == 0
+    token = "fake-token"
+    drain(value)
+    assert wire.sent("copyMessage") == [{"chat_id": DM, "from_chat_id": "-200", "message_id": 7}]
+    assert value.store.delivery_receipt(key)["state"] == "delivered"
+
+
 def test_the_bots_own_edit_holds_a_repost_until_its_confirmed_result_is_recorded(tmp_path):
     wire = Wire()
     value = worker(tmp_path, wire)
@@ -753,6 +834,46 @@ def test_a_delayed_update_of_an_earlier_edit_does_not_replace_a_newer_descriptio
     older["edited_message"]["edit_date"] = 1_700_000_050
     heard(value.store, said(20, 7, text="first words"), said(21, 7, text="second words", edited=True), older)
     assert value.store.forward_sources(BOT, "-200", [7])[7]["snapshot"]["text"] == "second words"
+
+
+@pytest.mark.parametrize("own_post", [False, True])
+def test_channel_edits_are_checked_without_guessing_authorship_or_using_arrival_time(tmp_path, own_post):
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    channel_id = str(CHANNEL["id"])
+    post = {"message_id": 7, "date": 1_700_000_000, "chat": CHANNEL, "sender_chat": CHANNEL}
+    if own_post:
+        wire.answer("sendMessage", {**post, "text": "Published by the bot"})
+        assert send_tool(tmp_path)(chat_id=channel_id, text="Published by the bot", request_id="own")["ok"]
+        drain(value)
+    heard(value.store, {"update_id": 20, "edited_channel_post":
+                         {**post, "edit_date": 1_700_000_100, "text": "Reading list"}})
+    edit = make_operation_tool(SimpleNamespace(get_state_dir=lambda: str(tmp_path)), lambda: BOT)
+    tool = forward_tool(tmp_path)
+    call = {"account_id": BOT, "chat_id": DM, "from_chat_id": channel_id, "message_ids": [7], "request_id": "repost"}
+    initial = tool(**call)["retry_arguments"]["source"]["messages"][0]
+    assert initial["sender"]["is_chat"] and bool(initial["sender"].get("self")) == own_post
+
+    assert edit(method="editMessageText", chat_id=channel_id, message_id=7,
+                text="Updated list", request_id="edit")["ok"]
+    assert tool(**call)["code"] == "source_changing"
+    wire.answer("editMessageText", TelegramApiError("editMessageText", "test response incomplete"))
+    drain(value)
+    assert value.store.delivery_receipt("telegram-operation:edit")["state"] == "uncertain"
+    heard(value.store, {"update_id": 21, "edited_channel_post":
+                         {**post, "edit_date": 1_700_000_101, "text": "A late observation"}})
+    assert tool(**call)["code"] == "source_content_unknown"
+
+    assert edit(method="editMessageText", chat_id=channel_id, message_id=7,
+                text="Final list", request_id="confirmed-edit")["ok"]
+    wire.answer("editMessageText", {**post, "edit_date": 1_700_000_102, "text": "Final list"})
+    drain(value)
+    fresh = tool(**call)["retry_arguments"]
+    (shown,) = fresh["source"]["messages"]
+    assert shown["text"] == "Final list" and shown["sender"] == initial["sender"]
+    assert tool(**fresh)["state"] == "queued"
+    drain(value)
+    assert wire.sent("forwardMessage") == [{"chat_id": DM, "from_chat_id": channel_id, "message_id": 7}]
 
 
 def test_a_live_location_moving_records_its_new_description_and_wakes_no_one(tmp_path):

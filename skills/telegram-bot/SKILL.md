@@ -879,12 +879,13 @@ refused forward is never tried as a copy.
 **What the bot knows.** For each message the separate bot received or put into a chat itself, its custody file keeps
 the description Telegram last showed it: who posted it there (`sender`), time, words and entities, media (kind, type,
 size, duration, and a file name only if surely its sender's; never a file id), protection, forward origin (whose
-words they first were) and album. An edit Telegram reports, a live location's move or a confirmed edit of the bot's
-own message replaces it, unless Telegram's edit times show the recorded one newer. The bot's own edit is journaled
-before its call; if its answer is lost, reposts of that message are refused (`source_content_unknown`) until a
-confirmed edit records it again. A message the bot never saw, received before
-0.15.0, or whose record an older version replaced, is refused (`source_unknown`): have it sent or forwarded to the
-bot, then repost that message. Messages repeated by `copyMessage` or several at a time are answered with IDs only,
+words they first were) and album. Contacts include their exact Telegram fields, including any vCard. A reported
+edit or live location move can refresh a description unless Telegram's times show it is older. Those times order
+the snapshots the bot saw; a late arrival does not resolve a missing provider answer. This bot's edits of any chosen
+message, including channel posts, are journaled. After a lost answer, reposts of that message are refused
+(`source_content_unknown`) until a later edit confirms the current description with a full response. A message the
+bot never saw, received before 0.15.0, or whose record an older version replaced, is refused (`source_unknown`):
+have it sent or forwarded to the bot, then repost that message. Messages repeated by `copyMessage` or several at a time are answered with IDs only,
 have no description and cannot be reposted again; one `forwardMessage` result can.
 
 **Before queueing.** A call that does not name the bot's `account_id` and both conversations as recorded (the
@@ -902,9 +903,10 @@ recorded result), `no_caption`, `caption_per_message`, `caption_needs_copy`, `ca
 which offers no forward or copy), `bot_unconfirmed` and `owner_dm_not_for_reposts`.
 
 **Sending.** One outbox row in the destination's order and one Telegram call, recorded before it is made. Just
-before it the worker reads the destination's place again and every chosen description: a changed one ends the row
-`failed` (`source_changed`); this bot's edit still being sent counts as a failure before the call and is retried,
-unless it was queued after the repost in the same destination and so waits for it. Telegram's 400 or 403 is stored
+before it the worker reads the destination's place again and every chosen description. If the authenticated bot no
+longer matches the local configuration, the row waits for a recheck; it never sends through another bot. A changed
+description ends the row `failed` (`source_changed`); this bot's edit still being sent counts as a failure before the
+call and is retried, unless it was queued after the repost in the same destination and so waits for it. Telegram's 400 or 403 is stored
 with the call's record and ends the row `failed`, after a restart too; 429 and failures before the call retry; a lost
 answer ends it `uncertain`, and nothing is sent again. An answer counts as the called method answers: one Message or
 MessageId for one message, for several an array of distinct MessageIds, no more than chosen; any other shape ends the
@@ -914,11 +916,13 @@ the chosen ones by position, and nothing is sent again. `request_id` names the r
 (`telegram-forward:<request_id>`): the same request is answered `already_queued`, another one `request_id_conflict`.
 
 **Receipts and history.** `telegram_receipt(operation="forward")`. A delivered receipt names each new message
-(`message_id`; from `forwardMessage` also its date, `forward_origin` and media) and what it repeats (`repeated_from`:
-chat, topic, IDs, revision; for a copy, `caption`). The Host's history gets only what Telegram's answer says appeared:
+(`message_id`; from `forwardMessage` also its date, `forward_origin` and media) and the selected source (`repeated_from`:
+chat, topic, IDs and the revision observed before dispatch; for a copy, `caption`). This revision is not evidence of
+what Telegram delivered. The Host's history gets only what Telegram's answer says appeared:
 per new message `message.kind: forward`, its mode and id; from one `forwardMessage` also what it says (`repeated`) and
-whose words they are (`forward_origin`, names only); for a copy its caption action; for several chosen messages
-`chosen_parts` and `confirmed_parts`, counted and never matched. `text` is "" except a copy's replacement caption,
+whose words they are (`forward_origin`, names only), including contact fields if present in that full answer; for a copy
+its caption action; for several chosen messages `chosen_parts` and `confirmed_parts`, counted and never matched.
+`text` is "" except a copy's replacement caption,
 the bot's only own words. The chosen messages' recorded descriptions and addresses stay in this custody file. A
 forwarded message is recorded as the bot's own without words, so no reaction excerpt quotes another's words as the
 bot's.
@@ -934,7 +938,8 @@ does not load 0.15.0, so stay on 0.14.1 until Ouroboros is updated.
 rollback 0.14.1 never calls Telegram for a queued repost: it ends the row `failed` after its attempts (its status
 report to the Host says `uncertain`), and a message it records meanwhile loses its description and has to reach the
 bot again before a repost. Back on 0.15.0, `telegram_receipt` reads such a row from its own record, with a `note`: a
-stored full answer `delivered`, an open call or unclear answer `uncertain`, otherwise `failed`; nothing is sent again.
+stored full answer `delivered`, an open call or unclear answer `uncertain`, a refusal or partial answer `failed` with
+the recorded cause. Nothing is written back or sent again.
 
 ## Earlier upgrades
 

@@ -125,7 +125,7 @@ CREATE TABLE IF NOT EXISTS telegram_messages(
     source_recorded_at REAL NOT NULL DEFAULT 0,
     PRIMARY KEY(account_id, chat_id, message_id)
 )"""
-# 0.15.0: what a repost of the message would repeat (forwarding.py), as this bot last saw it, and when that was recorded.
+# 0.15.0: what the bot last saw (forwarding.py), and the local time of its last direct send/edit confirmation.
 # Every earlier version writes rows with _REMEMBER_MESSAGE, whose REPLACE leaves both at their defaults: a message an
 # earlier version recorded again has no description and cannot be reposted until this version records it again. Only
 # the separate bot's store records them: the owner bot's store never reposts (CustodyStore.owner_bot).
@@ -409,15 +409,23 @@ def _remember_event(conn: sqlite3.Connection, event: TelegramEvent, *, describe:
     held = _retained_message(conn, event.account_id, event.conversation_id, event.message["message_id"])
     if held is not None and not forwarding.supersedes(snapshot, forwarding.read_snapshot(held["source_json"])):
         return
-    conn.execute(_REMEMBER_SOURCE, (*row, forwarding.snapshot_json(snapshot), time.time()))
+    if held is not None and held["is_self"]:
+        # A sender_chat update neither proves nor erases the earlier exact send receipt. Keep the receipt's words
+        # for reactions (a forward has none), and the incoming sender/content for the repost description.
+        row = (*row[:5], held["author_id"], held["author_name"], 1, held["text"], row[9])
+        snapshot["sender"]["self"] = True
+    conn.execute(_REMEMBER_SOURCE, (*row, forwarding.snapshot_json(snapshot),
+                                    held["source_recorded_at"] if held is not None else 0))
 
 
-def _edit_state(edits: Sequence[sqlite3.Row], recorded_at: float, *, after: Optional[tuple] = None) -> str:
+def _edit_state(edits: Sequence[sqlite3.Row], confirmed_at: float, *, after: Optional[tuple] = None) -> str:
     """Whether this bot's own edits of a message leave its recorded description current: ``settled``, ``changing``
     (an edit is queued or being sent) or ``unknown`` (after the description was recorded, an edit ended uncertain, one
     began without its answer being stored (forwarding.EDIT_UNKNOWN), or one was confirmed without the result
     recorded). ``after`` is the queued repost asking, as ``(rowid, (chat, topic))``: an unfinished edit queued later in
-    the repost's own destination waits behind it (_claimable_outbox), so it cannot change the message first."""
+    the repost's own destination waits behind it (_claimable_outbox), so it cannot change the message first.
+    Only a later directly confirmed snapshot clears an unknown edit; an update's local arrival time says nothing
+    about when Telegram applied the edit that lost its answer."""
     state = "settled"
     for edit in edits:
         if edit["state"] not in ("delivered", "failed"):
@@ -425,7 +433,7 @@ def _edit_state(edits: Sequence[sqlite3.Row], recorded_at: float, *, after: Opti
                 continue
             return "changing"
         ended = (edit["delivered_at"] if edit["state"] == "delivered" else edit["failed_at"]) or 0
-        if ended < recorded_at:
+        if ended < confirmed_at:
             continue
         if edit["state"] == "delivered" and not edit["refreshed"]:
             state = "unknown"
@@ -447,19 +455,6 @@ def _with_album_position(conn: sqlite3.Connection, event: TelegramEvent) -> Tele
         _ALBUM_EARLIER, (event.account_id, event.conversation_id, group, int(event.message["message_id"])),
     ).fetchone()[0]
     return replace(event, message={**event.message, ALBUM_POSITION_KEY: int(earlier) + 1})
-
-
-def _repost_record_state(payload: Dict[str, Any], provider_receipt: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
-    """A repost row that ended plain ``failed`` read from its own record: 0.15.0 never ends one so while a confirmed
-    answer or an open call is stored, but 0.14.1, after a rollback, ends a queued repost failed without asking Telegram.
-    A stored answer naming every chosen message is ``delivered``, an open call or an unclear answer ``uncertain``;
-    nothing is sent again either way (the row stays ended)."""
-    if "_sent_media" in payload:
-        end, messages = forwarding.answer_end(payload, payload["_sent_media"])
-        if end == "delivered":
-            return "delivered", provider_receipt or forwarding.forward_receipt(payload, messages)
-        return ("uncertain" if end == "uncertain" else "failed"), provider_receipt
-    return ("uncertain" if CALL_STARTED in payload else "failed"), provider_receipt
 
 
 def _retained_message(conn: sqlite3.Connection, account_id: str, chat_id: str, message_id: Any) -> Optional[sqlite3.Row]:
@@ -1547,11 +1542,16 @@ class CustodyStore:
             if refresh and not self.owner_bot:
                 account, chat, message, description = refresh
                 held = _retained_message(conn, account, chat, message)
-                if held is not None and forwarding.supersedes(forwarding.read_snapshot(description),
-                                                              forwarding.read_snapshot(held["source_json"])):
+                snapshot = forwarding.read_snapshot(description)
+                previous = forwarding.read_snapshot(held["source_json"]) if held is not None else None
+                if held is not None and snapshot is not None and forwarding.supersedes(snapshot, previous):
+                    if not snapshot["sender"]["id"] and previous is not None:
+                        snapshot["sender"] = dict(previous["sender"])
+                    if held["is_self"]:
+                        snapshot["sender"]["self"] = True
                     conn.execute("UPDATE telegram_messages SET source_json=?, source_recorded_at=? "
                                  "WHERE account_id=? AND chat_id=? AND message_id=?",
-                                 (description, time.time(), str(account), str(chat), int(message)))
+                                 (forwarding.snapshot_json(snapshot), time.time(), str(account), str(chat), int(message)))
             self._add_reports(conn, delivery_id, [entry for entry in reports if entry])
             conn.commit()
             return updated.rowcount == 1
@@ -1636,7 +1636,7 @@ class CustodyStore:
         Per message: ``None`` when this bot retains no row for it, else its ``topic_id``, its ``snapshot`` (``None``
         when no current description is recorded), ``edits`` (_edit_state) and ``album_known``, the members of its album
         this bot knows. ``queued`` is the repost row asking, from the outbox. A few indexed reads, whatever the
-        history: the messages by key, this bot's edits only of its own messages, each album once.
+        history: the messages by key, this bot's edits of the chosen IDs (including channel posts), each album once.
         """
         ids = [int(message_id) for message_id in message_ids]
         records: Dict[int, Optional[Dict[str, Any]]] = {message_id: None for message_id in ids}
@@ -1646,15 +1646,12 @@ class CustodyStore:
         with self._connect() as conn:
             conn.execute("BEGIN")
             rows = {int(row["message_id"]): row for row in conn.execute(
-                "SELECT message_id, topic_id, is_self, media_group_id, source_json, source_recorded_at "
+                "SELECT message_id, topic_id, media_group_id, source_json, source_recorded_at "
                 f"FROM telegram_messages WHERE account_id=? AND chat_id=? AND message_id IN ({marks})",
                 (str(account_id), str(chat_id), *ids))}
-            own = sorted(message_id for message_id, row in rows.items() if row["is_self"])
             edits: Dict[int, List[sqlite3.Row]] = {}
-            if own:
-                for edit in conn.execute(_EDITS_OF_MESSAGES.format(marks=",".join("?" * len(own))),
-                                         (str(chat_id), *own, str(account_id))):
-                    edits.setdefault(int(edit["message_id"]), []).append(edit)
+            for edit in conn.execute(_EDITS_OF_MESSAGES.format(marks=marks), (str(chat_id), *ids, str(account_id))):
+                edits.setdefault(int(edit["message_id"]), []).append(edit)
             after = None
             if queued:
                 lane = conn.execute(
@@ -1708,6 +1705,7 @@ class CustodyStore:
         # earlier version kept any ok) is shown apart, as stored, and confirms nothing.
         answers = stored_answers(payload)
         provider_receipt = json.loads(row["provider_receipt_json"] or "{}")
+        error = str(row["last_error"])
         note = ""
         if payload.get("kind") == forwarding.FORWARD_KIND:
             if answers is not None:
@@ -1716,11 +1714,14 @@ class CustodyStore:
                 answers = ([forwarding.receipt_message(answer) for answer in forwarding.confirmed_messages(payload)],
                            answers[1])
             if state == "failed" and payload.get("_terminal_outcome") != "uncertain":
-                recorded, provider_receipt = _repost_record_state(payload, provider_receipt)
-                note = "" if recorded == state else (
-                    f"Read from this repost's own record ({recorded}): the row was ended failed by a version that "
-                    "does not repost; nothing is sent again.")
-                state = recorded
+                recorded, outcome = forwarding.recorded_end(payload, call_open=CALL_STARTED in payload)
+                if recorded:
+                    cause = "" if recorded == "delivered" else str(outcome)[:500]
+                    if recorded != state or cause != error:
+                        note = f"Read from this repost's own record ({recorded}); nothing is sent again."
+                    if recorded == "delivered":
+                        provider_receipt = provider_receipt or outcome
+                    state, error = recorded, cause
         # The bytes a file send was queued with (0.12.1); a row queued earlier names only its path, unproven.
         files = [{"file_name": pathlib.PurePath(str(item["path"])).name, "source_path": str(item.get("source") or ""),
                   "copy_path": str(item["path"]), "sha256": str(item.get("sha256") or ""),
@@ -1743,7 +1744,7 @@ class CustodyStore:
                if answers is not None and state != "delivered" else {}),
             **({"files": files} if files else {}),
             **_transfer_receipt(row["transfer_json"]),
-            "error": str(row["last_error"]),
+            "error": error,
             **({"note": note} if note else {}),
             "delivery_reporting": payload.get("_reporting", {"version": 0, "status": "legacy_unconfirmed"}),
             "history_reports": json.loads(row["reports_json"]),
