@@ -209,7 +209,7 @@ _HELD_REPORTS = (
 _REACTION_EXCERPT_CHARS = 500
 # How an outbox attempt that got no answer is recorded; a provider refusal or a hold names itself instead.
 _UNANSWERED_ATTEMPT = frozenset({"released_at_runtime_start", "worker_cancelled"})
-# The attempts count a reaction or send row had when this version last claimed it. Each attempt of this version
+# The attempts count a journaled row had when this version last claimed it. Each attempt of this version
 # stores the call marker before Telegram can be asked, so while the count is unchanged the row's own record says
 # whether it was. Attempts past it are another version's, such as 0.9.0 or 0.12.0 after a rollback, which store none.
 REACTION_ATTEMPTS_MARKED = "_attempts_marked"
@@ -343,6 +343,12 @@ def recorded_owner_mutation(payload: Dict[str, Any]) -> bool:
         return False
     kind = str(payload.get("kind") or "message")
     return kind == "moderation" or (kind == "operation" and payload.get("method") == "editMessageText")
+
+
+def private_text_edit(payload: Dict[str, Any]) -> bool:
+    """Private message IDs are relative to the bot, unlike group and channel message IDs."""
+    return (payload.get("kind") == "operation" and payload.get("method") == "editMessageText"
+            and str(payload.get("chat_id", "")).isdigit())
 
 
 def _held_by(attempts: Optional[int]) -> tuple:
@@ -1417,6 +1423,18 @@ class CustodyStore:
                     if not unrecorded:
                         payload = {**payload, REACTION_ATTEMPTS_MARKED: row["attempts"] + 1}
                         marked = _json(payload)
+            elif not self.owner_bot and not conditional and private_text_edit(payload):
+                # 0.14.1 did not mark private edit calls. Preserve an unanswered old claim before this claim
+                # clears its error; a later missing client or place hold must not erase that uncertainty.
+                if (unanswered and payload.get(REACTION_ATTEMPTS_MARKED) != row["attempts"]
+                        and not {forwarding.EDIT_BEGUN, forwarding.EDIT_UNKNOWN, "_operation_result"} & payload.keys()):
+                    payload[forwarding.EDIT_UNKNOWN] = True
+                    reporting = payload.get("_reporting") or {}
+                    past = canonical_bot_id(payload.get("account_id") or reporting.get("account_id"))
+                    if past:
+                        payload[forwarding.EDIT_ACCOUNT] = past
+                payload[REACTION_ATTEMPTS_MARKED] = row["attempts"] + 1
+                marked = _json(payload)
             updated = conn.execute(
                 """
                 UPDATE outbox

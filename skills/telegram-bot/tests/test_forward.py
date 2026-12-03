@@ -981,6 +981,43 @@ def test_a_private_edit_with_an_open_attempt_is_not_retargeted_after_bot_rotatio
     assert (receipt["state"], receipt["account_id"]) == ("uncertain", BOT)
 
 
+@pytest.mark.parametrize("prior", ["legacy_unknown", "legacy_old_bot", "legacy_same_bot", "current_unsent"])
+@pytest.mark.parametrize("client_unavailable", [False, True])
+def test_private_edit_outbox_recovery_keeps_the_previous_bot_or_uncertainty(tmp_path, prior, client_unavailable):
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    reporting = {"version": 0} if prior == "legacy_unknown" else {"version": 1}
+    if prior in {"legacy_old_bot", "legacy_same_bot"}:
+        reporting["account_id"] = "19" if prior == "legacy_old_bot" else BOT
+    payload = {"kind": "operation", "method": "editMessageText", "chat_id": DM,
+               "parameters": {"chat_id": DM, "message_id": 7, "text": "Replacement"},
+               "_reporting": reporting}
+    edit_id = "telegram-operation:upgrade-edit"
+    assert value.store.enqueue_outbox(edit_id, payload)
+    if prior == "current_unsent":
+        # This version claimed the row but did not get as far as the pre-call checkpoint.
+        assert value.store.claim_outbox() is not None
+    else:
+        # 0.14.1 claimed the row and checkpointed reporting before the call, but saved no answer or started marker.
+        with sqlite3.connect(value.store.path) as db:
+            db.execute("UPDATE outbox SET state='leased', attempts=1 WHERE delivery_id=?", (edit_id,))
+    value = restart(tmp_path, wire)
+    if client_unavailable:
+        value.token_provider = lambda: ""
+        assert asyncio.run(value.process_one_outbox())
+        assert not wire.sent("editMessageText")
+        value = restart(tmp_path, wire)
+    drain(value)
+    receipt = value.store.delivery_receipt(edit_id)
+    if prior in {"legacy_same_bot", "current_unsent"}:
+        assert wire.sent("editMessageText") == [payload["parameters"]]
+        assert (receipt["state"], receipt["account_id"]) == ("delivered", BOT)
+    else:
+        assert not wire.sent("editMessageText")
+        assert receipt["state"] == "uncertain"
+        assert receipt.get("account_id") == ("19" if prior == "legacy_old_bot" else None)
+
+
 def test_an_edit_queued_after_a_repost_in_its_destination_waits_for_it(tmp_path):
     wire = Wire()
     value = worker(tmp_path, wire)

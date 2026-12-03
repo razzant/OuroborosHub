@@ -33,6 +33,7 @@ from .custody import (
     InboxLease,
     OutboxLease,
     _chat_forum,
+    private_text_edit,
     recorded_calls,
     recorded_owner_mutation,
 )
@@ -1825,13 +1826,12 @@ class TelegramTransportRuntime:
                 client = await self._owner_dm_client()
             if client is None:
                 raise self._unready()
-            private_edit = (lease.payload.get("method") == "editMessageText"
-                            and str(lease.payload.get("chat_id", "")).isdigit())
+            private_edit = private_text_edit(lease.payload)
             if (private_edit
                     and (lease.payload.get(forwarding.EDIT_BEGUN) or lease.payload.get(forwarding.EDIT_UNKNOWN))):
-                past = (lease.payload.get(forwarding.EDIT_ACCOUNT) or lease.payload.get("account_id")
-                        or (lease.payload.get("_reporting") or {}).get("account_id"))
-                if not past or canonical_bot_id(past) != canonical_bot_id(self._bot_id):
+                past = canonical_bot_id(lease.payload.get(forwarding.EDIT_ACCOUNT) or lease.payload.get("account_id")
+                                        or (lease.payload.get("_reporting") or {}).get("account_id"))
+                if not past or past != canonical_bot_id(self._bot_id):
                     raise EditAccountUncertain("An earlier edit may have reached Telegram; the same bot cannot be "
                                                "confirmed for a retry. Nothing is sent again.")
             account = self._ensure_pinned_account(lease.payload)
@@ -1919,7 +1919,7 @@ class TelegramTransportRuntime:
                 return True
             if lease.attempts >= _MAX_OUTBOX_ATTEMPTS:
                 payload = self.store.outbox_payload(lease.delivery_id)
-                if (payload.get("method") == "editMessageText" and str(payload.get("chat_id", "")).isdigit()
+                if (private_text_edit(payload)
                         and (payload.get(forwarding.EDIT_BEGUN) or payload.get(forwarding.EDIT_UNKNOWN))):
                     self._end_uncertain(lease.delivery_id, _error(exc), attempts=lease.attempts)
                     return True
