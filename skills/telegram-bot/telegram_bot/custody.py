@@ -171,9 +171,13 @@ _EDITS_OF_MESSAGES = (
     "AND json_extract(payload_json,'$.parameters.message_id') IN ({marks}) "
     # Only a private chat's message IDs are bot-local. Keep the existing explicit-account scope for groups/channels.
     "AND COALESCE(CASE WHEN ? THEN COALESCE("
+    "NULLIF(json_extract(payload_json,'$.account_id'),''), CASE "
+    # Before a claim handles them, mixed or multiple unmarked attempts cannot be scoped by the latest report.
+    "WHEN attempts>MAX(1,COALESCE(json_extract(payload_json,'$._attempts_marked'),0)) THEN NULL "
+    f"WHEN json_extract(payload_json,'$.{forwarding.EDIT_UNKNOWN}') THEN "
+    f"NULLIF(json_extract(payload_json,'$.{forwarding.EDIT_ACCOUNT}'),'') ELSE COALESCE("
     f"NULLIF(json_extract(payload_json,'$.{forwarding.EDIT_ACCOUNT}'),''), "
-    "NULLIF(json_extract(payload_json,'$.account_id'),''), "
-    "NULLIF(json_extract(payload_json,'$._reporting.account_id'),'')) "
+    "NULLIF(json_extract(payload_json,'$._reporting.account_id'),'')) END) "
     "ELSE json_extract(payload_json,'$.account_id') END,'') IN ('', ?)")
 _ALBUM_MEMBERS = ("SELECT message_id FROM telegram_messages WHERE account_id=? AND chat_id=? AND media_group_id=? "
                   "AND media_group_id<>'' ORDER BY message_id")
@@ -232,6 +236,8 @@ _UNMARKED_NO_EFFECT = re.compile(
     r"|(?:getMe|deleteWebhook) failed \(\w+\)): |RuntimeError: telegram token is unavailable\Z")
 _PREFLIGHT_NO_EFFECT = (r"TelegramApiError: Telegram (?:getMe|deleteWebhook) failed \(\w+\): "
                         r"|RuntimeError: telegram token is unavailable\Z")
+_LEGACY_EDIT_NO_EFFECT = re.compile(
+    r"TelegramApiError: Telegram editMessageText failed \((?:400|401|403|404|429)\): |" + _PREFLIGHT_NO_EFFECT)
 # Keep the earlier text-send upgrade rule; file calls below require proof about the original upload.
 _UNRECORDED_TEXT_NO_EFFECT = re.compile(
     r"TelegramApiError: Telegram (?:sendMessage failed \((?:400|401|403|404|429)\): |upload failed \(transport\): )"
@@ -1424,15 +1430,23 @@ class CustodyStore:
                         payload = {**payload, REACTION_ATTEMPTS_MARKED: row["attempts"] + 1}
                         marked = _json(payload)
             elif not self.owner_bot and not conditional and private_text_edit(payload):
-                # 0.14.1 did not mark private edit calls. Preserve an unanswered old claim before this claim
-                # clears its error; a later missing client or place hold must not erase that uncertainty.
-                if (unanswered and payload.get(REACTION_ATTEMPTS_MARKED) != row["attempts"]
-                        and not {forwarding.EDIT_BEGUN, forwarding.EDIT_UNKNOWN, "_operation_result"} & payload.keys()):
+                stamp = payload.get(REACTION_ATTEMPTS_MARKED)
+                earlier = row["attempts"] - (stamp if type(stamp) is int else 0)
+                reporting = payload.get("_reporting") or {}
+                answered = "_operation_result" in payload
+                # 0.14.1 resolved reporting before asking Telegram, but did not mark private edits. Its last error
+                # or answer describes only the latest such attempt. Keep uncertainty before stamping this claim.
+                if (earlier and reporting.get("version") != -1 and (not answered or earlier > 1 and not stamp)
+                        and (unanswered or _unproven_earlier_attempt(
+                            payload, row["attempts"], row["last_error"], _LEGACY_EDIT_NO_EFFECT))):
                     payload[forwarding.EDIT_UNKNOWN] = True
-                    reporting = payload.get("_reporting") or {}
-                    past = canonical_bot_id(payload.get("account_id") or reporting.get("account_id"))
+                    past = canonical_bot_id(payload.get("account_id"))
+                    if row["attempts"] == earlier == 1:
+                        past = past or canonical_bot_id(reporting.get("account_id"))
                     if past:
                         payload[forwarding.EDIT_ACCOUNT] = past
+                    else:
+                        payload.pop(forwarding.EDIT_ACCOUNT, None)
                 payload[REACTION_ATTEMPTS_MARKED] = row["attempts"] + 1
                 marked = _json(payload)
             updated = conn.execute(

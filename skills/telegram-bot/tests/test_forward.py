@@ -1018,6 +1018,76 @@ def test_private_edit_outbox_recovery_keeps_the_previous_bot_or_uncertainty(tmp_
         assert receipt.get("account_id") == ("19" if prior == "legacy_old_bot" else None)
 
 
+@pytest.mark.parametrize("attempts,stamp,pin,reporting,expected", [
+    (1, 0, "", 1, "delivered"),      # One old attempt is proved unsent.
+    (2, 0, "", 1, "uncertain"),      # The last error cannot answer for the older attempt.
+    (2, 0, BOT, 1, "delivered"),     # Both attempts were for the same pinned bot.
+    (2, 0, "19", 1, "uncertain"),   # A possibly applied edit cannot move to the current bot.
+    (2, 1, "", 1, "delivered"),      # One modern unsent claim plus one proved-unsent old claim.
+    (2, 0, "", -1, "delivered"),     # Neither attempt could send before resolving reporting.
+])
+def test_private_edit_recovery_counts_unmarked_attempts(tmp_path, attempts, stamp, pin, reporting, expected):
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    edit_id = "telegram-operation:legacy-retries"
+    payload = {"kind": "operation", "method": "editMessageText", "chat_id": DM,
+               "parameters": {"chat_id": DM, "message_id": 7, "text": "Replacement"},
+               "_reporting": {"version": reporting, **({"account_id": pin or BOT} if reporting == 1 else {})}}
+    if pin:
+        payload["account_id"] = pin
+    if stamp:
+        payload["_attempts_marked"] = stamp
+    assert value.store.enqueue_outbox(edit_id, payload)
+    with sqlite3.connect(value.store.path) as db:
+        db.execute("UPDATE outbox SET attempts=?, last_error=? WHERE delivery_id=?",
+                   (attempts, "RuntimeError: telegram token is unavailable", edit_id))
+    if expected == "uncertain" and not pin:
+        chat = {"id": int(DM), "type": "private"}
+        heard(value.store, said(20, 7, chat=chat))
+        other = parse_telegram_update(said(21, 7, chat=chat), bot_account_id="19", places=True)
+        assert other is not None
+        value.store.commit_update(21, other)
+        assert value.store.forward_sources("19", DM, [7])[7]["edits"] == "changing"
+
+    value = restart(tmp_path, wire)
+    if expected == "uncertain" and not pin:
+        value.token_provider = lambda: ""
+    assert asyncio.run(value.process_one_outbox())
+    receipt = value.store.delivery_receipt(edit_id)
+    assert receipt["state"] == expected
+    if expected == "delivered":
+        assert wire.sent("editMessageText") == [payload["parameters"]]
+        assert receipt["account_id"] == BOT
+    else:
+        assert not wire.sent("editMessageText")
+        assert receipt.get("account_id") == (pin or None)
+        if not pin:
+            assert not receipt["history_reports"]
+            for account in (BOT, "19"):
+                assert value.store.forward_sources(account, DM, [7])[7]["edits"] == "unknown"
+
+
+def test_a_stored_private_edit_answer_settles_without_rebinding_reporting(tmp_path):
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    edit_id = "telegram-operation:answered-legacy"
+    reporting = {"version": 1, "account_id": "19"}
+    parameters = {"chat_id": DM, "message_id": 7, "text": "Replacement"}
+    result = {"message_id": 7}
+    assert value.store.enqueue_outbox(edit_id, {"kind": "operation", "method": "editMessageText", "chat_id": DM,
+                                               "parameters": parameters, "_reporting": reporting,
+                                               "_operation_result": result})
+    with sqlite3.connect(value.store.path) as db:
+        db.execute("UPDATE outbox SET state='leased', attempts=2 WHERE delivery_id=?", (edit_id,))
+    value = restart(tmp_path, wire)
+    value.token_provider = lambda: ""
+    assert asyncio.run(value.process_one_outbox())
+    receipt = value.store.delivery_receipt(edit_id)
+    assert receipt["state"] == "delivered" and receipt["provider_receipt"]["result"] == result
+    assert "account_id" not in receipt and receipt["delivery_reporting"] == reporting
+    assert not wire.calls
+
+
 def test_an_edit_queued_after_a_repost_in_its_destination_waits_for_it(tmp_path):
     wire = Wire()
     value = worker(tmp_path, wire)

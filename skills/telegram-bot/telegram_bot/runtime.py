@@ -1806,7 +1806,8 @@ class TelegramTransportRuntime:
         calls = _ProviderCalls(
             self.store, lease, recorded=_record_outbox_calls(lease.payload, is_owner_bot=self.is_owner_bot)
         )
-        if calls.recorded and self._settled_by_record(lease):
+        private_edit = not lease.conditional and private_text_edit(lease.payload)
+        if (calls.recorded or private_edit and "_operation_result" in lease.payload) and self._settled_by_record(lease):
             return True
         repost = lease.payload.get("kind") == forwarding.FORWARD_KIND
         if repost and self.is_owner_bot:
@@ -1816,6 +1817,12 @@ class TelegramTransportRuntime:
             return True
         # A send row's writes name this attempt (calls.fence), so after another claim of the row they change nothing.
         try:
+            past = ""
+            if private_edit and (lease.payload.get(forwarding.EDIT_BEGUN) or lease.payload.get(forwarding.EDIT_UNKNOWN)):
+                past = canonical_bot_id(lease.payload.get(forwarding.EDIT_ACCOUNT) or lease.payload.get("account_id"))
+                if not past:
+                    raise EditAccountUncertain("An earlier edit may have reached Telegram, but its bot is unknown. "
+                                               "Nothing is sent again.")
             # The stored condition verifies the already pinned route. It never chooses a bot or permits a plain send.
             condition = _owner_dm_condition(lease.payload) if lease.conditional else None
             if condition is None:
@@ -1826,14 +1833,9 @@ class TelegramTransportRuntime:
                 client = await self._owner_dm_client()
             if client is None:
                 raise self._unready()
-            private_edit = private_text_edit(lease.payload)
-            if (private_edit
-                    and (lease.payload.get(forwarding.EDIT_BEGUN) or lease.payload.get(forwarding.EDIT_UNKNOWN))):
-                past = canonical_bot_id(lease.payload.get(forwarding.EDIT_ACCOUNT) or lease.payload.get("account_id")
-                                        or (lease.payload.get("_reporting") or {}).get("account_id"))
-                if not past or past != canonical_bot_id(self._bot_id):
-                    raise EditAccountUncertain("An earlier edit may have reached Telegram; the same bot cannot be "
-                                               "confirmed for a retry. Nothing is sent again.")
+            if past and past != canonical_bot_id(self._bot_id):
+                raise EditAccountUncertain("An earlier edit may have reached Telegram; the same bot cannot be "
+                                           "confirmed for a retry. Nothing is sent again.")
             account = self._ensure_pinned_account(lease.payload)
             thread_id = str(lease.payload.get("topic_id") or "")
             owner_binding = self._owner_place_binding(lease.payload, thread_id=thread_id)
@@ -1906,8 +1908,11 @@ class TelegramTransportRuntime:
                 attempts=calls.fence,
             )
             return True
+        except EditAccountUncertain as exc:
+            self._end_uncertain(lease.delivery_id, _error(exc), attempts=lease.attempts)
+            return True
         except Exception as exc:
-            if isinstance(exc, (AlbumIncomplete, EditAccountUncertain)) or calls.open is not None or (
+            if isinstance(exc, AlbumIncomplete) or calls.open is not None or (
                     lease.payload.get("kind") == "operation" and isinstance(exc, TelegramApiError)
                     and not isinstance(exc, TelegramRequestNotSent) and exc.error_code == 0):
                 # Telegram may have performed the open send call or this mutation before the answer was lost, and
@@ -2006,6 +2011,11 @@ class TelegramTransportRuntime:
         """End a row whose call may have reached Telegram: confirmed parts and kept file copies stay, nothing is
         sent again. ``attempts`` keeps a recorded attempt's end to the row it still holds."""
         payload = self.store.outbox_payload(delivery_id)
+        if private_text_edit(payload) and (payload.get(forwarding.EDIT_BEGUN) or payload.get(forwarding.EDIT_UNKNOWN)):
+            # Reporting metadata may name a different attempt; only report under an evidenced bot identity.
+            past = canonical_bot_id(payload.get(forwarding.EDIT_ACCOUNT) or payload.get("account_id"))
+            reporting = {**(payload.get("_reporting") or {}), "account_id": past} if past else {"version": 0}
+            payload = {**payload, "_reporting": reporting}
         report = (None if payload.get("kind") == "moderation"
                   else delivery_report(delivery_id, payload, part_id="status", state="uncertain", error=error))
         self.store.mark_outbox_failed(delivery_id, reason=error, report=report, state="uncertain", attempts=attempts)

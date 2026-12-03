@@ -887,8 +887,9 @@ size, duration, and a file name only if surely its sender's; never a file id), p
 words they first were) and album. Contacts include their exact Telegram fields, including any vCard. A reported
 edit or live location move can refresh a description unless Telegram's times show it is older. Those times order
 the snapshots the bot saw; a late arrival does not resolve a missing provider answer. This bot's edits of any chosen
-message, including channel posts, are journaled. After an upgrade, a private edit whose earlier attempt left no
-answer is only retried if the original bot can be confirmed. After a lost answer, reposts of that message are refused
+message, including channel posts, are journaled. After an upgrade, a private edit that may have reached Telegram
+is only retried if the original bot can be confirmed. The latest report alone cannot identify the bot across
+multiple unrecorded attempts. After a lost answer, reposts of that message are refused
 (`source_content_unknown`) until a later edit confirms the current description with a full response. A message the
 bot never saw, received before 0.15.0, or whose record an older version replaced, is refused (`source_unknown`):
 have it sent or forwarded to the bot, then repost that message. Messages repeated by `copyMessage` or several at a time are answered with IDs only,
