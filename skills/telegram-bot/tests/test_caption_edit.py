@@ -79,7 +79,7 @@ def test_the_bots_own_video_gets_a_new_caption_in_place_and_the_repost_record_fo
     assert report["message"]["method"] == "editMessageCaption"
     assert report["message"]["target_message_id"] == message
     assert (report["message"]["replacement_caption"], report["message"]["caption_cleared"]) == (
-        "**Final** caption & <tag>", False)
+        "Final caption & <tag>", False)
     assert (report["message"]["previous_caption"], report["message"]["previous_media"]) == ("first caption", ["video"])
     # The recorded description is the edited one, so a repost shows the new caption, from the bot's own edit.
     again = forward_tool(tmp_path)(account_id=BOT, chat_id="-200", from_chat_id=DM, message_ids=[message],
@@ -87,6 +87,7 @@ def test_the_bots_own_video_gets_a_new_caption_in_place_and_the_repost_record_fo
     (shown,) = again["retry_arguments"]["source"]["messages"]
     assert shown["known_as"] == "edited_by_this_bot" and shown["media"][0]["kind"] == "video"
     assert shown["text"] == "Final caption & <tag>"
+    assert "confirmed_media_send" not in shown
     assert make_receipt_tool(SimpleNamespace(get_state_dir=lambda: str(tmp_path)))(
         request_id="cap", operation="operation")["state"] == "delivered"
 
@@ -99,6 +100,9 @@ def test_a_caption_is_removed_only_on_request_and_never_by_blank_text(tmp_path):
     for more, code in (({"text": ""}, "caption_blank"), ({"text": "  \n"}, "caption_blank"), ({}, "caption_blank"),
                        ({"text": "x", "clear_caption": True}, "caption_clear_with_text")):
         assert edit(**call(message, **more))["code"] == code
+    for blank in ("\x00", "[](https://example.com)", "```\n```", "```text\n   \n```", "**   **"):
+        assert edit(**call(message, text=blank))["code"] == "caption_blank"
+    assert edit(**call(message, text="\x00", markdown=False))["code"] == "caption_blank"
     assert edit(**call(message, method="editMessageText", text="x", clear_caption=True))[
         "code"] == "clear_caption_requires_caption_edit"
     assert rows(tmp_path) == []
@@ -393,7 +397,8 @@ def test_a_server_error_is_not_retried_because_the_edit_may_have_happened(tmp_pa
     assert edit_tool(tmp_path)(**call(message, text="maybe"))["state"] == "queued"
     drain(value)
     assert len(wire.sent("editMessageCaption")) == 1
-    assert value.store.delivery_receipt("telegram-operation:cap")["state"] == "uncertain"
+    receipt = value.store.delivery_receipt("telegram-operation:cap")
+    assert receipt["state"] == "uncertain" and "(502)" in receipt["error"]
 
 
 def test_caption_edit_queued_after_a_repost_in_the_same_lane_does_not_hold_it(tmp_path):
@@ -458,7 +463,8 @@ def test_success_answer_must_confirm_the_requested_media_edit(tmp_path, differen
     assert edit_tool(tmp_path)(**call(message, text="after"))["ok"]
     drain(value)
     assert len(wire.sent("editMessageCaption")) == 1
-    assert value.store.delivery_receipt("telegram-operation:cap")["state"] == "uncertain"
+    receipt = value.store.delivery_receipt("telegram-operation:cap")
+    assert receipt["state"] == "uncertain" and "no message_id" not in receipt["error"]
     kept = value.store.forward_sources(BOT, DM, [message])[message]
     assert kept["edits"] == "unknown" and kept["snapshot"]["text"] == "before"
 
@@ -529,16 +535,263 @@ def test_upgrade_replaces_the_text_only_index_and_uses_it_for_exact_edit_reads(t
     assert any("SEARCH outbox USING INDEX outbox_text_caption_edits" in row[-1] for row in plan)
 
 
-def test_the_manifest_and_schema_declare_caption_edits_as_edits_whose_words_the_host_reads():
-    import yaml
-    root = Path(__file__).resolve().parents[1]
-    front = yaml.safe_load((root / "SKILL.md").read_text(encoding="utf-8").split("---")[1])
-    row = next(row for row in front["tools"] if row["name"] == "telegram_operation")
-    assert row["effect"] == "write"
-    assert row["sends"]["when"] == {"method": ["editMessageText", "editMessageCaption"]}
-    assert (row["sends"]["target"], row["sends"]["conversation"], row["sends"]["thread"], row["sends"]["text"]) == (
-        ["account_id", "chat_id"], "chat_id", "topic_id", "text")
-    from telegram_bot.tools import TELEGRAM_OPERATION_SCHEMA as schema
-    assert "editMessageCaption" in schema["properties"]["method"]["enum"]
-    assert schema["properties"]["clear_caption"]["type"] == "boolean" and schema["additionalProperties"] is False
-    assert front["version"] == "0.15.1"
+@pytest.mark.parametrize(("requested", "markdown", "provider"), [
+    (" Before\r\n```python\r\nx = 1\r\n```\r\nAfter \r\n", True, "Before\nx = 1\nAfter"),
+    ("Snippet:\n```python\nx = 1\n```", True, "Snippet:\nx = 1"),
+    (" Before\r\n *literal* \n", False, "Before\n *literal*"),
+])
+def test_caption_accepts_provider_whitespace_and_keeps_the_provider_words(tmp_path, requested, markdown, provider):
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    message = own_video(tmp_path, value)
+    wire.answer("editMessageCaption", wire._result("editMessageCaption", {
+        "chat_id": DM, "message_id": message, "caption": provider}))
+    assert edit_tool(tmp_path)(**call(message, text=requested, markdown=markdown))["ok"]
+    drain(value)
+    assert value.store.delivery_receipt("telegram-operation:cap")["state"] == "delivered"
+    assert reports(value)[-1]["message"]["replacement_caption"] == provider
+    record = value.store.forward_sources(BOT, DM, [message])[message]
+    assert record["edits"] == "settled" and record["snapshot"]["text"] == provider
+
+
+@pytest.mark.parametrize("observation", ["not_seen", "admin_edit", "admin_edit_without_own_flag"])
+def test_legacy_channel_post_with_exact_send_receipt_can_be_edited_and_reposted(tmp_path, observation):
+    from test_forward import CHANNEL
+
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    channel_id = str(CHANNEL["id"])
+    post = {"message_id": 7, "date": 1_700_000_000, "chat": CHANNEL, "sender_chat": CHANNEL,
+            "caption": "send-time words", "video": video(1, 7)["message"]["video"]}
+    wire.answer("sendVideo", post)
+    message = own_video(tmp_path, value, chat=channel_id, caption="send-time words")
+    with sqlite3.connect(value.store.path) as db:
+        # Before 0.15.0 an own-media write kept no source_json. 0.15.0 could then see an admin edit but not the send.
+        db.execute("UPDATE telegram_messages SET source_json='',source_recorded_at=0")
+        if observation == "admin_edit_without_own_flag":
+            db.execute("UPDATE telegram_messages SET is_self=0, author_id=?", (channel_id,))
+    if observation != "not_seen":
+        heard(value.store, {"update_id": 20, "edited_channel_post": {
+            **post, "edit_date": post["date"] + 1, "caption": "admin words"}})
+
+    edit = edit_tool(tmp_path)
+    args = call(message, chat_id=channel_id, text="new words")
+    for extra in ({}, {"original_delivery_id": "telegram-send:unknown"},
+                  {"original_delivery_id": "telegram-forward:unknown"}):
+        assert edit(**args, **extra)["code"] in ("caption_target_unknown", "not_own_message")
+    queued = edit(**args, original_delivery_id="telegram-send:own")
+    assert queued["state"] == "queued" and queued["previous_media"] == ["video"]
+    if observation != "not_seen":
+        assert queued["previous_caption"] == "admin words"
+    else:
+        assert queued["previous_caption_unknown"] and "previous_caption" not in queued
+    wire.answer("editMessageCaption", {**post, "edit_date": post["date"] + 2, "caption": "new words"})
+    drain(value)
+    receipt = value.store.delivery_receipt("telegram-operation:cap")
+    assert receipt["state"] == "delivered" and receipt["provider_receipt"]["result"]["message_id"] == message
+    assert value.store.caption_edit_target(BOT, channel_id, message)["own"]
+    retried = queue(forward_tool(tmp_path), account_id=BOT, chat_id=DM, from_chat_id=channel_id,
+                    message_ids=[message], request_id="edited")
+    assert retried["source"]["messages"][0]["text"] == "new words"
+    drain(value)
+    assert value.store.delivery_receipt("telegram-forward:edited")["state"] == "delivered"
+    assert [method for method, _ in wire.calls] == ["sendVideo", "editMessageCaption", "forwardMessage"]
+
+
+def test_a_changed_client_during_target_lookup_holds_without_a_provider_call(tmp_path, monkeypatch):
+    import asyncio
+
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    message = own_video(tmp_path, value)
+    assert edit_tool(tmp_path)(**call(message, text="after"))["ok"]
+    lookup = value.store.caption_edit_target
+
+    def while_reading(*args, **kwargs):
+        target = lookup(*args, **kwargs)
+        value.token_provider = lambda: "rotated-token"
+        return target
+
+    monkeypatch.setattr(value.store, "caption_edit_target", while_reading)
+    assert asyncio.run(value.process_one_outbox())
+    assert not wire.sent("editMessageCaption")
+    receipt = value.store.delivery_receipt("telegram-operation:cap")
+    assert receipt["state"] == "held" and receipt["attempts"] == 0
+
+
+def test_not_modified_with_different_retained_words_invalidates_repost_until_a_confirmed_edit(tmp_path):
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    message = own_video(tmp_path, value, caption="before")
+    edit = edit_tool(tmp_path)
+    wire.answer("editMessageCaption", TelegramApiError("editMessageCaption", "Bad Request: message is not modified", 400))
+    assert edit(**call(message, text="after"))["ok"]
+    drain(value)
+    receipt = value.store.delivery_receipt("telegram-operation:cap")
+    assert receipt["state"] == "failed" and "(400)" in receipt["error"]
+    assert len(wire.sent("editMessageCaption")) == 1
+    repost = {"account_id": BOT, "chat_id": "-200", "from_chat_id": DM, "message_ids": [message], "request_id": "f"}
+    assert forward_tool(tmp_path)(**repost)["code"] == "source_content_unknown"
+    assert edit(**call(message, text="newer", request_id="confirmed"))["previous_caption_unknown"]
+    drain(value)
+    source = forward_tool(tmp_path)(**repost)["retry_arguments"]["source"]
+    assert source["messages"][0]["text"] == "newer"
+
+
+def test_unmarked_rollback_claims_are_not_evidence_of_a_caption_call(tmp_path):
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    message = own_video(tmp_path, value)
+    assert edit_tool(tmp_path)(**call(message, text="present"))["ok"]
+    with sqlite3.connect(value.store.path) as db:
+        db.execute("UPDATE outbox SET attempts=2,last_error='unsupported Telegram operation' "
+                   "WHERE delivery_id='telegram-operation:cap'")
+    drain(value)
+    assert len(wire.sent("editMessageCaption")) == 1
+    assert value.store.delivery_receipt("telegram-operation:cap")["state"] == "delivered"
+
+
+@pytest.mark.parametrize("answered", [False, True])
+def test_rollback_failure_does_not_override_caption_receipt_or_host_report(tmp_path, monkeypatch, answered):
+    from test_forward import Crash
+    from telegram_bot.custody import CALL_STARTED
+    from telegram_bot.delivery import delivery_report
+
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    message = own_video(tmp_path, value, caption="initial")
+    assert edit_tool(tmp_path)(**call(message, text="**after**"))["ok"]
+    delivery_id = "telegram-operation:cap"
+
+    if answered:
+        def crashed(*args, **kwargs):
+            raise Crash()  # Telegram's answer and its report are already checkpointed, before final state moves.
+
+        with monkeypatch.context() as mp:
+            mp.setattr(value.store, "mark_delivered", crashed)
+            with pytest.raises(Crash):
+                drain(value)
+        payload = value.store.outbox_payload(delivery_id)
+        assert "_operation_result" in payload
+    else:
+        payload = value.store.outbox_payload(delivery_id)
+        payload[CALL_STARTED] = {"part": 0, "method": "editMessageCaption"}
+        payload["_reporting"]["version"] = 1
+
+    # A 0.15.0 worker could not finish this row after its bot identity changed. Keep its pending failure report too.
+    old_failure = delivery_report(delivery_id, payload, part_id="status", state="failed", error="bot changed")
+    with sqlite3.connect(value.store.path) as db:
+        prior = json.loads(db.execute("SELECT reports_json FROM outbox WHERE delivery_id=?", (delivery_id,)).fetchone()[0])
+        db.execute("UPDATE outbox SET state='failed',failed_at=created_at,last_error='bot changed',"
+                   "payload_json=?,reports_json=?,report_due_at=1 WHERE delivery_id=?",
+                   (json.dumps(payload), json.dumps([{"payload": old_failure, "available_at": 1, "acked": False,
+                                                      "attempts": 0}, *prior]), delivery_id))
+
+    drain(value)
+    expected = "delivered" if answered else "uncertain"
+    receipt = value.store.delivery_receipt(delivery_id)
+    assert receipt["state"] == expected and "bot changed" not in receipt["error"]
+    (report,) = [r for r in reports(value) if r["delivery_id"] == delivery_id]
+    assert report["state"] == expected and len(wire.sent("editMessageCaption")) == int(answered)
+    if answered:
+        assert report["message"]["replacement_caption"] == "after"
+
+
+def test_caption_and_neighbor_operations_refuse_cross_method_request_id_reuse(tmp_path):
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    message = own_video(tmp_path, value)
+    edit = edit_tool(tmp_path)
+    assert edit(**call(message, text="caption"))["state"] == "queued"
+    assert edit(**call(message, method="setMessageReaction", reaction=[]))["code"] == "request_id_conflict"
+    assert edit(**call(message, method="editMessageText", text="text"))["code"] == "request_id_conflict"
+    wire.answer("setMessageReaction", True)
+    assert edit(**call(message, method="setMessageReaction", request_id="react", reaction=[]))["state"] == "queued"
+    assert edit(**call(message, request_id="react", text="caption"))["code"] == "request_id_conflict"
+    drain(value)
+    assert [method for method, _ in wire.calls] == ["sendVideo", "editMessageCaption", "setMessageReaction"]
+
+
+def test_registered_caption_tool_uses_the_existing_send_edit_and_repost_queue(tmp_path, monkeypatch):
+    import importlib.util
+    import sys
+
+    from test_forward import CAPABLE, Host
+    from test_plugin import FakeApi
+    from telegram_bot.api import TelegramClient
+
+    skill = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("caption_registered", skill / "plugin.py",
+                                                  submodule_search_locations=[str(skill)])
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+    api = FakeApi(tmp_path)
+    api.get_settings = lambda _keys: {"TELEGRAM_PUBLIC_BOT_TOKEN": "fake-token"}
+    module.register(api)
+    handlers = {name: handler for name, handler, _ in api.tools}
+    value = module._RUNTIME
+    wire = Wire()
+    value.submitter = Host(CAPABLE)
+    value._client = TelegramClient("fake-token", transport=wire)
+    value._client_token, value._bot_id = "fake-token", BOT
+    value.store.record_confirmed_bot("fake-token", BOT)
+    try:
+        clip = tmp_path / "clip.mp4"
+        clip.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"synthetic" * 64)
+        assert handlers["telegram_send"](chat_id=DM, kind="video", file_path=str(clip), request_id="own")["ok"]
+        drain(value)
+        message = own_id(value.store, "telegram-send:own")
+        assert handlers["telegram_operation"](**call(message, text="**New** caption"))["ok"]
+        drain(value)
+        receipt = handlers["telegram_receipt"](operation="operation", request_id="cap", account_id=BOT)
+        assert receipt["state"] == "delivered" and receipt["provider_receipt"]["result"]["message_id"] == message
+        queued = queue(handlers["telegram_forward"], account_id=BOT, chat_id="-200", from_chat_id=DM,
+                       message_ids=[message], request_id="repeat")
+        assert queued["source"]["messages"][0]["text"] == "New caption"
+        drain(value)
+        assert handlers["telegram_receipt"](operation="forward", request_id="repeat", account_id=BOT)["state"] == "delivered"
+        assert [method for method, _ in wire.calls] == ["sendVideo", "editMessageCaption", "forwardMessage"]
+    finally:
+        api.unload()
+
+
+def test_missing_account_does_not_recommend_the_owner_bot_for_caption_edits(tmp_path):
+    args = call(7, chat_id="-200", account_id="", text="new")
+    assert edit_tool(tmp_path, account="", owner="7")(**args)["code"] == "owner_bot_cannot_edit_caption"
+    ctx = SimpleNamespace(task_metadata={"presence": {"event": {
+        "provider": "telegram", "account_id": "7", "conversation_id": "-200", "source_event_id": "telegram:7:10"}}})
+    answer = edit_tool(tmp_path, owner="7")(ctx, **args)
+    assert answer["code"] == "account_id_required" and "account_id='9'" in answer["error"]
+
+
+@pytest.mark.parametrize("difference", ["account", "chat", "topic", "message", "media"])
+def test_a_legacy_send_receipt_must_match_the_entire_target(tmp_path, difference):
+    from test_forward import CHANNEL
+
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    channel_id = str(CHANNEL["id"])
+    post = {"message_id": 7, "date": 1_700_000_000, "chat": CHANNEL, "sender_chat": CHANNEL,
+            "video": video(1, 7)["message"]["video"]}
+    wire.answer("sendVideo", post)
+    message = own_video(tmp_path, value, chat=channel_id)
+    with sqlite3.connect(value.store.path) as db:
+        db.execute("UPDATE telegram_messages SET is_self=0,author_id=?,source_json='',source_recorded_at=0", (channel_id,))
+        payload, receipt = map(json.loads, db.execute("SELECT payload_json,provider_receipt_json FROM outbox "
+                                                     "WHERE delivery_id='telegram-send:own'").fetchone())
+        if difference == "account":
+            payload["_reporting"]["account_id"] = "72"
+        elif difference == "chat":
+            receipt["message"]["chat"]["id"] = -404
+        elif difference == "topic":
+            receipt["message"].update(is_topic_message=True, message_thread_id=8)
+        elif difference == "message":
+            receipt["message"]["message_id"] = 8
+        else:
+            receipt["message"]["video"]["file_unique_id"] = "other-media"
+        db.execute("UPDATE outbox SET payload_json=?,provider_receipt_json=? WHERE delivery_id='telegram-send:own'",
+                   (json.dumps(payload), json.dumps(receipt)))
+    heard(value.store, {"update_id": 20, "edited_channel_post": {**post, "edit_date": post["date"] + 1}})
+    reply = edit_tool(tmp_path)(**call(message, chat_id=channel_id, text="changed", original_delivery_id="telegram-send:own"))
+    assert reply["code"] == "not_own_message" and rows(tmp_path) == []

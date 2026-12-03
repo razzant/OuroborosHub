@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from typing import Sequence, Any, Dict, Iterator, List, Optional, Tuple
 
 from . import discovery, forwarding, outbox_files
-from .delivery import stored_answers
+from .delivery import delivery_report, stored_answers
 from .events import ALBUM_POSITION_KEY, TelegramEvent
 from .formatting import prepare_text
 from .owner_feed import OWNER_BOT_SUBDIR, canonical_bot_id
@@ -344,14 +344,23 @@ def recorded_caption_edit(payload: Dict[str, Any]) -> bool:
     return payload.get("kind") == "operation" and payload.get("method") == "editMessageCaption"
 
 
+def caption_recorded_end(payload: Dict[str, Any]) -> Tuple[str, Any]:
+    """What the durable caption evidence says, even if a rolled-back worker wrote a different outcome."""
+    if isinstance(payload.get("_operation_result"), dict):
+        return "delivered", {"kind": "operation", "method": "editMessageCaption", "result": payload["_operation_result"]}
+    if CALL_STARTED in payload:
+        return "uncertain", "Telegram editMessageCaption has no confirmed answer; nothing is sent again."
+    if payload.get(forwarding.CAPTION_REFUSED):
+        return "failed", payload[forwarding.CAPTION_REFUSED]
+    return "", None
+
+
 def recorded_owner_mutation(payload: Dict[str, Any]) -> bool:
-    """An owner-bot A edit or moderation row whose provider call is recorded before dispatch (or a caption edit).
+    """An owner-bot A edit or moderation row whose provider call is recorded before dispatch.
 
     Standalone B text edits and moderation keep their existing handling unchanged.
     Reactions (``setMessageReaction``) keep their own dedicated path.
     """
-    if recorded_caption_edit(payload):
-        return True
     if not isinstance(payload.get("_place_binding"), dict):
         return False
     kind = str(payload.get("kind") or "message")
@@ -512,6 +521,57 @@ def _retained_message(conn: sqlite3.Connection, account_id: str, chat_id: str, m
     ).fetchone()
 
 
+def _legacy_send_media(conn: sqlite3.Connection, delivery_id: str, message: sqlite3.Row) -> Optional[Dict[str, Any]]:
+    """One exact outbox lookup for ordinary send provenance; a send's caption is never a current read."""
+    if not delivery_id.startswith("telegram-send:"):
+        return None
+    row = conn.execute("SELECT payload_json, provider_receipt_json FROM outbox WHERE delivery_id=? AND state='delivered'",
+                       (delivery_id,)).fetchone()
+    if row is None:
+        return None
+    payload, receipt = json.loads(row["payload_json"]), json.loads(row["provider_receipt_json"] or "{}")
+    kind = payload.get("kind")
+    if (kind != receipt.get("kind") or (kind != "album" and kind not in forwarding.CAPTIONED)
+            or str(payload.get("chat_id")) != message["chat_id"]
+            or str(payload.get("topic_id") or "") != message["topic_id"]):
+        return None
+    account = message["account_id"]
+    reporting = payload.get("_reporting") or {}
+    recorded_accounts = [recorded for recorded in (payload.get("account_id"), reporting.get("account_id")) if recorded]
+    if any(canonical_bot_id(recorded) != account for recorded in recorded_accounts):
+        return None
+    results = receipt.get("messages") if kind == "album" else [receipt.get("message")]
+    if not isinstance(results, list):
+        return None
+    matches = [item for item in results if isinstance(item, dict) and type(item.get("message_id")) is int
+               and item["message_id"] == message["message_id"]]
+    if len(matches) != 1:
+        return None
+    item = matches[0]
+    chat = item.get("chat") or {}
+    is_topic = item.get("is_topic_message") is True
+    topic = item.get("message_thread_id") if is_topic else None
+    if (str(chat.get("id")) != message["chat_id"] or str(topic or "") != message["topic_id"]
+            or (is_topic and (type(topic) is not int or topic <= 0))
+            or str(item.get("media_group_id") or "") != message["media_group_id"]
+            or type(item.get("date")) is not int or item["date"] <= 0 or "text" in item):
+        return None
+    # Non-channel send answers name the bot. Channel sends may name only the channel. Require the send's own
+    # recorded account, or an own-message index row from when that bot wrote the send answer (older Hosts).
+    sender = item.get("from") or {}
+    if chat.get("type") == "channel":
+        if not recorded_accounts and not (message["is_self"] and message["author_id"] == account):
+            return None
+    elif str(sender.get("id")) != account or sender.get("is_bot") is not True:
+        return None
+    media = forwarding.snapshot_from_message(item, account, forwarding.SENT)
+    identity = forwarding.media_identity(media)
+    if (forwarding.caption_media_refusal(media) or not identity or not all(uid for _, uid in identity)
+            or (kind != "album" and kind not in {media_kind for media_kind, _ in identity})):
+        return None
+    return media
+
+
 def _remember_confirmed_edit(conn: sqlite3.Connection, refresh: Sequence[Any]) -> bool:
     account, chat, message, topic, forum, description = refresh
     snapshot = forwarding.read_snapshot(description)
@@ -533,6 +593,10 @@ def _remember_confirmed_edit(conn: sqlite3.Connection, refresh: Sequence[Any]) -
         author_id, author_name, words, is_self = held["author_id"], held["author_name"], held["text"], True
         if forwarding.confirms_media_send(previous):
             snapshot["confirmed_media_send"] = True
+    elif forwarding.confirms_media_send(snapshot):
+        # The validated caption answer inherits ownership from its exact original send, even when a legacy
+        # channel update replaced the earlier own-message index row.
+        author_id, is_self = account, True
     if is_self:
         sender["self"] = True
     conn.execute(_REMEMBER_SOURCE, (account, chat, message, topic, forum, author_id, author_name, int(is_self),
@@ -1434,13 +1498,13 @@ class CustodyStore:
                 if not unanswered:
                     payload = {**payload, REACTION_ATTEMPTS_MARKED: row["attempts"] + 1}
                     marked = _json(payload)
-            elif recorded_calls(payload) and CALL_STARTED not in payload:
+            elif (recorded_calls(payload) or recorded_caption_edit(payload)) and CALL_STARTED not in payload:
                 # A missing marker settles only attempts whose reader used the applicable record protocol.
                 # Do not stamp an uncertain prior attempt: a crash before settlement must not authorize a retry.
                 file_send = payload.get("kind") in _FILE_SEND_KINDS
-                if payload.get("kind") == forwarding.FORWARD_KIND:
-                    # Only 0.15.0 and later call Telegram for a repost, each attempt storing its marker first. An
-                    # earlier version (after a rollback) refuses the unknown kind before asking Telegram anything.
+                if payload.get("kind") == forwarding.FORWARD_KIND or recorded_caption_edit(payload):
+                    # Each method was introduced with its call marker. A rolled-back worker refuses an unknown
+                    # kind or method before asking Telegram anything, so a claim alone never means it was sent.
                     unrecorded = False
                 elif file_send:
                     unrecorded = _unproven_file_attempt(payload, row["attempts"], row["last_error"])
@@ -1453,7 +1517,7 @@ class CustodyStore:
                         payload[_FILE_ATTEMPTS_MARKED] = row["attempts"] + 1
                     marked = _json(payload)
             elif recorded_owner_mutation(payload) and CALL_STARTED not in payload:
-                # Owner-bot A edit/moderation or standalone caption edit: a call records CALL_STARTED before dispatch.
+                # Owner-bot A edit/moderation: a call records CALL_STARTED before dispatch.
                 # Any unrecorded prior attempt without a stored provider result settles uncertain.
                 if "_operation_result" not in payload and "_moderation_result" not in payload:
                     stamp = payload.get(REACTION_ATTEMPTS_MARKED)
@@ -1679,25 +1743,50 @@ class CustodyStore:
 
     @staticmethod
     def _write_reports(conn, delivery_id, entries):
-        due = min((x["available_at"] for x in entries if not x["acked"]), default=0)
+        due = min((x["available_at"] for x in entries if not (x["acked"] or x.get("superseded"))), default=0)
         conn.execute("UPDATE outbox SET reports_json=?, report_due_at=? WHERE delivery_id=?", (_json(entries), due, delivery_id))
 
     def next_delivery_report(self):
+        now = time.time()
         with self._connect() as conn:
-            row = conn.execute("SELECT delivery_id,reports_json FROM outbox WHERE report_due_at>0 AND report_due_at<=? ORDER BY report_due_at LIMIT 1", (time.time(),)).fetchone()
-        if row:
-            for index, entry in enumerate(json.loads(row["reports_json"])):
-                if not entry["acked"] and entry["available_at"] <= time.time():
-                    return row["delivery_id"], index, entry["payload"]
+            row = conn.execute("SELECT delivery_id,reports_json FROM outbox "
+                               "WHERE report_due_at>0 AND report_due_at<=? ORDER BY report_due_at LIMIT 1", (now,)).fetchone()
+            if row:
+                delivery_id = row["delivery_id"]
+                entries = json.loads(row["reports_json"])
+                for index, entry in enumerate(entries):
+                    if entry["acked"] or entry.get("superseded") or entry["available_at"] > now:
+                        continue
+                    report = entry["payload"]
+                    if (report.get("message") or {}).get("method") == "editMessageCaption":
+                        payload = conn.execute("SELECT payload_json FROM outbox WHERE delivery_id=?", (delivery_id,)).fetchone()
+                        report = self._caption_report(delivery_id, json.loads(payload[0]), entries, index)
+                    return delivery_id, index, report
         return None
 
-    def finish_delivery_report(self, delivery_id, index, *, error=""):
+    @staticmethod
+    def _caption_report(delivery_id, payload, entries, index):
+        """Project a rolled-back worker's pending report from the same evidence as the public receipt."""
+        report = entries[index]["payload"]
+        end, value = caption_recorded_end(payload)
+        if not end or end == "failed" or (end == "uncertain" and report["state"] == end):
+            return report  # preserve ordinary refusals and the actual failure if the capable worker wrote it
+        if report["state"] != end and any(e["payload"]["state"] == end for e in entries):
+            return None  # a contradictory status gets no Host submission, even if the correct report already landed
+        if end == "delivered":
+            return delivery_report(delivery_id, payload, part_id="0", state=end, receipt=value["result"])
+        return delivery_report(delivery_id, payload, part_id="status", state=end, error=value)
+
+    def finish_delivery_report(self, delivery_id, index, *, error="", superseded=False):
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             entries = json.loads(conn.execute("SELECT reports_json FROM outbox WHERE delivery_id=?", (delivery_id,)).fetchone()[0])
             entry = entries[index]
-            entry["attempts"] += 1
-            entry.update(acked=not error, error=error, available_at=time.time() + min(300, 2 ** min(entry["attempts"], 8)))
+            if superseded:
+                entry["superseded"] = True
+            else:
+                entry["attempts"] += 1
+                entry.update(acked=not error, error=error, available_at=time.time() + min(300, 2 ** min(entry["attempts"], 8)))
             self._write_reports(conn, delivery_id, entries)
             conn.commit()
 
@@ -1716,17 +1805,22 @@ class CustodyStore:
             return {"retained": False, "forum": _newest_chat_forum(conn, scope)}
 
     def caption_edit_target(self, account_id: str, chat_id: str, message_id: int, *,
-                            queued: str = "") -> Dict[str, Any]:
+                            queued: str = "", original_delivery_id: str = "") -> Dict[str, Any]:
         """Read the target and its indexed edit state; a worker's own row is not an earlier edit."""
         with self._connect() as conn:
             conn.execute("BEGIN")
             row = _retained_message(conn, account_id, chat_id, message_id)
             if row is None:
                 return {"retained": False}
-            own = bool(row["is_self"])
+            snapshot = forwarding.read_snapshot(row["source_json"])
+            send_media = _legacy_send_media(conn, original_delivery_id, row) if original_delivery_id else None
+            if send_media and snapshot and (forwarding.media_identity(send_media) != forwarding.media_identity(snapshot)
+                                            or send_media.get("album") != snapshot.get("album")):
+                send_media = None
+            own = bool(row["is_self"] or send_media)
             edits = _message_edits(conn, account_id, chat_id, (message_id,)) if own else {}
             return {"retained": True, "own": own, "topic_id": str(row["topic_id"] or ""),
-                    "snapshot": forwarding.read_snapshot(row["source_json"]),
+                    "snapshot": snapshot, "send_media": send_media,
                     "edits": _edit_state(edits.get(message_id, ()), float(row["source_recorded_at"] or 0),
                                          after=_outbox_lane(conn, queued))}
 
@@ -1815,16 +1909,24 @@ class CustodyStore:
                     if recorded == "delivered":
                         provider_receipt = provider_receipt or outcome
                     state, error = recorded, cause
-        elif recorded_caption_edit(payload) and state == "failed" and CALL_STARTED in payload:
-            # 0.15.0 can end the unknown method as failed without understanding a retained caption call's marker.
-            state = "uncertain"
-            if payload.get("_terminal_outcome") != "uncertain":
-                note = "A recorded caption edit call has no confirmed answer; nothing is sent again."
+        elif recorded_caption_edit(payload) and state in ("delivered", "failed"):
+            recorded, outcome = caption_recorded_end(payload)
+            if recorded == "delivered":
+                provider_receipt = outcome
+                if state != recorded:
+                    note = "Read from this caption edit's confirmed answer; nothing is sent again."
+                state, error = recorded, ""
+            elif recorded == "uncertain" and payload.get("_terminal_outcome") != "uncertain":
+                state, error = recorded, outcome
+            elif recorded == "failed":
+                state, error = recorded, str(outcome)[:500]
         # The bytes a file send was queued with (0.12.1); a row queued earlier names only its path, unproven.
         files = [{"file_name": pathlib.PurePath(str(item["path"])).name, "source_path": str(item.get("source") or ""),
                   "copy_path": str(item["path"]), "sha256": str(item.get("sha256") or ""),
                   "size_bytes": item.get("size")} for item in outbox_files.records(payload)]
         recorded_account = canonical_bot_id(payload.get(forwarding.EDIT_ACCOUNT) or payload.get("account_id"))
+        uncertain = payload.get("_terminal_outcome") == "uncertain" and not (
+            recorded_caption_edit(payload) and state == "delivered")
         return {
             # -1: the outbox has not yet asked this Host.
             **({"history_limitation": "Host history for reactions is unavailable: this receipt stays local."}
@@ -1833,7 +1935,7 @@ class CustodyStore:
                and not any(entry["acked"] for entry in json.loads(row["reports_json"])) else {}),
             **({"account_id": recorded_account} if recorded_account else {}),
             "state": ("held" if state == "pending" and str(row["last_error"]).startswith("Held:")
-                      else "uncertain" if payload.get("_terminal_outcome") == "uncertain" else state),
+                      else "uncertain" if uncertain else state),
             "attempts": int(row["attempts"]),
             "queued_at": _timestamp(row["created_at"]),
             "delivered_at": _timestamp(row["delivered_at"]),

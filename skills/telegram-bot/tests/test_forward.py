@@ -33,7 +33,7 @@ DM = "55"
 # Above the 20 MiB a bot may download: such a file never reaches the bot, but Telegram can still repeat it.
 BIG = 30 * 1024 * 1024
 DESCRIPTIONS = {400: "Bad Request: message to forward not found", 403: "Forbidden: bot is not a member",
-                429: "Too Many Requests: retry after 1"}
+                429: "Too Many Requests: retry after 1", 502: "Bad Gateway"}
 
 
 class Crash(BaseException):

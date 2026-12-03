@@ -733,8 +733,9 @@ clears this bot's reaction on any message it can reach (see
 [Reactions](#reactions-0100)). It
 accepts Bot API-shaped parameters and retains a new operation identity plus an
 optional `original_delivery_id` source reference, so an edit/reaction never
-rewrites the original outbound delivery history. For edits, omit `parse_mode`
-for plain text or choose `HTML` / `MarkdownV2` for provider formatting. Inspect its result with
+rewrites the original outbound delivery history. For `editMessageText`, omit `parse_mode`
+for plain text or choose `HTML` / `MarkdownV2` for provider formatting. For a literal caption use `markdown: false`.
+Inspect its result with
 `telegram_receipt(operation="operation", request_id=...)`. The original
 delivery reference stays in provider message facts; Host origin retains its
 standard `kind`/task/source-event provenance. A known `topic_id` is a local fact
@@ -751,8 +752,8 @@ later return an answer or silence. There is no automatic acknowledgement policy.
 
 Transport retries deduplicate known events and persisted receipts. A send
 interrupted after Telegram may have accepted it ends `uncertain` and is not
-repeated ([Sending once](#sending-once-0121)); edits and moderation keep their
-earlier retry rules. No provider-side exactly-once guarantee is claimed.
+repeated ([Sending once](#sending-once-0121)), as with caption edits. Text edits and moderation keep their earlier
+retry rules. No provider-side exactly-once guarantee is claimed.
 Telegram's deletion window, bot rights, file limits and member-operation
 rules remain provider constraints: https://core.telegram.org/bots/api.
 
@@ -964,12 +965,13 @@ queued and kept exactly in the row.
 {"method":"editMessageCaption","account_id":"9","chat_id":"-100123","topic_id":5,"message_id":42,"text":"**Final** caption","request_id":"cap-42-v2"}
 ```
 
-**What the bot must know.** Only its own, unprotected media with a full description can be edited. That excludes
+**What the bot must know.** Only an ordinary send of its own, unprotected media can be edited. That excludes
 other people's posts (`not_own_message`), attributed forwards (`forwarded_message`), protected media
 (`source_protected`), text (`no_media`, use `editMessageText`) and non-captionable media (`caption_not_supported`).
-Missing rows (`message_not_recorded`) and ID-only rows (`caption_target_unknown`, including old sends and
-`forwardMessages` / `copyMessage` / `copyMessages` answers) do not establish a confirmed media send, even if a later
-channel update describes the content. The call needs the
+For an older own-message row without this proof, provide `original_delivery_id` from its ordinary bot-send receipt.
+The saved full answer must match the bot, chat, message, topic and media. Its send-time caption is not used as the
+current caption. Missing rows (`message_not_recorded`), ID-only copies or forwards, and old rows without a matching
+send receipt (`caption_target_unknown`) cannot be edited; a later channel update alone does not establish a send. The call needs the
 exact recorded topic and `account_id`: omitting the bot returns `retry_arguments` without any caption. An earlier edit
 of the same message still queued or being sent gives `edit_pending`. The worker checks the queued description and
 edit state again after the place check; if either changed, it ends the row without sending. The owner's group-feed bot is
@@ -978,21 +980,23 @@ refused (`owner_bot_cannot_edit_caption`): the Host's relay offers no such call.
 `request_id` with different arguments).
 
 **Receipt.** The queue answer shows the caption and media previously observed (`previous_caption`, `previous_media`),
-or `previous_caption_unknown` if an earlier result is unconfirmed. These are local observations, not proof of what
+or `previous_caption_unknown` if no current description is retained or an earlier edit is unconfirmed. These are local observations, not proof of what
 Telegram replaced. The provider receipt (`telegram_receipt(operation="operation")`) and delivered Host history show
-the result; only delivered reports have `replacement_caption` and `caption_cleared`. The declared `text` is the new
-caption. It follows the text edit's order and place check, and records the provider call before sending it
+the result; only delivered reports have `replacement_caption` (Telegram's visible words) and `caption_cleared`. It
+follows the text edit's order and place check, and records the provider call before sending it
 ([Sending once](#sending-once-0121)). A whole Telegram answer that it did nothing (400, 401, 403, 404, 429) or a
 provably unsent call allows a bounded retry. A lost or invalid answer, 5xx, crash or expired lease with an open call
-ends `uncertain` without another edit. Telegram can answer 400 when the requested caption is already present: that
-refusal is not confirmation this edit was performed. Only a full answer matching the message, topic, media and
-expected visible caption confirms the edit. The description updates in the same commit as that answer, subject to
+ends `uncertain` without another edit. Telegram can answer 400 when the requested caption is already present. That
+refusal is final; if it contradicts the recorded caption, reposts are refused until a fresh confirmation. Only a full
+answer matching the message, topic, media and expected visible caption confirms the edit. The description updates in the same commit as that answer, subject to
 the same Telegram edit-date check as text. A pending or unconfirmed edit blocks reposts of the old description
 (`source_changing` or `source_content_unknown`).
 
 **Upgrade.** The same tables and rows remain readable; the text-only edit index is replaced with one that also finds
 caption edits. After a rollback 0.15.0 cannot issue a queued caption edit or account for one when checking a repost's
-source. Back on 0.15.1 a still-open call reads `uncertain`, even if 0.15.0 marked the row `failed`; no call is repeated.
+source. Back on 0.15.1 a saved confirmed answer or a still-open call controls both the receipt and unsent reports,
+even if 0.15.0 marked the row `failed`. Neither is asked again; an earlier claim without a call marker is not evidence
+that Telegram was asked.
 
 ## Earlier upgrades
 

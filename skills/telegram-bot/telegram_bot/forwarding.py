@@ -18,10 +18,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import datetime
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from .events import _AUDIO_SUFFIXES, _VIDEO_SUFFIXES, _attachments, _contact_facts, _non_text, _time_facts
+from .formatting import _telegram_html_to_plain
 
 FORWARD_KIND = "forward"
 MODES = ("forward", "copy")
@@ -47,6 +49,7 @@ EDIT_ACCOUNT = "_edit_account_id"
 REFUSED_KEY = "_forward_refused"
 # The bot's own edits of a message's words: its text, or the caption of its media.
 EDIT_METHODS = ("editMessageText", "editMessageCaption")
+CAPTION_REFUSED = "_caption_refused"
 # Media that carries a caption (https://core.telegram.org/bots/api#copymessage: "New caption for media").
 CAPTIONED = frozenset({"photo", "video", "animation", "audio", "document", "voice"})
 _VERSION = 1
@@ -211,14 +214,13 @@ def caption_target_refusal(record: Mapping[str, Any]) -> Optional[tuple[str, str
     if not record.get("own"):
         return "not_own_message", "A bot edits only its own messages."
     snapshot = record.get("snapshot")
-    if not isinstance(snapshot, Mapping):
-        return "caption_target_unknown", "The record does not show what this bot sent; a message ID alone is not enough."
-    refusal = caption_media_refusal(snapshot)
-    if refusal is not None:
-        return refusal
-    if not confirms_media_send(snapshot):
-        # A later channel update can describe an ID-only result, but still cannot prove an ordinary media send.
-        return "caption_target_unknown", "The media is visible, but the record does not confirm that this bot sent it."
+    if isinstance(snapshot, Mapping):
+        refusal = caption_media_refusal(snapshot)
+        if refusal is not None:
+            return refusal
+    if not (confirms_media_send(snapshot) or record.get("send_media")):
+        return "caption_target_unknown", ("The record does not confirm an ordinary media send by this bot. "
+                                          "For an older post, pass its original bot-send delivery ID if available.")
     return None
 
 
@@ -240,9 +242,33 @@ def media_identity(snapshot: Mapping[str, Any]) -> tuple:
                  for item in snapshot.get("media") or [] if isinstance(item, Mapping))
 
 
+def caption_text(text: str) -> str:
+    """The whitespace Telegram can normalize without changing a caption's words."""
+    return text.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def caption_visible(text: str, parse_mode: str) -> str:
+    return _telegram_html_to_plain(text) if parse_mode == "HTML" else text
+
+
+def caption_matches(parameters: Mapping[str, Any], caption: Any) -> bool:
+    """Compare visible words, allowing Telegram's trim of a fenced block boundary, not arbitrary internal space."""
+    requested = parameters["caption"]
+    if not isinstance(caption, str) or not requested:
+        return caption == "" and requested == ""
+    actual = caption_text(caption)
+    if not actual:
+        return False
+    if parameters.get("parse_mode") != "HTML":
+        return actual == caption_text(requested)
+    html = requested.replace("\r\n", "\n").replace("\r", "\n")
+    return actual in (caption_text(_telegram_html_to_plain(html)), caption_text(_telegram_html_to_plain(
+        re.sub(r"\n(?=</pre>)|(?<=<pre>)\n", "", html))))
+
+
 def caption_media_refusal(snapshot: Mapping[str, Any]) -> Optional[tuple[str, str]]:
     """Captionable content in the current snapshot, independent of who sent it."""
-    if snapshot.get("known_as") == FORWARDED or snapshot.get("forward_origin"):
+    if snapshot.get("known_as") == FORWARDED or snapshot.get("forward_origin") or snapshot.get("automatic_forward"):
         return "forwarded_message", "An attributed forward's caption is never rewritten."
     if snapshot.get("protected") is not False:
         return "source_protected", "This record does not show that the content is unprotected."
@@ -302,7 +328,7 @@ def _shown(message_id: int, snapshot: Mapping[str, Any], revision_id: str) -> Di
     (``forward_origin``)."""
     shown: Dict[str, Any] = {"message_id": int(message_id)}
     for key, value in snapshot.items():
-        if key in ("v", "album", "media", "forward_origin"):
+        if key in ("v", "album", "media", "forward_origin", "confirmed_media_send"):
             continue
         shown[key] = ({k: v for k, v in value.items() if k != "id"} if key == "sender" and isinstance(value, dict)
                       else value)

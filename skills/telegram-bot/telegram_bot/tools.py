@@ -1216,10 +1216,9 @@ def _owner_bot_cannot_edit_caption() -> SendRefused:
 def _caption_before(known: dict[str, Any]) -> dict[str, Any]:
     """What this bot's records show of the caption being replaced, or that they cannot: never guessed."""
     snapshot = known.get("snapshot")
-    if not isinstance(snapshot, dict):
-        return {"previous_caption_unknown": True}
-    shown: dict[str, Any] = {"previous_media": [str(item.get("kind") or "file") for item in snapshot.get("media") or []]}
-    if known.get("edits") == "settled":
+    media = snapshot or known.get("send_media") or {}
+    shown: dict[str, Any] = {"previous_media": [str(item.get("kind") or "file") for item in media.get("media") or []]}
+    if snapshot is not None and known.get("edits") == "settled":
         shown["previous_caption"] = str(snapshot.get("text") or "")
     else:
         shown["previous_caption_unknown"] = True  # an edit of it is unconfirmed, so the recorded words may be stale
@@ -1252,9 +1251,6 @@ def make_operation_tool(
             if clear_caption and words:
                 raise SendRefused("caption_clear_with_text", "clear_caption removes the caption: leave text out, or "
                                   "drop clear_caption to replace it. Nothing was queued.")
-            if not clear_caption and not words.strip():
-                raise SendRefused("caption_blank", "text holds no words. To remove the caption pass clear_caption=true; "
-                                  "to replace it give the new caption. Nothing was queued.")
             target = str(chat_id).strip()
             if re.fullmatch(r"-?[0-9]+", target) is None:
                 raise ValueError("chat_id must be an exact numeric Telegram id")
@@ -1263,7 +1259,10 @@ def make_operation_tool(
             if not receipt:
                 raise ValueError("request_id is required for a retryable operation")
             local_topic: int | None = _positive_id(topic_id, "topic_id") if topic_id is not None else None
-            rendered = {"text": "", "parse_mode": ""} if clear_caption else frozen_caption(words, markdown)
+            rendered = {"text": "", "parse_mode": ""} if clear_caption else frozen_caption(words.replace("\x00", ""), markdown)
+            if not clear_caption and not forwarding.caption_visible(rendered["text"], rendered["parse_mode"]).strip():
+                raise SendRefused("caption_blank", "The rendered caption is blank. To remove it pass clear_caption=true; "
+                                  "to replace it give the new caption. Nothing was queued.")
             root = pathlib.Path(api.get_state_dir())
             turn = turn_target(root, ctx, target, message_id=message)
             try:
@@ -1274,6 +1273,15 @@ def make_operation_tool(
                 if turn is not None and turn.source == SOURCE_OWNER_BOT and refusal.code in (
                         "account_id_required", "turn_account_mismatch"):
                     raise _owner_bot_cannot_edit_caption() from None
+                if refusal.code == "account_id_required":
+                    separate = canonical_bot_id(confirmed_account())
+                    if not separate:
+                        if not standalone_configured or not standalone_configured():
+                            raise _owner_bot_cannot_edit_caption() from None
+                        raise SendRefused("bot_unconfirmed", "The separate bot must first confirm its identity. "
+                                          "Nothing was queued.") from None
+                    raise SendRefused("account_id_required", f"Caption edits use the separate bot. Pass "
+                                      f"account_id='{separate}' if it sent the post. Nothing was queued.") from None
                 raise
             if source.source == SOURCE_OWNER_BOT:
                 raise _owner_bot_cannot_edit_caption()
@@ -1286,13 +1294,7 @@ def make_operation_tool(
             if rendered["parse_mode"]:
                 parameters["parse_mode"] = rendered["parse_mode"]
             delivery_id = f"telegram-operation:{receipt}"
-            store = CustodyStore.shared(source.store_path)
-            try:
-                saved = store.outbox_request_record(delivery_id)
-                known = store.caption_edit_target(account, target, message) if saved is None else None
-            except (OSError, sqlite3.Error, ValueError):
-                raise SendRefused("source_records_unavailable", "Could not read this bot's records of the message. "
-                                  "Nothing was queued; try again.") from None
+            original = str(original_delivery_id or "")
             given_topic = str(local_topic or "")
             if str(account_id or "").strip() != account:
                 retry = {"method": "editMessageCaption", "chat_id": target, "message_id": message, "account_id": account,
@@ -1302,6 +1304,14 @@ def make_operation_tool(
                 return {"ok": False, "status": "needs_arguments", "code": "canonical_account_required",
                         "account_id": account, "retry_arguments": retry,
                         "message": "Retry with the bot named here, so the Host checks that exact place. Nothing was queued."}
+            store = CustodyStore.shared(source.store_path)
+            try:
+                saved = store.outbox_request_record(delivery_id)
+                known = store.caption_edit_target(account, target, message,
+                                                  original_delivery_id=original) if saved is None else None
+            except (OSError, sqlite3.Error, ValueError):
+                raise SendRefused("source_records_unavailable", "Could not read this bot's records of the message. "
+                                  "Nothing was queued; try again.") from None
             result = {"ok": True, "request_id": receipt, "method": "editMessageCaption",
                       "chat_id": target, "message_id": message, "account_id": account}
 
@@ -1310,7 +1320,7 @@ def make_operation_tool(
                         or held.get("account_id") != account
                         or str(held.get("topic_id") or "") != given_topic or held.get("parameters") != parameters
                         or held.get("text") != words
-                        or str(held.get("original_delivery_id") or "") != str(original_delivery_id or "")):
+                        or str(held.get("original_delivery_id") or "") != original):
                     raise SendRefused("request_id_conflict", "This request ID belongs to a different saved request. "
                                       "Nothing was queued; use its exact arguments or a new request_id.", request_id=receipt)
                 return {**result, "state": "already_queued", **(held.get("_caption_before") or {})}
@@ -1326,6 +1336,9 @@ def make_operation_tool(
             if refusal:
                 code, reason = refusal
                 raise SendRefused(code, f"{reason} Nothing was queued.")
+            if original and not known.get("send_media"):
+                raise SendRefused("original_delivery_mismatch", "The supplied delivery is not the ordinary send of "
+                                  "this bot's exact media message and topic. Nothing was queued.")
             if known["edits"] == "changing":
                 raise SendRefused("edit_pending", "An earlier edit of this message is still queued or being sent. Read "
                                   "its telegram_receipt, then ask again. Nothing was queued.")
@@ -1334,14 +1347,15 @@ def make_operation_tool(
             payload: dict[str, Any] = {
                 "kind": "operation", "chat_id": target, "method": "editMessageCaption", "parameters": parameters,
                 "text": words, "account_id": account, "_caption_before": before,
-                "_caption_revision": forwarding.revision(account, target, message, held_topic, known["snapshot"]),
+                "_caption_revision": forwarding.revision(account, target, message, held_topic,
+                                                         known["snapshot"] or known["send_media"]),
                 "_caption_edit_state": known["edits"],
                 "_reporting": {"version": -1, "origin": tool_origin(ctx), "account_id": account},
             }
             if place_binding is not None:
                 payload["_place_binding"] = place_binding
-            if original_delivery_id:
-                payload["original_delivery_id"] = str(original_delivery_id)
+            if original:
+                payload["original_delivery_id"] = original
             if held_topic:
                 payload["topic_id"] = int(held_topic)
             if store.enqueue_outbox(delivery_id, payload):
@@ -1456,9 +1470,11 @@ def make_operation_tool(
             # keep the known topic only as a local ordering and history fact, never
             # as an unsupported Bot API argument.
             payload["topic_id"] = local_topic_id
-        inserted = store.enqueue_outbox(
-            f"telegram-operation:{receipt}", payload,
-        )
+        delivery_id = f"telegram-operation:{receipt}"
+        inserted = store.enqueue_outbox(delivery_id, payload)
+        if not inserted and store.outbox_payload(delivery_id).get("method") == "editMessageCaption":
+            return SendRefused("request_id_conflict", "This request ID belongs to a saved caption edit. "
+                               "Nothing was queued; use a new request_id.", request_id=receipt).answer()
         return {
             "ok": True,
             "state": "queued" if inserted else "already_queued",

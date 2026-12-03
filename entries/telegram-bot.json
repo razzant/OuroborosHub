@@ -6,7 +6,7 @@
     "Telegram"
   ],
   "description": "Connect Telegram groups to Places using your connected bot on a compatible Ouroboros, or use a separate bot for groups, channels, and private chats people open with it. Both group paths support topics and durable media delivery. The Bot API cannot read earlier history.",
-  "digest": "290521512d96cba4bae0dd390bcda0e01605189352f0a98892a6903f1272e699",
+  "digest": "b6e07e6940ee6563f30950d2fc74fb94da0a115d91f2f8d4cdb84c3463399303",
   "icon": "ui/icon.svg",
   "mark": "Same or separate bot",
   "name": "telegram-bot",
