@@ -8,7 +8,7 @@ import re
 import sqlite3
 from typing import Any, Callable, Optional
 
-from . import outbox_files
+from . import forwarding, outbox_files
 from .api import CLOUD_PHOTO_UPLOAD_LIMIT, CLOUD_UPLOAD_LIMIT, MEDIA_METHODS
 from .custody import CustodyStore
 from .delivery import tool_origin
@@ -753,6 +753,346 @@ def make_moderation_tool(
     return telegram_moderate
 
 
+TELEGRAM_FORWARD_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "account_id": {
+            "type": "string",
+            "description": (
+                "Exact numeric Telegram id of the separate bot that knows the chosen messages and repeats them. "
+                "A call without it queues and shows nothing and answers with it in retry_arguments."
+            ),
+        },
+        "chat_id": {"type": "string", "description": "Exact numeric Telegram chat ID to repeat the messages into."},
+        "topic_id": {"type": "integer", "description": "Forum topic of chat_id to repeat them into; omit for none."},
+        "from_chat_id": {"type": "string", "description": "Exact numeric Telegram chat ID the chosen messages are in."},
+        "from_topic_id": {
+            "type": "integer",
+            "description": "Forum topic the chosen messages are in, as this bot recorded it (retry_arguments names it).",
+        },
+        "message_ids": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": forwarding.MAX_MESSAGES,
+            "items": {"type": "integer"},
+            "description": (
+                "Exact IDs of the messages to repeat, all in one chat and topic: one post, or chosen parts of one "
+                "album. Separate posts are refused (one call each); other parts of an album are never added."
+            ),
+        },
+        "mode": {
+            "type": "string",
+            "enum": list(forwarding.MODES),
+            "default": "forward",
+            "description": (
+                "forward (default): Telegram repeats them under its \"Forwarded from\" header. copy: without that "
+                "header; only when a copy was asked for. Neither is ever used in place of the other."
+            ),
+        },
+        "caption": {
+            "type": "string",
+            "description": (
+                "copy only. Omit to keep captions; \"\" removes them; any other text, sent as plain text up to 1024 "
+                "characters, replaces the caption of one copied media message."
+            ),
+        },
+        "source": {
+            "type": "object",
+            "description": (
+                "The chosen messages as this bot recorded them: pass retry_arguments.source unchanged. It is given "
+                "only to a call naming this bot and where the messages are, and checked against this bot's records "
+                "now and again before Telegram is asked."
+            ),
+        },
+        "request_id": {
+            "type": "string",
+            "description": (
+                "Stable identity of this repost; reuse it only to ask for the same repost again. Its outcome is "
+                "telegram_receipt(operation=\"forward\")."
+            ),
+        },
+    },
+    "required": ["chat_id", "from_chat_id", "message_ids", "request_id"],
+}
+# What makes two calls the same repost: the bot, both ends and the exact messages, the mode and its caption. Where the
+# messages are (from_topic_id) and their description follow from these.
+_FORWARD_IDENTITY = ("account_id", "chat_id", "topic_id", "from_chat_id", "message_ids", "mode", "caption")
+
+
+def _numeric_chat(value: Any, name: str) -> str:
+    text = "" if value is None or isinstance(value, bool) else str(value).strip()
+    if re.fullmatch(r"-?[0-9]+", text) is None or int(text) == 0:
+        raise ValueError(f"{name} must be an exact numeric Telegram chat id")
+    return str(int(text))
+
+
+def _optional_topic(value: Any, name: str) -> str:
+    return "" if value in (None, "") else str(_positive_id(value, name))
+
+
+def _forward_message_ids(message_ids: Any) -> list[int]:
+    if not isinstance(message_ids, list) or not message_ids:
+        raise ValueError("message_ids must list 1 to 10 exact Telegram message IDs")
+    if len(message_ids) > forwarding.MAX_MESSAGES:
+        raise SendRefused(
+            "too_many_messages",
+            f"One repost repeats at most {forwarding.MAX_MESSAGES} messages (an album's size). Nothing was queued.",
+        )
+    ids = [_positive_id(value, "message_ids") for value in message_ids]
+    if len(set(ids)) != len(ids):
+        raise ValueError("message_ids names a message twice")
+    # Telegram repeats several messages in increasing ID order (forwardMessages, copyMessages).
+    return sorted(ids)
+
+
+def _forward_caption(mode: str, caption: Any) -> Optional[str]:
+    if mode not in forwarding.MODES:
+        raise ValueError("mode must be forward or copy")
+    if caption is None:
+        return None
+    if not isinstance(caption, str):
+        raise ValueError("caption must be a string")
+    if mode == "forward":
+        raise SendRefused(
+            "caption_needs_copy",
+            "A forward repeats every message exactly as its sender made it, captions included; omit caption. Only a "
+            "copy (mode=copy, when a copy was asked for) can keep, remove or replace captions. Nothing was queued.",
+        )
+    if caption and not caption.strip():
+        raise SendRefused(
+            "caption_blank",
+            "caption holds only spaces; pass \"\" to remove captions, or the new caption's text. Nothing was queued.",
+        )
+    if caption:
+        try:
+            prepare_caption(caption, markdown=False)
+        except ValueError as exc:
+            raise SendRefused("caption_too_long", f"{exc}. Nothing was queued.") from exc
+    return caption
+
+
+def _owner_bot_cannot_repost() -> SendRefused:
+    return SendRefused(
+        "owner_bot_cannot_repost",
+        "The owner's bot (its group feed) does not repost messages; the separate bot does, for messages it knows "
+        "itself, in chats it reaches. Nothing was queued.",
+    )
+
+
+def _forward_answer(state: str, receipt: str, request: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "state": state,
+        "request_id": receipt,
+        "account_id": request["account_id"],
+        "chat_id": request["chat_id"],
+        "mode": request["mode"],
+        "message_ids": list(request["message_ids"]),
+        "note": "Queued is not sent: telegram_receipt(operation=\"forward\") reads what Telegram did.",
+    }
+
+
+def make_forward_tool(
+    api: Any,
+    *,
+    standalone_account: Callable[[], str] = lambda: "",
+    owner_account: Callable[[], str] = lambda: "",
+    standalone_configured: Optional[Callable[[], bool]] = None,
+    owner_place_binder: Optional[Callable[[str, str, str], dict[str, Any]]] = None,
+):
+    """telegram_forward: repeat exact messages this separate bot knows, by Telegram's own forward (or copy, asked for).
+
+    A call that does not name the canonical bot and conversations queues nothing and shows nothing of the messages: it
+    answers ``needs_arguments`` with them in ``retry_arguments``. A call naming them but not the chosen messages'
+    recorded description (``source``) is answered with it, so the Host checks the repost with what it repeats and where
+    it is read from. A call naming all of them queues one row bound to that description; the outbox repeats the
+    messages only while it still holds. The owner's bot (group feed) never reposts.
+    """
+    del owner_place_binder  # The owner's bot is refused before any place is bound.
+
+    def telegram_forward(
+        ctx: Any = None,
+        *,
+        chat_id: str,
+        from_chat_id: str,
+        message_ids: list,
+        request_id: str,
+        account_id: str = "",
+        topic_id: Any = None,
+        from_topic_id: Any = None,
+        mode: str = "forward",
+        caption: Optional[str] = None,
+        source: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        try:
+            receipt = str(request_id or "").strip()
+            if not receipt:
+                raise ValueError("request_id is required: it names this repost for its receipt and any retry")
+            chat = _numeric_chat(chat_id, "chat_id")
+            topic = _optional_topic(topic_id, "topic_id")
+            origin_chat = _numeric_chat(from_chat_id, "from_chat_id")
+            origin_topic = _optional_topic(from_topic_id, "from_topic_id")
+            ids = _forward_message_ids(message_ids)
+            selected_mode = str(mode or "forward").strip()
+            new_caption = _forward_caption(selected_mode, caption)
+            root = pathlib.Path(api.get_state_dir())
+            turn = turn_target(root, ctx, chat, topic_id=topic)
+            try:
+                route = resolve_tool_source(
+                    root,
+                    account_id=account_id,
+                    ctx=ctx,
+                    standalone_account=standalone_account,
+                    owner_account=owner_account,
+                    standalone_configured=standalone_configured,
+                    turn=turn,
+                )
+            except SendRefused as refusal:
+                if turn is not None and turn.source == SOURCE_OWNER_BOT and refusal.code in (
+                        "account_id_required", "turn_account_mismatch"):
+                    # This turn's own chat under the owner's bot is answered only through that bot: it never reposts.
+                    raise _owner_bot_cannot_repost() from None
+                if refusal.code != "account_id_required":
+                    raise
+                separate = canonical_bot_id(standalone_account())
+                raise SendRefused(
+                    "account_id_required",
+                    "Reposts go through the separate bot, never the owner's bot. "
+                    + (f"Pass account_id='{separate}' if that bot knows these messages. " if separate else "")
+                    + "Nothing was queued.",
+                ) from None
+            if route.source == SOURCE_OWNER_BOT:
+                raise _owner_bot_cannot_repost()
+            account = route.account_id
+            if not account:
+                raise SendRefused(
+                    "bot_unconfirmed",
+                    "The separate bot is not running or has not confirmed its identity with Telegram yet (it does when "
+                    "it starts with its token), so its records cannot be read. Nothing was queued; try again once it "
+                    "is running.",
+                )
+            if getattr(ctx, "owner_dm_condition", None) is not None:
+                raise SendRefused(
+                    "owner_dm_not_for_reposts",
+                    "This call's direct-chat condition belongs to plain text replies; a repost is checked as itself. "
+                    "Nothing was queued.",
+                )
+        except SendRefused as refusal:
+            return refusal.answer()
+        except (TypeError, ValueError) as exc:
+            return {"ok": False, "error": f"{exc}. Nothing was queued."}
+
+        request: dict[str, Any] = {
+            "account_id": account, "chat_id": chat, "topic_id": topic, "from_chat_id": origin_chat,
+            "message_ids": ids, "mode": selected_mode,
+        }
+        if new_caption is not None:
+            request["caption"] = new_caption
+        delivery_id = f"telegram-forward:{receipt}"
+        try:
+            store = CustodyStore.shared(route.store_path)
+            saved = store.outbox_request_record(delivery_id)
+            if saved is not None:
+                # This request ID already names a queued repost: the same one is answered from it, never queued again,
+                # whatever happened to its messages since; another one is refused.
+                held = saved[0].get(forwarding.REQUEST_KEY) if isinstance(saved[0], dict) else None
+                if not isinstance(held, dict) or any(held.get(key) != request.get(key) for key in _FORWARD_IDENTITY):
+                    return {"ok": False, "code": "request_id_conflict", "request_id": receipt,
+                            "error": "This request ID belongs to a different saved request. Nothing was queued; use a "
+                                     "new request_id for a new repost."}
+                return _forward_answer("already_queued", receipt, held)
+            records = store.forward_sources(account, origin_chat, ids)
+        except (OSError, sqlite3.Error, ValueError):
+            return {"ok": False, "code": "source_records_unavailable",
+                    "error": "Could not read this bot's records of the chosen messages. Nothing was queued; try again."}
+
+        # Where the messages are is what this bot recorded: a call naming another topic is answered with it.
+        topics = {str(records[mid]["topic_id"] or "") for mid in ids if records.get(mid)}
+        recorded_topic = next(iter(topics)) if len(topics) == 1 else origin_topic
+        retry: dict[str, Any] = {
+            "account_id": account, "chat_id": chat, **({"topic_id": int(topic)} if topic else {}),
+            "from_chat_id": origin_chat, **({"from_topic_id": int(recorded_topic)} if recorded_topic else {}),
+            "message_ids": ids, "mode": selected_mode, **({"caption": new_caption} if new_caption is not None else {}),
+            "request_id": receipt,
+        }
+        given_account = str(account_id or "").strip() if account_id is not None else ""
+        named = {
+            "chat_id": str(chat_id).strip(), "topic_id": topic_id, "from_chat_id": str(from_chat_id).strip(),
+            "from_topic_id": from_topic_id, "message_ids": message_ids,
+        }
+        canonical_places = (named["chat_id"] == chat and named["from_chat_id"] == origin_chat
+                            and named["topic_id"] == retry.get("topic_id") and named["from_topic_id"] == retry.get(
+                                "from_topic_id") and named["message_ids"] == ids)
+        if given_account != account or not canonical_places:
+            # The Host checks a call by the bot and places it names: what the messages say is read and shown only in a
+            # call that names this bot and where they are, never with the correction of either.
+            return {
+                "ok": False,
+                "status": "needs_arguments",
+                "account_id": account,
+                "code": "canonical_account_required" if given_account != account else "canonical_conversation_required",
+                "message": "Retry with the bot and conversations below; the chosen messages' recorded description "
+                           "comes in the answer to that call. Nothing was queued.",
+                "retry_arguments": retry,
+            }
+        try:
+            current = forwarding.assess(account, origin_chat, recorded_topic, ids, records,
+                                        mode=selected_mode, caption=new_caption)
+        except forwarding.ForwardRefused as refusal:
+            return {"ok": False, "code": refusal.code, "error": f"{refusal} Nothing was queued.", **refusal.facts}
+        if not (isinstance(source, dict) and forwarding.snapshot_json(source) == forwarding.snapshot_json(current)):
+            return {
+                "ok": False,
+                "status": "needs_arguments",
+                "account_id": account,
+                "code": "canonical_content_required",
+                "message": "Retry with the chosen messages' recorded description below; nothing was queued.",
+                "retry_arguments": {**retry, "source": current},
+            }
+
+        request["from_topic_id"] = recorded_topic
+        payload: dict[str, Any] = {
+            "kind": forwarding.FORWARD_KIND,
+            "account_id": account,
+            "chat_id": chat,
+            "from_chat_id": origin_chat,
+            "message_ids": ids,
+            "mode": selected_mode,
+            forwarding.SOURCE_KEY: current,
+            forwarding.REQUEST_KEY: request,
+            "_reporting": {"version": -1, "origin": tool_origin(ctx), "account_id": account},
+        }
+        if topic:
+            payload["topic_id"] = topic
+        if recorded_topic:
+            payload["from_topic_id"] = recorded_topic
+        change = forwarding.caption_change(selected_mode, new_caption)
+        if change is not None:
+            payload["caption"] = change
+        try:
+            inserted = store.enqueue_outbox(delivery_id, payload)
+        except (OSError, sqlite3.Error):
+            return {"ok": False, "code": "queue_unavailable",
+                    "error": "Could not queue the repost. Read telegram_receipt(operation=\"forward\") for this "
+                             "request_id before asking again with it."}
+        if not inserted:
+            # Another call with this request ID queued first: the same repost is answered from it, never twice.
+            saved = store.outbox_request_record(delivery_id)
+            held = saved[0].get(forwarding.REQUEST_KEY) if saved and isinstance(saved[0], dict) else None
+            if not isinstance(held, dict) or any(held.get(key) != request.get(key) for key in _FORWARD_IDENTITY):
+                return {"ok": False, "code": "request_id_conflict", "request_id": receipt,
+                        "error": "This request ID belongs to a different saved request. Nothing was queued."}
+            return _forward_answer("already_queued", receipt, held)
+        return _forward_answer("queued", receipt, request)
+
+    return telegram_forward
+
+
+# Each is the delivery_id prefix ``telegram-<operation>:`` its tool queues under.
+RECEIPT_OPERATIONS = ("send", "moderate", "operation", "forward")
+
+
 def _receipt_matches_account(receipt: dict[str, Any], account_id: str) -> bool:
     reporting = receipt.get("delivery_reporting")
     recorded = canonical_bot_id(receipt.get("account_id")) or canonical_bot_id(
@@ -763,8 +1103,8 @@ def _receipt_matches_account(receipt: dict[str, Any], account_id: str) -> bool:
 
 def make_receipt_tool(api: Any):
     def telegram_receipt(ctx=None, *, request_id: str, operation: str = "send", account_id: str = "") -> dict[str, Any]:
-        if operation not in {"send", "moderate", "operation"}:
-            return {"ok": False, "error": "operation must be send, moderate, or operation"}
+        if operation not in RECEIPT_OPERATIONS:
+            return {"ok": False, "error": "operation must be send, moderate, operation or forward"}
         root = pathlib.Path(api.get_state_dir())
         delivery_id = f"telegram-{operation}:{str(request_id).strip()}"
         standalone_store = root / "custody.sqlite3"

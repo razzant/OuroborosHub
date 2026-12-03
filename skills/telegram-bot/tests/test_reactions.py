@@ -2011,7 +2011,9 @@ def test_private_topic_lookup_reads_no_message_outside_topics(tmp_path):
         commit(store, said(chat=PRIVATE, topic=5, message_id=1))
         commit(store, said(21, chat=PRIVATE, message_id=2))
         with sqlite3.connect(store.path) as db:
-            ordinary = db.execute("SELECT * FROM telegram_messages WHERE message_id=2").fetchone()
+            ordinary = db.execute(
+                "SELECT account_id, chat_id, message_id, topic_id, chat_forum, author_id, author_name, is_self, text,"
+                " media_group_id FROM telegram_messages WHERE message_id=2").fetchone()
             db.executemany(_REMEMBER_MESSAGE, [(*ordinary[:2], message_id, *ordinary[3:])
                                                for message_id in range(3, size)])
         Counted.steps, Counted.statements = 0, []

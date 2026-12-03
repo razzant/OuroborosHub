@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.15.0
+
+- `telegram_forward` reposts exact messages the separate bot knows through Telegram itself: one message, or chosen
+  parts of one album, by `forwardMessage(s)`; with `mode: copy`, only when asked for, by `copyMessage(s)`, keeping,
+  removing or (for one media message) replacing the caption. Separate posts are never merged. Nothing is downloaded
+  or uploaded, so an allowed native repost can carry media above the bot's 20 MiB download limit.
+  One mode never replaces the other.
+- The separate bot's custody file keeps Telegram's latest description of each message it received or put into a chat
+  itself (`telegram_messages.source_json`). Until a call names the bot and both conversations it shows nothing of the
+  messages; the next answer names their descriptions (`retry_arguments.source`), and the outbox calls Telegram only
+  while they still hold. Protected (for a copy too), unknown, still-changing or mixed-topic messages, separate posts
+  and the owner's bot are refused with a `code`.
+- A full edit reply records the message as Telegram returned it, even when the original update has not arrived.
+  Lost private-edit answers stay associated with the bot that attempted the edit, when that account is known.
+- Requires PluginAPI 2.5 (Ouroboros 7.11.0 or newer): the manifest declares the source conversation as a read
+  `touches` group, so the Host sees both ends of a repost. An older Ouroboros keeps 0.14.1.
+- One recorded call per repost: a lost or malformed answer ends it `uncertain`; Telegram's 400 or 403 is stored with
+  the call and ends it `failed`, a restart included; a shorter `forwardMessages` or `copyMessages` answer ends it
+  `failed` with the returned messages kept, never matched by position and never sent again. Receipts:
+  `telegram_receipt(operation="forward")`. Host history reports only what Telegram's answer shows appeared; the
+  chosen messages' own descriptions stay in the custody file.
+
 ## 0.14.1
 
 - Confirm the outgoing address of a plain text reply to the owner's confirmed

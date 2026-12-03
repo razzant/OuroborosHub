@@ -1,4 +1,4 @@
-# Telegram Bot 0.14.0
+# Telegram Bot 0.15.0
 
 A public Telegram bot connector for private-chat, group and channel places,
 separate from the built-in owner-control Telegram bridge. It keeps incoming
@@ -11,6 +11,10 @@ own bot stays with the built-in bridge. An older Ouroboros keeps the separate
 bot exactly as before. See [Your own bot in groups](SKILL.md#your-own-bot-in-groups-0140).
 If automatic grants are off, use **Skills → Grant access** after Update to confirm
 the existing permissions for the new version; keep your tokens and connected groups.
+
+The separate bot can repost messages it knows (it received them, or sent them itself) with Telegram's own
+forward, files above a bot's 20 MiB download limit included, or copy them when asked: see
+[Reposting](SKILL.md#reposting-0150). 0.15.0 needs Ouroboros 7.11.0 or newer.
 
 Private chats and groups the bot has seen are offered by name and numeric ID when you connect a Telegram place
 (Consciousness, **Connect a place**, **Telegram**); each new place starts Silent

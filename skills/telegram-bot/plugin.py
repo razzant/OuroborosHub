@@ -35,6 +35,7 @@ from .telegram_bot.tools import (
     discard_unqueued,
     enforce_source_chat_policy,
     frozen_caption,
+    make_forward_tool,
     make_moderation_tool,
     make_operation_tool,
     make_react_tool,
@@ -47,8 +48,10 @@ from .telegram_bot.tools import (
     upload_path,
     ALBUM_KINDS,
     MODERATION_SCHEMA,
+    RECEIPT_OPERATIONS,
     SEND_KINDS,
     SendRefused,
+    TELEGRAM_FORWARD_SCHEMA,
     TELEGRAM_OPERATION_SCHEMA,
     TELEGRAM_REACT_SCHEMA,
     TELEGRAM_TYPING_SCHEMA,
@@ -556,7 +559,11 @@ def register(api: Any) -> None:
             "did not reach you; it keeps file_id, file_name, file_size and a factual note. You may ask the sender to "
             "share a download link in this conversation, open to no more people than already had the file, but never "
             "ask anyone to publish private or work files openly, never post or forward the file or its link outside "
-            "this conversation's audience, and if the sender cannot share it that way, say so and leave it there. To "
+            "this conversation's audience, and if the sender cannot share it that way, say so and leave it there. "
+            "If the original Telegram message is already public and its repost to the exact destination was explicitly "
+            "requested, use telegram_forward with source and destination permissions and Telegram's protection intact. "
+            "It forwards the message itself without reading, downloading or uploading the file or obtaining a link. "
+            "A private message has no automatic permission for that transfer. To "
             "fetch a link shared that way: Yandex.Disk: GET https://cloud-api.yandex.net/v1/disk/public/resources/"
             "download?public_key=<link> returns the download href; Google Drive over 100 MB: repeat with the confirm "
             "token from its warning page; Dropbox: use dl=1."
@@ -606,6 +613,24 @@ def register(api: Any) -> None:
             },
             "required": ["chat_id", "kind"],
         },
+    )
+    api.register_tool(
+        "telegram_forward",
+        make_forward_tool(api, **source_kwargs),
+        description=(
+            "Repost exact Telegram messages that the separate bot knows (it received them, or put them into a chat "
+            "itself) into an exact numeric chat and optional topic, through Telegram itself: no file is downloaded or "
+            "uploaded, so a video too large for the bot to download still goes. mode=forward (default) keeps "
+            "Telegram's \"Forwarded from\" header; mode=copy, only when a copy was asked for, repeats without it and "
+            "can keep (omit caption), remove (\"\") or replace (one media message) a caption. Name one post, or "
+            "chosen parts of one album (up to 10 IDs from one chat and topic); separate posts are refused and nothing "
+            "else is added. Until a call names the bot and both conversations, it queues nothing and answers "
+            "needs_arguments with them in retry_arguments; the next answers with the chosen messages' recorded "
+            "description (source). Retry with exactly those. Protected messages (forward and copy alike), messages "
+            "this bot does not know and the owner's bot are refused. Queued is not sent: read "
+            "telegram_receipt(operation=\"forward\", request_id=...)."
+        ),
+        schema=TELEGRAM_FORWARD_SCHEMA,
     )
     api.register_tool(
         "telegram_moderate",
@@ -663,7 +688,8 @@ def register(api: Any) -> None:
         "telegram_receipt",
         make_receipt_tool(api),
         description=(
-            "Read durable delivery state, provider receipt or error for a Telegram send/moderation request. For a "
+            "Read durable delivery state, provider receipt or error for a Telegram send, moderation, operation or "
+            "repost (operation=\"forward\") request. For a "
             "file send, `transfer` is this process's newest saved observation of the upload — its phase "
             "(connecting, uploading, awaiting_response), the file bytes written of the total (the last saved lower "
             "bound of completed local writes; an interrupted socket write may have emitted part of an uncounted "
@@ -677,7 +703,7 @@ def register(api: Any) -> None:
             "type": "object",
             "properties": {
                 "request_id": {"type": "string"},
-                "operation": {"type": "string", "enum": ["send", "moderate", "operation"]},
+                "operation": {"type": "string", "enum": list(RECEIPT_OPERATIONS)},
                 "account_id": ACCOUNT_ID_SCHEMA,
             },
             "required": ["request_id"],

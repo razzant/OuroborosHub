@@ -84,6 +84,13 @@ def test_package_style_plugin_registration_and_status_route(tmp_path):
     assert api.routes[1][2] == ("GET", "POST")
     assert api.tabs[0][0] == "transport"
     assert api.tools[0][0] == "telegram_send"
+    send_description = api.tools[0][2]["description"]
+    assert "did not reach you" in send_description
+    assert "never post or forward the file or its link outside this conversation's audience" in send_description
+    assert "already public and its repost to the exact destination was explicitly requested, use telegram_forward" in send_description
+    assert "source and destination permissions and Telegram's protection intact" in send_description
+    assert "without reading, downloading or uploading the file or obtaining a link" in send_description
+    assert "A private message has no automatic permission" in send_description
     assert api.tabs[0][2]["render"] == {
         "kind": "module", "entry": "widget.js", "appearance": "host", "start": "auto", "span": 1}
     assert callable(api.unload)

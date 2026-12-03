@@ -2,9 +2,9 @@
 name: telegram-bot
 description: Durable Telegram transport for generic Ouroboros presences, with exact actor and conversation
   provenance, media staging, and provider receipts.
-version: 0.14.1
+version: 0.15.0
 type: extension
-plugin_api: '2.0'
+plugin_api: '2.5'
 runtime: python3
 entry: plugin.py
 permissions:
@@ -41,6 +41,14 @@ tools:
   conversation: chat_id
   thread: topic_id
   description: Queue a proactive Telegram text, photo, document, video, audio, voice, animation or album for durable delivery.
+- name: telegram_forward
+  effect: message
+  target: [account_id, chat_id]
+  conversation: chat_id
+  thread: topic_id
+  touches:
+  - {conversation: from_chat_id, account: account_id, thread: from_topic_id, effect: read}
+  description: Repost exact messages the separate bot knows, by Telegram's forward (or a copy when asked), with durable receipts.
 - name: telegram_moderate
   effect: write
   target: [account_id, chat_id]
@@ -122,6 +130,8 @@ It provides:
   ([File sends and transfer observations](#file-sends-and-transfer-observations-0130));
 - a namespaced `telegram_send` tool for proactive delivery to exact numeric chat,
   topic, and message ids, and `telegram_typing` for a turn's "typing…";
+- `telegram_forward`, which reposts exact messages the separate bot knows through Telegram itself, files
+  of any size included ([Reposting](#reposting-0150));
 - a bounded poller and fixed worker set; and
 - an operational Widget showing provider and custody state.
 
@@ -188,10 +198,10 @@ Anything else is `message.non_text`: `[{"kind", "description"}]`, plain words as
 4000 characters: sticker (emoji and set; not fetched), poll, location, venue, contact, dice, story, paid_media
 (paid files Telegram gives are attachments), game, invoice, giveaway,
 checklist, and `other` for a live photo (its photo is an attachment), rich message, shared users or chats and
-web app data. A live location's later positions are edits, not events. `forward_origin`,
-`is_automatic_forward`, `quote` and `reply_to_message` stay as Telegram sent them. An album member keeps
-`media_group_id` and a 1-based `media_group_position` counted from the members this bot retained (one
-update each, in message order, even across getUpdates batches).
+web app data. A live location's later positions are edits, not events: they only refresh its description for
+reposts. `forward_origin`, `is_automatic_forward`, `quote` and `reply_to_message` stay as Telegram sent them. An
+album member keeps `media_group_id` and a 1-based `media_group_position` counted from the members this bot retained
+(one update each, in message order, even across getUpdates batches).
 
 Voice and audio keep a suffix the Host recognizes (`.ogg` for voice) and are not transcribed here. Nothing
 but text can be a mention or a word signal. Storage: every file is fetched before the Host decides attention,
@@ -223,11 +233,16 @@ place may not act (Silent, Paused or unread), or at any Telegram refusal, includ
 first three are checked again just before each call. The model may ask again after an intermediate message. A
 restart discards requests. Turns that do not ask show nothing; no Host capability is needed.
 
-Large files: `telegram_send`'s registered description, the only connector text every Telegram focus receives
-whatever its notes say, lets the model ask a `too_large` or `failed` file's sender to share a download link
-there, open to no more people than had the file, never to publish private or work files or pass them beyond
-that audience, with fetch recipes for Yandex.Disk, Google Drive (confirm token over 100 MB) and Dropbox
-(`dl=1`). No own Bot API server runs.
+Large files: `too_large` or `failed` means the file did not reach the model. As the registered `telegram_send`
+description says, ask the sender for a download link only in the source conversation and only for the people
+who already had the file. Never ask them to publish private or work files openly or pass the file or link outside
+that audience; if the sender cannot share it that way, say so and leave it there. The tool description gives fetch
+recipes for Yandex.Disk, Google Drive (confirm token over 100 MB) and Dropbox (`dl=1`). No own Bot API server runs.
+
+If the original Telegram message is already public and its repost to the exact destination was explicitly requested,
+use `telegram_forward`. Telegram forwards the message itself without the model reading, downloading or uploading
+the file or obtaining a link. Source and destination permissions and Telegram's content protection still apply;
+private messages have no automatic permission for that transfer.
 
 ## Sending once (0.12.1)
 
@@ -854,6 +869,84 @@ The worker verifies that destination before each send. An unavailable check
 holds the send without spending a send attempt. A confirmed bot or owner-confirmation
 change ends the unsent remainder and keeps the earlier receipts. Unconditioned
 replies, groups, media, and other calls keep their ordinary delivery checks.
+
+## Reposting (0.15.0)
+
+`telegram_forward` repeats exact messages the separate bot knows through Telegram itself: `forwardMessage` for one
+message, `forwardMessages` for chosen parts of one album (up to 10 IDs from one chat and topic, sent in ID order).
+Separate posts are never merged: each takes its own call (`not_one_album`). Telegram already holds them, so nothing
+is downloaded or uploaded: a video above the 20 MiB a bot can download still goes. `mode: copy`, only when a copy was
+asked for, uses `copyMessage`/`copyMessages`, which repeat without the "Forwarded from" header: an omitted `caption`
+keeps captions, `""` removes them, other text replaces the caption of one copied media message as plain text
+(`copyMessages` can only keep or remove). A forward takes no caption. One mode never stands in for the other, and a
+refused forward is never tried as a copy.
+
+**What the bot knows.** For each message the separate bot received or put into a chat itself, its custody file keeps
+the description Telegram last showed it: who posted it there (`sender`), time, words and entities, media (kind, type,
+size, duration, and a file name only if surely its sender's; never a file id), protection, forward origin (whose
+words they first were) and album. Contacts include their exact Telegram fields, including any vCard. A reported
+edit or live location move can refresh a description unless Telegram's times show it is older. Those times order
+the snapshots the bot saw; a late arrival does not resolve a missing provider answer. This bot's edits of any chosen
+message, including channel posts, are journaled. After an upgrade, a private edit that may have reached Telegram
+is only retried if the original bot can be confirmed. The latest report alone cannot identify the bot across
+multiple unrecorded attempts. After a lost answer, reposts of that message are refused
+(`source_content_unknown`) until a later edit confirms the current description with a full response. A message the
+bot never saw, received before 0.15.0, or whose record an older version replaced, is refused (`source_unknown`):
+have it sent or forwarded to the bot, then repost that message. Messages repeated by `copyMessage` or several at a time are answered with IDs only,
+have no description and cannot be reposted again; one `forwardMessage` result can.
+
+**Before queueing.** A call that does not name the bot's `account_id` and both conversations as recorded (the
+source topic is `from_topic_id`) queues and shows nothing: it answers `needs_arguments`
+(`canonical_account_required`, `canonical_conversation_required`) with them in `retry_arguments`. The call naming them
+is answered with `source` (`canonical_content_required`): each chosen message's description and revision, plus the
+known members of its album, named and never added. The Host reads each call as a message to the destination, held by
+its place's Silent or Paused state, and as a read of the source place it names (`touches`), so a description is shown
+only to a call that named where it is; Safety sees the descriptions and any new caption. Refusals queue nothing and
+name a `code`: `source_unknown`, `source_topic_mismatch`, `not_one_album`, `source_protected` (Telegram's
+`has_protected_content`, for a forward and a copy alike; an album with one protected part is refused whole),
+`source_changing` (this bot's edit of it is still being sent), `source_content_unknown` (an edit ended without a
+recorded result), `no_caption`, `caption_per_message`, `caption_needs_copy`, `caption_blank`, `caption_too_long`,
+`too_many_messages`, `owner_bot_cannot_repost` (the owner's group-feed bot reaches Telegram through the Host's relay,
+which offers no forward or copy), `bot_unconfirmed` and `owner_dm_not_for_reposts`.
+
+**Sending.** One outbox row in the destination's order and one Telegram call, recorded before it is made. Just
+before it the worker reads the destination's place again and every chosen description. If the authenticated bot no
+longer matches the local configuration, the row waits for a recheck; it never sends through another bot. A changed
+description ends the row `failed` (`source_changed`); this bot's edit still being sent counts as a failure before the
+call and is retried, unless it was queued after the repost in the same destination and so waits for it. Telegram's 400 or 403 is stored
+with the call's record and ends the row `failed`, after a restart too; 429 and failures before the call retry; a lost
+answer ends it `uncertain`, and nothing is sent again. An answer counts as the called method answers: one Message or
+MessageId for one message, for several an array of distinct MessageIds, no more than chosen; any other shape ends the
+row `uncertain`. `forwardMessages` and `copyMessages` skip messages they cannot repeat and answer fewer IDs without
+naming the skipped: the row ends `failed`, the returned messages stay in `confirmed_messages`, are never matched to
+the chosen ones by position, and nothing is sent again. `request_id` names the repost
+(`telegram-forward:<request_id>`): the same request is answered `already_queued`, another one `request_id_conflict`.
+
+**Receipts and history.** `telegram_receipt(operation="forward")`. A delivered receipt names each new message
+(`message_id`; from `forwardMessage` also its date, `forward_origin` and media) and the selected source (`repeated_from`:
+chat, topic, IDs and the revision observed before dispatch; for a copy, `caption`). This revision is not evidence of
+what Telegram delivered. The Host's history gets only what Telegram's answer says appeared:
+per new message `message.kind: forward`, its mode and id; from one `forwardMessage` also what it says (`repeated`) and
+whose words they are (`forward_origin`, names only), including contact fields if present in that full answer; for a copy
+its caption action; for several chosen messages `chosen_parts` and `confirmed_parts`, counted and never matched.
+`text` is "" except a copy's replacement caption,
+the bot's only own words. The chosen messages' recorded descriptions and addresses stay in this custody file. A
+forwarded message is recorded as the bot's own without words, so no reaction excerpt quotes another's words as the
+bot's.
+
+**Limits.** Telegram cannot be asked for one revision: an edit this bot was not shown, such as a channel post edited
+while it was away, goes unnoticed, and what is repeated is what Telegram holds then. A deleted source is Telegram's 400
+for one message, or a shorter answer for several. The source place is checked as a read: Silent or Paused there does
+not hold a repost. A repost carries no `text`, so the Host's list of this turn's message calls without a confirmed
+receipt keeps naming it; its receipt decides. Requires PluginAPI 2.5 (Ouroboros 7.11.0 or newer); an older Ouroboros
+does not load 0.15.0, so stay on 0.14.1 until Ouroboros is updated.
+
+**Upgrade.** `telegram_messages` gains `source_json` and `source_recorded_at`, empty for earlier rows. After a
+rollback 0.14.1 never calls Telegram for a queued repost: it ends the row `failed` after its attempts (its status
+report to the Host says `uncertain`), and a message it records meanwhile loses its description and has to reach the
+bot again before a repost. Back on 0.15.0, `telegram_receipt` reads such a row from its own record, with a `note`: a
+stored full answer `delivered`, an open call or unclear answer `uncertain`, a refusal or partial answer `failed` with
+the recorded cause. Nothing is written back or sent again.
 
 ## Earlier upgrades
 
