@@ -1,7 +1,7 @@
 {
   "description": "Official Ouroboros skills catalog.",
   "name": "OuroborosHub",
-  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/eae33de436891882c53d758b14ef6de81d78a451",
+  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/afa524a15948b3c21cbd451357a0760efc79928d",
   "schema_version": 1,
   "skills": [
     {
@@ -4127,8 +4127,8 @@
       "files": [
         {
           "path": "CHANGELOG.md",
-          "sha256": "6f739ca620071948e938df5d0e3d21e0b71402267dcc94c2705c6fe5295a313e",
-          "size": 35138
+          "sha256": "16655277c67920b64d3aebb26cc6a1150ec117d7c04f40148bdd0022f5ad592a",
+          "size": 36271
         },
         {
           "path": "FORMATTER_PROVENANCE.md",
@@ -4142,18 +4142,18 @@
         },
         {
           "path": "README.md",
-          "sha256": "e639739d88c086bbc05a29962f484bccc77730dc5370d5d617dbdd85d4599782",
-          "size": 3624
+          "sha256": "72b4a80fb595955680e57865fd23c2dd3430b90cfc9b312125a15b630a0357a2",
+          "size": 3816
         },
         {
           "path": "SKILL.md",
-          "sha256": "850835d3f67a82c1cf1fb38f09efd14aa3efb6f7b49029331a8f4f76b1da0abe",
-          "size": 70129
+          "sha256": "75ed8dc78e60a28619f3516869950c5d9e675fd08957caff7da8a88a5af2ccf4",
+          "size": 75021
         },
         {
           "path": "plugin.py",
-          "sha256": "dd6e3581444e7eacf1c225ddb84b4f4be23f3d28f6f105458d37dce308c032ae",
-          "size": 34718
+          "sha256": "7a0ea657f0dd159fe2bc1dcd56a9487dcd38b4d94ebcdf33be330f30312d7743",
+          "size": 34923
         },
         {
           "path": "telegram_bot/__init__.py",
@@ -4162,18 +4162,18 @@
         },
         {
           "path": "telegram_bot/api.py",
-          "sha256": "adf4d0bfedc4ea8b711dbd205da620aa29b25c98c4630e690dc2756b538c9947",
-          "size": 41861
+          "sha256": "ee2dd9996d0167a941fb36773a972a1f8b16d3c61e5830472add657949894140",
+          "size": 42958
         },
         {
           "path": "telegram_bot/custody.py",
-          "sha256": "c989270f3ce066e0ed668a7cf298442e69604bbc1e0c5cf6a28a28e77acbc0c3",
-          "size": 122316
+          "sha256": "5cebca3ada55d4898d917e84d1ad8310306d7f3d0d927e90eb54e3fd50d743e9",
+          "size": 131763
         },
         {
           "path": "telegram_bot/delivery.py",
-          "sha256": "e485c4fa47ed25a293e98f7e075a9bc83d6b99d9ff9db95d87d82805821eb37b",
-          "size": 7932
+          "sha256": "9dd5b8c11043badc85aab3e94b2150f3739e39f8290cc131a484cce5d9a7d7bb",
+          "size": 8460
         },
         {
           "path": "telegram_bot/discovery.py",
@@ -4192,8 +4192,8 @@
         },
         {
           "path": "telegram_bot/forwarding.py",
-          "sha256": "75d4ea25f1796c6c7a86d286a624e7d635312b2b0dab054895ab892e4cba267f",
-          "size": 30265
+          "sha256": "64dd73870a060258c578a3a8955ba4be530c351a507a39b5a8fd4a84e056971a",
+          "size": 34015
         },
         {
           "path": "telegram_bot/host.py",
@@ -4212,8 +4212,8 @@
         },
         {
           "path": "telegram_bot/runtime.py",
-          "sha256": "653fefea50ff2d23dce13a708af5d0e9d1e1868793224bbf2584c79f5c786f08",
-          "size": 163732
+          "sha256": "dc6c9883fb0c3bfb73e20b10a004fc1a6e6e6feaa4537239b2df3c60cf27a28a",
+          "size": 168973
         },
         {
           "path": "telegram_bot/settings.py",
@@ -4227,8 +4227,8 @@
         },
         {
           "path": "telegram_bot/tools.py",
-          "sha256": "a68f4596beec4255f9a5548aa30e18cadea900dc66dcf66181aafba3f28ab4dd",
-          "size": 68705
+          "sha256": "136319d8ea90059cad69b40ce7772f0cdef5875a2f981945cb267e449b5e9c0e",
+          "size": 81180
         },
         {
           "path": "tests/conftest.py",
@@ -4244,6 +4244,11 @@
           "path": "tests/test_api.py",
           "sha256": "0b9de7ceb88a7beea7f56f0beb44596f3b5d617f767ef7993935189c2852224e",
           "size": 6070
+        },
+        {
+          "path": "tests/test_caption_edit.py",
+          "sha256": "31a3f3e2dca1033c9fcc0e159e0c2520210e63df17d25b3a8bd29290263f230a",
+          "size": 47243
         },
         {
           "path": "tests/test_context.py",
@@ -4282,8 +4287,8 @@
         },
         {
           "path": "tests/test_forward.py",
-          "sha256": "55050891f72ade565b21e0ecfa1a083d5728a9d78a0e109a98cedda45a82a3d1",
-          "size": 65116
+          "sha256": "1f1ab6ca4d8f7ee7d0b7e14ee37677f8609baf9ec8d23acd55cf9d311dbdee9a",
+          "size": 66014
         },
         {
           "path": "tests/test_group_discovery.py",
@@ -4347,8 +4352,8 @@
         },
         {
           "path": "tests/test_reactions.py",
-          "sha256": "dca88f458a4083bce17045b04a5245a07cd280efb394bbfe7bc7b116a3cc9a7d",
-          "size": 110905
+          "sha256": "dbcb5eada0575f098323cafdcc08961f0c4d641e49d8001d8a61be37b64350e4",
+          "size": 110927
         },
         {
           "path": "tests/test_retained_custody.py",
@@ -4420,7 +4425,7 @@
       "name": "telegram-bot",
       "slug": "telegram-bot",
       "type": "extension",
-      "version": "0.15.0"
+      "version": "0.15.1"
     },
     {
       "connects": [
