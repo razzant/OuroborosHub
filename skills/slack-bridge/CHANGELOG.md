@@ -6,8 +6,11 @@
   `slack_receipt` keeps the `needed` and `provided` lists Slack sent with that slot or completion
   answer, inside that attempt's `failure`, with a short `hint`. Before, only the error code was
   kept. A list Slack did not send, or one holding anything but scope names, is omitted; nothing
-  is taken from the app manifest. No scope, permission, outcome or retry rule changes, nothing
-  else from the answer is stored, and receipts recorded earlier read as before.
+  is taken from the app manifest. `needed`, `provided` and `hint` are the only new fields in
+  `failure`. What receipts kept before is unchanged: a failed attempt can still carry `file_id`
+  and `acknowledged_length` outside `failure`, and a successful completion's whole Slack JSON
+  answer stays under `provider_result`. No scope, permission, outcome or retry rule changes, and
+  receipts recorded earlier read as before.
 
 ## 1.13.0
 

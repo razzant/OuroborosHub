@@ -356,13 +356,17 @@ answers slot allocation or completion with `missing_scope`, that attempt's
 `failure` also keeps the `needed` and `provided` scope lists Slack sent, under
 the read tools' names, and a short `hint`. A list that is absent, or holds
 anything but scope names, is omitted and never filled from the app manifest or
-settings. Outcomes and retries are the same, and earlier attempts stay as
-recorded. Upload URLs and whole response bodies are neither stored nor logged;
-the request log masks any URL that is not a Slack Web API method. A recorded
-file can be inspected with `slack_api` (`effect="read"`, `files.info`). The
-staged copy is removed when its current worker records a terminal state, and the
-caller's original file is never touched. A crash-recovered uncertain row can
-retain its staged copy for inspection.
+settings. Those three are the only fields this diagnostic adds to `failure`.
+Retention outside it is separate and unchanged: a failed attempt can still keep
+`file_id` and `acknowledged_length`, and a successful completion's whole Slack
+JSON answer is stored as the part's `provider_result`. A failed upload's whole
+answer is not stored. Outcomes and retries are the same, and earlier attempts
+stay as recorded. The slot's upload URL is neither stored nor logged; the request
+log masks any URL that is not a Slack Web API method. A recorded file can be
+inspected with `slack_api` (`effect="read"`, `files.info`). The staged copy is
+removed when its current worker records a terminal state, and the caller's
+original file is never touched. A crash-recovered uncertain row can retain its
+staged copy for inspection.
 Completion without a requested channel keeps the file private at Slack;
 `completed` describes that API outcome, not evidence of sharing into a conversation.
 Each staged copy gets its own random file name: `request_id` stays an opaque
