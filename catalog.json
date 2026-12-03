@@ -1,7 +1,7 @@
 {
   "description": "Official Ouroboros skills catalog.",
   "name": "OuroborosHub",
-  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/20626c255d243633918dd5a6b69dec7af15acda6",
+  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/eae33de436891882c53d758b14ef6de81d78a451",
   "schema_version": 1,
   "skills": [
     {
@@ -3669,13 +3669,13 @@
       "files": [
         {
           "path": "CHANGELOG.md",
-          "sha256": "2074f1b31bc3a52629b6972f96497ac6a79af22cbb0b41e81650673b32a478c0",
-          "size": 21897
+          "sha256": "55b38ab2599b442dbdfc498569b70d4e875973c8c8d31c1ae38cb5226994e2f1",
+          "size": 22716
         },
         {
           "path": "SKILL.md",
-          "sha256": "e6cba190c001f19a878494fcd7ede7ee278b284274e544d7ee0acc5e81ee1c50",
-          "size": 67347
+          "sha256": "64162833595ca8b559c726e6944834017f02e99799f343b732c26e18ae3480e8",
+          "size": 68066
         },
         {
           "path": "lib/__init__.py",
@@ -3729,8 +3729,8 @@
         },
         {
           "path": "lib/runtime.py",
-          "sha256": "cbfcfe2e485c766adb0765236d7ea33682fbf10d408be156f40e177e4fd19afb",
-          "size": 58842
+          "sha256": "a5d7d0cd1f0838150fd351da1619132e3570a6588fc3527a2ba4a5ef202519ed",
+          "size": 60570
         },
         {
           "path": "lib/slack_api.py",
@@ -3779,8 +3779,8 @@
         },
         {
           "path": "tests/README.md",
-          "sha256": "0bf33c5070a0c82cd4b93449bb37738e5b878f2a5c63699e99a4727fd042896e",
-          "size": 7977
+          "sha256": "56ab11a0171b5aafb4820e80e21e89dd53164f6e4095331487af4c28ab74f5b3",
+          "size": 8233
         },
         {
           "path": "tests/card_text.py",
@@ -3969,8 +3969,8 @@
         },
         {
           "path": "tests/test_upload_completion.py",
-          "sha256": "a83bbf57c8e8d086c887076ccd623a5a92bedf6ae06a2331d520237f131082ca",
-          "size": 7874
+          "sha256": "9527b00cd4815aa4adea0b9097d7a6a28aea4c3f93727b91cf5434e7f09e475a",
+          "size": 14004
         },
         {
           "path": "tests/test_upload_recovery.py",
@@ -4006,7 +4006,7 @@
       "name": "slack-bridge",
       "slug": "slack-bridge",
       "type": "extension",
-      "version": "1.13.0",
+      "version": "1.13.1",
       "when_to_use": "User wants Ouroboros to receive Slack messages or files, reply in Slack conversations and threads, or send proactive Slack text messages."
     },
     {
