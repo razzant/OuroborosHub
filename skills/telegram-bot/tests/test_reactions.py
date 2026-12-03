@@ -579,7 +579,7 @@ def test_react_declares_a_gesture_and_the_mixed_operation_stays_a_write(tmp_path
     assert "gesture, not speech" in registered["telegram_react"]["description"]
     assert 'telegram_receipt(operation="operation"' in registered["telegram_react"]["description"]
     # The old door keeps both methods for callers written against it.
-    assert registered["telegram_operation"]["schema"]["properties"]["method"]["enum"] == ["editMessageText", "setMessageReaction"]
+    assert registered["telegram_operation"]["schema"]["properties"]["method"]["enum"] == ["editMessageText", "editMessageCaption", "setMessageReaction"]
     api.unload()
 
 

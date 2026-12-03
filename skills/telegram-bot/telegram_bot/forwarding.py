@@ -45,6 +45,8 @@ EDIT_UNKNOWN = "_edit_unknown"
 EDIT_ACCOUNT = "_edit_account_id"
 # Telegram's final refusal (400, 403) of a repost, stored in the commit that removes the call's marker.
 REFUSED_KEY = "_forward_refused"
+# The bot's own edits of a message's words: its text, or the caption of its media.
+EDIT_METHODS = ("editMessageText", "editMessageCaption")
 # Media that carries a caption (https://core.telegram.org/bots/api#copymessage: "New caption for media").
 CAPTIONED = frozenset({"photo", "video", "animation", "audio", "document", "voice"})
 _VERSION = 1
@@ -202,6 +204,54 @@ def supersedes(new: Any, old: Any) -> bool:
         if not (new.get("edited_at") or new.get("known_as") == EDITED) and (now is None or now == then):
             return False
     return then is None or now is None or now >= then
+
+
+def caption_target_refusal(record: Mapping[str, Any]) -> Optional[tuple[str, str]]:
+    """Whether this record proves the target is this bot's own unprotected captionable media."""
+    if not record.get("own"):
+        return "not_own_message", "A bot edits only its own messages."
+    snapshot = record.get("snapshot")
+    if not isinstance(snapshot, Mapping):
+        return "caption_target_unknown", "The record does not show what this bot sent; a message ID alone is not enough."
+    refusal = caption_media_refusal(snapshot)
+    if refusal is not None:
+        return refusal
+    if not confirms_media_send(snapshot):
+        # A later channel update can describe an ID-only result, but still cannot prove an ordinary media send.
+        return "caption_target_unknown", "The media is visible, but the record does not confirm that this bot sent it."
+    return None
+
+
+def confirms_media_send(snapshot: Any) -> bool:
+    """A whole ordinary send answer, or the send proof carried forward from one."""
+    return isinstance(snapshot, Mapping) and (
+        snapshot.get("confirmed_media_send") is True
+        or (snapshot.get("known_as") == SENT and bool(CAPTIONED.intersection(_snapshot_media_kinds(snapshot))))
+    )
+
+
+def _snapshot_media_kinds(snapshot: Mapping[str, Any]) -> set:
+    return {item.get("kind") for item in snapshot.get("media") or [] if isinstance(item, Mapping)}
+
+
+def media_identity(snapshot: Mapping[str, Any]) -> tuple:
+    """Telegram's stable file identifiers, independent of renewed file handles or metadata."""
+    return tuple((item.get("kind"), item.get("file_unique_id"))
+                 for item in snapshot.get("media") or [] if isinstance(item, Mapping))
+
+
+def caption_media_refusal(snapshot: Mapping[str, Any]) -> Optional[tuple[str, str]]:
+    """Captionable content in the current snapshot, independent of who sent it."""
+    if snapshot.get("known_as") == FORWARDED or snapshot.get("forward_origin"):
+        return "forwarded_message", "An attributed forward's caption is never rewritten."
+    if snapshot.get("protected") is not False:
+        return "source_protected", "This record does not show that the content is unprotected."
+    kinds = _snapshot_media_kinds(snapshot)
+    if not kinds:
+        return "no_media", "This message has no retained media; edit a text message with editMessageText."
+    if not CAPTIONED.intersection(kinds):
+        return "caption_not_supported", "Telegram gives this kind of media no caption."
+    return None
 
 
 def origin_facts(origin: Any) -> Optional[Dict[str, Any]]:

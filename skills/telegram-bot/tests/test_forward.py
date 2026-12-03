@@ -86,10 +86,22 @@ class Wire:
             return BOT_USER
         if method == "sendMessage":
             return self._message(fields["chat_id"], text=fields.get("text", ""))
+        if method == "editMessageCaption":
+            from telegram_bot.formatting import _telegram_html_to_plain
+
+            chat_id = int(fields["chat_id"])
+            caption = fields["caption"]
+            if fields.get("parse_mode") == "HTML":
+                caption = _telegram_html_to_plain(caption)
+            return {"message_id": fields["message_id"], "date": 1_800_000_000, "edit_date": 1_800_000_050,
+                    "chat": {"id": chat_id, "type": "private" if chat_id > 0 else "supergroup"}, "from": BOT_USER,
+                    **({"caption": caption} if caption else {}),
+                    "video": {"file_id": "own-video", "file_unique_id": "u-own", "file_size": BIG, "duration": 9,
+                              "mime_type": "video/mp4"}}
         if method == "sendVideo":
-            return self._message(fields["chat_id"], video={
-                "file_id": "own-video", "file_unique_id": "u-own", "file_size": BIG, "duration": 9,
-                "mime_type": "video/mp4", "width": 640, "height": 360})
+            return self._message(fields["chat_id"], **({"caption": fields["caption"]} if fields.get("caption") else {}),
+                                 video={"file_id": "own-video", "file_unique_id": "u-own", "file_size": BIG,
+                                        "duration": 9, "mime_type": "video/mp4", "width": 640, "height": 360})
         if method == "editMessageText":
             chat = {"id": int(fields["chat_id"]), "type": "private"}
             return {"message_id": fields["message_id"], "date": 1_800_000_000, "edit_date": 1_800_000_050,

@@ -2,7 +2,7 @@
 name: telegram-bot
 description: Durable Telegram transport for generic Ouroboros presences, with exact actor and conversation
   provenance, media staging, and provider receipts.
-version: 0.15.0
+version: 0.15.1
 type: extension
 plugin_api: '2.5'
 runtime: python3
@@ -61,12 +61,12 @@ tools:
   thread: topic_id
   sends:
     when:
-      method: [editMessageText]
+      method: [editMessageText, editMessageCaption]
     target: [account_id, chat_id]
     conversation: chat_id
     thread: topic_id
     text: text
-  description: Queue an edit of this bot's own message, or set or clear its reaction on a reachable message, with durable receipts.
+  description: Queue an edit of this bot's own message's text or media caption, or set or clear its reaction on a reachable message, with durable receipts.
 - name: telegram_react
   effect: gesture
   target: [account_id, chat_id]
@@ -117,8 +117,8 @@ It provides:
   transaction as each accepted update; leases left by a stopped runtime return
   to their queues when the runtime starts again, with attempts unchanged (this
   assumes one runtime per state dir: a reload that overlaps a still-running
-  runtime can submit an event to the Host again or repeat an edit or moderation,
-  as a lease expiry would, only sooner; a send or reaction whose call may have
+  runtime can submit an event to the Host again or repeat a legacy text edit or moderation,
+  as a lease expiry would, only sooner; a send, caption edit or reaction whose call may have
   started ends `uncertain` instead, and once a send row is claimed again the
   earlier attempt writes nothing more to it, whether it is cancelled, held,
   failing or late with Telegram's answer, whose message ids are only logged);
@@ -130,8 +130,9 @@ It provides:
   ([File sends and transfer observations](#file-sends-and-transfer-observations-0130));
 - a namespaced `telegram_send` tool for proactive delivery to exact numeric chat,
   topic, and message ids, and `telegram_typing` for a turn's "typing…";
-- `telegram_forward`, which reposts exact messages the separate bot knows through Telegram itself, files
-  of any size included ([Reposting](#reposting-0150));
+- `telegram_forward`, which reposts exact messages the separate bot knows through Telegram itself, including
+  allowed media above its download limit ([Reposting](#reposting-0150)); `telegram_operation` with `editMessageCaption`
+  changes or removes the caption of the bot's own media post in place ([Caption edits](#caption-edits-0151));
 - a bounded poller and fixed worker set; and
 - an operational Widget showing provider and custody state.
 
@@ -725,8 +726,9 @@ Reuse `request_id` when retrying the same action, and inspect `telegram_receipt`
 with `operation="moderate"` (or `"send"`) for the provider outcome. A queue receipt
 is not proof of provider delivery.
 
-`telegram_operation` extends the same outbox for two provider operations:
-`editMessageText` updates this bot's own message, and `setMessageReaction` sets or
+`telegram_operation` extends the same outbox for three provider operations:
+`editMessageText` updates this bot's own message, `editMessageCaption` its media caption
+([Caption edits](#caption-edits-0151)), and `setMessageReaction` sets or
 clears this bot's reaction on any message it can reach (see
 [Reactions](#reactions-0100)). It
 accepts Bot API-shaped parameters and retains a new operation identity plus an
@@ -947,6 +949,50 @@ report to the Host says `uncertain`), and a message it records meanwhile loses i
 bot again before a repost. Back on 0.15.0, `telegram_receipt` reads such a row from its own record, with a `note`: a
 stored full answer `delivered`, an open call or unclear answer `uncertain`, a refusal or partial answer `failed` with
 the recorded cause. Nothing is written back or sent again.
+
+## Caption edits (0.15.1)
+
+`telegram_operation` with `method: editMessageCaption` replaces or removes the caption of a photo, video, document,
+audio, voice or animation message this bot put into a chat, keeping the message, its ID, its comments and its file: no
+new post, no upload, and a failed edit is never turned into one. The words go in `text` (the field the Host reads for an
+edit, up to 1024 UTF-16 units after formatting; standard Markdown by default, `markdown: false` for literal text;
+`parse_mode` is for `editMessageText` only). `clear_caption: true` removes the caption and takes no `text`; an empty or
+blank `text` alone is refused, so a caption is never removed by accident. The caption is rendered and measured when
+queued and kept exactly in the row.
+
+```json
+{"method":"editMessageCaption","account_id":"9","chat_id":"-100123","topic_id":5,"message_id":42,"text":"**Final** caption","request_id":"cap-42-v2"}
+```
+
+**What the bot must know.** Only its own, unprotected media with a full description can be edited. That excludes
+other people's posts (`not_own_message`), attributed forwards (`forwarded_message`), protected media
+(`source_protected`), text (`no_media`, use `editMessageText`) and non-captionable media (`caption_not_supported`).
+Missing rows (`message_not_recorded`) and ID-only rows (`caption_target_unknown`, including old sends and
+`forwardMessages` / `copyMessage` / `copyMessages` answers) do not establish a confirmed media send, even if a later
+channel update describes the content. The call needs the
+exact recorded topic and `account_id`: omitting the bot returns `retry_arguments` without any caption. An earlier edit
+of the same message still queued or being sent gives `edit_pending`. The worker checks the queued description and
+edit state again after the place check; if either changed, it ends the row without sending. The owner's group-feed bot is
+refused (`owner_bot_cannot_edit_caption`): the Host's relay offers no such call. Further refusals: `caption_too_long`,
+`caption_blank`, `caption_clear_with_text`, `parse_mode_not_for_captions`, and `request_id_conflict` (the same
+`request_id` with different arguments).
+
+**Receipt.** The queue answer shows the caption and media previously observed (`previous_caption`, `previous_media`),
+or `previous_caption_unknown` if an earlier result is unconfirmed. These are local observations, not proof of what
+Telegram replaced. The provider receipt (`telegram_receipt(operation="operation")`) and delivered Host history show
+the result; only delivered reports have `replacement_caption` and `caption_cleared`. The declared `text` is the new
+caption. It follows the text edit's order and place check, and records the provider call before sending it
+([Sending once](#sending-once-0121)). A whole Telegram answer that it did nothing (400, 401, 403, 404, 429) or a
+provably unsent call allows a bounded retry. A lost or invalid answer, 5xx, crash or expired lease with an open call
+ends `uncertain` without another edit. Telegram can answer 400 when the requested caption is already present: that
+refusal is not confirmation this edit was performed. Only a full answer matching the message, topic, media and
+expected visible caption confirms the edit. The description updates in the same commit as that answer, subject to
+the same Telegram edit-date check as text. A pending or unconfirmed edit blocks reposts of the old description
+(`source_changing` or `source_content_unknown`).
+
+**Upgrade.** The same tables and rows remain readable; the text-only edit index is replaced with one that also finds
+caption edits. After a rollback 0.15.0 cannot issue a queued caption edit or account for one when checking a repost's
+source. Back on 0.15.1 a still-open call reads `uncertain`, even if 0.15.0 marked the row `failed`; no call is repeated.
 
 ## Earlier upgrades
 
