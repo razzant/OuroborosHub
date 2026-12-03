@@ -606,12 +606,17 @@ TELEGRAM_OPERATION_SCHEMA = {
     "additionalProperties": False,
     "properties": {
         "account_id": ACCOUNT_ID_SCHEMA,
-        "method": {"type": "string", "enum": ["editMessageText", "setMessageReaction"]},
+        "method": {"type": "string", "enum": ["editMessageText", "editMessageCaption", "setMessageReaction"],
+                   "description": "editMessageText changes a text message; editMessageCaption changes or removes the caption of this bot's own photo, video, document, audio, voice or animation message, without a new post (the owner's group-feed bot cannot)."},
         "chat_id": {"type": "string", "description": "Exact numeric Telegram chat ID."},
         "message_id": {"type": "integer", "description": "Exact provider message ID."},
-        "text": {"type": "string", "description": "Replacement text for editMessageText."},
+        "text": {"type": "string", "description": "Replacement text for editMessageText; for editMessageCaption the whole new caption (up to 1024 UTF-16 units after formatting), the only words the Host sees."},
         "parse_mode": {"type": "string", "enum": ["HTML", "MarkdownV2"],
-                       "description": "Optional text formatting for edits; omit for plain text."},
+                       "description": "Optional text formatting for editMessageText; omit for plain text. Not for editMessageCaption: it uses markdown."},
+        "clear_caption": {"type": "boolean", "default": False,
+                          "description": "editMessageCaption only: remove the caption. Leave text out; an empty text alone is refused."},
+        "markdown": {"type": "boolean", "default": True,
+                     "description": "editMessageCaption only: render standard Markdown, as telegram_send does; false keeps punctuation literal."},
         "topic_id": {"type": "integer", "description": "Known forum topic of the target. Checked against this topic's place and used for local ordering and history; never sent to Telegram. A reaction in a forum needs it unless the message is in General."},
         "reaction": {"type": "array", "maxItems": 1, "items": {"type": "object", "additionalProperties": True}, "description": "At most one Telegram reaction: {\"type\":\"emoji\",\"emoji\":...} or {\"type\":\"custom_emoji\",\"custom_emoji_id\":...}. It replaces this bot's earlier reaction; [] removes it. Paid reactions are not available to bots."},
         "is_big": {"type": "boolean", "default": False},
@@ -1200,6 +1205,26 @@ def _reaction_conversation(known: dict[str, Any], chat_id: str, message_id: int,
     return given, "unresolved"
 
 
+def _owner_bot_cannot_edit_caption() -> SendRefused:
+    return SendRefused(
+        "owner_bot_cannot_edit_caption",
+        "The owner's group-feed bot reaches Telegram through the Host's relay, which offers no editMessageCaption. "
+        "Only the separate bot edits a caption, of its own message. Nothing was queued.",
+    )
+
+
+def _caption_before(known: dict[str, Any]) -> dict[str, Any]:
+    """What this bot's records show of the caption being replaced, or that they cannot: never guessed."""
+    snapshot = known.get("snapshot")
+    media = snapshot or known.get("send_media") or {}
+    shown: dict[str, Any] = {"previous_media": [str(item.get("kind") or "file") for item in media.get("media") or []]}
+    if snapshot is not None and known.get("edits") == "settled":
+        shown["previous_caption"] = str(snapshot.get("text") or "")
+    else:
+        shown["previous_caption_unknown"] = True  # an edit of it is unconfirmed, so the recorded words may be stale
+    return shown
+
+
 def make_operation_tool(
     api: Any,
     confirmed_account: Callable[[], str] = lambda: "",
@@ -1208,14 +1233,157 @@ def make_operation_tool(
     standalone_configured: Optional[Callable[[], bool]] = None,
     owner_place_binder: Optional[Callable[[str, str, str], dict[str, Any]]] = None,
 ):
+    def caption_edit(
+        ctx: Any, *, chat_id: str, message_id: int, request_id: str, account_id: str, text: str, parse_mode: str,
+        topic_id: int | None, original_delivery_id: str, clear_caption: Any, markdown: Any,
+    ) -> dict[str, Any]:
+        """Change or remove the caption of a media message this bot recorded putting into a chat: one outbox row, one
+        Telegram call. The caption is rendered and its UTF-16 length checked now, then frozen in the row. Whatever the
+        bot's records cannot show to be its own, captioned media (not forwarded) is refused, never tried; nothing falls
+        back to a new post."""
+        try:
+            if parse_mode:
+                raise SendRefused("parse_mode_not_for_captions", "A caption is formatted with markdown (true by default; "
+                                  "false keeps it literal), not parse_mode. Nothing was queued.")
+            if not isinstance(markdown, bool) or not isinstance(clear_caption, bool):
+                raise ValueError("markdown and clear_caption must be booleans")
+            words = str(text or "")
+            if clear_caption and words:
+                raise SendRefused("caption_clear_with_text", "clear_caption removes the caption: leave text out, or "
+                                  "drop clear_caption to replace it. Nothing was queued.")
+            target = str(chat_id).strip()
+            if re.fullmatch(r"-?[0-9]+", target) is None:
+                raise ValueError("chat_id must be an exact numeric Telegram id")
+            message = _positive_id(message_id, "message_id")
+            receipt = str(request_id or "").strip()
+            if not receipt:
+                raise ValueError("request_id is required for a retryable operation")
+            local_topic: int | None = _positive_id(topic_id, "topic_id") if topic_id is not None else None
+            rendered = {"text": "", "parse_mode": ""} if clear_caption else frozen_caption(words.replace("\x00", ""), markdown)
+            if not clear_caption and not forwarding.caption_visible(rendered["text"], rendered["parse_mode"]).strip():
+                raise SendRefused("caption_blank", "The rendered caption is blank. To remove it pass clear_caption=true; "
+                                  "to replace it give the new caption. Nothing was queued.")
+            root = pathlib.Path(api.get_state_dir())
+            turn = turn_target(root, ctx, target, message_id=message)
+            try:
+                source = resolve_tool_source(
+                    root, account_id=account_id, ctx=ctx, standalone_account=confirmed_account,
+                    owner_account=owner_account, standalone_configured=standalone_configured, turn=turn)
+            except SendRefused as refusal:
+                if turn is not None and turn.source == SOURCE_OWNER_BOT and refusal.code in (
+                        "account_id_required", "turn_account_mismatch"):
+                    raise _owner_bot_cannot_edit_caption() from None
+                if refusal.code == "account_id_required":
+                    separate = canonical_bot_id(confirmed_account())
+                    if not separate:
+                        if not standalone_configured or not standalone_configured():
+                            raise _owner_bot_cannot_edit_caption() from None
+                        raise SendRefused("bot_unconfirmed", "The separate bot must first confirm its identity. "
+                                          "Nothing was queued.") from None
+                    raise SendRefused("account_id_required", f"Caption edits use the separate bot. Pass "
+                                      f"account_id='{separate}' if it sent the post. Nothing was queued.") from None
+                raise
+            if source.source == SOURCE_OWNER_BOT:
+                raise _owner_bot_cannot_edit_caption()
+            account = source.account_id
+            if not account:
+                raise SendRefused("bot_unconfirmed", "The separate bot is not running or has not confirmed its identity "
+                                  "with Telegram yet, so its records of the message cannot be read. Nothing was queued; "
+                                  "try again once it is running.")
+            parameters: dict[str, Any] = {"chat_id": target, "message_id": message, "caption": rendered["text"]}
+            if rendered["parse_mode"]:
+                parameters["parse_mode"] = rendered["parse_mode"]
+            delivery_id = f"telegram-operation:{receipt}"
+            original = str(original_delivery_id or "")
+            given_topic = str(local_topic or "")
+            if str(account_id or "").strip() != account:
+                retry = {"method": "editMessageCaption", "chat_id": target, "message_id": message, "account_id": account,
+                         **({"topic_id": local_topic} if local_topic else {}), "request_id": receipt,
+                         **({"original_delivery_id": original_delivery_id} if original_delivery_id else {}),
+                         **({"clear_caption": True} if clear_caption else {"text": words, "markdown": markdown})}
+                return {"ok": False, "status": "needs_arguments", "code": "canonical_account_required",
+                        "account_id": account, "retry_arguments": retry,
+                        "message": "Retry with the bot named here, so the Host checks that exact place. Nothing was queued."}
+            store = CustodyStore.shared(source.store_path)
+            try:
+                saved = store.outbox_request_record(delivery_id)
+                known = store.caption_edit_target(account, target, message,
+                                                  original_delivery_id=original) if saved is None else None
+            except (OSError, sqlite3.Error, ValueError):
+                raise SendRefused("source_records_unavailable", "Could not read this bot's records of the message. "
+                                  "Nothing was queued; try again.") from None
+            result = {"ok": True, "request_id": receipt, "method": "editMessageCaption",
+                      "chat_id": target, "message_id": message, "account_id": account}
+
+            def replay(held: Any) -> dict[str, Any]:
+                if (not isinstance(held, dict) or held.get("method") != "editMessageCaption"
+                        or held.get("account_id") != account
+                        or str(held.get("topic_id") or "") != given_topic or held.get("parameters") != parameters
+                        or held.get("text") != words
+                        or str(held.get("original_delivery_id") or "") != original):
+                    raise SendRefused("request_id_conflict", "This request ID belongs to a different saved request. "
+                                      "Nothing was queued; use its exact arguments or a new request_id.", request_id=receipt)
+                return {**result, "state": "already_queued", **(held.get("_caption_before") or {})}
+
+            if saved is not None:
+                return replay(saved[0])
+            assert known is not None
+            if not known["retained"]:
+                raise SendRefused("message_not_recorded", "This bot has no record of the message. Nothing was queued.")
+            # Read no caption for a different topic than the one the Host just checked.
+            held_topic, _ = _reaction_conversation(known, target, message, local_topic)
+            refusal = forwarding.caption_target_refusal(known)
+            if refusal:
+                code, reason = refusal
+                raise SendRefused(code, f"{reason} Nothing was queued.")
+            if original and not known.get("send_media"):
+                raise SendRefused("original_delivery_mismatch", "The supplied delivery is not the ordinary send of "
+                                  "this bot's exact media message and topic. Nothing was queued.")
+            if known["edits"] == "changing":
+                raise SendRefused("edit_pending", "An earlier edit of this message is still queued or being sent. Read "
+                                  "its telegram_receipt, then ask again. Nothing was queued.")
+            place_binding = turn_place_or_bind(source, turn, target, topic_id=held_topic)
+            before = _caption_before(known)
+            payload: dict[str, Any] = {
+                "kind": "operation", "chat_id": target, "method": "editMessageCaption", "parameters": parameters,
+                "text": words, "account_id": account, "_caption_before": before,
+                "_caption_revision": forwarding.revision(account, target, message, held_topic,
+                                                         known["snapshot"] or known["send_media"]),
+                "_caption_edit_state": known["edits"],
+                "_reporting": {"version": -1, "origin": tool_origin(ctx), "account_id": account},
+            }
+            if place_binding is not None:
+                payload["_place_binding"] = place_binding
+            if original:
+                payload["original_delivery_id"] = original
+            if held_topic:
+                payload["topic_id"] = int(held_topic)
+            if store.enqueue_outbox(delivery_id, payload):
+                return {**result, "state": "queued", **before}
+            # Another writer won the ID between our read and insert. Repeat the same identity check, not the edit.
+            saved = store.outbox_request_record(delivery_id)
+            return replay(saved[0] if saved else {})
+        except SendRefused as refusal:
+            return refusal.answer()
+        except (TypeError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+
     def telegram_operation(
         ctx: Any = None,
         *, method: str, chat_id: str, message_id: int, request_id: str,
         account_id: str = "",
         text: str = "", parse_mode: str = "", topic_id: int | None = None,
         reaction: list[dict[str, Any]] | None = None, is_big: bool = False,
-        original_delivery_id: str = "",
+        original_delivery_id: str = "", clear_caption: bool = False, markdown: bool = True,
     ) -> dict[str, Any]:
+        if method == "editMessageCaption":
+            return caption_edit(
+                ctx, chat_id=chat_id, message_id=message_id, request_id=request_id, account_id=account_id,
+                text=text, parse_mode=parse_mode, topic_id=topic_id, original_delivery_id=original_delivery_id,
+                clear_caption=clear_caption, markdown=markdown)
+        if clear_caption:
+            return {"ok": False, "code": "clear_caption_requires_caption_edit",
+                    "error": "clear_caption is only for editMessageCaption. Nothing was queued."}
         try:
             root = pathlib.Path(api.get_state_dir())
             # Actions on the turn's own message keep its bot and connection. An edit of another message is bound now.
@@ -1302,9 +1470,11 @@ def make_operation_tool(
             # keep the known topic only as a local ordering and history fact, never
             # as an unsupported Bot API argument.
             payload["topic_id"] = local_topic_id
-        inserted = store.enqueue_outbox(
-            f"telegram-operation:{receipt}", payload,
-        )
+        delivery_id = f"telegram-operation:{receipt}"
+        inserted = store.enqueue_outbox(delivery_id, payload)
+        if not inserted and store.outbox_payload(delivery_id).get("method") == "editMessageCaption":
+            return SendRefused("request_id_conflict", "This request ID belongs to a saved caption edit. "
+                               "Nothing was queued; use a new request_id.", request_id=receipt).answer()
         return {
             "ok": True,
             "state": "queued" if inserted else "already_queued",

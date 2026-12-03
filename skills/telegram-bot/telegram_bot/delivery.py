@@ -131,6 +131,12 @@ def delivery_report(delivery_id, payload, *, part_id, state, receipt=None, text=
         message["target_message_id"] = (payload.get("parameters") or {}).get("message_id")
         if payload.get("method") == "editMessageText":
             message["replacement_text"] = str(payload.get("text") or "")
+        if payload.get("method") == "editMessageCaption" and state == "delivered":
+            # A confirmed full Message carries the visible caption (or omits it for a clear). The prior caption
+            # comes from this bot's records; Telegram's answer does not attest to what it replaced.
+            message["replacement_caption"] = receipt.get("caption", "")
+            message["caption_cleared"] = (payload.get("parameters") or {}).get("caption") == ""
+            message.update(payload.get("_caption_before") or {})
         if reaction:
             message["reaction"] = _reaction_receipt(payload, state)
             message.update(_album(payload))

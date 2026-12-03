@@ -649,7 +649,9 @@ def register(api: Any) -> None:
         "telegram_operation",
         operation,
         description=(
-            "Queue an edit of this bot's own message, or set or clear this bot's reaction on any message it can "
+            "Queue an edit of this bot's own message (editMessageText), a change or removal of the caption of its own "
+            "media message in place (editMessageCaption: the new caption in text, or clear_caption=true; never a new "
+            "post), or set or clear this bot's reaction on any message it can "
             "reach, through the existing outbox. A reaction can be the whole social response, and it is not "
             "speech or proof of finished work; telegram_react is the same reaction with simpler arguments. "
             "Use exact numeric chat/message IDs and a new request_id; pass explicit account_id when targeting "

@@ -33,8 +33,10 @@ from .custody import (
     InboxLease,
     OutboxLease,
     _chat_forum,
+    caption_recorded_end,
     private_text_edit,
     recorded_calls,
+    recorded_caption_edit,
     recorded_owner_mutation,
 )
 from .delivery import (
@@ -195,7 +197,7 @@ def _relay_hold_retry_after(exc: RelayRefusalError) -> float:
 
 def _record_outbox_calls(payload: Dict[str, Any], *, is_owner_bot: bool) -> bool:
     """Whether an outbox row records CALL_STARTED before dispatch and settles from its durable record."""
-    return recorded_calls(payload) or (is_owner_bot and recorded_owner_mutation(payload))
+    return recorded_calls(payload) or recorded_caption_edit(payload) or (is_owner_bot and recorded_owner_mutation(payload))
 
 
 class AlbumIncomplete(TelegramApiError):
@@ -1772,6 +1774,8 @@ class TelegramTransportRuntime:
         if pending is None:
             return False
         delivery_id, index, payload = pending
+        if payload is None:
+            return True  # custody retired an obsolete report without calling the Host
         try:
             if is_reaction_report(payload):
                 # Whatever froze this report, it reaches only a Host that will not count it as speech.
@@ -1855,6 +1859,7 @@ class TelegramTransportRuntime:
                 if repost:
                     # Likewise only the messages as checked are repeated (also after the place).
                     await self._recheck_repost(lease.payload, account, lease.delivery_id)
+                if repost:
                     if not self._client_is_current(client, account):
                         raise PlaceHeld(PLACE_POLICY_UNREAD)
 
@@ -1862,6 +1867,7 @@ class TelegramTransportRuntime:
                 send_client, lease, self.store, before_send=before_send, account_id=account,
                 delivered=self._note_delivered, calls=calls,
                 check_owner_dm=(lambda: self._check_owner_dm(send_client, condition)) if condition is not None else None,
+                client_is_current=lambda: self._client_is_current(client, account),
             )
             self.store.mark_delivered(lease.delivery_id, provider_receipt=receipt, attempts=calls.fence)
             return True
@@ -1980,7 +1986,8 @@ class TelegramTransportRuntime:
         end, value = _recorded_end(payload)
         # An open call outweighs a record that looks complete: an album answer with an extra entry without a
         # message_id keeps the call open beside the messages it named.
-        if (CALL_STARTED in payload and end != "uncertain") or (not end and lease.unrecorded_attempt):
+        if (CALL_STARTED in payload and end != "uncertain" and not recorded_caption_edit(payload)) or (
+                not end and lease.unrecorded_attempt):
             marker = payload.get(CALL_STARTED)
             method = str(marker.get("method") or "") if isinstance(marker, dict) else _send_method(payload)
             end, value = "uncertain", _error(TelegramApiError(method or "send", "send_result_unrecorded"))
@@ -2651,6 +2658,8 @@ def _recorded_end(payload: Dict[str, Any]) -> Tuple[str, Any]:
             return "", None
         return "delivered", {"kind": kind, "action": payload.get("action"), "result": payload["_moderation_result"]}
     if kind == "operation":
+        if recorded_caption_edit(payload):
+            return caption_recorded_end(payload)
         if "_operation_result" not in payload:
             return "", None
         return "delivered", {"kind": kind, "method": str(payload.get("method") or ""), "result": payload["_operation_result"]}
@@ -2706,6 +2715,7 @@ async def _deliver(
     client: TelegramClient, lease: OutboxLease, store: CustodyStore, *, before_send=None, account_id: str = "",
     delivered: Callable[[str, Any], None] = lambda _chat, _topic: None, calls: Optional[_ProviderCalls] = None,
     check_owner_dm: Optional[Callable[[], Awaitable[None]]] = None,
+    client_is_current: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
     calls = calls or _ProviderCalls(store, lease)
     payload = lease.payload
@@ -2796,14 +2806,26 @@ async def _deliver(
         if before_send:
             await before_send()
         if calls.recorded:
+            caption_target, final = None, None
+            if method == "editMessageCaption":
+                caption_target = await asyncio.to_thread(_check_caption_edit, store, lease, account_id, chat_id, parameters)
+                final = lambda exc: _caption_refusal(exc, parameters, caption_target)
+                # The target lookup can wait on SQLite. Check the selected client after it, with no await before
+                # recording CALL_STARTED and making this call.
+                if client_is_current is not None and not client_is_current():
+                    raise PlaceHeld(PLACE_POLICY_UNREAD)
             result = await calls.make(
-                payload, 0, method, lambda: client.operation(method, dict(parameters))
+                payload, 0, method, lambda: client.operation(method, dict(parameters)), final=final,
             )
+            answered, refresh = _edit_refresh(payload, method, parameters, result, account_id,
+                                              caption_target=caption_target)
+            if method == "editMessageCaption" and refresh is None:
+                raise RuntimeError("Telegram editMessageCaption returned success without confirming the requested "
+                                   "caption on this exact media message.")  # Keep CALL_STARTED.
             report = delivery_report(
                 lease.delivery_id, payload, part_id="0", state="delivered",
                 receipt=result, text=str(payload.get("text") or ""), fmt="plain",
             )
-            answered, refresh = _edit_refresh(payload, method, parameters, result, account_id)
             calls.checkpoint(
                 answered,
                 report=report,
@@ -2940,25 +2962,82 @@ def _without(payload: Dict[str, Any], *keys: str) -> Dict[str, Any]:
     return {key: value for key, value in payload.items() if key not in keys}
 
 
-def _edit_refresh(payload: Dict[str, Any], method: str, parameters: Dict[str, Any], result: Any,
-                  account_id: str) -> Tuple[Dict[str, Any], Optional[Tuple]]:
+def _check_caption_edit(store: CustodyStore, lease: OutboxLease, account_id: str, chat_id: str,
+                        parameters: Dict[str, Any]) -> Dict[str, Any]:
+    if store.owner_bot:
+        raise RetiredTarget("Not sent: the owner's group-feed bot cannot edit captions")
+    requested, message_id = parameters["caption"], parameters["message_id"]
+    if requested or lease.payload.get("text"):
+        if not forwarding.caption_visible(requested, parameters.get("parse_mode", "")).replace("\x00", "").strip():
+            raise RetiredTarget("Not sent: the rendered caption is blank and no clear was requested")
+    original = str(lease.payload.get("original_delivery_id") or "")
+    target = store.caption_edit_target(account_id, chat_id, message_id, queued=lease.delivery_id,
+                                       original_delivery_id=original)
+    if forwarding.caption_target_refusal(target) or (original and not target.get("send_media")):
+        raise RetiredTarget("Not sent: the caption target's own, unprotected media is not confirmed")
+    media = target["snapshot"] or target["send_media"]
+    topic = str(lease.payload.get("topic_id") or "")
+    if (target["topic_id"] != topic or target["edits"] != lease.payload.get("_caption_edit_state")
+            or forwarding.revision(account_id, chat_id, message_id, topic, media) != lease.payload.get("_caption_revision")):
+        raise RetiredTarget("Not sent: the caption target changed after the edit was queued")
+    return target
+
+
+def _caption_refusal(exc: BaseException, parameters: Dict[str, Any], target: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    if not (isinstance(exc, TelegramApiError) and exc.error_code == 400
+            and "message is not modified" in exc.description.casefold()):
+        return None
+    snapshot = target["snapshot"] or {}
+    wire, mode = parameters["caption"], parameters.get("parse_mode", "")
+    # A 400 returns no Message. Preserve the snapshot only for provably plain equality, without guessing entities
+    # from rendered HTML. Literal angle brackets in Markdown text were escaped before it was queued.
+    unchanged = (target["edits"] == "settled" and not snapshot.get("entities")
+                 and (mode == "" or (mode == "HTML" and "<" not in wire))
+                 and forwarding.caption_visible(wire, mode) == snapshot.get("text"))
+    return {forwarding.CAPTION_REFUSED: str(exc), **({forwarding.EDIT_UNKNOWN: True} if not unchanged else {})}
+
+
+def _caption_edit_matches(payload: Dict[str, Any], parameters: Dict[str, Any], result: Dict[str, Any],
+                          topic: Any, snapshot: Dict[str, Any], target: Optional[Dict[str, Any]], account: str) -> bool:
+    if target is None:
+        return False
+    media = target["snapshot"] or target["send_media"]
+    identity = forwarding.media_identity(media)
+    sender = snapshot["sender"]
+    return (str(topic or "") == str(payload.get("topic_id") or "") and "text" not in result
+            and (not sender["id"] or sender.get("is_chat") or sender["id"] == account)
+            and forwarding.caption_matches(parameters, result.get("caption", ""))
+            and forwarding.caption_media_refusal(snapshot) is None and snapshot.get("album") == media.get("album")
+            and bool(identity) and all(uid for _, uid in identity) and forwarding.media_identity(snapshot) == identity)
+
+
+def _edit_refresh(
+    payload: Dict[str, Any], method: str, parameters: Dict[str, Any], result: Any,
+    account_id: str, *, caption_target: Optional[Dict[str, Any]] = None,
+) -> Tuple[Dict[str, Any], Optional[Tuple]]:
     """An operation row's record with its answer, and for an edit Telegram confirmed with the whole edited Message, that
     message's new description for reposts (custody stores both in one commit and marks the row
     forwarding.EDIT_REFRESHED). Any other answer refreshes nothing, so a repost of that message is refused until a
     description is current again (custody._edit_state)."""
     answered = {**payload, "_operation_result": result}
-    if method != "editMessageText" or not account_id or not names_message(result):
+    if method not in forwarding.EDIT_METHODS or not account_id or not names_message(result):
         return answered, None
     chat = result.get("chat")
     chat_id = chat.get("id") if isinstance(chat, dict) else None
     if (type(chat_id) is not int or str(chat_id) != str(parameters.get("chat_id"))
             or str(result["message_id"]) != str(parameters.get("message_id")) or type(result.get("date")) is not int
-            or result["date"] <= 0 or not isinstance(result.get("text"), str)):
+            or result["date"] <= 0):
         return answered, None
     topic = result.get("message_thread_id") if result.get("is_topic_message") is True else None
     if result.get("is_topic_message") is True and (type(topic) is not int or topic <= 0):
         return answered, None
+    if method == "editMessageText" and not isinstance(result.get("text"), str):
+        return answered, None
     description = forwarding.snapshot_from_message(result, account_id, forwarding.EDITED)
+    if method == "editMessageCaption":
+        if not _caption_edit_matches(payload, parameters, result, topic, description, caption_target, account_id):
+            return answered, None
+        description["confirmed_media_send"] = True
     return answered, (account_id, str(chat_id), result["message_id"], str(topic or ""),
                       _chat_forum(chat.get("type"), chat.get("is_forum"), topic),
                       forwarding.snapshot_json(description))

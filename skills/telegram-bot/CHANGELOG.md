@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.15.1
+
+- `telegram_operation` with `method: editMessageCaption` changes or removes the caption of this bot's own media
+  message in place: same message, ID, comments and file, no new post. The caption is rendered (Markdown by default) and
+  its 1024 UTF-16 limit checked when queued; only `clear_caption: true` removes it, and blank rendered text is refused.
+  A matching ordinary send receipt can prove ownership of older media; a message ID alone cannot. The queue shows the
+  prior caption if observed. Delivered history shows the caption Telegram returned.
+- `telegram_forward` refuses a repost while a caption edit is pending or its outcome is unknown. After a confirmed edit
+  it reads the updated description. A lost answer, a 5xx or a crash after the recorded call starts ends the edit
+  `uncertain`, without another call. A “message is not modified” refusal preserves a known identical plain caption,
+  but does not certify unseen formatting or link targets. After rollback, durable answers, refusals and call markers
+  govern the receipt and replace obsolete pending reports without changing acknowledged reports.
+
 ## 0.15.0
 
 - `telegram_forward` reposts exact messages the separate bot knows through Telegram itself: one message, or chosen

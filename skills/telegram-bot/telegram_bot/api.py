@@ -496,6 +496,18 @@ class TelegramClient:
         result = await self._call("editMessageText", parameters)
         return result if isinstance(result, dict) else {"result": result}
 
+    async def edit_message_caption(
+        self, chat_id: str, message_id: int, caption: str, *, parse_mode: str = "",
+    ) -> Dict[str, Any]:
+        """Replace (or, with "", remove) the caption of one media message; the caption is sent exactly as given."""
+        if not callable(getattr(self._transport, "post_json_strict", None)):
+            raise TelegramRequestNotSent("editMessageCaption", "this transport cannot read a caption edit's answer strictly")
+        parameters: Dict[str, Any] = {"chat_id": str(chat_id), "message_id": int(message_id), "caption": str(caption)}
+        if parse_mode:
+            parameters["parse_mode"] = str(parse_mode)
+        result = await self._call("editMessageCaption", parameters, strict=True)
+        return result if isinstance(result, dict) else {"result": result}
+
     async def set_message_reaction(
         self, chat_id: str, message_id: int, reaction: List[Dict[str, Any]],
         *, is_big: bool = False,
@@ -514,6 +526,11 @@ class TelegramClient:
                 str(parameters["text"]), parse_mode=str(parameters.get("parse_mode") or ""),
             )
             return result
+        if method == "editMessageCaption":
+            return await self.edit_message_caption(
+                str(parameters["chat_id"]), int(parameters["message_id"]),
+                str(parameters["caption"]), parse_mode=str(parameters.get("parse_mode") or ""),
+            )
         if method == "setMessageReaction":
             value = parameters.get("reaction")
             if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
