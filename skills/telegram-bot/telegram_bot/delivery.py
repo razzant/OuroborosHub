@@ -111,11 +111,11 @@ def delivery_report(delivery_id, payload, *, part_id, state, receipt=None, text=
     receipt = receipt or {}
     wire = receipt.get("_delivery") or {}
     if payload.get("kind") == forwarding.FORWARD_KIND:
-        # A repost's words and media are its senders', kept attributed in ``chosen``; its ``text`` is only what this
-        # bot itself wrote there (a copy's new caption, given as ``text``), "" otherwise.
+        # What a repost put there is what Telegram's answer names (forwarding.report_message); its ``text`` is only
+        # what this bot itself wrote there (a copy's new caption), "" otherwise.
         message = forwarding.report_message(payload, receipt, part_id)
         if error:
-            message.update(error=error, confirmed_parts=len((stored_answers(payload) or ([], []))[0]))
+            message.update(error=error, confirmed_parts=len(forwarding.confirmed_messages(payload)))
         return _report(delivery_id, payload, reporting, part_id, state, text, fmt if text else "", message)
     message = {"kind": payload.get("kind", "message")}
     for key in ("message_id", "date", "entities", "caption_entities", "photo", "document", "video", "audio", "voice",

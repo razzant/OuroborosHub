@@ -2,20 +2,22 @@
 
 ## 0.15.0
 
-- `telegram_forward` reposts exact messages the separate bot knows through Telegram itself: one message, or the
-  chosen parts of one album, by `forwardMessage(s)`; with `mode: copy`, only when asked for, by `copyMessage(s)`,
-  keeping, removing or (for one media message) replacing the caption. Nothing is downloaded or uploaded, so files
-  above the bot's 20 MiB download limit still go. One mode never replaces the other.
-- The custody file keeps Telegram's latest description of each message the bot received or put into a chat itself
-  (`telegram_messages.source_json`). A repost names those descriptions in its arguments (`needs_arguments`, then
-  `retry_arguments`) before anything is queued, and the outbox calls Telegram only while they still hold. Protected,
-  unknown, still-changing or mixed-topic messages and the owner's bot are refused with a `code`.
+- `telegram_forward` reposts exact messages the separate bot knows through Telegram itself: one message, or chosen
+  parts of one album, by `forwardMessage(s)`; with `mode: copy`, only when asked for, by `copyMessage(s)`, keeping,
+  removing or (for one media message) replacing the caption. Separate posts are never merged. Nothing is downloaded
+  or uploaded, so files above the bot's 20 MiB download limit still go. One mode never replaces the other.
+- The separate bot's custody file keeps Telegram's latest description of each message it received or put into a chat
+  itself (`telegram_messages.source_json`). Until a call names the bot and both conversations it shows nothing of the
+  messages; the next answer names their descriptions (`retry_arguments.source`), and the outbox calls Telegram only
+  while they still hold. Protected (for a copy too), unknown, still-changing or mixed-topic messages, separate posts
+  and the owner's bot are refused with a `code`.
 - Requires PluginAPI 2.5 (Ouroboros 7.11.0 or newer): the manifest declares the source conversation as a read
   `touches` group, so the Host sees both ends of a repost. An older Ouroboros keeps 0.14.1.
-- One recorded call per repost: a lost answer ends it `uncertain`; a shorter `forwardMessages` or `copyMessages`
-  answer ends it `failed` with the returned messages kept, never matched by position and never sent again.
-  Receipts: `telegram_receipt(operation="forward")`. Host history reports the new messages with `text` "" and the
-  repeated content attributed to its senders.
+- One recorded call per repost: a lost or malformed answer ends it `uncertain`; Telegram's 400 or 403 is stored with
+  the call and ends it `failed`, a restart included; a shorter `forwardMessages` or `copyMessages` answer ends it
+  `failed` with the returned messages kept, never matched by position and never sent again. Receipts:
+  `telegram_receipt(operation="forward")`. Host history reports only what Telegram's answer shows appeared; the
+  chosen messages' own descriptions stay in the custody file.
 
 ## 0.14.1
 

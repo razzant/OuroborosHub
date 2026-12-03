@@ -618,11 +618,12 @@ def register(api: Any) -> None:
             "itself) into an exact numeric chat and optional topic, through Telegram itself: no file is downloaded or "
             "uploaded, so a video too large for the bot to download still goes. mode=forward (default) keeps "
             "Telegram's \"Forwarded from\" header; mode=copy, only when a copy was asked for, repeats without it and "
-            "can keep (omit caption), remove (\"\") or replace (one media message) a caption. Name one post, or the "
-            "chosen parts of one album (up to 10 IDs from one chat and topic); nothing else is added. A first call "
-            "queues nothing and answers needs_arguments with retry_arguments: the bot, both conversations and "
-            "the chosen messages' recorded description (source). Retry with exactly those. Protected messages, "
-            "messages this bot does not know and the owner's bot are refused. Queued is not sent: read "
+            "can keep (omit caption), remove (\"\") or replace (one media message) a caption. Name one post, or "
+            "chosen parts of one album (up to 10 IDs from one chat and topic); separate posts are refused and nothing "
+            "else is added. Until a call names the bot and both conversations, it queues nothing and answers "
+            "needs_arguments with them in retry_arguments; the next answers with the chosen messages' recorded "
+            "description (source). Retry with exactly those. Protected messages (forward and copy alike), messages "
+            "this bot does not know and the owner's bot are refused. Queued is not sent: read "
             "telegram_receipt(operation=\"forward\", request_id=...)."
         ),
         schema=TELEGRAM_FORWARD_SCHEMA,

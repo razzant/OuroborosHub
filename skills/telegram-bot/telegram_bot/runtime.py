@@ -728,8 +728,7 @@ class TelegramTransportRuntime:
                 )
             return
         settings = load_settings(self._settings_dir)
-        event = parse_telegram_update(
-            update,
+        parse = dict(
             bot_account_id=account,
             management_group_id="" if self.is_owner_bot else str(settings.get("management_group_id") or "").strip(),
             places=bool(getattr(self.submitter, "places_version", 0)),
@@ -738,6 +737,12 @@ class TelegramTransportRuntime:
             download_limit=download_limit,
             group_only=group_only,
         )
+        event = parse_telegram_update(update, **parse)
+        position = None
+        if event is None and not self.is_owner_bot and (
+                isinstance(update.get("edited_message"), dict) or isinstance(update.get("edited_channel_post"), dict)):
+            # A live location's move wakes nobody, but the description reposts check moves with it (forwarding.py).
+            position = parse_telegram_update(update, **parse, position_refresh=True)
         place_binding: Optional[Dict[str, Any]] = None
         if self.is_owner_bot and event is not None:
             reaction = event.message.get("event_kind") in _REACTION_KINDS
@@ -763,6 +768,7 @@ class TelegramTransportRuntime:
             feed_cursor=feed_cursor,
             sighting_order=sighting_order,
             place_binding=place_binding,
+            position=position,
         )
 
     async def _discover_feed_capability(self) -> Tuple[str, int, bool]:
@@ -1833,7 +1839,7 @@ class TelegramTransportRuntime:
                     await asyncio.to_thread(outbox_files.verify, lease.payload)
                 if repost:
                     # Likewise only the messages as checked are repeated (also after the place).
-                    self._recheck_repost(lease.payload, account)
+                    await self._recheck_repost(lease.payload, account, lease.delivery_id)
 
             receipt = await _deliver(
                 send_client, lease, self.store, before_send=before_send, account_id=account,
@@ -2163,17 +2169,18 @@ class TelegramTransportRuntime:
             if reason:
                 raise PlaceHeld(reason)
 
-    def _recheck_repost(self, payload: Dict[str, Any], account_id: str) -> None:
+    async def _recheck_repost(self, payload: Dict[str, Any], account_id: str, delivery_id: str) -> None:
         """Right before a repost's one call: every chosen message is still described as the call showed it
-        (forwarding.same_parts), read again from this bot's records under the row's own bot. An edit of this bot's
-        still being sent fails this attempt, to be retried; any other change or refusal ends the row unsent
-        (ForwardEnded): what Telegram holds now is not what was checked, and it is never repeated in its place."""
+        (forwarding.same_parts), read again from this bot's records under the row's own bot, off the event loop. An
+        edit of this bot's still being sent fails this attempt, to be retried, unless it is queued after this repost in
+        its own destination and so waits for it; any other change or refusal ends the row unsent (ForwardEnded): what
+        Telegram holds now is not what was checked, and it is never repeated in its place."""
         chat = str(payload.get("from_chat_id") or "")
         ids = [int(message_id) for message_id in payload.get("message_ids") or ()]
         request = payload.get(forwarding.REQUEST_KEY) if isinstance(payload.get(forwarding.REQUEST_KEY), dict) else {}
+        records = await asyncio.to_thread(self.store.forward_sources, account_id, chat, ids, queued=delivery_id)
         try:
-            current = forwarding.assess(account_id, chat, str(payload.get("from_topic_id") or ""), ids,
-                                        self.store.forward_sources(account_id, chat, ids),
+            current = forwarding.assess(account_id, chat, str(payload.get("from_topic_id") or ""), ids, records,
                                         mode=str(payload.get("mode") or "forward"), caption=request.get("caption"))
         except forwarding.ForwardRefused as exc:
             if exc.code == "source_changing":
@@ -2468,9 +2475,12 @@ class _ProviderCalls:
             raise LeaseLost("this attempt no longer holds the outbox row; its record was not stored", confirmed)
 
     async def make(self, payload: Dict[str, Any], part: int, method: str, call: Callable[[], Awaitable[Any]],
-                   *, upload: Optional["_Upload"] = None) -> Any:
+                   *, upload: Optional["_Upload"] = None,
+                   final: Optional[Callable[[BaseException], Optional[Dict[str, Any]]]] = None) -> Any:
         """Make one call; ``payload`` is the row's record as it stands just before it. ``upload`` observes its file
-        request; however this call ends, a cancel included, a request still running in its thread stops writing."""
+        request; however this call ends, a cancel included, a request still running in its thread stops writing.
+        ``final`` names the facts of a refusal that ends the row: stored with the marker's removal, so a restart before
+        the row is marked failed decides the same from its record and never asks again."""
         if not self.recorded:
             return await call()
         marker = {"part": part, "method": method}
@@ -2482,7 +2492,9 @@ class _ProviderCalls:
             return await call()
         except Exception as exc:
             if _not_performed(exc):
-                self.checkpoint(payload)  # Telegram did nothing: the marker goes, while this attempt holds the row
+                ended = final(exc) if final is not None else None
+                # Telegram did nothing: the marker goes, while this attempt holds the row
+                self.checkpoint({**payload, **ended} if ended else payload)
                 self.open = None
             raise
         finally:
@@ -2591,11 +2603,13 @@ def _recorded_end(payload: Dict[str, Any]) -> Tuple[str, Any]:
     ``("delivered", provider receipt)`` when every part's accepted message (or an owner-bot A edit/moderation
     result) is stored; ``("uncertain", error)`` when a stored send answer names no message, or an album's does
     not name one message per item (fewer, more, or entries without a message_id); ``("failed", error)`` when a
-    repost's stored answer names fewer messages than were chosen (forwarding.answer_end); ``("", None)`` while a
-    call is still to be made.
+    repost's stored answer names fewer messages than were chosen (forwarding.answer_end) or Telegram refused it
+    (forwarding.REFUSED_KEY); ``("", None)`` while a call is still to be made.
     """
     kind = str(payload.get("kind") or "message")
     if kind == forwarding.FORWARD_KIND:
+        if forwarding.REFUSED_KEY in payload:
+            return "failed", forwarding.refused_words(payload)
         if "_sent_media" not in payload:
             return "", None
         end, messages = forwarding.answer_end(payload, payload["_sent_media"])
@@ -2770,12 +2784,30 @@ async def _deliver(
             )
             calls.answered()
             return {"kind": kind, "method": method, "result": result}
-        result = await client.operation(method, dict(parameters))
+        journal = method == "editMessageText" and not store.owner_bot
+        if journal:
+            # The separate bot's edit stays unrecorded (it may be sent again), but it is journaled first, so a repost
+            # never takes the message's recorded description for current while Telegram may hold this edit
+            # (custody._edit_state): EDIT_BEGUN while it may be out; EDIT_UNKNOWN once an earlier attempt began and
+            # left no answer. Telegram's answer that it did nothing removes EDIT_BEGUN only.
+            begun = {**payload, forwarding.EDIT_BEGUN: True,
+                     **({forwarding.EDIT_UNKNOWN: True} if forwarding.EDIT_BEGUN in payload else {})}
+            if not store.start_outbox_call(lease.delivery_id, lease.attempts, begun):
+                raise LeaseLost("this attempt no longer holds the outbox row; nothing was sent")
+            payload = begun
+        try:
+            result = await client.operation(method, dict(parameters))
+        except Exception as exc:
+            if journal and _not_performed(exc):
+                store.checkpoint_outbox(lease.delivery_id, _without(payload, forwarding.EDIT_BEGUN),
+                                        attempts=lease.attempts)
+            raise
         report = delivery_report(
             lease.delivery_id, payload, part_id="0", state="delivered",
             receipt=result, text=str(payload.get("text") or ""), fmt="plain",
         )
-        answered, refresh = _edit_refresh(payload, method, parameters, result, account_id)
+        answered, refresh = _edit_refresh(_without(payload, forwarding.EDIT_BEGUN, forwarding.EDIT_UNKNOWN), method,
+                                          parameters, result, account_id)
         store.checkpoint_outbox(lease.delivery_id, answered, report=report, refresh=refresh)
         return {"kind": kind, "method": method, "result": result}
     if kind == forwarding.FORWARD_KIND:
@@ -2873,6 +2905,10 @@ async def _deliver_album(
     return {"kind": "album", "messages": messages}
 
 
+def _without(payload: Dict[str, Any], *keys: str) -> Dict[str, Any]:
+    return {key: value for key, value in payload.items() if key not in keys}
+
+
 def _edit_refresh(payload: Dict[str, Any], method: str, parameters: Dict[str, Any], result: Any,
                   account_id: str) -> Tuple[Dict[str, Any], Optional[Tuple]]:
     """An operation row's record with its answer, and for an edit Telegram confirmed with the whole edited Message, that
@@ -2898,7 +2934,8 @@ async def _deliver_forward(
 
     Telegram's answer is kept as ``_sent_media`` in the commit that removes the call's marker, with one delivered report
     per message it names, so it is never repeated (a stored one is decided before any call:
-    TelegramTransportRuntime._settled_by_record). Its 400 or 403 is final: the row ends failed, nothing tried again.
+    TelegramTransportRuntime._settled_by_record). Its 400 or 403 is final, stored with the marker's removal: the row
+    ends failed, nothing tried again, a restart included; a 429 leaves it to a later attempt.
     An answer naming fewer messages than were chosen is final too: those named stay delivered, the row ends failed with
     words saying so, and they are never matched to the chosen ones by position. An answer that does not say what it
     created keeps the call open, and the row ends uncertain.
@@ -2910,11 +2947,20 @@ async def _deliver_forward(
     chat_id, topic_id = fields["chat_id"], fields.get("message_thread_id")
     if before_send:
         await before_send()
+
+    def refused(exc: BaseException) -> Optional[Dict[str, Any]]:
+        if isinstance(exc, TelegramRequestNotSent) or not isinstance(exc, TelegramApiError) or (
+                exc.error_code not in (400, 403)):
+            return None  # 429 and the like: nothing was done, and a later attempt may ask
+        return {forwarding.REFUSED_KEY: {"method": method, "error_code": exc.error_code,
+                                         "description": str(exc.description or "")}}
+
     try:
-        answer = await calls.make(payload, 0, method, lambda: client.repost(method, fields))
+        answer = await calls.make(payload, 0, method, lambda: client.repost(method, fields), final=refused)
     except TelegramApiError as exc:
-        if calls.open is None and not isinstance(exc, TelegramRequestNotSent) and exc.error_code in (400, 403):
-            raise ForwardEnded(f"Not sent: Telegram refused the {method} ({exc.error_code}): {exc.description}") from None
+        ended = refused(exc)
+        if calls.open is None and ended:
+            raise ForwardEnded(forwarding.refused_words(ended)) from None
         raise
     end, messages = forwarding.answer_end(payload, answer)
     if end == "uncertain":
@@ -2925,12 +2971,12 @@ async def _deliver_forward(
     words = str(change.get("text") or "") if change.get("action") == "replace" else ""
     known_as = forwarding.FORWARDED if method == "forwardMessage" else forwarding.SENT
     reports, rows = [], []
+    answered = {**payload, "_sent_media": answer}
     for index, message in enumerate(messages):
-        reports.append(delivery_report(lease.delivery_id, payload, part_id=index, state="delivered", receipt=message,
+        reports.append(delivery_report(lease.delivery_id, answered, part_id=index, state="delivered", receipt=message,
                                        text=words, fmt="plain"))
         rows.append(_own_message(account_id, chat_id, topic_id, message, words, known_as=known_as))
-    calls.checkpoint({**payload, "_sent_media": answer}, report=reports, sent=rows,
-                     confirmed=[message["message_id"] for message in messages])
+    calls.checkpoint(answered, report=reports, sent=rows, confirmed=[message["message_id"] for message in messages])
     calls.answered()
     if messages:
         delivered(chat_id, topic_id)

@@ -108,9 +108,10 @@ class TelegramEvent:
 def parse_telegram_update(
     update: Dict[str, Any], *, bot_account_id: str, management_group_id: str = "",
     places: bool = False, bot_username: str = "", words: Sequence[str] = (),
-    download_limit: int = CLOUD_DOWNLOAD_LIMIT, group_only: bool = False,
+    download_limit: int = CLOUD_DOWNLOAD_LIMIT, group_only: bool = False, position_refresh: bool = False,
 ) -> Optional[TelegramEvent]:
-    """Return one factual external-message event or ``None`` for unsupported updates."""
+    """Return one factual external-message event or ``None`` for unsupported updates. ``position_refresh`` also returns
+    a live location's move, otherwise no event: the caller only records its message's new description from it."""
     if not isinstance(update, dict):
         return None
     update_id = _integer(update.get("update_id"))
@@ -219,7 +220,8 @@ def parse_telegram_update(
         message_fact["reply_to_message"] = _reply_context(reply)
     if not text.strip() and not attachments and not described:
         return None
-    if event_kind.startswith("edited_") and not text.strip() and not attachments and described[0]["kind"] == "location":
+    if (event_kind.startswith("edited_") and not text.strip() and not attachments and described[0]["kind"] == "location"
+            and not position_refresh):
         return None  # a live location's position refresh edits the message that already arrived
 
     return TelegramEvent(

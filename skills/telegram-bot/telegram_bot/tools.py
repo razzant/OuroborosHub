@@ -761,7 +761,7 @@ TELEGRAM_FORWARD_SCHEMA = {
             "type": "string",
             "description": (
                 "Exact numeric Telegram id of the separate bot that knows the chosen messages and repeats them. "
-                "A call without it queues nothing and answers with it in retry_arguments."
+                "A call without it queues and shows nothing and answers with it in retry_arguments."
             ),
         },
         "chat_id": {"type": "string", "description": "Exact numeric Telegram chat ID to repeat the messages into."},
@@ -777,8 +777,8 @@ TELEGRAM_FORWARD_SCHEMA = {
             "maxItems": forwarding.MAX_MESSAGES,
             "items": {"type": "integer"},
             "description": (
-                "Exact IDs of the messages to repeat, all in one chat and topic: one post, or the chosen parts of "
-                "one album. Exactly these are repeated; other parts of an album are never added."
+                "Exact IDs of the messages to repeat, all in one chat and topic: one post, or chosen parts of one "
+                "album. Separate posts are refused (one call each); other parts of an album are never added."
             ),
         },
         "mode": {
@@ -800,8 +800,9 @@ TELEGRAM_FORWARD_SCHEMA = {
         "source": {
             "type": "object",
             "description": (
-                "The chosen messages as this bot recorded them: pass retry_arguments.source unchanged. It is checked "
-                "against this bot's records now and again before Telegram is asked."
+                "The chosen messages as this bot recorded them: pass retry_arguments.source unchanged. It is given "
+                "only to a call naming this bot and where the messages are, and checked against this bot's records "
+                "now and again before Telegram is asked."
             ),
         },
         "request_id": {
@@ -902,10 +903,11 @@ def make_forward_tool(
 ):
     """telegram_forward: repeat exact messages this separate bot knows, by Telegram's own forward (or copy, asked for).
 
-    The first call that does not name the canonical bot, conversations and the chosen messages' recorded description
-    (``source``) queues nothing: it answers ``needs_arguments`` with the complete ``retry_arguments``, so the Host checks
-    the repost with what it repeats and where it is read from. A call naming them queues one row bound to that
-    description; the outbox repeats the messages only while it still holds. The owner's bot (group feed) never reposts.
+    A call that does not name the canonical bot and conversations queues nothing and shows nothing of the messages: it
+    answers ``needs_arguments`` with them in ``retry_arguments``. A call naming them but not the chosen messages'
+    recorded description (``source``) is answered with it, so the Host checks the repost with what it repeats and where
+    it is read from. A call naming all of them queues one row bound to that description; the outbox repeats the
+    messages only while it still holds. The owner's bot (group feed) never reposts.
     """
     del owner_place_binder  # The owner's bot is refused before any place is bound.
 
@@ -1008,17 +1010,11 @@ def make_forward_tool(
         # Where the messages are is what this bot recorded: a call naming another topic is answered with it.
         topics = {str(records[mid]["topic_id"] or "") for mid in ids if records.get(mid)}
         recorded_topic = next(iter(topics)) if len(topics) == 1 else origin_topic
-        try:
-            current = forwarding.assess(account, origin_chat, recorded_topic, ids, records,
-                                        mode=selected_mode, caption=new_caption)
-        except forwarding.ForwardRefused as refusal:
-            return {"ok": False, "code": refusal.code, "error": f"{refusal} Nothing was queued.", **refusal.facts}
-
         retry: dict[str, Any] = {
             "account_id": account, "chat_id": chat, **({"topic_id": int(topic)} if topic else {}),
             "from_chat_id": origin_chat, **({"from_topic_id": int(recorded_topic)} if recorded_topic else {}),
             "message_ids": ids, "mode": selected_mode, **({"caption": new_caption} if new_caption is not None else {}),
-            "source": current, "request_id": receipt,
+            "request_id": receipt,
         }
         given_account = str(account_id or "").strip() if account_id is not None else ""
         named = {
@@ -1028,18 +1024,31 @@ def make_forward_tool(
         canonical_places = (named["chat_id"] == chat and named["from_chat_id"] == origin_chat
                             and named["topic_id"] == retry.get("topic_id") and named["from_topic_id"] == retry.get(
                                 "from_topic_id") and named["message_ids"] == ids)
-        shown = isinstance(source, dict) and forwarding.snapshot_json(source) == forwarding.snapshot_json(current)
-        if given_account != account or not canonical_places or not shown:
+        if given_account != account or not canonical_places:
+            # The Host checks a call by the bot and places it names: what the messages say is read and shown only in a
+            # call that names this bot and where they are, never with the correction of either.
             return {
                 "ok": False,
                 "status": "needs_arguments",
                 "account_id": account,
-                "code": ("canonical_account_required" if given_account != account
-                         else "canonical_conversation_required" if not canonical_places
-                         else "canonical_content_required"),
-                "message": "Retry with the bot, conversations and chosen messages' recorded description below; "
-                           "nothing was queued.",
+                "code": "canonical_account_required" if given_account != account else "canonical_conversation_required",
+                "message": "Retry with the bot and conversations below; the chosen messages' recorded description "
+                           "comes in the answer to that call. Nothing was queued.",
                 "retry_arguments": retry,
+            }
+        try:
+            current = forwarding.assess(account, origin_chat, recorded_topic, ids, records,
+                                        mode=selected_mode, caption=new_caption)
+        except forwarding.ForwardRefused as refusal:
+            return {"ok": False, "code": refusal.code, "error": f"{refusal} Nothing was queued.", **refusal.facts}
+        if not (isinstance(source, dict) and forwarding.snapshot_json(source) == forwarding.snapshot_json(current)):
+            return {
+                "ok": False,
+                "status": "needs_arguments",
+                "account_id": account,
+                "code": "canonical_content_required",
+                "message": "Retry with the chosen messages' recorded description below; nothing was queued.",
+                "retry_arguments": {**retry, "source": current},
             }
 
         request["from_topic_id"] = recorded_topic
