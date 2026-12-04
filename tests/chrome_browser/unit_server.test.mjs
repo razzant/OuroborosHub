@@ -58,7 +58,7 @@ test.afterEach(async () => {
 });
 
 // A server with the host's guard (the mock's table) and an owner who approved in a stand-in Chrome.
-async function connected({ decide = refuseForbidden, tabs = [{ id: TAB, url: `${ALLOWED}/start`, title: 'Start', windowId: 1, index: 0, active: true }], refuseAttach, guardDelayMs = 0, prepare, onCommand, answer, downloadSettleMs, transportMaxChars } = {}) {
+async function connected({ decide = refuseForbidden, tabs = [{ id: TAB, url: `${ALLOWED}/start`, title: 'Start', windowId: 1, index: 0, active: true }], refuseAttach, guardDelayMs = 0, prepare, onCommand, answer, downloadSettleMs, transportMaxChars, pointer } = {}) {
   const world = {};
   const guard = await startMockGuard({ token: TOKEN, decide: (message) => decide(message, world), delayMs: guardDelayMs });
   cleanups.push(() => guard.close());
@@ -68,6 +68,7 @@ async function connected({ decide = refuseForbidden, tabs = [{ id: TAB, url: `${
     framePreparer: { prepare: async (page) => { await prepare?.(page, world); return { prepared: false }; } },
     ...(downloadSettleMs ? { downloadSettleMs } : {}),
     ...(transportMaxChars ? { transportMaxChars } : {}),
+    ...(pointer ? { pointer } : {}),
   });
   cleanups.push(() => core.shutdown());
   const link = textOf(await core.callTool('browser_connect')).split('\n').find((line) => line.startsWith('chrome-extension://'));
@@ -3168,4 +3169,83 @@ test('navigation is bounded under the host\'s default tool timeout, and upstream
   assert.equal(config.timeouts.action, 5000);
   const { core } = await connected();
   assert.equal(core.connection.backend()._context.currentTab().navigationTimeoutOptions.timeout, NAVIGATION_TIMEOUT_MS, 'the tab uses it');
+});
+
+// The agent's pointer mark around a capture and a disconnect (the mark itself: unit_pointer.test.mjs). A stand-in pointer
+// records when it is asked: for the tab upstream actually hands to the capture (the current tab, or the tab named by its
+// handle), before the capture reaches Chrome, given back once after it, and cleared while the relay still runs at
+// disconnect. A hide that was not confirmed is reported with the image, never in its place.
+test('a screenshot holds the pointer mark of the tab it actually captures and says when the mark may be in the image; disconnect clears the marks first', async () => {
+  const asked = [];
+  let clean = false;
+  let world;
+  const captures = () => world.chrome.commands.filter((command) => command.params?.[1] === CAPTURE).length;
+  const pointer = {
+    dispatched() {},
+    open() {},
+    async clearForCapture(guid) {
+      const entry = { guid, capturesBefore: captures(), released: 0 };
+      asked.push(entry);
+      return { clean, point: { x: 12.4, y: 34.6 }, release: () => { entry.released += 1; } };
+    },
+    async clearAll() {
+      asked.push({ clearAll: world.core.connection.state });
+    },
+  };
+  world = await withHandles({ pointer });
+  const tabs = world.core.connection.backend()._context.tabs();
+  asked.length = 0;
+  const marked = await world.call('browser_take_screenshot');
+  assert.deepEqual(imagesOf(marked), [shotOf(TAB)], 'the capture is returned');
+  assert.equal(asked.length, 1);
+  assert.equal(asked[0].guid, tabs[0].page._guid, 'asked about the tab captured');
+  assert.equal(asked[0].capturesBefore, 0, 'before the capture reached Chrome');
+  assert.equal(asked[0].released, 1, 'given back once after it');
+  assert.match(textOf(marked), /### Agent pointer mark\nThe agent's pointer mark could not be confirmed hidden before this capture, so the image may show it: a pink arrow with its tip at \(12, 35\)/);
+  clean = true;
+  const named = await world.shoot();
+  assert.deepEqual(imagesOf(named), [shotOf(8)]);
+  assert.deepEqual([asked[1].guid, asked[1].capturesBefore, asked[1].released], [tabs[1].page._guid, 1, 1], 'the tab named by its handle, not the current one');
+  assert.doesNotMatch(textOf(named), /Agent pointer mark/);
+  // Other tools do not wait for it.
+  await world.call('browser_tabs', { action: 'list' });
+  assert.equal(asked.length, 2);
+  await world.call('browser_disconnect');
+  assert.deepEqual(asked[2], { clearAll: 'ready' }, 'the marks were cleared while the relay still ran');
+});
+
+// A capture whose tab closes while its mark is being hidden captures nothing in its place and still gives the fence back,
+// so marks in that tab are not held back for good. A call that stops before upstream's capture begins asks for nothing.
+test('a screenshot whose tab closes while the mark is hidden gives the mark back; a call stopped before the capture holds nothing', async () => {
+  let world;
+  const asked = [];
+  let closeDuringHide = true;
+  const pointer = {
+    dispatched() {},
+    open() {},
+    async clearForCapture(guid) {
+      const entry = { guid, released: 0 };
+      asked.push(entry);
+      if (closeDuringHide)
+        await closeTab(world, TAB);
+      return { clean: true, point: null, release: () => { entry.released += 1; } };
+    },
+    async clearAll() {},
+  };
+  world = await withNeighbour(`${ALLOWED}/neighbour`, { pointer, answer: screenshots });
+  const mark = world.chrome.commands.length;
+  const stopped = await world.call('browser_take_screenshot');
+  assert.equal(stopped.isError, true, textOf(stopped));
+  assert.deepEqual(imagesOf(stopped), [], 'no other tab was captured in its place');
+  assert.deepEqual(reachedSince(world, mark, CAPTURE), []);
+  assert.deepEqual(asked.map((entry) => entry.released), [1]);
+  // The neighbour is current now. A call whose tab closes while the host answers stops before upstream's capture and
+  // asks for no mark to be hidden.
+  const early = await withNeighbour(`${ALLOWED}/neighbour`, { pointer, answer: screenshots });
+  closeDuringHide = false;
+  asked.length = 0;
+  whileAsked(early.core.guard, 'decideTarget', (url) => url === `${ALLOWED}/start`, () => closeTab(early, TAB));
+  const before = await early.call('browser_take_screenshot');
+  assert.match(textOf(before), /^### Error\nBROWSER_TAB_CHANGED: .*Nothing was done/);
+  assert.deepEqual(asked, []);
 });

@@ -12,6 +12,7 @@ import { BrowserConnection, redact } from './connection.mjs';
 import { BrowserGuard, INTAKE_MAX_FILES, INTAKE_MAX_BYTES } from './guard.mjs';
 import { DOWNLOAD_MAX_BYTES, DOWNLOAD_SETTLE_MS, MAX_BEGINS, MAX_CHAINS, MAX_RESPONSES, targetIdOf } from './download.mjs';
 import { createPointerHooks, InputFramePreparer, DELIVERY, unconfirmedInputMessage, unverifiedInputMessage } from './input.mjs';
+import { AgentPointer, captureNote } from './pointer.mjs';
 
 export const SERVER_NAME = 'chrome_browser';
 
@@ -499,12 +500,12 @@ function withheldResult(refusal, ran) {
 // makes the call an error; elsewhere upstream's own state check (checkboxes) stays the verdict.
 function withDeliveryNotes(name, result, deliveries) {
   const denied = deliveries.filter((entry) => entry.verdict === DELIVERY.denied);
-  const unverified = deliveries.filter((entry) => entry.verdict === DELIVERY.probeUnavailable || entry.verdict === DELIVERY.probeUnreadable);
+  const unverified = deliveries.filter((entry) => [DELIVERY.probeUnavailable, DELIVERY.probeUnreadable, DELIVERY.interrupted].includes(entry.verdict));
   if (!denied.length && !unverified.length)
     return result;
   const lines = [
     ...denied.map((entry) => unconfirmedInputMessage(entry.action, entry.seen)),
-    ...unverified.map((entry) => unverifiedInputMessage(entry.action, entry.verdict)),
+    ...unverified.map((entry) => unverifiedInputMessage(entry.action, entry.verdict, entry.detail)),
   ];
   if (denied.length && name === 'browser_click' && !result.isError)
     return { ...result, content: [{ type: 'text', text: `### Error\n${lines.join('\n')}` }, ...(result.content || [])], isError: true };
@@ -540,7 +541,7 @@ function downloadState(progress) {
 }
 
 // runtime: { bundle, utils, playwright } from loadPinnedPlaywright (loaded on first use).
-export function createServerCore({ loadRuntime, guardEnvironment, clientName = 'Ouroboros', approvalTtlMs, framePreparer = new InputFramePreparer(), downloadSettleMs = DOWNLOAD_SETTLE_MS, transportMaxChars = TRANSPORT_MAX_CHARS }) {
+export function createServerCore({ loadRuntime, guardEnvironment, clientName = 'Ouroboros', approvalTtlMs, framePreparer = new InputFramePreparer(), downloadSettleMs = DOWNLOAD_SETTLE_MS, transportMaxChars = TRANSPORT_MAX_CHARS, pointer = new AgentPointer() }) {
   let prepared = null;
   let connection = null;
   let guard = null;
@@ -553,7 +554,7 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
     const config = await upstreamConfig(tools);
     const toolList = upstreamToolList(tools, config).map(withRecordChecks).map((tool) => withFileIntake(tool, loaded.utils.z)).map((tool) => withDownloadCapture(tool, loaded.utils.z))
         .map((tool) => withTabTarget(tool, loaded.utils.z)).map(withTabHandles);
-    const pointerHooks = createPointerHooks();
+    const pointerHooks = createPointerHooks({ pointer });
     tools.setPointerActionHooks(pointerHooks);
     const listed = [CONNECT_TOOL, DISCONNECT_TOOL, ...toolList.map((tool) => toMcpTool(loaded.utils.z, tool))];
     prepared = { ...loaded, tools, config, toolList, listed, pointerHooks, byName: new Map(toolList.map((tool) => [tool.schema.name, tool])) };
@@ -567,6 +568,8 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
   const callResources = new AsyncLocalStorage();
   // The tab one call named by its handle, once callTool resolved it and the guard was asked about its page (withTabTarget).
   const callTarget = new AsyncLocalStorage();
+  // { cleared }: what pointer.clearForCapture answered for the tab a screenshot captures (withTabTarget).
+  const callCapture = new AsyncLocalStorage();
   // Labels of the response copies captureDownload returns, unique for this server's life.
   let downloadCount = 0;
   const newDecisions = () => {
@@ -954,7 +957,10 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
   // callTool resolved the handle, read the tab's version and asked the guard about its page before this runs. Asking
   // takes time, so the tab is looked at once more as upstream asks for it: closed, detached or navigated meanwhile, it
   // is not captured. What becomes of the result is callTool's last look (targetLoss). Without "tabHandle" the call is
-  // upstream's, untouched.
+  // upstream's, for whichever tab upstream's own ensureTab gives it.
+  // In both, the agent's pointer mark in the tab handed to the capture, that very tab, is hidden first (within a bound)
+  // and held back until callTool gives it back; if the hide is not confirmed the capture still goes ahead and callTool
+  // says so next to the image (captureNote).
   function withTabTarget(tool, z) {
     if (tool.schema.name !== 'browser_take_screenshot')
       return tool;
@@ -966,11 +972,24 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
       schema: { ...tool.schema, inputSchema },
       handle: async (context, params, response, signal) => {
         const { tabHandle, ...upstreamParams } = params;
-        if (tabHandle === undefined)
-          return await tool.handle(context, params, response, signal);
+        const capture = callCapture.getStore();
+        const hideMark = async (tab) => {
+          if (capture && !capture.cleared)
+            capture.cleared = await pointer.clearForCapture(tab.page._guid);
+        };
+        if (tabHandle === undefined) {
+          const current = Object.create(context, { ensureTab: { value: async () => {
+            const tab = await context.ensureTab();
+            await hideMark(tab);
+            return tab;
+          } } });
+          return await tool.handle(current, params, response, signal);
+        }
         // Only callTool hands a tab over, after its checks: a call that reached this handler another way has none.
         const target = callTarget.getStore();
         const named = Object.create(context, { ensureTab: { value: async () => {
+          if (target)
+            await hideMark(target.tab);
           const problem = !target || namedTab(context, tabHandle) !== target.tab ? TAB_HANDLE_UNKNOWN
             : connection.documentVersion(target.tab.page) !== target.version ? TAB_CHANGED_WHILE_ASKED : '';
           if (problem)
@@ -1158,6 +1177,8 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
     if (name === DISCONNECT_TOOL.name) {
       if (!connection)
         return textResult('### Not connected\nThere was no connection to end.');
+      // The pointer marks are taken down while the relay still carries commands (bounded; see pointer.mjs).
+      await pointer.clearAll();
       const outcome = await connection.disconnect();
       if (outcome.status === 'not_connected')
         return textResult('### Not connected\nThere was no connection to end.');
@@ -1243,6 +1264,8 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
       return errorResult('BROWSER_CONNECTION_LOST: The connection began closing while this call was being checked. Nothing was done. Call browser_connect for a new approval, then take a fresh browser_snapshot.');
     if (connection.state !== 'ready')
       return errorResult(connection.refusal());
+    // A disconnect closed the pointer marks (pointer.mjs); this call's inputs are on a ready connection.
+    pointer.open();
     const mark = guard.blockSeq;
     const deliveryMark = rt.pointerHooks.deliveryMark();
     const browserContext = connection.context();
@@ -1252,13 +1275,16 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
     browserContext.on('page', rememberPage);
     // The resources a call keeps, with the random mark their lines carry until fitToTransport replaces it (attachMark).
     const resources = Object.assign([], { mark: crypto.randomBytes(16).toString('hex') });
+    // A screenshot's hold on the pointer mark of the tab it captures (withTabTarget), given back however the call ends.
+    const capture = { cleared: null };
     let result;
     try {
-      result = await callDecisions.run(decide, () => callResources.run(resources, () => callTarget.run(target, () => backend.callTool(name, params, signal))));
+      result = await callDecisions.run(decide, () => callResources.run(resources, () => callCapture.run(capture, () => callTarget.run(target, () => backend.callTool(name, params, signal)))));
     } catch (error) {
       result = errorResult(String(error));
     } finally {
       browserContext.off('page', rememberPage);
+      capture.cleared?.release();
     }
     // Upstream can return observed data even after loss during settling, including
     // a Result alongside an Error. Keep both through the ordinary output checks.
@@ -1287,6 +1313,9 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
     else if (loss && target.attempted)
       result = errorResult(captureWithheld(loss));
     result = withDeliveryNotes(name, result, rt.pointerHooks.deliveriesSince(deliveryMark));
+    const markNote = captureNote(capture.cleared);
+    if (markNote && !after)
+      result = { ...result, content: [...(result.content || []), { type: 'text', text: markNote }] };
     const blocked = guardBlocksSince(guard, mark);
     if (blocked.length) {
       const lines = blocked.map((entry) => `- ${entry.method} ${entry.where}: ${entry.block}`);
@@ -1308,6 +1337,8 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
   }
 
   async function shutdown() {
+    if (connection)
+      await pointer.clearAll();
     await connection?.shutdown();
   }
 
