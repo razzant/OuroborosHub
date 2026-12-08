@@ -17,6 +17,7 @@ import { loadPinnedPlaywright, PINS } from '../../skills/chrome_browser/lib/pinn
 import { argumentRefusal, createServerCore, describePrivateFiles, describeSavedBody, imageTypeOf, upstreamConfig, MAX_RESPONSE_IMAGE_BYTES, MAX_RESPONSE_BODY_BYTES, NAVIGATION_TIMEOUT_MS } from '../../skills/chrome_browser/lib/server.mjs';
 import { MAX_DOCUMENT_ADDRESSES } from '../../skills/chrome_browser/lib/connection.mjs';
 import { DOWNLOAD_MAX_BYTES, MAX_BEGINS, MAX_CHAINS, MAX_RESPONSES, RESPONSE_STAGE_PATTERN } from '../../skills/chrome_browser/lib/download.mjs';
+import { pendingInputMessage } from '../../skills/chrome_browser/lib/input.mjs';
 
 requirePinnedInstall();
 const TOKEN = 'e'.repeat(64);
@@ -1945,7 +1946,10 @@ const base64Pattern = (bytes) => new RegExp(Buffer.from(bytes).toString('base64'
 const COPY_NOTE = 'It is the body of this response, read once as Chrome received it (not fetched again). Chrome passed the response on and did not show it as a page; it does not say which download, if any, it became.';
 const copyLine = (bytes) => `  - Copy: ${Buffer.byteLength(bytes)} bytes, sha256 ${sha256(Buffer.from(bytes))}, attached to this result as a binary resource. ${COPY_NOTE}`;
 const DOWNLOADS_HEADING = '- Downloads Chrome began in this tab while this call waited, as Chrome reports them; Chrome does not say which response a download comes from, so none is tied to a copy:';
-const NO_COPY = 'The click was sent and is not undone, so a page or a download may still follow. Do not repeat it; take a fresh browser_snapshot, or ask the owner to look in their Chrome downloads.';
+// The stand-in element's click does not go through Playwright's pointer path, so its call has no delivery verdict, and a
+// report calls a click sent only when the page confirmed it (a test below states each verdict).
+const AFTER_NO_COPY = 'so a page or a download may still follow. Do not repeat it; take a fresh browser_snapshot, or ask the owner to look in their Chrome downloads.';
+const NO_COPY = `The click's delivery was not confirmed when this result was written, and whatever of it reached the page is not undone, ${AFTER_NO_COPY}`;
 const UNSEEN_START = '  - Not copied: not every address on the way to it was seen (its request began before this click, or was past the requests one capture keeps), so they cannot all be checked. It was passed on unread.';
 const STAYS = '- This call\'s response interception stays in this tab until Chrome has handed over the body it is still reading; document responses there meanwhile are passed on unread and unchanged.';
 
@@ -2803,6 +2807,137 @@ test('download: one capture at a time, only on browser_click; a failed click wai
   const unavailable = await call('browser_click', { target: '#export', captureDownload: true });
   assert.match(textOf(unavailable), /^### Error\nBROWSER_DOWNLOAD_CAPTURE_UNAVAILABLE: Chrome did not accept the response-stage interception \(Fetch\.enable: Not allowed\)\nNothing was clicked\./);
   assert.equal(clicks, 0);
+});
+
+// What the patched pointer path tells the server's hooks about a click of the running call (lib/input.mjs), for a stand-in
+// element: that the attempt reached the dispatch, then the page's answer to the delivery probe or the attempt's failure.
+async function clickAttempt(world) {
+  const { pointerHooks } = await world.core.runtime();
+  let seen = [];
+  const element = { _evaluateHandleInUtility: async () => ({ _objectId: 'probe', evaluate: async (read) => read({ stop: () => seen }), dispose() {} }) };
+  const progress = { race: (promise) => promise, log() {}, signal: { aborted: false } };
+  const action = { name: 'click' };
+  const probe = await pointerHooks.beforePerform(element, progress, action);
+  return {
+    answered: async (events) => {
+      seen = events;
+      await pointerHooks.afterPerform(element, progress, action, probe);
+      pointerHooks.releaseProbe(probe);
+    },
+    failed: (error) => {
+      pointerHooks.attemptFailed(probe, error);
+      pointerHooks.releaseProbe(probe);
+    },
+  };
+}
+
+// A capture's report is written after its wait, and says of the click only what its own call knows by then. Before, it
+// called every click that had not failed "sent": also one the page saw nothing of, and one still under way behind a
+// dialog, whose call upstream hands back at once and which the capture then held for the whole wait.
+test('download: the report calls a click sent only when the page confirmed it; a click the page saw nothing of, or whose attempt is known to have failed, is an error that keeps the report and its copy; a dialog ends the wait', async () => {
+  const world = await downloadReady({ downloadSettleMs: 300 });
+  const { chrome, call, core } = world;
+  const tab = core.connection.backend()._context.currentTab();
+  const { pointerHooks } = await core.runtime();
+  const SAYS_SENT = /was sent|sent once|went out/;
+  const WITHIN = '- No copy was returned: no document response and no download came in this tab within 0.3 s after the click. ';
+  // How long each capture was asked to wait for Chrome's reports, and what happens while it does.
+  const waits = [];
+  let whileWaiting = null;
+  const capture = core.connection.downloads();
+  capture.settle = async function(window, timeoutMs, signal) {
+    waits.push(timeoutMs);
+    await whileWaiting?.();
+    return await Object.getPrototypeOf(capture).settle.call(capture, window, timeoutMs, signal);
+  };
+  const clickThat = (script) => {
+    tab.targetLocator = async () => ({ locator: { click: script }, selector: '#export' });
+  };
+  const capturing = () => call('browser_click', { target: '#export', captureDownload: true });
+
+  // The page confirmed the click: the one case in which the report calls it sent.
+  clickThat(async () => (await clickAttempt(world)).answered([{ type: 'click', onTarget: true }]));
+  const confirmed = await capturing();
+  assert.equal(confirmed.isError, undefined, textOf(confirmed));
+  assert.equal(sectionOf(confirmed, 'Result'), `${WITHIN}The click was sent and is not undone, ${AFTER_NO_COPY}`);
+  assert.doesNotMatch(textOf(confirmed), /Input delivery|BROWSER_INPUT/);
+
+  // Chrome accepted the click and the page saw no trusted event at the target: an error, with the report still in it.
+  clickThat(async () => (await clickAttempt(world)).answered([]));
+  const denied = await capturing();
+  assert.equal(denied.isError, true, textOf(denied));
+  assert.match(textOf(denied), /^### Error\nBROWSER_INPUT_UNCONFIRMED: /);
+  assert.equal(sectionOf(denied, 'Result'), `${WITHIN}${NO_COPY}`);
+  assert.doesNotMatch(textOf(denied), SAYS_SENT);
+  assert.deepEqual(waits, [300, 300], 'both waited for a download');
+
+  // The click opens a dialog before the page has answered the delivery check. Upstream hands the call back with the
+  // dialog, and the capture does not hold it for a download. Nothing in the result calls the click sent or confirmed.
+  const DIALOG = { url: `${ALLOWED}/start`, message: 'Export now?', type: 'confirm', hasBrowserHandler: false, defaultPrompt: '' };
+  let attempt;
+  let dialogGone;
+  const underDialog = (before) => clickThat(async () => {
+    attempt = await clickAttempt(world);
+    await before?.();
+    chrome.emit(TAB, 'Page.javascriptDialogOpening', DIALOG);
+    // As in Chrome, the click is not answered while the dialog is open.
+    await new Promise((resolve) => {
+      dialogGone = resolve;
+    });
+  });
+  underDialog();
+  let mark = pointerHooks.deliveryMark();
+  const pending = await capturing();
+  assert.equal(pending.isError, undefined, textOf(pending));
+  assert.equal(waits.at(-1), 0, 'no wait for a download under a dialog');
+  assert.equal(sectionOf(pending, 'Result'), '- No copy was returned: no document response and no download had come in this tab when a dialog or a file chooser opened and this call stopped waiting. '
+    + 'The click\'s delivery was not confirmed when this result was written, and whatever of it reached the page is not undone, so a page or a download may still follow. '
+    + 'Do not repeat it; handle what opened, then take a fresh browser_snapshot, or ask the owner to look in their Chrome downloads.');
+  assert.match(sectionOf(pending, 'Modal state'), /"confirm" dialog with message "Export now\?".*browser_handle_dialog/);
+  assert.equal(sectionOf(pending, 'Input delivery'), pendingInputMessage());
+  assert.doesNotMatch(textOf(pending), SAYS_SENT);
+  assert.deepEqual(pointerHooks.deliveriesSince(mark), [], 'the click was still under way');
+  assert.deepEqual(chrome.fetchPatterns(TAB), PLAYWRIGHT_FETCH.patterns, 'the capture closed');
+  // The dialog is handled by another call. The click's verdict comes after that, and no later result carries it.
+  const handled = await call('browser_handle_dialog', { accept: true });
+  assert.equal(handled.isError, undefined, textOf(handled));
+  await attempt.answered([]);
+  dialogGone();
+  assert.deepEqual(pointerHooks.deliveriesSince(mark).map((entry) => entry.verdict), ['denied']);
+  const later = await call('browser_snapshot');
+  assert.equal(later.isError, undefined, textOf(later));
+  assert.doesNotMatch(`${textOf(handled)}\n${textOf(later)}`, /Input delivery|BROWSER_INPUT/);
+
+  // The same, with a response copied before the dialog showed, and the attempt known to have failed by the time the
+  // report is written (it fails while the capture waits). The result is an error, and keeps the dialog, the report
+  // and the copy.
+  const BYTES = Buffer.from('exported before the dialog');
+  underDialog(async () => {
+    await downloadFlow(world, { hops: [`${ALLOWED}/export.bin`], headers: attachment('export.bin', BYTES), body: BYTES, suggestedFilename: 'export.bin' });
+    // Chrome's reports so far have reached the server before the dialog shows.
+    await world.settle();
+  });
+  whileWaiting = () => attempt.failed(new Error('QA: no answer to the release'));
+  mark = pointerHooks.deliveryMark();
+  const known = await capturing();
+  whileWaiting = null;
+  assert.equal(known.isError, true, textOf(known));
+  assert.match(textOf(known), /^### Error\nBROWSER_INPUT_NOT_VERIFIED: the click attempt was not repeated: it failed at or after the point where the click is dispatched \(QA: no answer to the release\), so the click may have reached the page in full, in part or not at all\./);
+  assert.equal(textOf(known).split('BROWSER_INPUT_').length - 1, 1, textOf(known));
+  assert.equal(sectionOf(known, 'Result'), [
+    `- Response 1: GET 200 from ${ALLOWED}/export.bin (application/zip)`,
+    copyLine(BYTES),
+    DOWNLOADS_HEADING,
+    `  - "export.bin" from ${ALLOWED}/export.bin: completed, as Chrome reported (${BYTES.length} bytes). Where Chrome saved it is not known here.`,
+  ].join('\n'));
+  assert.deepEqual(blobsOf(known), [BYTES.toString('base64')], 'the copy stays attached to the error');
+  assert.match(sectionOf(known, 'Modal state'), /"confirm" dialog with message "Export now\?".*browser_handle_dialog/);
+  assert.doesNotMatch(textOf(known), SAYS_SENT);
+  assert.equal(waits.at(-1), 0);
+  assert.deepEqual(pointerHooks.deliveriesSince(mark).map((entry) => entry.verdict), ['interrupted']);
+  assert.deepEqual(chrome.fetchPatterns(TAB), PLAYWRIGHT_FETCH.patterns);
+  dialogGone();
+  delete capture.settle;
 });
 
 test('download: a copy exists although Chrome saved no file: a response Chrome did not show, with no download reported, is returned after the full wait, and the result says Chrome reported none', async () => {

@@ -18,27 +18,28 @@
 // say the click went out once with its delivery unverified instead of passing as confirmed.
 //
 // A click goes out at most once per Playwright call. Playwright keeps one progress object for a
-// call across all its retries, and it retries after a click in two ways: ElementHandle._setChecked
-// clicks once more when the state read right after the click finds the element detached, and the
+// call across all its retries, and it starts a click over in three ways: ElementHandle._setChecked
+// clicks once more when the state read right after the click finds the element detached; the
 // locator retry (above) starts the whole action again after any retriable error, also one thrown
 // once the click was going out, such as Chrome's failed answer to its mouseReleased or a failure to
-// restore the modifiers. Either is a second click whose first effect is unknown. So a click counts
-// as sent from just before the patched pointer path calls the action (beforePerform returns and
-// action.perform is the next statement), whatever happens after. Only upstream's hit-target
-// interceptor answering that it stopped the input in the page, having still been the page's
-// installed interceptor when it stopped, gives that back (interceptedInPage), and upstream then
-// retries as before. The page has one interceptor at a time, and the setup of any other pointer
-// action there replaces it: a replaced one stops nothing from then on, yet its stop() still answers
-// with what it saw first, so that answer alone does not show the page was spared. An interceptor
-// whose answer failed or could not be read arrives as "done" and gives nothing back. Everything
-// before that point (the actionability checks, pressing the modifiers) is retried as upstream does.
-// An attempt that ends after it without a verdict is recorded as interrupted, with why. "Counts as sent"
-// is the rule for not repeating, not a finding: such an attempt may have put none, part or all of
-// its click out, so its note says the attempt failed and was not repeated, and does not say the
-// click was sent. The stability hook, which runs before every dispatch, refuses a second one by
-// reporting a state Playwright waits on; the call then ends with Playwright's own timeout error and
-// its call log says why. It cannot return an unknown result instead: Playwright's assertDone is
-// empty, so the call would end as a success.
+// restore the modifiers; and the pointer retry (ElementHandle._retryAction) starts over when
+// upstream's hit-target check, read back after the input, answers anything but "done". Each would
+// be a second click whose first effect is unknown. So a click counts as sent from just before the
+// patched pointer path calls the action (beforePerform returns and action.perform is the next
+// statement), and that is a one-way boundary: nothing that happens or is learned afterwards gives
+// the click back to a retry. The hit-target check's answer does not either. It says what that check
+// saw at the click's point, not that the page received none of the click: a page holds one such
+// check at a time, any other pointer action there replaces it, and a replaced one still answers
+// with what it saw first. Everything before the boundary is retried as upstream retries it: the
+// actionability checks, the hit-target check when it is set up (a covered point is found there,
+// before any input), pressing the modifiers.
+// An attempt that ends after the boundary without a verdict is recorded as interrupted, once, with
+// why if it threw. "Counts as sent" is the rule for not repeating, not a finding: such an attempt may
+// have put none, part or all of its click out, so its note says the attempt failed and was not
+// repeated, and does not say the click was sent. The stability hook, which runs before every
+// dispatch, refuses a second one by reporting a state Playwright waits on; the call then ends with
+// Playwright's own timeout error and its call log says why. It cannot return an unknown result
+// instead: Playwright's assertDone is empty, so the call would end as a success.
 //
 // A call that ended while the probe was being installed (its deadline passed, or it was cancelled)
 // dispatches no click: upstream's mouse would put the whole click out before it looked at the call
@@ -74,14 +75,13 @@ export const DELIVERY = Object.freeze({
   denied: 'denied',
   probeUnavailable: 'probe_unavailable',
   probeUnreadable: 'probe_unreadable',
-  // The attempt failed at or after the point where its click is dispatched (Chrome's answer to part of it, restoring the
-  // modifiers, the call's end, a hit-target check replaced under it): none, part or all of the click may have gone out.
+  // The attempt ended at or after the point where its click is dispatched, with no verdict read (Chrome's answer to part
+  // of it, restoring the modifiers, the call's end, upstream's hit-target check answering anything but "done" after the
+  // input): none, part or all of the click may have gone out.
   interrupted: 'interrupted',
 });
 const DELIVERY_LOG_SIZE = 50;
 const FAILURE_DETAIL_CHARS = 200;
-// Why an attempt whose hit-target check was replaced under it is not given back to upstream's retry (interceptedInPage).
-const CHECK_REPLACED = "Playwright's hit-target check reported another element at the click's point, but another pointer action had replaced that check in the page";
 // Logged by Playwright as "element is not <this>" on each retry it then waits through.
 export const NOT_SENT_AGAIN = 'clicked again in this call: a click attempt already reached the point where the click is dispatched; its effect is unknown, so it is not repeated';
 
@@ -140,6 +140,12 @@ export function unverifiedInputMessage(actionName, verdict, detail = '') {
     ? 'the page did not accept the delivery check before it'
     : 'the delivery check could not be read back after it (the document may have changed, for example because the click navigated)';
   return `BROWSER_INPUT_NOT_VERIFIED: the ${actionName} was sent once and not repeated, but whether it reached the target is unknown: ${why}. ${next}`;
+}
+
+// For a click whose result is handed back while the click is still under way (upstream returns as soon as a dialog or a
+// file chooser opens): there is no verdict yet, and the one read later is reported in no result.
+export function pendingInputMessage() {
+  return 'BROWSER_INPUT_NOT_VERIFIED: a dialog or a file chooser opened and this result was returned before the click\'s delivery check answered, so it does not say whether the click reached its target, and no later result will. Do not repeat the click: handle what opened, then take a fresh browser_snapshot to see its effect before deciding what to do next.';
 }
 
 // The first line of why an attempt failed, for the result's note. It is Chrome's or the relay's own text, so the relay's
@@ -219,7 +225,7 @@ export function createPointerHooks({ gapMs = STABLE_GAP_MS, currentCall = () => 
 
     // The last step before the input (patch hunk 3): the patched code calls action.perform next, with nothing between.
     // So the click counts as sent in this call from this hook's return, before any of it goes out, and whatever follows
-    // can fail without it being sent again (see the header).
+    // can fail, or be answered by the page, without it being sent again (see the header). Nothing removes it from `sent`.
     async beforePerform(handle, progress, action) {
       if (!PROBED_ACTIONS.has(action.name))
         return undefined;
@@ -239,9 +245,8 @@ export function createPointerHooks({ gapMs = STABLE_GAP_MS, currentCall = () => 
         Promise.resolve(install).then(discardProbe, () => {});
         throw progress.signal.reason;
       }
-      // settled: this attempt's outcome is recorded (afterPerform), or upstream's interceptor stopped its input in the
-      // page (interceptedInPage). detail: why it failed after the input began going out (attemptFailed, or
-      // interceptedInPage for a replaced check). call: whose attempt this is, read here once, for the verdict it ends with.
+      // settled: this attempt's verdict is recorded (afterPerform). detail: why it threw at or after the dispatch
+      // (attemptFailed). call: whose attempt this is, read here once, for the verdict it ends with.
       const attempt = { handle: null, released: false, action, progress, settled: false, detail: '', call: currentCall() };
       if (!probe || typeof probe !== 'object' || !probe._objectId) {
         // The click still goes out once, and its delivery stays unverified (afterPerform, or releaseProbe if it fails).
@@ -254,10 +259,12 @@ export function createPointerHooks({ gapMs = STABLE_GAP_MS, currentCall = () => 
     },
 
     // Never throws for a verdict: Playwright would retry a thrown click (see the header). Reached
-    // only once the click went out and upstream's hit-target check passed; a click that check
-    // caught was blocked in the page and Playwright may still retry it. What it does throw is the
-    // error of a call that has ended (its deadline passed, or it was cancelled: Playwright aborts
-    // the progress signal with it), which Playwright does not retry.
+    // only once the input was called and upstream's hit-target check, read back after it, answered
+    // "done". On any other answer upstream returns before this hook: the attempt then ends without
+    // a verdict (releaseProbe records it as interrupted) and upstream's retry finds the click
+    // refused. What this hook does throw is the error of a call that has ended (its deadline
+    // passed, or it was cancelled: Playwright aborts the progress signal with it), which
+    // Playwright does not retry.
     async afterPerform(handle, progress, action, probe) {
       let seen;
       if (probe.handle) {
@@ -297,29 +304,6 @@ export function createPointerHooks({ gapMs = STABLE_GAP_MS, currentCall = () => 
         throw progress.signal.reason;
     },
 
-    // Upstream's hit-target check ended with something other than "done" (patch hunk 4), and upstream is about to retry.
-    // In the pinned bundle that answer is { hitTargetDescription }: its interceptor found another element at the event's
-    // point and stopped that event, and every later one of this input, in a capture listener on the window, ahead of the
-    // page's handlers on the target. (A capture listener the page put on the window before Playwright's own may still
-    // have seen it; upstream has always retried that click.) Only that answer gives the click back to the retry, and only
-    // from an interceptor that was still the page's installed one when it stopped (owned; patch hunk 2 has its stop() say
-    // so in the same request): it was then installed from its setup on, so it stopped every event since the one it
-    // answers about. A stop() that failed or could not be read arrives as "done" and never here, and any other answer,
-    // or the answer of a replaced interceptor, is no evidence that the page was spared: the click then stays sent and
-    // the attempt ends as interrupted. Called synchronously; never throws.
-    interceptedInPage(probe, hitTargetResult, owned) {
-      if (!probe || probe.settled)
-        return;
-      if (hitTargetResult === null || typeof hitTargetResult !== 'object' || typeof hitTargetResult.hitTargetDescription !== 'string')
-        return;
-      if (owned !== true) {
-        probe.detail = CHECK_REPLACED;
-        return;
-      }
-      probe.settled = true;
-      sent.delete(probe.progress);
-    },
-
     // The attempt threw at or after the point where its click is dispatched (patch hunk 5): the click itself, restoring
     // the modifiers, the call's deadline. Keeps why, for the result's note. Called synchronously, before releaseProbe;
     // never throws.
@@ -328,7 +312,8 @@ export function createPointerHooks({ gapMs = STABLE_GAP_MS, currentCall = () => 
         probe.detail = failureDetail(error);
     },
 
-    // Every attempt that reached beforePerform ends here, however it ended (the patched finally).
+    // Every attempt that reached beforePerform ends here, however it ended (the patched finally): thrown, or returned to
+    // upstream's retry by the hit-target check's answer after the input. Without a verdict it is recorded here, once.
     releaseProbe(probe) {
       if (!probe || probe.released)
         return;

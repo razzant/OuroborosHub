@@ -19,7 +19,7 @@ import { SKILL, NODE_MODULES, requirePinnedInstall } from './helpers/env.mjs';
 import { startMockGuard } from './helpers/mock_guard.mjs';
 import { connectFakeChrome } from './helpers/fake_chrome.mjs';
 import { parseGuardEndpoint } from '../../skills/chrome_browser/lib/guard.mjs';
-import { createPointerHooks, NOT_SENT_AGAIN, unverifiedInputMessage } from '../../skills/chrome_browser/lib/input.mjs';
+import { createPointerHooks, NOT_SENT_AGAIN, pendingInputMessage, unverifiedInputMessage } from '../../skills/chrome_browser/lib/input.mjs';
 import { applyUnifiedDiff } from '../../skills/chrome_browser/lib/patch.mjs';
 import { loadPinnedPlaywright, loadPinnedUtils, PINS } from '../../skills/chrome_browser/lib/pinned.mjs';
 import { createServerCore } from '../../skills/chrome_browser/lib/server.mjs';
@@ -71,15 +71,15 @@ function fakeProgress(deadlineMs = 5000) {
 // moving: the box differs at every sample. missingState: the page says the target lacks that state (hidden, disabled);
 // a function is asked when the page is asked, for a state that changes. counts.io is the order of the page's answers.
 // mouse: makes the page's mouse instead of the stand-in (realMouse). intercepted: how many attempts upstream's hit-target
-// interceptor answers for before it answers "done"; interceptorAnswer: what it answers for them (by default what the pinned
-// interceptor answers when it stopped the input in the page); replaced: it was no longer the page's installed interceptor
-// when it stopped. ensureModifiers: the keyboard's, for `modifiers`. settle: what upstream waits for after a click it
+// interceptor answers for, read back after the input, before it answers "done"; interceptorAnswer: what it answers for
+// them (by default what the pinned interceptor answers when it saw something else at the click's point).
+// ensureModifiers: the keyboard's, for `modifiers`. settle: what upstream waits for after a click it
 // waits after (the navigations the click started). live: the page's side of the probe and of the interceptor is the
 // code itself, run on that page (interceptorPage), with its mouse; '#other' is then a second element there.
 // probe: the trusted events the page's probe recorded; 'install-fails' or 'unreadable' for a probe the page cannot install
 // or read back; a function for the page's own answer to the installation, whenever it comes (heldProbe).
 const STOPPED_IN_PAGE = { hitTargetDescription: '<div id="cover"> from <body>' };
-function clickFixture({ probe, abortClick = false, moving = false, missingState, mouse, intercepted = 0, interceptorAnswer = STOPPED_IN_PAGE, replaced = false, ensureModifiers = async () => [], settle, live }) {
+function clickFixture({ probe, abortClick = false, moving = false, missingState, mouse, intercepted = 0, interceptorAnswer = STOPPED_IN_PAGE, ensureModifiers = async () => [], settle, live }) {
   const { Frame, NonRecoverableDOMError } = patchedInternals().__qa;
   const counts = { clicks: 0, statesAsked: [], io: [] };
   const noop = async () => {};
@@ -113,7 +113,7 @@ function clickFixture({ probe, abortClick = false, moving = false, missingState,
     _asLocator: (selector) => selector,
     raceAgainstEvaluationStallingEvents: (fn) => fn(),
   });
-  const element = (node) => standInElement(frame, { probe, moving, missingState, intercepted, interceptorAnswer, replaced, counts, live, node });
+  const element = (node) => standInElement(frame, { probe, moving, missingState, intercepted, interceptorAnswer, counts, live, node });
   const [target, other] = [element(live?.button), element(live?.other)];
   frame.selectors = { callOnSelectorHandle: (asked) => (asked.selector === '#other' ? other : target)() };
   return { Frame, frame, counts };
@@ -122,7 +122,7 @@ function clickFixture({ probe, abortClick = false, moving = false, missingState,
 // The element those frames click: an ElementHandle of the patched bundle in `frame`, with the page's answers about it stated
 // here. Returned: what the frame's selector engine answers when the frame looks the element up. atPoint: awaited when the
 // page is asked for the point to click, the last question before the click (a test holds the attempt there).
-function standInElement(frame, { probe, moving = false, missingState, intercepted = 0, interceptorAnswer = STOPPED_IN_PAGE, replaced = false, atPoint, counts = { statesAsked: [], io: [] }, live, node }) {
+function standInElement(frame, { probe, moving = false, missingState, intercepted = 0, interceptorAnswer = STOPPED_IN_PAGE, atPoint, counts = { statesAsked: [], io: [] }, live, node }) {
   const { ElementHandle } = patchedInternals().__qa;
   let moved = 0;
   const box = { x: 1, y: 2, width: 30, height: 10 };
@@ -171,12 +171,11 @@ function standInElement(frame, { probe, moving = false, missingState, intercepte
           dispose() {},
         };
       }
-      // The interceptor the patched setup returns, as far as the patched code reads it in the page: its stop() answers for
-      // the attempt it was set up for, also when upstream stops it again as the attempt ends, and owned() says whether it
-      // was still the page's installed one.
+      // Upstream's interceptor, as far as upstream reads it in the page: its stop() answers for the attempt it was set up
+      // for, also when upstream stops it again as the attempt ends.
       const caught = intercepted > 0;
       intercepted -= 1;
-      const interceptor = { stop: () => (caught ? interceptorAnswer : 'done'), owned: () => !replaced };
+      const interceptor = { stop: () => (caught ? interceptorAnswer : 'done') };
       return { _objectId: 'hit-target', evaluate: async (read) => read(interceptor), dispose() {} };
     },
   });
@@ -263,8 +262,8 @@ test('a probe that cannot be installed or read back is recorded as unverified, a
 
 // Negative controls on the same path. Nothing is dispatched to a moving, hidden or disabled target: Playwright waits on the
 // missing state until the call's deadline and the call ends with its timeout error. The states it asks the page about are
-// still every upstream state except "stable", which the host-timed hook replaces. (A covered target is caught inside the
-// page by upstream's hit-target interceptor: the pinned one runs in a test below, on interceptorPage.)
+// still every upstream state except "stable", which the host-timed hook replaces. (A covered target is found by upstream's
+// hit-target check when it is set up, before any input: the pinned one runs in a test below, on interceptorPage.)
 test('a moving, hidden or disabled target is never clicked, and every upstream state but "stable" is still checked', async () => {
   const scenarios = { stable: { moving: true }, visible: { missingState: 'visible' }, enabled: { missingState: 'enabled' } };
   for (const [state, fault] of Object.entries(scenarios)) {
@@ -420,9 +419,11 @@ test('a double click whose last release fails after it went out is not sent agai
 });
 
 // What has not gone out may still be retried, as upstream does: a failure before the input is called (here, pressing the
-// modifiers) and a click upstream's hit-target interceptor answers it stopped in the page. Each call still sends one click
-// that reaches the page.
-test('a failure before the click is dispatched, or a click the hit-target interceptor stopped in the page, is still retried', async () => {
+// modifiers). From the input on, nothing is. Upstream reads its hit-target check back after the input and starts the click
+// over on any answer but "done". That answer says what the check saw at the click's point, not that the page got none of
+// the click (a test below runs the pinned check itself), so the retry finds the click refused and the attempt is
+// reported once, as one whose effect is unknown.
+test('a failure before the click is dispatched is still retried; no answer of the hit-target check after the input sends the click again', async () => {
   let calls = 0;
   const before = await realClick({ options: { modifiers: ['Shift'] }, fixture: { ensureModifiers: async () => {
     calls += 1;
@@ -434,11 +435,18 @@ test('a failure before the click is dispatched, or a click the hit-target interc
   assert.deepEqual(before.sent, ONE_CLICK, 'the click went out once, on the retry');
   assert.deepEqual(before.deliveries.map((entry) => entry.verdict), ['confirmed']);
 
-  const caught = await realClick({ fixture: { intercepted: 1 } });
-  assert.equal(caught.outcome, 'resolved');
-  assert.deepEqual(caught.sent, [...ONE_CLICK, ...ONE_CLICK], 'the click the interceptor stopped is sent again, as upstream does');
-  assert.ok(caught.log.some((line) => line.includes('intercepts pointer events')));
-  assert.deepEqual(caught.deliveries.map((entry) => entry.verdict), ['confirmed'], 'one verdict, for the click that reached the page');
+  // The two answers the pinned check has besides "done": what it saw at the point, and that the element was detached.
+  // Upstream retries on each (its pointer retry on the first, the frame's own on the second).
+  const retriedOn = { 'intercepts pointer events': STOPPED_IN_PAGE, 'element was detached from the DOM, retrying': 'error:notconnected' };
+  for (const [logged, interceptorAnswer] of Object.entries(retriedOn)) {
+    const answered = await realClick({ fixture: { intercepted: 1, interceptorAnswer } });
+    assert.ok(answered.log.some((line) => line.includes(logged)), `upstream did start over (${logged}): ${answered.log.slice(0, 12).join(' | ')}`);
+    assert.deepEqual(answered.sent, ONE_CLICK, `sent to Chrome: ${answered.sent.join(', ')}`);
+    assert.match(answered.outcome, /^rejected: Timeout 1500ms exceeded/, 'the refused retry waits out the call, as for any refused second click');
+    assert.ok(answered.log.some((line) => line.includes(NOT_SENT_AGAIN)), 'the call log says why');
+    assert.deepEqual(answered.deliveries.map((entry) => [entry.verdict, entry.detail]), [['interrupted', '']], 'reported once; there is no failure to quote');
+    assertUnknownEffectNote(unverifiedInputMessage('click', 'interrupted', answered.deliveries[0].detail));
+  }
 });
 
 // A page as far as upstream's hit-target interceptor goes, without a browser: the pinned bundle's own page-side class,
@@ -539,13 +547,30 @@ async function clickOnInterceptorPage(script, { deadlineMs = 400 } = {}) {
 }
 
 // The page has one hit-target interceptor at a time, and the setup of any other pointer action there replaces it. A
-// replaced one stops nothing from then on, yet its stop() still answers with the obstruction it saw first. That answer
-// was taken for "stopped in the page" (this release before the change, and upstream itself): the click was sent again
-// after the rest of the first one had reached the page, two clicks there for one call. The interceptor's stop() now also
-// says whether it was still the installed one, and only then is the click given back.
-test('a click whose hit-target check was replaced under it is not sent again; a click that check did stop still is', async () => {
-  // Something covers the point for the whole first click and is gone afterwards. The interceptor stops that click in
-  // the page, and was the installed one throughout: upstream sends the click again, as before, and the page gets one.
+// replaced one stops nothing from then on, yet its stop() still answers with what it saw first. So its answer after the
+// input does not say that the page got none of the click, and nothing is made of it: upstream's setup and stop run as
+// they are in the pinned bundle, and a click that reached the dispatch is not sent again, whatever they answer. A point
+// that is covered before the click is found when the check is set up, before any input, and waited out as upstream does.
+test('upstream\'s hit-target check runs as it is: a point covered before the click is waited out, and no answer after the input sends the click again', async () => {
+  // Covered the first two times the check is set up, then free: nothing goes to Chrome meanwhile, and one click does.
+  const waited = await clickOnInterceptorPage((page) => {
+    page.covered = true;
+    const { evaluateHandle } = page;
+    let setups = 0;
+    page.evaluateHandle = (fn, node, arg) => {
+      const answer = evaluateHandle(fn, node, arg);
+      if (String(fn).includes('setupHitTargetInterceptor') && (setups += 1) === 2)
+        page.covered = false;
+      return answer;
+    };
+  });
+  assert.deepEqual([waited.outcome, waited.page.clicks, waited.page.sent], ['resolved', 1, ONE_CLICK]);
+  assert.equal(waited.log.filter((line) => line.includes('intercepts pointer events')).length, 2, waited.log.join(' | '));
+  assert.deepEqual(waited.deliveries.map((entry) => entry.verdict), ['confirmed']);
+
+  // Something covers the point from the press until after the release. The check stops that click in the page, whose
+  // own handler never runs, and its answer has upstream start over: the click is refused there. That the page got
+  // nothing is what happened here. The server cannot know it: the next case ends with the same answer.
   const stopped = await clickOnInterceptorPage((page) => {
     page.before.mousePressed = () => {
       page.covered = true;
@@ -554,9 +579,11 @@ test('a click whose hit-target check was replaced under it is not sent again; a 
       page.covered = false;
     };
   });
-  assert.deepEqual([stopped.outcome, stopped.page.clicks, stopped.page.sent], ['resolved', 1, [...ONE_CLICK, ...ONE_CLICK]]);
-  assert.ok(stopped.log.some((line) => line.includes('intercepts pointer events')), stopped.log.join(' | '));
-  assert.deepEqual(stopped.deliveries.map((entry) => entry.verdict), ['confirmed'], 'one verdict, for the click that reached the page');
+  assert.deepEqual([stopped.page.clicks, stopped.page.sent], [0, ONE_CLICK], `sent to Chrome: ${stopped.page.sent.join(', ')}`);
+  assert.match(stopped.outcome, /^rejected: Timeout 400ms exceeded/);
+  assert.ok(stopped.log.some((line) => line.includes('intercepts pointer events')), stopped.log.slice(0, 12).join(' | '));
+  assert.ok(stopped.log.some((line) => line.includes(NOT_SENT_AGAIN)), 'the call log says why the click was not sent again');
+  assert.deepEqual(stopped.deliveries.map((entry) => [entry.verdict, entry.detail]), [['interrupted', '']]);
 
   // The same press. Before its release reaches the page, the cover goes and a pointer action of another call (a hover)
   // runs there: its setup replaces the click's interceptor, and the release and the click event reach the page.
@@ -576,25 +603,18 @@ test('a click whose hit-target check was replaced under it is not sent again; a 
   assert.match(replaced.outcome, /^rejected: Timeout 400ms exceeded/);
   assert.ok(replaced.log.some((line) => line.includes('intercepts pointer events')), 'upstream did start over on the interceptor\'s answer');
   assert.ok(replaced.log.some((line) => line.includes(NOT_SENT_AGAIN)), 'the call log says why the click was not sent again');
-  assert.deepEqual(replaced.deliveries.map((entry) => entry.verdict), ['interrupted']);
+  assert.deepEqual(replaced.deliveries.map((entry) => [entry.verdict, entry.detail]), [['interrupted', '']], 'the same report as for the click the check did stop');
   assertUnknownEffectNote(unverifiedInputMessage('click', 'interrupted', replaced.deliveries[0].detail));
-  assert.match(replaced.deliveries[0].detail, /another pointer action had replaced that check/);
 
-  // The interceptor's stop() alone, as the patched setup returns it on that page. Its first call answers as upstream's
-  // does and keeps whether the interceptor was still installed; upstream stops it again when the attempt ends, and
-  // that call answers the same and removes nothing, another action's interceptor least of all.
+  // The check the patched bundle sets up on that page is upstream's own object, a stop() and nothing more. A replaced
+  // one answers as if nothing had happened to it, and stopping it leaves the one that replaced it installed.
   const { page } = replaced;
   const first = page.setup(page.button);
   const second = page.setup(page.other);
-  assert.deepEqual([first.stop(), first.owned(), page.installed()], ['done', false, true], 'stopping a replaced interceptor removed the one that replaced it');
-  assert.deepEqual([second.owned(), second.stop(), second.owned(), page.installed()], [false, 'done', true, false], 'owned is said by stop(), not before it');
-  const third = page.setup(page.button);
-  assert.deepEqual([second.stop(), second.owned(), first.stop(), first.owned(), page.installed()], ['done', true, 'done', false, true]);
-  // What upstream's setup answers without installing an interceptor passes through as it is: a drag's inert one (it
-  // never says "owned"), and the description of what covers the point.
-  assert.deepEqual([typeof page.setup(page.other, 'drag').owned, page.installed(), third.stop(), third.owned()], ['undefined', true, 'done', true]);
+  assert.deepEqual([Object.keys(first), first.stop(), page.installed()], [['stop'], 'done', true]);
+  assert.deepEqual([second.stop(), page.installed()], ['done', false]);
   page.covered = true;
-  assert.deepEqual([page.setup(page.button), page.installed()], ['<div id="cover"></div>', false]);
+  assert.deepEqual([page.setup(page.button), page.installed()], ['<div id="cover"></div>', false], 'a covered point is answered at setup, with nothing installed');
 });
 
 const deferred = () => {
@@ -828,40 +848,6 @@ test('a call keeps its own verdicts whatever the calls beside it record, and its
   assert.deepEqual(verdicts({}), [], 'a call that made no attempt is given none');
 });
 
-// Only the interceptor's own answer that it stopped the input gives the click back, and only from an interceptor that
-// was still the page's installed one when it stopped. In the pinned bundle its stop() answers "done" or
-// { hitTargetDescription }, and a stop() that failed arrives as "done"; so no other answer can reach the hook today.
-// The hook still reads the answer instead of trusting that: "error:notconnected" is an answer upstream retries on,
-// and it says nothing about what the page received.
-test('an answer of the hit-target check that does not say the page was spared does not give the click back', async () => {
-  const unproven = await realClick({ fixture: { intercepted: 1, interceptorAnswer: 'error:notconnected' } });
-  assert.ok(unproven.log.includes('element was detached from the DOM, retrying'), 'upstream did start over on that answer');
-  assert.deepEqual(unproven.sent, ONE_CLICK, `sent to Chrome: ${unproven.sent.join(', ')}`);
-  assert.match(unproven.outcome, /^rejected: Timeout 1500ms exceeded/);
-  assert.deepEqual(unproven.deliveries.map((entry) => entry.verdict), ['interrupted']);
-  // The same answer as a click the interceptor stopped, from an interceptor that had been replaced: through the
-  // stand-in for the page's side here, and on the pinned page code in the test of the replaced check above.
-  const replaced = await realClick({ fixture: { intercepted: 1, replaced: true } });
-  assert.deepEqual([replaced.sent, replaced.deliveries.map((entry) => entry.verdict)], [ONE_CLICK, ['interrupted']]);
-  assert.match(replaced.outcome, /^rejected: Timeout 1500ms exceeded/);
-  // The hook alone, for every kind of answer: after it, is a second click in the same call refused?
-  const refusedAfter = async (answer, owned) => {
-    const hooks = createPointerHooks();
-    const progress = fakeProgress();
-    const handle = { _evaluateHandleInUtility: async () => undefined, evaluateInUtility: async () => ({ x: 0, y: 0, width: 1, height: 1 }) };
-    const attempt = await hooks.beforePerform(handle, progress, { name: 'click' });
-    hooks.interceptedInPage(attempt, answer, owned);
-    hooks.releaseProbe(attempt);
-    const next = await hooks.stability(handle, progress, { name: 'click' });
-    return [next?.missingState === NOT_SENT_AGAIN, hooks.deliveriesSince(0).map((entry) => entry.verdict)];
-  };
-  assert.deepEqual(await refusedAfter(STOPPED_IN_PAGE, true), [false, []], 'the interceptor stopped it: upstream may send it again, and nothing is reported');
-  for (const owned of [false, undefined, 'true', 1])
-    assert.deepEqual(await refusedAfter(STOPPED_IN_PAGE, owned), [true, ['interrupted']], `still installed: ${JSON.stringify(owned)}`);
-  for (const answer of [undefined, null, 'error:notconnected', 'done', {}, { hitTargetDescription: 7 }, ['<div id="cover">']])
-    assert.deepEqual(await refusedAfter(answer, true), [true, ['interrupted']], `answer ${JSON.stringify(answer)}`);
-});
-
 // What the agent is told, through the server's own tool gateway: the real createServerCore over the real relay and
 // Playwright's consumers and MCP tools, with a stand-in Chrome (as in unit_server.test.mjs). The element upstream's
 // browser_click resolves is a stand-in whose click and dblclick run the pointer path above, under the hooks this server
@@ -947,21 +933,18 @@ test('through the server: an interrupted click is an error that says BROWSER_INP
   assertUnknownEffectNote(noteOf(twice), 'dblclick');
   assert.ok(!JSON.stringify(twice).includes(CDP_ID));
 
-  // The neighbouring calls on the same server: a click Chrome answers, and one the interceptor first stopped in the page.
+  // The neighbouring calls on the same server: a click Chrome answers, and one that upstream's hit-target check answers
+  // for after the input. That one is not sent again either, and is reported as any attempt that ended there.
   const plain = await click('click', {});
   assert.equal(plain.isError, undefined, textOf(plain));
   assert.deepEqual(call.mouse.sent, ONE_CLICK);
   assert.doesNotMatch(textOf(plain), /Input delivery|BROWSER_INPUT/);
   const caught = await click('click', { fixture: { intercepted: 1 } });
-  assert.equal(caught.isError, undefined, textOf(caught));
-  assert.deepEqual(call.mouse.sent, [...ONE_CLICK, ...ONE_CLICK]);
-  assert.doesNotMatch(textOf(caught), /Input delivery|BROWSER_INPUT/);
-  // The interceptor had been replaced when it answered that: the click is not sent again, and the note says why.
-  const replaced = await click('click', { fixture: { intercepted: 1, replaced: true } });
-  assert.equal(replaced.isError, true, textOf(replaced));
+  assert.equal(caught.isError, true, textOf(caught));
   assert.deepEqual(call.mouse.sent, ONE_CLICK, `sent to Chrome: ${call.mouse.sent.join(', ')}`);
-  assertUnknownEffectNote(noteOf(replaced));
-  assert.match(noteOf(replaced), /another pointer action had replaced that check/);
+  assert.match(textOf(caught), /^### Error\n.*Timeout 400ms exceeded/m);
+  assert.equal(textOf(caught).split('BROWSER_INPUT_NOT_VERIFIED').length - 1, 1, textOf(caught));
+  assertUnknownEffectNote(noteOf(caught));
   // A click the page confirmed, whose call then times out in upstream's wait for what the click started. The call
   // ends with Playwright's own error and no note: the click's delivery is known, and it was sent once.
   const slow = await click('click', { fixture: { settle: (progress) => progress.race(new Promise(() => {})) } });
@@ -1079,6 +1062,9 @@ test('over Playwright\'s own channel: a call is told of its own clicks only, als
   assert.equal(ask.isError, undefined, textOf(ask));
   assert.match(textOf(ask), /### Modal state\n.*"confirm" dialog with message "Sure\?".*browser_handle_dialog/);
   assert.deepEqual(hooks.deliveriesSince(askMark), [], 'the click is still under way when its call returns');
+  // The result says so, in place of a verdict it does not have: with no note it would read as a confirmed click.
+  assert.equal(noteOf(ask), pendingInputMessage());
+  assert.doesNotMatch(textOf(ask), SAYS_SENT);
   // The dialog's call is held where upstream waits for the page to settle after the answer.
   const settling = deferred();
   const settled = deferred();
@@ -1097,11 +1083,47 @@ test('over Playwright\'s own channel: a call is told of its own clicks only, als
   assert.doesNotMatch(textOf(dialog), /Input delivery|BROWSER_INPUT/, 'the dialog\'s call is told of the click that opened it');
   assert.deepEqual(chrome.cdp('Page.handleJavaScriptDialog').map((params) => params.accept), [true], 'the dialog was answered while the click was under way');
   assert.deepEqual(mouseEvents().slice(6), ONE_CLICK);
-  // The verdict is kept with the click's own call. That call had returned, so no result carries it: as before this
-  // change whenever no other call happened to be under way, and now also when one is.
+  // The verdict is kept with the click's own call. That call had returned, saying that its click was not verified; no
+  // result carries the verdict itself, whichever call is under way when it comes.
   const [late] = hooks.deliveriesSince(askMark);
   assert.equal(late.verdict, 'denied');
   assert.ok(late.call !== undefined && !recorded.some((entry) => entry.call === late.call));
+});
+
+// A click that opens a dialog, and whose attempt is known to have ended at the dispatch when its result is written: Chrome
+// answers the release with an error. Upstream still hands the call back for the dialog, as a success. The result is an
+// error that says what is known of the click, and it keeps the dialog, which has to be handled either way.
+test('over Playwright\'s own channel: a click known to have failed when its result is written is an error that keeps the dialog it opened', async (t) => {
+  const { core, chrome, tab, says, hooks, element, mouseEvents } = await serverOverTheChannel(t);
+  tab.actionTimeoutOptions = { timeout: 400 };
+  element('#ask', { probe: [{ type: 'pointerdown', onTarget: true }] });
+  const failure = 'QA: no answer to this release';
+  const release = (method, params) => method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased';
+  says.onCommand = (method, params) => {
+    if (release(method, params))
+      chrome.emit(TAB, 'Page.javascriptDialogOpening', { url: 'https://allowed.example/start', message: 'Sure?', type: 'confirm', hasBrowserHandler: false, defaultPrompt: '' });
+  };
+  says.answer = (method, params) => (release(method, params) ? new Error(failure) : undefined);
+  const result = await core.callTool('browser_click', { target: '#ask' });
+  says.onCommand = null;
+  says.answer = null;
+  const text = textOf(result);
+  assert.equal(result.isError, true, text);
+  assert.match(text, /^### Error\nBROWSER_INPUT_NOT_VERIFIED: /);
+  assert.equal(text.split('BROWSER_INPUT_NOT_VERIFIED').length - 1, 1, text);
+  const [, note] = text.split('\n');
+  assertUnknownEffectNote(note);
+  assert.ok(note.includes(`(Protocol error (Input.dispatchMouseEvent): ${failure})`), note);
+  assert.match(text, /### Modal state\n.*"confirm" dialog with message "Sure\?".*browser_handle_dialog/, 'the dialog stays in the result');
+  assert.doesNotMatch(text, SAYS_SENT);
+  assert.deepEqual(hooks.deliveriesSince(0).map((entry) => entry.verdict), ['interrupted']);
+  assert.deepEqual(mouseEvents(), ONE_CLICK);
+  // The dialog is handled as any other, by a call that is told nothing of the click; nothing is sent again after it.
+  const dialog = await core.callTool('browser_handle_dialog', { accept: true });
+  assert.equal(dialog.isError, undefined, textOf(dialog));
+  assert.doesNotMatch(textOf(dialog), /Input delivery|BROWSER_INPUT/);
+  assert.deepEqual(chrome.cdp('Page.handleJavaScriptDialog').map((params) => params.accept), [true]);
+  assert.deepEqual(mouseEvents(), ONE_CLICK, 'the click went out again once the dialog was gone');
 });
 
 // The deadline is the dispatcher's own: upstream's 5 s action timeout, shortened here. Release 0.5.0 sent the whole click to

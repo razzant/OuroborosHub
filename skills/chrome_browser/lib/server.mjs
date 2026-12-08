@@ -11,7 +11,7 @@ import path from 'node:path';
 import { BrowserConnection, redact } from './connection.mjs';
 import { BrowserGuard, INTAKE_MAX_FILES, INTAKE_MAX_BYTES } from './guard.mjs';
 import { DOWNLOAD_MAX_BYTES, DOWNLOAD_SETTLE_MS, MAX_BEGINS, MAX_CHAINS, MAX_RESPONSES, targetIdOf } from './download.mjs';
-import { createPointerHooks, InputFramePreparer, DELIVERY, unconfirmedInputMessage, unverifiedInputMessage } from './input.mjs';
+import { createPointerHooks, InputFramePreparer, DELIVERY, pendingInputMessage, unconfirmedInputMessage, unverifiedInputMessage } from './input.mjs';
 
 export const SERVER_NAME = 'chrome_browser';
 
@@ -495,25 +495,40 @@ function withheldResult(refusal, ran) {
   ].join('\n'));
 }
 
-// Clicks whose delivery is not confirmed are said so; none is repeated. A denied plain click
-// makes the call an error; elsewhere upstream's own state check (checkboxes) stays the verdict.
-// An attempt that failed at or after the point where its click is dispatched (interrupted) is said so
-// with that failure's first line, and without saying the click was sent: none, part or all of it may
-// have gone out. A plain click's call has by then ended with upstream's own error, since the click is
-// not attempted again: the note stands next to it, so the error is not read as "nothing happened".
+// Upstream's own record of a dialog or a file chooser open in a tab (Tab.modalStates, an array it keeps), read where it
+// stands: nothing is awaited and Chrome is not asked. A tab that cannot say (none, or gone) counts as having none.
+function modalOpen(tab) {
+  try {
+    return tab.modalStates().length > 0;
+  } catch {
+    return false;
+  }
+}
+
+// Clicks whose delivery is not confirmed are said so; none is repeated. For a plain click (browser_click), a verdict
+// known when its result is written that the page saw no trusted event at the target (denied), or that the attempt ended
+// at or after the point where its click is dispatched without one (interrupted), makes the call an error. What the
+// result holds by then stays in it: a dialog's or a file chooser's "Modal state", a capture's report, its copies.
+// Elsewhere upstream's own state check (checkboxes) stays the verdict. An interrupted attempt is said so with its
+// failure's first line, if it threw, and without saying the click was sent: none, part or all of it may have gone out.
+// Mostly its call has by then ended with upstream's own error, since the click is not attempted again: the note stands
+// next to it, so the error is not read as "nothing happened".
+// pending: a plain click's result that upstream handed back because a dialog or a file chooser opened, with no verdict
+// yet. It says so: a result without a note otherwise reads as a confirmed click, and no later result reports this one.
 // The lines pass the same redaction as every error here: that first line is Chrome's or the relay's text.
 // The caller gives the verdicts of this call's own clicks, and leaves that first line out of a result
 // whose page output is withheld: the fixed note stays, text that came from the page's side does not.
-function withDeliveryNotes(name, result, deliveries) {
+function withDeliveryNotes(name, result, deliveries, pending = false) {
   const denied = deliveries.filter((entry) => entry.verdict === DELIVERY.denied);
   const unverified = deliveries.filter((entry) => [DELIVERY.probeUnavailable, DELIVERY.probeUnreadable, DELIVERY.interrupted].includes(entry.verdict));
   if (!denied.length && !unverified.length)
-    return result;
+    return pending ? { ...result, content: [...(result.content || []), { type: 'text', text: `### Input delivery\n${pendingInputMessage()}` }] } : result;
   const lines = redact([
     ...denied.map((entry) => unconfirmedInputMessage(entry.action, entry.seen)),
     ...unverified.map((entry) => unverifiedInputMessage(entry.action, entry.verdict, entry.detail)),
   ].join('\n'));
-  if (denied.length && name === 'browser_click' && !result.isError)
+  const failed = denied.length > 0 || unverified.some((entry) => entry.verdict === DELIVERY.interrupted);
+  if (failed && name === 'browser_click' && !result.isError)
     return { ...result, content: [{ type: 'text', text: `### Error\n${lines}` }, ...(result.content || [])], isError: true };
   return { ...result, content: [...(result.content || []), { type: 'text', text: `### Input delivery\n${lines}` }] };
 }
@@ -577,6 +592,11 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
   // One call's own mark for its click attempts (pointerHooks, currentCall): calls are not serialized, and each result
   // carries the delivery notes of its own clicks only.
   const callToken = new AsyncLocalStorage();
+  // The verdicts of the running call's own clicks, as far as they are recorded now (none outside a call).
+  const ownDeliveries = () => {
+    const call = callToken.getStore();
+    return call ? prepared.pointerHooks.deliveriesSince(0, call) : [];
+  };
   // Labels of the response copies captureDownload returns, unique for this server's life.
   let downloadCount = 0;
   const newDecisions = () => {
@@ -844,14 +864,15 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
   // the server reads a body it can bound before letting the same response go on, to Chrome's own download or wherever
   // Chrome takes it (download.mjs). Requests that Playwright routes still reach the host's request guard. Afterwards
   // the server waits, at most downloadSettleMs, for Chrome to say what became of each response and of each download it
-  // began, then restores Playwright's own interception and reports apart: each response with its copy (judged as a
-  // page's address is, then returned as an embedded resource) or why there is none, and Chrome's downloads as Chrome
-  // reports them, tied to no copy.
+  // began (not after a click that failed, nor once a dialog or a file chooser is open), then restores Playwright's own
+  // interception and reports apart: each response with its copy (judged as a page's address is, then returned as an
+  // embedded resource) or why there is none, and Chrome's downloads as Chrome reports them, tied to no copy. The
+  // report calls the click sent only if the page had confirmed it by then (reportCapture).
   function withDownloadCapture(tool, z) {
     if (!DOWNLOAD_TOOLS.has(tool.schema.name))
       return tool;
     const inputSchema = tool.schema.inputSchema.extend({
-      captureDownload: z.boolean().optional().describe(`Set to true when this click is expected to start a file download over HTTP (a link or a form that returns a file). The call then waits up to ${downloadSettleMs / 1000} s after the click; a click that only loads a page waits all of it. A document response in this tab is read once, as Chrome receives it, and goes on unchanged (nothing is fetched again) if its request and every redirect hop were seen from the start during the call and it declares its length (at most ${DOWNLOAD_MAX_BYTES} bytes), is not sent in chunks and is not content-encoded. It comes back as an embedded resource with its address, type and sha256 - a copy of the server's response, whether or not Chrome saved a file - only if Chrome received it and then ended its request with net::ERR_ABORTED (not shown as a page, not dropped or failed). One call keeps at most ${MAX_RESPONSES} responses, and copies are attached only while the result fits one JSON-RPC message; the rest are named, not returned. A request a page timer or the owner started meanwhile cannot be told apart from the click's. Chrome's own downloads are listed apart by Chrome's name and state, since Chrome does not say which response a download came from. Only this tab; a download the page makes itself (blob: or data:) is not captured.`),
+      captureDownload: z.boolean().optional().describe(`Set to true when this click is expected to start a file download over HTTP (a link or a form that returns a file). The call then waits up to ${downloadSettleMs / 1000} s after the click; a click that only loads a page waits all of it, and one that opens a dialog or a file chooser does not wait. A document response in this tab is read once, as Chrome receives it, and goes on unchanged (nothing is fetched again) if its request and every redirect hop were seen from the start during the call and it declares its length (at most ${DOWNLOAD_MAX_BYTES} bytes), is not sent in chunks and is not content-encoded. It comes back as an embedded resource with its address, type and sha256 - a copy of the server's response, whether or not Chrome saved a file - only if Chrome received it and then ended its request with net::ERR_ABORTED (not shown as a page, not dropped or failed). One call keeps at most ${MAX_RESPONSES} responses, and copies are attached only while the result fits one JSON-RPC message; the rest are named, not returned. A request a page timer or the owner started meanwhile cannot be told apart from the click's. Chrome's own downloads are listed apart by Chrome's name and state, since Chrome does not say which response a download came from. Only this tab; a download the page makes itself (blob: or data:) is not captured.`),
     });
     return {
       ...tool,
@@ -894,6 +915,7 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
         const addError = response.addError;
         let failure = null;
         let refused = false;
+        let early = false;
         try {
           response.addError = function(error) {
             refused = true;
@@ -906,8 +928,11 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
           } finally {
             response.addError = addError;
           }
-          // A click that failed may still have gone out: what Chrome already reported is said, without waiting.
-          await capture.settle(window, failure || refused ? 0 : downloadSettleMs, signal);
+          // A click that failed may still have gone out: what Chrome already reported is said, without waiting. Nor is
+          // there a wait once a dialog or a file chooser is open: upstream hands such a call back at once, its click
+          // possibly still under way, and what opened has to be handled before anything more can come of the click.
+          early = !failure && !refused && modalOpen(tab);
+          await capture.settle(window, failure || refused || early ? 0 : downloadSettleMs, signal);
         } finally {
           await capture.close(window);
         }
@@ -920,7 +945,7 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
               throw failure;
             return;
           }
-          text = await reportCapture(report, failure || refused, window);
+          text = await reportCapture(report, failure || refused, window, early);
         } finally {
           // The copies are in the result now (as base64) or not returned: the window keeps no bytes.
           window.release();
@@ -1035,7 +1060,8 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
     };
   }
 
-  async function reportCapture(report, failed, window) {
+  // early: the call stopped waiting because a dialog or a file chooser opened (withDownloadCapture).
+  async function reportCapture(report, failed, window, early = false) {
     const decide = callDecisions.getStore() ?? newDecisions();
     const resources = callResources.getStore();
     const lines = [];
@@ -1092,9 +1118,14 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
       lines.push(`- ${one ? 'A document response' : `${report.held.length} document responses`} in this tab (${report.held.join(', ')}) ${one ? 'was' : 'were'} still being read when this call stopped waiting, so nothing was copied from ${one ? 'it' : 'them'}. Chrome gets ${one ? 'it' : 'them'} once read and may then download or show ${one ? 'it' : 'them'} after this call; whether the click made ${one ? 'it' : 'them'} is not known here. Do not repeat the click. Take a fresh browser_snapshot, or ask the owner to look in their Chrome downloads.`);
     } else if (!copies) {
       const nothing = !report.responses.length && !report.downloads.length;
+      // The click is called sent only if the page confirmed it: this call's own verdicts are read as this line is
+      // written, after the wait. One still to come (a call handed back early), or any other, is not a sent click here.
+      const own = ownDeliveries();
+      const sent = own.length > 0 && own.every((entry) => entry.verdict === DELIVERY.confirmed);
+      const waited = early ? 'had come in this tab when a dialog or a file chooser opened and this call stopped waiting' : `came in this tab within ${downloadSettleMs / 1000} s after the click`;
       lines.push(failed
         ? `- ${nothing ? 'Nothing had come in this tab when the click ended in an error' : 'Nothing was copied before the click ended in an error'}; no copy is returned.`
-        : `- No copy was returned${nothing ? `: no document response and no download came in this tab within ${downloadSettleMs / 1000} s after the click` : ''}. The click was sent and is not undone, so a page or a download may still follow. Do not repeat it; take a fresh browser_snapshot, or ask the owner to look in their Chrome downloads.`);
+        : `- No copy was returned${nothing ? `: no document response and no download ${waited}` : ''}. ${sent ? 'The click was sent and is not undone' : 'The click\'s delivery was not confirmed when this result was written, and whatever of it reached the page is not undone'}, so a page or a download may still follow. Do not repeat it; ${early ? 'handle what opened, then ' : ''}take a fresh browser_snapshot, or ask the owner to look in their Chrome downloads.`);
     }
     const { responses, begins, chains } = report.dropped;
     if (responses + begins + chains)
@@ -1271,6 +1302,9 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
     } finally {
       browserContext.off('page', rememberPage);
     }
+    // Whether a dialog or a file chooser stood open in the call's tab as upstream handed the call back. It is read
+    // here, at once: the host is asked about the result before it is returned, and that can take time.
+    const handedBackOpen = modalOpen(tabForGuard);
     // Upstream can return observed data even after loss during settling, including
     // a Result alongside an Error. Keep both through the ordinary output checks.
     result = describePrivateFiles(result, outputDir);
@@ -1300,7 +1334,10 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
     // This call's own clicks. Why an attempt failed is Chrome's or the relay's line about the page: once the output is
     // withheld it is left out, and the note says only that the attempt was not verified.
     const deliveries = rt.pointerHooks.deliveriesSince(deliveryMark, call);
-    result = withDeliveryNotes(name, result, after ? deliveries.map((entry) => ({ ...entry, detail: '' })) : deliveries);
+    // A plain click's result with no verdict of its own, handed back with a dialog or a file chooser open in its tab,
+    // was returned before its click ended: a click that ended has a verdict by then.
+    const pending = name === 'browser_click' && !result.isError && !deliveries.length && handedBackOpen;
+    result = withDeliveryNotes(name, result, after ? deliveries.map((entry) => ({ ...entry, detail: '' })) : deliveries, pending);
     const blocked = guardBlocksSince(guard, mark);
     if (blocked.length) {
       const lines = blocked.map((entry) => `- ${entry.method} ${entry.where}: ${entry.block}`);
