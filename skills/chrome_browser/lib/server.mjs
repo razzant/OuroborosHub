@@ -11,7 +11,7 @@ import path from 'node:path';
 import { BrowserConnection, redact } from './connection.mjs';
 import { BrowserGuard, INTAKE_MAX_FILES, INTAKE_MAX_BYTES } from './guard.mjs';
 import { DOWNLOAD_MAX_BYTES, DOWNLOAD_SETTLE_MS, MAX_BEGINS, MAX_CHAINS, MAX_RESPONSES, targetIdOf } from './download.mjs';
-import { createPointerHooks, InputFramePreparer, DELIVERY, unconfirmedInputMessage, unverifiedInputMessage } from './input.mjs';
+import { createPointerHooks, InputFramePreparer, DELIVERY, actionFailedInputMessage, noVerdictInputMessage, unconfirmedInputMessage, unverifiedInputMessage } from './input.mjs';
 
 export const SERVER_NAME = 'chrome_browser';
 
@@ -495,20 +495,43 @@ function withheldResult(refusal, ran) {
   ].join('\n'));
 }
 
-// Clicks whose delivery is not confirmed are said so; none is repeated. A denied plain click
-// makes the call an error; elsewhere upstream's own state check (checkboxes) stays the verdict.
-function withDeliveryNotes(name, result, deliveries) {
+// Clicks whose delivery is not confirmed are said so; none is repeated. For a plain click (browser_click), a verdict
+// known when its result is written that the page saw no trusted event at the target (denied), or that the attempt ended
+// at or after the point where its click is dispatched without one (interrupted), makes the call an error. What the
+// result holds by then stays in it: a dialog's or a file chooser's "Modal state", a capture's report, its copies.
+// Elsewhere upstream's own state check (checkboxes) stays the verdict. An interrupted attempt is said so with its
+// failure's first line, if it threw, and without saying the click was sent: none, part or all of it may have gone out.
+// Mostly its call has by then ended with upstream's own error, since the click is not attempted again: the note stands
+// next to it, so the error is not read as "nothing happened".
+// thenFailed: an attempt that threw after its verdict was recorded (upstream's wait for the navigation the click started
+// outlasting the call, say). The verdict stays. A call that ended with that failure has it as upstream's own error,
+// unchanged, and nothing is added to a result that is an error already (a withheld one included). Upstream also hands a
+// call back as soon as a dialog or a file chooser opens, and a failure of the click after that is in no error of the
+// call. Known when such a result is written (a capture's wait can outlast the click's own time), it is said there, with
+// what the verdict says, and makes a plain click an error that keeps what the result holds, as above; without the note
+// that result reads as a click that went through.
+// noVerdict: a plain click's result that is not an error and has no verdict of its own when it is written (upstream
+// hands a call back as soon as a dialog or a file chooser opens, its click still under way or not yet dispatched). It
+// gets the one neutral note, whatever stands open by now: a result without a note otherwise reads as a confirmed click,
+// and no later result reports this one.
+// The lines pass the same redaction as every error here: that first line is Chrome's or the relay's text.
+// The caller gives the verdicts of this call's own clicks, and leaves that first line out of a result
+// whose page output is withheld: the fixed note stays, text that came from the page's side does not.
+function withDeliveryNotes(name, result, deliveries, noVerdict = false) {
   const denied = deliveries.filter((entry) => entry.verdict === DELIVERY.denied);
-  const unverified = deliveries.filter((entry) => entry.verdict === DELIVERY.probeUnavailable || entry.verdict === DELIVERY.probeUnreadable);
-  if (!denied.length && !unverified.length)
-    return result;
-  const lines = [
+  const unverified = deliveries.filter((entry) => [DELIVERY.probeUnavailable, DELIVERY.probeUnreadable, DELIVERY.interrupted].includes(entry.verdict));
+  const thenFailed = result.isError ? [] : deliveries.filter((entry) => entry.thenFailed);
+  if (!denied.length && !unverified.length && !thenFailed.length)
+    return noVerdict ? { ...result, content: [...(result.content || []), { type: 'text', text: `### Input delivery\n${noVerdictInputMessage()}` }] } : result;
+  const lines = redact([
     ...denied.map((entry) => unconfirmedInputMessage(entry.action, entry.seen)),
-    ...unverified.map((entry) => unverifiedInputMessage(entry.action, entry.verdict)),
-  ];
-  if (denied.length && name === 'browser_click' && !result.isError)
-    return { ...result, content: [{ type: 'text', text: `### Error\n${lines.join('\n')}` }, ...(result.content || [])], isError: true };
-  return { ...result, content: [...(result.content || []), { type: 'text', text: `### Input delivery\n${lines.join('\n')}` }] };
+    ...unverified.map((entry) => unverifiedInputMessage(entry.action, entry.verdict, entry.detail)),
+    ...thenFailed.map((entry) => actionFailedInputMessage(entry.action, entry.verdict, entry.failure)),
+  ].join('\n'));
+  const failed = denied.length > 0 || thenFailed.length > 0 || unverified.some((entry) => entry.verdict === DELIVERY.interrupted);
+  if (failed && name === 'browser_click' && !result.isError)
+    return { ...result, content: [{ type: 'text', text: `### Error\n${lines}` }, ...(result.content || [])], isError: true };
+  return { ...result, content: [...(result.content || []), { type: 'text', text: `### Input delivery\n${lines}` }] };
 }
 
 // Why a response of the click was not copied (download.mjs, outcomeOf).
@@ -553,7 +576,7 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
     const config = await upstreamConfig(tools);
     const toolList = upstreamToolList(tools, config).map(withRecordChecks).map((tool) => withFileIntake(tool, loaded.utils.z)).map((tool) => withDownloadCapture(tool, loaded.utils.z))
         .map((tool) => withTabTarget(tool, loaded.utils.z)).map(withTabHandles);
-    const pointerHooks = createPointerHooks();
+    const pointerHooks = createPointerHooks({ currentCall: () => callToken.getStore() });
     tools.setPointerActionHooks(pointerHooks);
     const listed = [CONNECT_TOOL, DISCONNECT_TOOL, ...toolList.map((tool) => toMcpTool(loaded.utils.z, tool))];
     prepared = { ...loaded, tools, config, toolList, listed, pointerHooks, byName: new Map(toolList.map((tool) => [tool.schema.name, tool])) };
@@ -567,6 +590,9 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
   const callResources = new AsyncLocalStorage();
   // The tab one call named by its handle, once callTool resolved it and the guard was asked about its page (withTabTarget).
   const callTarget = new AsyncLocalStorage();
+  // One call's own mark for its click attempts (pointerHooks, currentCall): calls are not serialized, and each result
+  // carries the delivery notes of its own clicks only.
+  const callToken = new AsyncLocalStorage();
   // Labels of the response copies captureDownload returns, unique for this server's life.
   let downloadCount = 0;
   const newDecisions = () => {
@@ -834,14 +860,16 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
   // the server reads a body it can bound before letting the same response go on, to Chrome's own download or wherever
   // Chrome takes it (download.mjs). Requests that Playwright routes still reach the host's request guard. Afterwards
   // the server waits, at most downloadSettleMs, for Chrome to say what became of each response and of each download it
-  // began, then restores Playwright's own interception and reports apart: each response with its copy (judged as a
-  // page's address is, then returned as an embedded resource) or why there is none, and Chrome's downloads as Chrome
-  // reports them, tied to no copy.
+  // began (not after a click that failed; a dialog or a file chooser that opened does not end the wait, since a copy can
+  // come while it stands open), then restores Playwright's own interception and reports apart: each response with its
+  // copy (judged as a page's address is, then returned as an embedded resource) or why there is none, and Chrome's
+  // downloads as Chrome reports them, tied to no copy. The report is about files and the wait alone: what is known of
+  // the click's delivery is said once, for the whole result, by callTool.
   function withDownloadCapture(tool, z) {
     if (!DOWNLOAD_TOOLS.has(tool.schema.name))
       return tool;
     const inputSchema = tool.schema.inputSchema.extend({
-      captureDownload: z.boolean().optional().describe(`Set to true when this click is expected to start a file download over HTTP (a link or a form that returns a file). The call then waits up to ${downloadSettleMs / 1000} s after the click; a click that only loads a page waits all of it. A document response in this tab is read once, as Chrome receives it, and goes on unchanged (nothing is fetched again) if its request and every redirect hop were seen from the start during the call and it declares its length (at most ${DOWNLOAD_MAX_BYTES} bytes), is not sent in chunks and is not content-encoded. It comes back as an embedded resource with its address, type and sha256 - a copy of the server's response, whether or not Chrome saved a file - only if Chrome received it and then ended its request with net::ERR_ABORTED (not shown as a page, not dropped or failed). One call keeps at most ${MAX_RESPONSES} responses, and copies are attached only while the result fits one JSON-RPC message; the rest are named, not returned. A request a page timer or the owner started meanwhile cannot be told apart from the click's. Chrome's own downloads are listed apart by Chrome's name and state, since Chrome does not say which response a download came from. Only this tab; a download the page makes itself (blob: or data:) is not captured.`),
+      captureDownload: z.boolean().optional().describe(`Set to true when this click is expected to start a file download over HTTP (a link or a form that returns a file). The call then waits up to ${downloadSettleMs / 1000} s after the click; a click that only loads a page, or only opens a dialog or a file chooser, waits all of it. A document response in this tab is read once, as Chrome receives it, and goes on unchanged (nothing is fetched again) if its request and every redirect hop were seen from the start during the call and it declares its length (at most ${DOWNLOAD_MAX_BYTES} bytes), is not sent in chunks and is not content-encoded. It comes back as an embedded resource with its address, type and sha256 - a copy of the server's response, whether or not Chrome saved a file - only if Chrome received it and then ended its request with net::ERR_ABORTED (not shown as a page, not dropped or failed). One call keeps at most ${MAX_RESPONSES} responses, and copies are attached only while the result fits one JSON-RPC message; the rest are named, not returned. A request a page timer or the owner started meanwhile cannot be told apart from the click's. Chrome's own downloads are listed apart by Chrome's name and state, since Chrome does not say which response a download came from. Only this tab; a download the page makes itself (blob: or data:) is not captured.`),
     });
     return {
       ...tool,
@@ -1025,6 +1053,8 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
     };
   }
 
+  // What a capture saw of files while its call waited: responses, copies, Chrome's downloads. It says nothing of whether
+  // the click was delivered. Its text is written before the click's verdict is final (callTool reads that last).
   async function reportCapture(report, failed, window) {
     const decide = callDecisions.getStore() ?? newDecisions();
     const resources = callResources.getStore();
@@ -1084,7 +1114,7 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
       const nothing = !report.responses.length && !report.downloads.length;
       lines.push(failed
         ? `- ${nothing ? 'Nothing had come in this tab when the click ended in an error' : 'Nothing was copied before the click ended in an error'}; no copy is returned.`
-        : `- No copy was returned${nothing ? `: no document response and no download came in this tab within ${downloadSettleMs / 1000} s after the click` : ''}. The click was sent and is not undone, so a page or a download may still follow. Do not repeat it; take a fresh browser_snapshot, or ask the owner to look in their Chrome downloads.`);
+        : `- No copy was returned${nothing ? `: no document response and no download came in this tab by the end of this call's ${downloadSettleMs / 1000} s wait` : ''}. A page or a download may still come after this call. Do not repeat the click; take a fresh browser_snapshot, or ask the owner to look in their Chrome downloads.`);
     }
     const { responses, begins, chains } = report.dropped;
     if (responses + begins + chains)
@@ -1252,9 +1282,10 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
     browserContext.on('page', rememberPage);
     // The resources a call keeps, with the random mark their lines carry until fitToTransport replaces it (attachMark).
     const resources = Object.assign([], { mark: crypto.randomBytes(16).toString('hex') });
+    const call = {};
     let result;
     try {
-      result = await callDecisions.run(decide, () => callResources.run(resources, () => callTarget.run(target, () => backend.callTool(name, params, signal))));
+      result = await callDecisions.run(decide, () => callResources.run(resources, () => callTarget.run(target, () => callToken.run(call, () => backend.callTool(name, params, signal)))));
     } catch (error) {
       result = errorResult(String(error));
     } finally {
@@ -1286,7 +1317,15 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
       result = withheldResult(after, !target || target.attempted);
     else if (loss && target.attempted)
       result = errorResult(captureWithheld(loss));
-    result = withDeliveryNotes(name, result, rt.pointerHooks.deliveriesSince(deliveryMark));
+    // This call's own clicks, read once, here: every wait of the call is over, and nothing is awaited from this line to
+    // the return, so the result says what is recorded as it is written. A verdict recorded later stays with its call and
+    // reaches no result. Why an attempt failed is Chrome's or the relay's line about the page: once the output is
+    // withheld it is left out, and the note says only that the attempt was not verified.
+    const deliveries = rt.pointerHooks.deliveriesSince(deliveryMark, call);
+    // A plain click that is not an error and has no verdict of its own: upstream handed its call back before the click
+    // ended (a click that ended has a verdict), whatever opened then and whether it is still open now.
+    const noVerdict = name === 'browser_click' && !result.isError && !deliveries.length;
+    result = withDeliveryNotes(name, result, after ? deliveries.map((entry) => ({ ...entry, detail: '', failure: '' })) : deliveries, noVerdict);
     const blocked = guardBlocksSince(guard, mark);
     if (blocked.length) {
       const lines = blocked.map((entry) => `- ${entry.method} ${entry.where}: ${entry.block}`);

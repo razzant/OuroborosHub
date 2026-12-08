@@ -13,8 +13,8 @@ extension are Microsoft's:
   environment; they are not vendored here. Tarball integrity values and the sha256 of
   every file this skill loads or checks are in [`pins.json`](pins.json).
 - Playwright Extension (Chrome Web Store id `mmlmfjhmonkocbjadbfplnigmagldckm`). The
-  owner installs it; this skill does not ship or modify it. This release was tested with
-  the Web Store build 0.5.0 (its CRX and file hashes are in [`pins.json`](pins.json)); the
+  owner installs it; this skill does not ship or modify it. Release 0.5.0 of this skill was
+  tested with the Web Store build 0.5.0 (its CRX and file hashes are in [`pins.json`](pins.json)); the
   source commit of that build was not established. Earlier releases recorded 0.4.0 built
   from `packages/extension` at the same commit as above.
 
@@ -52,6 +52,10 @@ rewritten for Playwright rather than copied:
   The present wire contract was agreed separately with the core lane. The redirect-chain
   check before page output follows Ouroboros's built-in browser (`tools/browser.py`); keeping it
   per frame until a commit, and judging retained records by their origin, are this skill's own.
+
+Release 0.5.1's rule that a click counts as sent from just before it is dispatched, so that an
+attempt failing after that point is reported instead of retried, comes from his OuroborosHub
+pull request #391 to this skill, narrowed to that rule.
 
 Not carried over: the custom extension and its pairing, native-messaging host and
 credential, the executor and its lease/handoff/resume state machine, the
