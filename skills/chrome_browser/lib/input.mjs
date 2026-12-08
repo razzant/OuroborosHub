@@ -37,6 +37,14 @@
 // its call log says why. It cannot return an unknown result instead: Playwright's assertDone is
 // empty, so the call would end as a success.
 //
+// A call that ended while the probe was being installed (its deadline passed, or it was cancelled)
+// dispatches no click: upstream's mouse would put the whole click out before it looked at the call
+// again. beforePerform throws the error that call ended with, before anything counts as sent, and
+// records nothing.
+//
+// Tool calls are not serialized, so two can be under way at once. Each verdict is kept with the
+// tool call its attempt was made for (currentCall), and a call's result carries only its own.
+//
 // Design source: the background input preparation, real-time geometry sampling and
 // "never replay an unknown input" rules come from the chrome_browser contribution by
 // Andrei Kaznacheev (kazzand) in OuroborosHub PR #119 (extension/service_worker.js:
@@ -132,21 +140,41 @@ function failureDetail(error) {
   }
 }
 
-export function createPointerHooks({ gapMs = STABLE_GAP_MS } = {}) {
+// Removes a probe from the page: its listeners are stopped and its handle is freed, in the background and as far as the
+// page still allows (the document may be gone with both). Anything else the page answered holds nothing there.
+function discardProbe(handle) {
+  if (!handle || typeof handle !== 'object' || !handle._objectId)
+    return;
+  Promise.resolve()
+      .then(() => handle.evaluate((p) => p.stop()))
+      .catch(() => {})
+      .finally(() => {
+        try {
+          handle.dispose();
+        } catch {
+          // already gone with its context
+        }
+      });
+}
+
+// currentCall: names the tool call a click attempt is made for (the server's, kept across Playwright's own channel), so
+// that its verdict is reported to that call and to no call running at the same time. Without it every attempt is unnamed.
+export function createPointerHooks({ gapMs = STABLE_GAP_MS, currentCall = () => undefined } = {}) {
   const deliveries = [];
   let deliverySeq = 0;
   // Progress objects (one per Playwright call) in which a probed click already went out.
   const sent = new WeakSet();
-  const record = (action, verdict, seen = [], detail = '') => {
+  const record = (attempt, verdict, seen = [], detail = '') => {
     deliverySeq += 1;
-    deliveries.push({ seq: deliverySeq, action: action.name, verdict, seen, detail });
+    deliveries.push({ seq: deliverySeq, call: attempt.call, action: attempt.action.name, verdict, seen, detail });
     if (deliveries.length > DELIVERY_LOG_SIZE)
       deliveries.shift();
   };
   return {
-    // For the tool result: verdicts recorded after a mark taken before the call.
+    // For the tool result: verdicts recorded after a mark taken before the call, of that call's own attempts when the
+    // call is named (every verdict after the mark when it is not).
     deliveryMark: () => deliverySeq,
-    deliveriesSince: (mark) => deliveries.filter((entry) => entry.seq > mark),
+    deliveriesSince: (mark, call) => deliveries.filter((entry) => entry.seq > mark && (call === undefined || entry.call === call)),
 
     async stability(handle, progress, action) {
       if (action && PROBED_ACTIONS.has(action.name) && sent.has(progress))
@@ -172,14 +200,25 @@ export function createPointerHooks({ gapMs = STABLE_GAP_MS } = {}) {
       if (!PROBED_ACTIONS.has(action.name))
         return undefined;
       let probe;
+      let install;
       try {
-        probe = await progress.race(handle._evaluateHandleInUtility(installProbeInPage, PROBE_EVENT_TYPES));
+        install = handle._evaluateHandleInUtility(installProbeInPage, PROBE_EVENT_TYPES);
+        probe = await progress.race(install);
       } catch {
         probe = undefined;
       }
+      // The call ended while the page was installing the probe: its deadline passed or it was cancelled (Playwright
+      // aborts the progress signal for both, with the error the call ends with). No click is dispatched for it: that
+      // error is thrown here, before anything counts as sent, and nothing is recorded. A probe the page installs after
+      // all is removed when it arrives. An installation that fails in a call still running is the other case, below.
+      if (progress.signal?.aborted) {
+        Promise.resolve(install).then(discardProbe, () => {});
+        throw progress.signal.reason;
+      }
       // settled: this attempt's outcome is recorded (afterPerform), or upstream's interceptor stopped its input in the
-      // page (interceptedInPage). detail: why it failed after the input began going out (attemptFailed).
-      const attempt = { handle: null, released: false, action, progress, settled: false, detail: '' };
+      // page (interceptedInPage). detail: why it failed after the input began going out (attemptFailed). call: whose
+      // attempt this is, read here once, for the verdict it ends with.
+      const attempt = { handle: null, released: false, action, progress, settled: false, detail: '', call: currentCall() };
       if (!probe || typeof probe !== 'object' || !probe._objectId) {
         // The click still goes out once, and its delivery stays unverified (afterPerform, or releaseProbe if it fails).
         progress.log('  delivery probe unavailable; the click proceeds without it');
@@ -196,7 +235,7 @@ export function createPointerHooks({ gapMs = STABLE_GAP_MS } = {}) {
     async afterPerform(handle, progress, action, probe) {
       probe.settled = true;
       if (!probe.handle) {
-        record(action, DELIVERY.probeUnavailable);
+        record(probe, DELIVERY.probeUnavailable);
         return;
       }
       let seen;
@@ -208,16 +247,16 @@ export function createPointerHooks({ gapMs = STABLE_GAP_MS } = {}) {
       if (!Array.isArray(seen)) {
         // The document may have changed under the click: delivery can be neither shown nor denied.
         progress.log('  delivery probe unreadable after the input (the document may have changed)');
-        record(action, DELIVERY.probeUnreadable);
+        record(probe, DELIVERY.probeUnreadable);
         return;
       }
       if (seen.some((event) => event.onTarget)) {
         progress.log(`  trusted ${[...new Set(seen.filter((event) => event.onTarget).map((event) => event.type))].join(', ')} reached the target`);
-        record(action, DELIVERY.confirmed, seen);
+        record(probe, DELIVERY.confirmed, seen);
         return;
       }
       progress.log('  no trusted pointer event reached the target; the input is not sent again');
-      record(action, DELIVERY.denied, seen);
+      record(probe, DELIVERY.denied, seen);
     },
 
     // Upstream's hit-target check ended with something other than "done" (patch hunk 4), and upstream is about to retry.
@@ -251,20 +290,9 @@ export function createPointerHooks({ gapMs = STABLE_GAP_MS } = {}) {
       probe.released = true;
       if (!probe.settled && probe.action) {
         probe.progress?.log?.(`  this attempt failed at or after the point where the ${probe.action.name} is dispatched; the ${probe.action.name} is not attempted again in this call`);
-        record(probe.action, DELIVERY.interrupted, [], probe.detail);
+        record(probe, DELIVERY.interrupted, [], probe.detail);
       }
-      if (!probe.handle)
-        return;
-      Promise.resolve()
-          .then(() => probe.handle.evaluate((p) => p.stop()))
-          .catch(() => {})
-          .finally(() => {
-            try {
-              probe.handle.dispose();
-            } catch {
-              // already gone with its context
-            }
-          });
+      discardProbe(probe.handle);
     },
   };
 }

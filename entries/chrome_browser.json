@@ -3,7 +3,7 @@
     "computer"
   ],
   "description": "Work in the owner's own Chrome through Microsoft's official Playwright Extension - the tab they share plus background tabs for the same work, trusted input in background tabs, and handback by plain conversation.",
-  "digest": "5808e73630122cf13007bc316cdfcc5eb67e5ddebcab2a002a674a371cd75bb3",
+  "digest": "141d700921b4458107cc4a0e5a2f3500e0f3a753a2f43add86e9f690d85f954f",
   "install_specs": [
     {
       "kind": "npm",

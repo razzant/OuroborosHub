@@ -502,6 +502,8 @@ function withheldResult(refusal, ran) {
 // have gone out. A plain click's call has by then ended with upstream's own error, since the click is
 // not attempted again: the note stands next to it, so the error is not read as "nothing happened".
 // The lines pass the same redaction as every error here: that first line is Chrome's or the relay's text.
+// The caller gives the verdicts of this call's own clicks, and leaves that first line out of a result
+// whose page output is withheld: the fixed note stays, text that came from the page's side does not.
 function withDeliveryNotes(name, result, deliveries) {
   const denied = deliveries.filter((entry) => entry.verdict === DELIVERY.denied);
   const unverified = deliveries.filter((entry) => [DELIVERY.probeUnavailable, DELIVERY.probeUnreadable, DELIVERY.interrupted].includes(entry.verdict));
@@ -558,7 +560,7 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
     const config = await upstreamConfig(tools);
     const toolList = upstreamToolList(tools, config).map(withRecordChecks).map((tool) => withFileIntake(tool, loaded.utils.z)).map((tool) => withDownloadCapture(tool, loaded.utils.z))
         .map((tool) => withTabTarget(tool, loaded.utils.z)).map(withTabHandles);
-    const pointerHooks = createPointerHooks();
+    const pointerHooks = createPointerHooks({ currentCall: () => callToken.getStore() });
     tools.setPointerActionHooks(pointerHooks);
     const listed = [CONNECT_TOOL, DISCONNECT_TOOL, ...toolList.map((tool) => toMcpTool(loaded.utils.z, tool))];
     prepared = { ...loaded, tools, config, toolList, listed, pointerHooks, byName: new Map(toolList.map((tool) => [tool.schema.name, tool])) };
@@ -572,6 +574,9 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
   const callResources = new AsyncLocalStorage();
   // The tab one call named by its handle, once callTool resolved it and the guard was asked about its page (withTabTarget).
   const callTarget = new AsyncLocalStorage();
+  // One call's own mark for its click attempts (pointerHooks, currentCall): calls are not serialized, and each result
+  // carries the delivery notes of its own clicks only.
+  const callToken = new AsyncLocalStorage();
   // Labels of the response copies captureDownload returns, unique for this server's life.
   let downloadCount = 0;
   const newDecisions = () => {
@@ -1257,9 +1262,10 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
     browserContext.on('page', rememberPage);
     // The resources a call keeps, with the random mark their lines carry until fitToTransport replaces it (attachMark).
     const resources = Object.assign([], { mark: crypto.randomBytes(16).toString('hex') });
+    const call = {};
     let result;
     try {
-      result = await callDecisions.run(decide, () => callResources.run(resources, () => callTarget.run(target, () => backend.callTool(name, params, signal))));
+      result = await callDecisions.run(decide, () => callResources.run(resources, () => callTarget.run(target, () => callToken.run(call, () => backend.callTool(name, params, signal)))));
     } catch (error) {
       result = errorResult(String(error));
     } finally {
@@ -1291,7 +1297,10 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
       result = withheldResult(after, !target || target.attempted);
     else if (loss && target.attempted)
       result = errorResult(captureWithheld(loss));
-    result = withDeliveryNotes(name, result, rt.pointerHooks.deliveriesSince(deliveryMark));
+    // This call's own clicks. Why an attempt failed is Chrome's or the relay's line about the page: once the output is
+    // withheld it is left out, and the note says only that the attempt was not verified.
+    const deliveries = rt.pointerHooks.deliveriesSince(deliveryMark, call);
+    result = withDeliveryNotes(name, result, after ? deliveries.map((entry) => ({ ...entry, detail: '' })) : deliveries);
     const blocked = guardBlocksSince(guard, mark);
     if (blocked.length) {
       const lines = blocked.map((entry) => `- ${entry.method} ${entry.where}: ${entry.block}`);

@@ -10,7 +10,8 @@
 
 const pageTitle = (tab) => tab.title ?? '';
 
-// answer(method, params, tabId): a DevTools result the test states for one command, or undefined for the default.
+// answer(method, params, tabId): a DevTools result the test states for one command, an Error for a command Chrome
+// answers with that error, or undefined for the default.
 export async function connectFakeChrome(WebSocket, relayUrl, { tabs = [], refuseAttach = new Map(), onCommand, answer } = {}) {
   const socket = new WebSocket(relayUrl);
   const commands = [];
@@ -72,6 +73,10 @@ export async function connectFakeChrome(WebSocket, relayUrl, { tabs = [], refuse
       const tab = known.get(tabId) || { id: tabId, url: 'about:blank', title: '' };
       const [, method, params] = message.params;
       const stated = answer?.(method, params, tabId);
+      if (stated instanceof Error) {
+        send({ id: message.id, error: stated.message });
+        return;
+      }
       if (stated !== undefined) {
         result = stated;
       } else if (method === 'Target.getTargetInfo') {

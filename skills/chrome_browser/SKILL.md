@@ -50,7 +50,7 @@ The skill uses Microsoft's unchanged **Playwright Extension** and the official
    <https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm>.
    Release 0.5.0 of this skill was tested with the Web Store build of version 0.5.0 (relay
    protocol 2); earlier releases with 0.4.0 built from Microsoft's source. Release 0.5.1
-   changed only how a click is counted as sent ([Input in a background
+   changed only click dispatch accounting and delivery reporting ([Input in a background
    tab](#input-in-a-background-tab)) and was checked without a browser. The server does not check
    the installed version; the extension's connect page refuses a protocol it does not support.
 2. Enable the skill and approve its requested permissions. Ouroboros installs the
@@ -255,7 +255,8 @@ replaced right after the click that still shows the old state, and after an erro
 after that point, such as Chrome failing to answer its mouse release or the modifier keys
 not being restored. In both the click is not repeated, and the call ends with Playwright's
 timeout error instead. An attempt that failed at or after that point is also reported as
-`BROWSER_INPUT_NOT_VERIFIED`, with the first line of that failure, whichever error ends
+`BROWSER_INPUT_NOT_VERIFIED`, with the first line of that failure (omitted when the call's
+output is withheld), whichever error ends
 the call. That report does not say the click was sent: the click may have reached the page
 in full, in part or not at all. A double click is one input in this sense: neither of its
 two presses is sent again. What comes before that point (the checks above, pressing
@@ -264,6 +265,13 @@ hit-target check answers it stopped inside the page. That check stops the click'
 in a capture listener on the window, ahead of the page's handlers on the target; a capture
 listener the page put on the window earlier may still have seen them, as it could before
 release 0.5.1.
+
+A call whose time ran out while the delivery check was being installed ends without sending
+the click. Calls can overlap, and a delivery report appears only in the result of the call
+that made the click. When a click opens a dialog before the page has answered the check, its
+call returns with the dialog, and that click's report is given in no result,
+`browser_handle_dialog`'s included: for that click a missing report does not mean that its
+delivery was confirmed.
 
 ## Downloads
 
@@ -465,8 +473,10 @@ the route are not judged; the agent cannot act in that moment.
   (whether Chrome hands over a frame of a tab that is not visible on that path was not shown: a
   capture it does not answer ends in Playwright's 5 s timeout, with no image). Those checks did not use stable Chrome, the pinned 157
   browser or the Web Store extension build; the download checks above used the Web Store build
-  0.5.0. That a click is not sent again once its dispatch was reached (release 0.5.1) was checked only
-  on Playwright's pinned pointer path and mouse with a stand-in page and session: no browser
+  0.5.0. That a click is not sent again once its dispatch was reached, that a call whose time ran
+  out while the delivery check was being installed sends none, and that a delivery report goes only
+  to its own call (release 0.5.1) was checked only on Playwright's pinned pointer path, mouse and
+  in-process channel with a stand-in page and session: no browser
   was made to lose an answer, and how often Chrome does is not known. Windows/Linux desktops,
   hardware input and real signed-in sites were not tested. The
   headed evidence includes corrected interpretation of saved focus records, not a clean pass
