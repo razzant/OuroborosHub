@@ -2,7 +2,7 @@
 name: chrome_browser
 title: Chrome (shared tab)
 description: Work in the owner's own Chrome through Microsoft's official Playwright Extension - the tab they share plus background tabs for the same work, trusted input in background tabs, and handback by plain conversation.
-version: 0.6.0
+version: 0.5.1
 type: script
 runtime: node
 mcp_servers: [{"id":"chrome_browser","title":"Chrome (shared tab)","runtime":"node","entry":"scripts/server.mjs","task_session":true,"browser_policy":true}]
@@ -48,8 +48,10 @@ The skill uses Microsoft's unchanged **Playwright Extension** and the official
 1. In the Chrome profile to share, install **Playwright Extension** by Microsoft from
    the Chrome Web Store:
    <https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm>.
-   This release was tested with the Web Store build of version 0.5.0 (relay protocol 2);
-   earlier releases with 0.4.0 built from Microsoft's source. The server does not check
+   Release 0.5.0 of this skill was tested with the Web Store build of version 0.5.0 (relay
+   protocol 2); earlier releases with 0.4.0 built from Microsoft's source. Release 0.5.1
+   changed only how a click is counted as sent ([Input in a background
+   tab](#input-in-a-background-tab)) and was checked without a browser. The server does not check
    the installed version; the extension's connect page refuses a protocol it does not support.
 2. Enable the skill and approve its requested permissions. Ouroboros installs the
    pinned dependency; hosts with automatic npm preparation also supply Node/npm if
@@ -204,7 +206,7 @@ owner's shared tab and tabs a page opened stay open.
 | `BROWSER_GUARD_REQUIRED` / `_INVALID` / `_NOT_ARMED` | The host's request guard is not configured (`_REQUIRED`); the host set it up without a usable address or token (`_INVALID`, reported by `browser_connect` before any link is made); or it did not confirm the route after approval (`_NOT_ARMED`). | Report it; it is a setup or host problem. |
 | `BROWSER_INPUT_NOT_READY` | Chrome produced no frame for the tab; no input was sent. | Retry once later or report. |
 | `BROWSER_INPUT_UNCONFIRMED` | Chrome accepted a click but the page saw no trusted event at the target. It was not sent again. | `browser_snapshot`, then decide. |
-| `BROWSER_INPUT_NOT_VERIFIED` | A click went out once, but its delivery could not be checked (the page refused the check, the document changed, for example because the click navigated, or the call failed after the click began going out). It was not sent again. | `browser_snapshot` to see its effect. |
+| `BROWSER_INPUT_NOT_VERIFIED` | A click's effect is unknown, and it was not repeated. Either the click went out once and its delivery could not be checked (the page refused the check, or the document changed, for example because the click navigated), or its attempt failed at or after the point where the click is dispatched, and the click may have reached the page in full, in part or not at all. | `browser_snapshot` to see its effect. |
 | `BROWSER_TAB_CHANGED` | The tab this call was checked for closed, or stopped being current, while the host was being asked. Nothing was done, in it or in the tab current now. For a screenshot with `tabHandle`: a navigation committed in the named tab while the host was being asked, and no capture was attempted. | `browser_snapshot` to see which tab is current, then decide. A screenshot with `tabHandle` can be called again. |
 | `BROWSER_TAB_HANDLE_UNKNOWN` | `browser_take_screenshot` got a `tabHandle` that names no open tab of this connection: its tab closed or was detached (also while the host was being asked), or the value is from before the last `browser_connect` or is not a handle. No capture was attempted, and no other tab was captured in its place. | `browser_tabs` `list` for the tabs and handles there are now. |
 | `BROWSER_TAB_CAPTURE_WITHHELD` | A screenshot with `tabHandle` was attempted, and nothing it returned is passed on: before the result could be returned, a navigation committed in that tab (even back to the same address), the tab closed or was detached, the connection ended or changed, or the server could not remove upstream's copy of the capture. No image, and no other tab was captured in its place. | `browser_tabs` `list`, then capture again if the tab is still there. |
@@ -245,42 +247,23 @@ reached the target; if none did, the click is reported as `BROWSER_INPUT_UNCONFI
 and never repeated. If that check could not be installed or read back (for example the
 click navigated), the result says `BROWSER_INPUT_NOT_VERIFIED`: the click went out once
 and its delivery is unknown. Checking and unchecking also verify the new state
-(upstream). A click goes out at most once per call, counted from the moment it is
-dispatched: if Playwright would send it again in the same call (it does for a checkbox
-replaced right after the click that still shows the old state, and after any error once
-the click began going out, such as Chrome failing to answer its mouse release), the call
-ends with Playwright's timeout error instead, and the click is not repeated. A click that
-went out in an attempt that then failed is reported as `BROWSER_INPUT_NOT_VERIFIED` with
-that failure. What happens before the click goes out (the checks above, pressing
-modifier keys) is retried as upstream retries it, and so is a click upstream's hit-target
-test caught inside the page before any of its handlers saw it.
+(upstream).
 
-### The agent's pointer mark
-
-Where the agent's last pointer input in a tab went is shown in that tab as a small pink
-arrow, its tip on the exact point Chrome was given: every click, double click, hover and
-both ends of a drag, also inside an iframe (the point is in the main page's viewport, the
-frame's offset included). Typing, keys, `browser_select_option`, `browser_fill_form` and
-`browser_drop` (a synthetic drop event) have no point and show none.
-
-- It is drawn by Chrome's DevTools overlay through the extension's existing debugger
-  session, after the input has settled: no element is added to the page, page scripts do
-  not see it, and it takes no clicks. Drawing never delays, blocks or repeats an input; if
-  Chrome refuses the overlay, there is simply no mark (asked again in the tab's next
-  document).
-- A background tab paints nothing until it is looked at: the owner sees the mark when they
-  switch to that tab, for 15 s after the input. It goes earlier with the agent's next input
-  in that tab, a new document there, `browser_disconnect`, or when the connection ends.
-  Chrome may also drop it when a real mouse moves over that tab.
-- `browser_take_screenshot` first hides the mark in the tab it actually captures (the tab
-  upstream hands to the capture, or the one named by `tabHandle`), draws none there while
-  it runs, also for an input that starts meanwhile in a tab that had no mark yet, and shows
-  the current one again after. A mark counts as possibly on screen from the moment it is
-  sent, also if Chrome refuses or does not answer, until Chrome confirms a hide. If that is
-  not confirmed within 1 s, the capture still goes ahead and its result says the image may
-  show the mark and where. Neither this hide nor the one at disconnect waits for an input
-  still in progress. The discarded frame captured before a first input does not wait for
-  any of this.
+A click goes out at most once per call, and it counts as sent from just before it is
+dispatched. Playwright would send it again in the same call in two cases: for a checkbox
+replaced right after the click that still shows the old state, and after an error at or
+after that point, such as Chrome failing to answer its mouse release or the modifier keys
+not being restored. In both the click is not repeated, and the call ends with Playwright's
+timeout error instead. An attempt that failed at or after that point is also reported as
+`BROWSER_INPUT_NOT_VERIFIED`, with the first line of that failure, whichever error ends
+the call. That report does not say the click was sent: the click may have reached the page
+in full, in part or not at all. A double click is one input in this sense: neither of its
+two presses is sent again. What comes before that point (the checks above, pressing
+modifier keys) is retried as upstream retries it, and so is a click that upstream's
+hit-target check answers it stopped inside the page. That check stops the click's events
+in a capture listener on the window, ahead of the page's handlers on the target; a capture
+listener the page put on the window earlier may still have seen them, as it could before
+release 0.5.1.
 
 ## Downloads
 
@@ -482,7 +465,10 @@ the route are not judged; the agent cannot act in that moment.
   (whether Chrome hands over a frame of a tab that is not visible on that path was not shown: a
   capture it does not answer ends in Playwright's 5 s timeout, with no image). Those checks did not use stable Chrome, the pinned 157
   browser or the Web Store extension build; the download checks above used the Web Store build
-  0.5.0. Windows/Linux desktops, hardware input and real signed-in sites were not tested. The
+  0.5.0. That a click is not sent again once its dispatch was reached (release 0.5.1) was checked only
+  on Playwright's pinned pointer path and mouse with a stand-in page and session: no browser
+  was made to lose an answer, and how often Chrome does is not known. Windows/Linux desktops,
+  hardware input and real signed-in sites were not tested. The
   headed evidence includes corrected interpretation of saved focus records, not a clean pass
   of every original test assertion or proof of all possible focus changes.
 - **Popups can bring Chrome forward.** In both headless and headed CfT 153, trusted clicks
@@ -490,28 +476,6 @@ the route are not judged; the agent cannot act in that moment.
   simulated owner's tab. In the headed session they also brought the Chrome application
   forward. `browser_tabs new` stayed inactive. This skill does not block page-opened popups,
   change the extension or switch anything back; it cannot promise uninterrupted foreground work.
-- **The pointer mark: headless evidence only.** Its order and failure rules are tested
-  offline against Playwright's pinned pointer path and a stand-in session. One headless run
-  of this server with the Web Store extension 0.5.0 (unpacked, disposable profile, Chrome for
-  Testing 151, local fixture) showed the relay passing the overlay commands, the mark in a
-  hidden agent tab at the dispatch point (top level, a cross-site iframe, CSS zoom, a scrolled
-  page): in the observer's frames the arrow's 1 px white outline covers the dispatch-point
-  pixel, its top-left outline pixel 1.1 to 1.4 px from the point, and the pink fill begins
-  3.2 to 3.6 px from it. Also no change to the page's DOM, a `tabHandle` capture without it,
-  the mark back after that capture, and gone after 15 s and after `browser_disconnect`, while
-  text typed into the shared tab arrived intact. In the same run, as with the release before
-  this mark, a click on a button in a cross-site iframe of that hidden tab was reported
-  `BROWSER_INPUT_UNCONFIRMED`: the mark shows where input was sent, not that it arrived. After
-  the review fixes, one headless run of this release with the Web Store build Chrome now
-  serves, 0.6.0 (relay protocol 2; unpacked, disposable profile, Chrome for Testing 151)
-  repeated these, with the mark's position read through a calibration square and compared
-  with each click's own coordinates (within 1.5 CSS px once the fill's offset under the
-  outline, measured on the first click, is taken off), the first capture of a tab with no
-  mark clean, whole copies of a test string typed into the shared tab arriving intact with
-  no focus or visibility change there, and, after one deliberate switch to the agent's tab,
-  the mark of a click made while it was hidden in its visible frame. Not observed: headed or
-  stable Chrome, the owner looking at the tab, browser zoom, HiDPI, a real mouse over the
-  tab, hardware input, and a lost (rather than ended) connection.
 - **One connection per server process.** A host timeout, restart or cold resume starts
   a new process, which needs a new approval.
 - **Navigation is bounded for the host's default timeout.** A navigation gives up at 45 s, plus
