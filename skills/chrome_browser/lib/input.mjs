@@ -142,10 +142,12 @@ export function unverifiedInputMessage(actionName, verdict, detail = '') {
   return `BROWSER_INPUT_NOT_VERIFIED: the ${actionName} was sent once and not repeated, but whether it reached the target is unknown: ${why}. ${next}`;
 }
 
-// For a click whose result is handed back while the click is still under way (upstream returns as soon as a dialog or a
-// file chooser opens): there is no verdict yet, and the one read later is reported in no result.
-export function pendingInputMessage() {
-  return 'BROWSER_INPUT_NOT_VERIFIED: a dialog or a file chooser opened and this result was returned before the click\'s delivery check answered, so it does not say whether the click reached its target, and no later result will. Do not repeat the click: handle what opened, then take a fresh browser_snapshot to see its effect before deciding what to do next.';
+// For a click whose result is written with no verdict of its own recorded. Upstream hands a call back as soon as a
+// dialog or a file chooser opens, with its click still under way or not yet dispatched, and a verdict recorded for that
+// click later reaches no result. The note says only what this result does not know: not that the click was sent, that
+// anything opened, or what the click did.
+export function noVerdictInputMessage() {
+  return 'BROWSER_INPUT_NOT_VERIFIED: no delivery verdict for this click was recorded when this result was written, so the result does not say whether the click was dispatched or reached its target; the click may still be under way, and no later result will report it. Do not repeat the click before looking: handle a dialog or a file chooser if one is open, then take a fresh browser_snapshot and decide from what the page shows.';
 }
 
 // The first line of why an attempt failed, for the result's note. It is Chrome's or the relay's own text, so the relay's

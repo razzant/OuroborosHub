@@ -19,7 +19,7 @@ import { SKILL, NODE_MODULES, requirePinnedInstall } from './helpers/env.mjs';
 import { startMockGuard } from './helpers/mock_guard.mjs';
 import { connectFakeChrome } from './helpers/fake_chrome.mjs';
 import { parseGuardEndpoint } from '../../skills/chrome_browser/lib/guard.mjs';
-import { createPointerHooks, NOT_SENT_AGAIN, pendingInputMessage, unverifiedInputMessage } from '../../skills/chrome_browser/lib/input.mjs';
+import { createPointerHooks, NOT_SENT_AGAIN, noVerdictInputMessage, unverifiedInputMessage } from '../../skills/chrome_browser/lib/input.mjs';
 import { applyUnifiedDiff } from '../../skills/chrome_browser/lib/patch.mjs';
 import { loadPinnedPlaywright, loadPinnedUtils, PINS } from '../../skills/chrome_browser/lib/pinned.mjs';
 import { createServerCore } from '../../skills/chrome_browser/lib/server.mjs';
@@ -199,6 +199,19 @@ function assertUnknownEffectNote(note, action = 'click') {
   assert.match(note, /in full, in part or not at all/, note);
   assert.match(note, /browser_snapshot/, note);
   assert.doesNotMatch(note, SAYS_SENT);
+  assert.ok(note.length <= 500 && !note.includes('\n'), `one bounded line: ${note.length} characters`);
+}
+// The note of a click whose result holds no verdict of its own. It states what the result does not know and sends the
+// reader to the page. It does not say that the click was sent, that something opened or is open, or what the click did.
+function assertNoVerdictNote(note) {
+  assert.match(note, /^BROWSER_INPUT_NOT_VERIFIED: /, note);
+  assert.match(note, /does not say whether the click was dispatched or reached its target/, note);
+  assert.match(note, /no later result will report it/, note);
+  assert.match(note, /Do not repeat the click before looking/, note);
+  assert.match(note, /browser_snapshot/, note);
+  assert.doesNotMatch(note, SAYS_SENT);
+  assert.doesNotMatch(note, /\bopened\b|\bconfirmed\b|\bnot repeated\b/, note);
+  assert.match(note, /a dialog or a file chooser if one is open/, 'a dialog is named only as a possibility');
   assert.ok(note.length <= 500 && !note.includes('\n'), `one bounded line: ${note.length} characters`);
 }
 
@@ -435,8 +448,10 @@ test('a failure before the click is dispatched is still retried; no answer of th
   assert.deepEqual(before.sent, ONE_CLICK, 'the click went out once, on the retry');
   assert.deepEqual(before.deliveries.map((entry) => entry.verdict), ['confirmed']);
 
-  // The two answers the pinned check has besides "done": what it saw at the point, and that the element was detached.
-  // Upstream retries on each (its pointer retry on the first, the frame's own on the second).
+  // Read back after the input, the pinned check answers "done" or what it saw at the click's point (a test below runs
+  // it), and upstream's pointer retry starts over on the second. 'error:notconnected' is an answer of the check's
+  // setup, which its stop() never gives. It is stated here for the read-back as a synthetic answer, to take the other
+  // way upstream starts a click over: the frame's own retry for a detached element. Neither sends the click again.
   const retriedOn = { 'intercepts pointer events': STOPPED_IN_PAGE, 'element was detached from the DOM, retrying': 'error:notconnected' };
   for (const [logged, interceptorAnswer] of Object.entries(retriedOn)) {
     const answered = await realClick({ fixture: { intercepted: 1, interceptorAnswer } });
@@ -606,12 +621,12 @@ test('upstream\'s hit-target check runs as it is: a point covered before the cli
   assert.deepEqual(replaced.deliveries.map((entry) => [entry.verdict, entry.detail]), [['interrupted', '']], 'the same report as for the click the check did stop');
   assertUnknownEffectNote(unverifiedInputMessage('click', 'interrupted', replaced.deliveries[0].detail));
 
-  // The check the patched bundle sets up on that page is upstream's own object, a stop() and nothing more. A replaced
-  // one answers as if nothing had happened to it, and stopping it leaves the one that replaced it installed.
+  // The check the patched bundle sets up on that page is upstream's own. A replaced one answers as if nothing had
+  // happened to it, and stopping it leaves the one that replaced it installed.
   const { page } = replaced;
   const first = page.setup(page.button);
   const second = page.setup(page.other);
-  assert.deepEqual([Object.keys(first), first.stop(), page.installed()], [['stop'], 'done', true]);
+  assert.deepEqual([first.stop(), page.installed()], ['done', true]);
   assert.deepEqual([second.stop(), page.installed()], ['done', false]);
   page.covered = true;
   assert.deepEqual([page.setup(page.button), page.installed()], ['<div id="cover"></div>', false], 'a covered point is answered at setup, with nothing installed');
@@ -1063,7 +1078,8 @@ test('over Playwright\'s own channel: a call is told of its own clicks only, als
   assert.match(textOf(ask), /### Modal state\n.*"confirm" dialog with message "Sure\?".*browser_handle_dialog/);
   assert.deepEqual(hooks.deliveriesSince(askMark), [], 'the click is still under way when its call returns');
   // The result says so, in place of a verdict it does not have: with no note it would read as a confirmed click.
-  assert.equal(noteOf(ask), pendingInputMessage());
+  assertNoVerdictNote(noteOf(ask));
+  assert.equal(noteOf(ask), noVerdictInputMessage());
   assert.doesNotMatch(textOf(ask), SAYS_SENT);
   // The dialog's call is held where upstream waits for the page to settle after the answer.
   const settling = deferred();
@@ -1090,6 +1106,60 @@ test('over Playwright\'s own channel: a call is told of its own clicks only, als
   assert.ok(late.call !== undefined && !recorded.some((entry) => entry.call === late.call));
 });
 
+// The dialog a click opened can be gone again before the click's result is written, with the page still not having
+// answered the delivery check: the owner answers it in Chrome, say. Here Chrome reports it closed as upstream starts to
+// write the result of the call it handed back, so nothing in that result shows a dialog. The result has no verdict of its
+// own either way, and says so in the same words as with the dialog open. Read only while a dialog stood open in the tab,
+// the missing verdict left such a result without a note, and it read as a confirmed click.
+test('over Playwright\'s own channel: a click handed back with no verdict says so also when the dialog it opened is gone before its result is written', async (t) => {
+  const { core, chrome, tab, says, hooks, element, mouseEvents } = await serverOverTheChannel(t);
+  const answer = deferred();
+  element('#ask', { probe: async () => ({
+    _objectId: 'probe',
+    evaluate: async (read) => {
+      await answer.promise;
+      return read({ stop: () => [{ type: 'click', onTarget: true }] });
+    },
+    dispose() {},
+  }) });
+  says.onCommand = (method, params) => {
+    if (method === 'Input.dispatchMouseEvent' && params.type === 'mouseReleased')
+      chrome.emit(TAB, 'Page.javascriptDialogOpening', { url: 'https://allowed.example/start', message: 'Sure?', type: 'confirm', hasBrowserHandler: false, defaultPrompt: '' });
+  };
+  // Upstream reads the tab's dialogs first when it writes a result (Tab.captureSnapshot). The stand-in Chrome reports the
+  // dialog closed just before that; when it does is this test's statement.
+  const { captureSnapshot } = tab;
+  let openAtHandBack = -1;
+  tab.captureSnapshot = async function(...args) {
+    openAtHandBack = tab.modalStates().length;
+    chrome.emit(TAB, 'Page.javascriptDialogClosed', { result: true, userInput: '' });
+    await until(() => !tab.modalStates().length, 'upstream to hear that the dialog closed');
+    return await captureSnapshot.apply(this, args);
+  };
+  const mark = hooks.deliveryMark();
+  const result = await core.callTool('browser_click', { target: '#ask' });
+  says.onCommand = null;
+  delete tab.captureSnapshot;
+  assert.equal(openAtHandBack, 1, 'upstream handed the call back for the dialog');
+  assert.equal(result.isError, undefined, textOf(result));
+  assert.deepEqual(mouseEvents(), ONE_CLICK);
+  assert.deepEqual(hooks.deliveriesSince(mark), [], 'the click has no verdict when its result is written');
+  assert.doesNotMatch(textOf(result), /Modal state|dialog with message/, 'nothing in the result shows a dialog');
+  assertNoVerdictNote(noteOf(result));
+  assert.equal(noteOf(result), noVerdictInputMessage(), 'the one note, as with the dialog open');
+  // The page answers afterwards. The verdict stays with the click's own call, and the next call's result has none of it.
+  answer.resolve();
+  await until(() => hooks.deliveriesSince(mark).length, 'the verdict of the click');
+  const [late] = hooks.deliveriesSince(mark);
+  assert.equal(late.verdict, 'confirmed');
+  element('#next', { probe: [{ type: 'pointerdown', onTarget: true }] });
+  const next = await core.callTool('browser_click', { target: '#next' });
+  assert.equal(next.isError, undefined, textOf(next));
+  assert.doesNotMatch(textOf(next), /Input delivery|BROWSER_INPUT/);
+  assert.deepEqual(hooks.deliveriesSince(mark).map((entry) => [entry.verdict, entry.call === late.call]), [['confirmed', true], ['confirmed', false]]);
+  assert.deepEqual(mouseEvents(), [...ONE_CLICK, ...ONE_CLICK], 'neither click was sent again');
+});
+
 // A click that opens a dialog, and whose attempt is known to have ended at the dispatch when its result is written: Chrome
 // answers the release with an error. Upstream still hands the call back for the dialog, as a success. The result is an
 // error that says what is known of the click, and it keeps the dialog, which has to be handled either way.
@@ -1104,9 +1174,24 @@ test('over Playwright\'s own channel: a click known to have failed when its resu
       chrome.emit(TAB, 'Page.javascriptDialogOpening', { url: 'https://allowed.example/start', message: 'Sure?', type: 'confirm', hasBrowserHandler: false, defaultPrompt: '' });
   };
   says.answer = (method, params) => (release(method, params) ? new Error(failure) : undefined);
+  // That the attempt has ended when the result is written is this test's statement: upstream starts to write the result
+  // of the call it handed back (Tab.captureSnapshot) once Chrome's answer to the release has reached the click.
+  const { captureSnapshot } = tab;
+  tab.captureSnapshot = async function(...args) {
+    await until(() => hooks.deliveriesSince(0).length, 'the end of the attempt');
+    return await captureSnapshot.apply(this, args);
+  };
+  // The Playwright call the click belongs to, which goes on after the tool call was handed back (see the end).
+  let clickCall;
+  const { beforePerform } = hooks;
+  hooks.beforePerform = (handle, progress, action) => {
+    clickCall = progress;
+    return beforePerform(handle, progress, action);
+  };
   const result = await core.callTool('browser_click', { target: '#ask' });
   says.onCommand = null;
   says.answer = null;
+  delete tab.captureSnapshot;
   const text = textOf(result);
   assert.equal(result.isError, true, text);
   assert.match(text, /^### Error\nBROWSER_INPUT_NOT_VERIFIED: /);
@@ -1124,6 +1209,12 @@ test('over Playwright\'s own channel: a click known to have failed when its resu
   assert.doesNotMatch(textOf(dialog), /Input delivery|BROWSER_INPUT/);
   assert.deepEqual(chrome.cdp('Page.handleJavaScriptDialog').map((params) => params.accept), [true]);
   assert.deepEqual(mouseEvents(), ONE_CLICK, 'the click went out again once the dialog was gone');
+  // Upstream goes on trying the failed click until the deadline of its own call, and this server refuses it each time.
+  // The test ends when that call has ended: the patched bundle is one for this file, and it would hand a click still
+  // being tried to the hooks of the next test's server.
+  await until(() => clickCall.signal.aborted, 'the deadline of the click\'s own call');
+  assert.deepEqual(mouseEvents(), ONE_CLICK, 'the click went out again before its call ended');
+  assert.deepEqual(hooks.deliveriesSince(0).map((entry) => entry.verdict), ['interrupted']);
 });
 
 // The deadline is the dispatcher's own: upstream's 5 s action timeout, shortened here. Release 0.5.0 sent the whole click to

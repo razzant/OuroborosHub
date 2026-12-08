@@ -207,7 +207,7 @@ owner's shared tab and tabs a page opened stay open.
 | `BROWSER_GUARD_REQUIRED` / `_INVALID` / `_NOT_ARMED` | The host's request guard is not configured (`_REQUIRED`); the host set it up without a usable address or token (`_INVALID`, reported by `browser_connect` before any link is made); or it did not confirm the route after approval (`_NOT_ARMED`). | Report it; it is a setup or host problem. |
 | `BROWSER_INPUT_NOT_READY` | Chrome produced no frame for the tab; no input was sent. | Retry once later or report. |
 | `BROWSER_INPUT_UNCONFIRMED` | Chrome accepted a click but the page saw no trusted event at the target. It was not sent again. | `browser_snapshot`, then decide. |
-| `BROWSER_INPUT_NOT_VERIFIED` | A click's effect is unknown, and it was not repeated. The click went out once and its delivery could not be checked (the page refused the check, or the document changed, for example because the click navigated); or its attempt ended at or after the point where the click is dispatched, and the click may have reached the page in full, in part or not at all (a `browser_click` is then an error); or a dialog or a file chooser opened and the result was returned before the page had answered the check. | Handle a dialog or a file chooser that opened, then `browser_snapshot` to see the click's effect. |
+| `BROWSER_INPUT_NOT_VERIFIED` | A click's effect is unknown, and it was not repeated. The click went out once and its delivery could not be checked (the page refused the check, or the document changed, for example because the click navigated); or its attempt ended at or after the point where the click is dispatched, and the click may have reached the page in full, in part or not at all (a `browser_click` is then an error); or a `browser_click` returned without an error and with no verdict recorded for its click, as when upstream returns the call because a dialog or a file chooser opened: that result does not say whether the click was dispatched. | Do not repeat the click before looking: handle a dialog or a file chooser if one is open, then `browser_snapshot`, and decide from what the page shows. |
 | `BROWSER_TAB_CHANGED` | The tab this call was checked for closed, or stopped being current, while the host was being asked. Nothing was done, in it or in the tab current now. For a screenshot with `tabHandle`: a navigation committed in the named tab while the host was being asked, and no capture was attempted. | `browser_snapshot` to see which tab is current, then decide. A screenshot with `tabHandle` can be called again. |
 | `BROWSER_TAB_HANDLE_UNKNOWN` | `browser_take_screenshot` got a `tabHandle` that names no open tab of this connection: its tab closed or was detached (also while the host was being asked), or the value is from before the last `browser_connect` or is not a handle. No capture was attempted, and no other tab was captured in its place. | `browser_tabs` `list` for the tabs and handles there are now. |
 | `BROWSER_TAB_CAPTURE_WITHHELD` | A screenshot with `tabHandle` was attempted, and nothing it returned is passed on: before the result could be returned, a navigation committed in that tab (even back to the same address), the tab closed or was detached, the connection ended or changed, or the server could not remove upstream's copy of the capture. No image, and no other tab was captured in its place. | `browser_tabs` `list`, then capture again if the tab is still there. |
@@ -268,6 +268,13 @@ ends with that error, and a click the page confirmed gets no report. So after a 
 ended in a timeout, take `browser_snapshot` before clicking again. A double click is one
 input in this sense: neither of its two presses is sent again.
 
+A click with `modifiers` can leave those keys held. Upstream presses them before the click and
+releases them only once the click's input has returned without an error, so an attempt that
+fails in between (Chrome did not answer a mouse event, say, or the call's time ran out while
+the delivery check was being installed) ends with them still pressed in that tab, and mouse
+and key input sent there afterwards carries them. The server sends no key by itself to release
+them, and no way to release them was tested.
+
 What comes before that point is retried as upstream retries it: the checks above, among them
 the hit-target test made when upstream sets its check up (a point covered then gets no input),
 and pressing modifier keys. The point itself is a one-way boundary: nothing the page says
@@ -282,16 +289,19 @@ tried again after the cover has gone: the call ends with its timeout and
 
 A call whose time ran out while the delivery check was being installed ends without sending
 the click. Calls can overlap, and a delivery report appears only in the result of the call
-that made the click, as far as it is known when that result is written. A `browser_click` is
+that made the click. It is read once, after every wait of that call (a download capture's
+included), and says what is known as the result is written. A `browser_click` is
 an error when by then the page is known to have recorded no trusted event at the target
 (`BROWSER_INPUT_UNCONFIRMED`), or the attempt is known to have ended at or after the dispatch
 before the check was read; the error keeps what the result otherwise holds, such as an open
-dialog or a capture's report and copies. When a `browser_click` opens a
-dialog or a file chooser before the page has answered the check, upstream returns its call at
-once, with what opened. That result says `BROWSER_INPUT_NOT_VERIFIED` without being an error: it
-does not say whether the click reached its target, and the answer that comes once the dialog is
-gone is given in no result, `browser_handle_dialog`'s included. Handle what opened, then take
-`browser_snapshot`.
+dialog or a capture's report and copies. Upstream returns a `browser_click` call as soon as a
+dialog or a file chooser opens in its tab, whether or not its click has ended; the click may
+not have been dispatched yet. A result that is not an error and holds no verdict for its click
+when it is written says `BROWSER_INPUT_NOT_VERIFIED`, whether or not anything is still open by
+then (the owner may have answered a dialog in Chrome meanwhile). It does not say whether the
+click was dispatched or reached its target, and a verdict recorded later is given in no result,
+`browser_handle_dialog`'s included. Do not repeat the click before looking: handle a dialog or
+a file chooser if one is open, then take `browser_snapshot`.
 
 ## Downloads
 
@@ -339,8 +349,9 @@ in the tab it acts in:
   page's are, before anything of a response is returned.
 - The server waits at most 15 s, less only once Chrome has ended each document request begun while
   the call ran, a response was passed on unshown or a download began, and as many downloads as such
-  responses have begun and ended: a click that only loads a page waits all 15 s. A click that opens
-  a dialog or a file chooser does not wait: its call returns with what opened and what had come by then.
+  responses have begun and ended: a click that only loads a page waits all 15 s. A dialog or a
+  file chooser that opens does not end the wait, since a copy can come while it stands open: a
+  click that only opens one waits all 15 s too.
 
 The result lists each response (method, status, address, media type) with its **copy**
 (`N bytes, sha256 ...`, attached as an embedded resource `chrome-browser://download/<n>/<sha256>`
@@ -351,13 +362,15 @@ returned, or `unknown` when Chrome reported nothing. Chrome does not report whic
 download comes from, so no download is tied to a copy, even with one of each, and where Chrome
 saved a file is not known here. A response still being read when the wait ends is said
 apart (Chrome gets it once read; whether the click made it is not known). After a click that did not
-fail, a result without a copy says that a page or a download may still follow and that the click must
-not be repeated. It calls the click sent only if the page had confirmed its delivery when the result
-was written, and otherwise says that the delivery was not confirmed. A click the page recorded no
-trusted event for, or whose attempt is known to have ended at or after the dispatch before its delivery
-check was read, makes the call an error as it does without a capture, and the report and any copy stay
-in that error. After a failed click the result is the error,
-then what had already come if anything had, and it does not say whether the click went out.
+fail, a result without a copy says that a page or a download may still come and that the click must
+not be repeated. This report is about responses, downloads and the wait only: it does not say whether
+the click was delivered. That is said once for the whole result, as without a capture and after the
+report was written. A click the page confirmed adds nothing. A click the page recorded no trusted
+event for, or whose attempt is known to have ended at or after the dispatch before its delivery check
+was read, makes the call an error, and the report and any copy stay in that error. A click with no
+verdict when the result is written gets the `BROWSER_INPUT_NOT_VERIFIED` note. After a failed click
+the result is the error, then what had already come if anything had, and it does not say whether the
+click went out.
 
 The copies travel base64-encoded in one JSON-RPC line, about 4/3 of their size, and a line holds at
 most the runtime's longest string (536,870,888 characters with 64-bit Node 24, a little over 19 copies
@@ -501,12 +514,15 @@ the route are not judged; the agent cannot act in that moment.
   0.5.0. That a click is not sent again once its dispatch was reached (whatever upstream's
   hit-target check answers afterwards), that a call whose time ran out while the delivery
   check was being installed sends none and one whose time ran out while it was read back ends with
-  its timeout, that a delivery report goes only to its own call, and what a click's result says
-  under a dialog and in a capture's report (release 0.5.1) was checked only on Playwright's pinned
-  pointer path, mouse, page-side hit-target check, MCP tools and in-process channel with a stand-in
-  page and session: no browser was made to lose an answer, to cover a target while it was clicked,
-  to open a dialog or to run two pointer actions at once, and how often any of these happens is not
-  known. Windows/Linux desktops,
+  its timeout, that a delivery report goes only to its own call, and what the result of a click
+  with no verdict says, its dialog still open or already gone (release 0.5.1), was checked only on
+  Playwright's pinned pointer path, mouse, page-side hit-target check, MCP tools and in-process
+  channel with a stand-in page and session: no browser was made to lose an answer, to cover a target
+  while it was clicked, to open a dialog or to run two pointer actions at once, and how often any of
+  these happens is not known. That a capture keeps its wait under a dialog and returns a copy that
+  comes meanwhile, and that its report leaves the click's delivery to the result, was checked with
+  stand-ins for Chrome and for the click. That modifier keys can stay held after a failed attempt
+  is read from the pinned code and was not observed in a browser. Windows/Linux desktops,
   hardware input and real signed-in sites were not tested. The
   headed evidence includes corrected interpretation of saved focus records, not a clean pass
   of every original test assertion or proof of all possible focus changes.
