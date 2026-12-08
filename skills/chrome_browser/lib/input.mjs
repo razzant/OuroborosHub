@@ -48,8 +48,11 @@
 // with that error too (afterPerform throws it; Playwright does not retry it). Taken for a probe
 // the page could not answer, it was swallowed: a double click, after which upstream waits for
 // nothing more, then finished as a success past its deadline. Without a verdict such an attempt is
-// recorded as interrupted; a verdict already read stays as it is, and a later failure of the call
-// (upstream's wait for a navigation, say) changes none.
+// recorded as interrupted; a verdict already read stays as it is, and a later failure of the attempt
+// (upstream's wait for a navigation the click started outlasting the call, say) changes none. That
+// failure is kept beside the verdict as a fact of its own (attemptFailed). Mostly the call ends with
+// it as upstream's own error; upstream also hands a call back as soon as a dialog or a file chooser
+// opens, and a failure of the click after that is in no error of the call, so the result says it.
 //
 // Tool calls are not serialized, so two can be under way at once. Each verdict is kept with the
 // tool call its attempt was made for (currentCall), and a call's result carries only its own. They
@@ -150,6 +153,16 @@ export function noVerdictInputMessage() {
   return 'BROWSER_INPUT_NOT_VERIFIED: no delivery verdict for this click was recorded when this result was written, so the result does not say whether the click was dispatched or reached its target; the click may still be under way, and no later result will report it. Do not repeat the click before looking: handle a dialog or a file chooser if one is open, then take a fresh browser_snapshot and decide from what the page shows.';
 }
 
+// For an attempt that threw after its delivery verdict was recorded, in a result that does not hold that error itself
+// (see the header). The verdict stands: only a confirmed click, which has no note of its own, is said here to have
+// reached its target. The failure's first line is quoted as it came; nothing says the click was sent again.
+export function actionFailedInputMessage(actionName, verdict, failure = '') {
+  const lead = verdict === DELIVERY.confirmed
+    ? `the ${actionName} reached its target, and the action then`
+    : `after its delivery check, the ${actionName} action`;
+  return `BROWSER_INPUT_ACTION_FAILED: ${lead} ended in an error${failure ? ` (${failure})` : ''}. The ${actionName} was not repeated. Before clicking again, handle a dialog or a file chooser if one is open, then take a fresh browser_snapshot and decide from what the page shows.`;
+}
+
 // The first line of why an attempt failed, for the result's note. It is Chrome's or the relay's own text, so the relay's
 // one-time addresses are redacted before the line is cut (a cut first could leave part of one).
 function failureDetail(error) {
@@ -188,7 +201,9 @@ export function createPointerHooks({ gapMs = STABLE_GAP_MS, currentCall = () => 
   const sent = new WeakSet();
   const record = (attempt, verdict, seen = [], detail = '') => {
     deliverySeq += 1;
-    const entry = { seq: deliverySeq, call: attempt.call, action: attempt.action.name, verdict, seen, detail };
+    // thenFailed, failure: the attempt threw after this verdict was recorded, and that error's first line (attemptFailed).
+    const entry = { seq: deliverySeq, call: attempt.call, action: attempt.action.name, verdict, seen, detail, thenFailed: false, failure: '' };
+    attempt.entry = entry;
     deliveries.push(entry);
     if (deliveries.length > DELIVERY_LOG_SIZE)
       deliveries.shift();
@@ -197,10 +212,10 @@ export function createPointerHooks({ gapMs = STABLE_GAP_MS, currentCall = () => 
     const own = byCall.get(attempt.call) ?? [];
     byCall.set(attempt.call, own);
     own.push(entry);
-    // A call that clicked more often than is kept loses its oldest confirmed click first: that one adds no note to the
-    // result, and every other verdict does.
+    // A call that clicked more often than is kept loses its oldest confirmed click that did not fail afterwards first:
+    // that one adds no note to the result, and every other one can.
     if (own.length > DELIVERY_LOG_SIZE)
-      own.splice(Math.max(0, own.findIndex((kept) => kept.verdict === DELIVERY.confirmed)), 1);
+      own.splice(Math.max(0, own.findIndex((kept) => kept.verdict === DELIVERY.confirmed && !kept.thenFailed)), 1);
   };
   return {
     // For the tool result: verdicts recorded after a mark taken before the call, of that call's own attempts when the
@@ -248,8 +263,9 @@ export function createPointerHooks({ gapMs = STABLE_GAP_MS, currentCall = () => 
         throw progress.signal.reason;
       }
       // settled: this attempt's verdict is recorded (afterPerform). detail: why it threw at or after the dispatch
-      // (attemptFailed). call: whose attempt this is, read here once, for the verdict it ends with.
-      const attempt = { handle: null, released: false, action, progress, settled: false, detail: '', call: currentCall() };
+      // (attemptFailed). call: whose attempt this is, read here once, for the verdict it ends with. entry: that verdict
+      // as recorded.
+      const attempt = { handle: null, released: false, action, progress, settled: false, detail: '', call: currentCall(), entry: null };
       if (!probe || typeof probe !== 'object' || !probe._objectId) {
         // The click still goes out once, and its delivery stays unverified (afterPerform, or releaseProbe if it fails).
         progress.log('  delivery probe unavailable; the click proceeds without it');
@@ -308,10 +324,17 @@ export function createPointerHooks({ gapMs = STABLE_GAP_MS, currentCall = () => 
 
     // The attempt threw at or after the point where its click is dispatched (patch hunk 5): the click itself, restoring
     // the modifiers, the call's deadline. Keeps why, for the result's note. Called synchronously, before releaseProbe;
-    // never throws.
+    // never throws. A verdict already recorded for the attempt is not changed: that the attempt then threw (upstream's
+    // wait for what the click started ran into the call's end, say) is kept with it, as a second fact.
     attemptFailed(probe, error) {
-      if (probe && !probe.detail)
+      if (!probe)
+        return;
+      if (!probe.detail)
         probe.detail = failureDetail(error);
+      if (probe.settled && probe.entry && !probe.entry.thenFailed) {
+        probe.entry.thenFailed = true;
+        probe.entry.failure = probe.detail;
+      }
     },
 
     // Every attempt that reached beforePerform ends here, however it ended (the patched finally): thrown, or returned to

@@ -767,9 +767,11 @@ test('a call that ends while the delivery check is read back ends with its own e
   const changed = await controlledClick({ action: 'dblclick', timeoutMs: 5000, fixture: { probe: 'unreadable' } }).ended;
   assert.deepEqual([changed.outcome, changed.sent, changed.verdicts], ['resolved', ONE_DOUBLE_CLICK, ['probe_unreadable']]);
   // The page confirmed the click, and upstream's wait for what the click started (a navigation) then outlasts the
-  // call. Playwright's timeout ends it; the verdict stays "confirmed", and nothing unknown is reported for it.
+  // call. Playwright's timeout ends it; the verdict stays "confirmed", and nothing unknown is reported for it. That the
+  // attempt then failed is kept beside the verdict, for a result that would not show it (a call upstream had handed back).
   const slow = await controlledClick({ timeoutMs: 400, fixture: { settle: (progress) => progress.race(new Promise(() => {})) } }).ended;
   assert.deepEqual([slow.outcome, slow.sent, slow.verdicts], ['rejected: Timeout 400ms exceeded.', ONE_CLICK, ['confirmed']]);
+  assert.deepEqual(slow.deliveries.map((entry) => [entry.thenFailed, entry.failure, entry.detail]), [[true, 'Timeout 400ms exceeded.', '']]);
 
   // The hook alone, in a call that has ended (Playwright aborts the progress signal with the error the call ends with),
   // through what the patched code does with an attempt that throws: attemptFailed, then releaseProbe.
@@ -857,6 +859,16 @@ test('a call keeps its own verdicts whatever the calls beside it record, and its
   for (let index = 0; index < 52; index += 1)
     await click(unlucky, [{ type: 'click', onTarget: false, index }]);
   assert.deepEqual(hooks.deliveriesSince(mark, unlucky).map((entry) => [entry.verdict, entry.seen[0].index]), Array.from({ length: 50 }, (unused, index) => ['denied', index + 2]));
+  // A confirmed click whose attempt failed afterwards can add a note too, and stays ahead of those that went through.
+  const late = {};
+  current = late;
+  const failing = await hooks.beforePerform({ _evaluateHandleInUtility: async () => ({ _objectId: 'probe', evaluate: async (read) => read({ stop: () => onTarget }), dispose() {} }) }, progress(), { name: 'click' });
+  await hooks.afterPerform(null, progress(), { name: 'click' }, failing);
+  hooks.attemptFailed(failing, new Error('QA: the navigation did not finish'));
+  hooks.releaseProbe(failing);
+  for (let index = 0; index < 55; index += 1)
+    await click(late, onTarget);
+  assert.deepEqual(hooks.deliveriesSince(mark, late).map((entry) => [entry.verdict, entry.failure]), [['confirmed', 'QA: the navigation did not finish'], ...Array(49).fill(['confirmed', ''])]);
   // A call named by something that cannot key the per-call list is read from the short log, as before.
   await click('named-by-a-string', []);
   assert.deepEqual(verdicts('named-by-a-string'), ['denied']);

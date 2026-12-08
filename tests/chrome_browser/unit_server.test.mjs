@@ -17,7 +17,7 @@ import { loadPinnedPlaywright, PINS } from '../../skills/chrome_browser/lib/pinn
 import { argumentRefusal, createServerCore, describePrivateFiles, describeSavedBody, imageTypeOf, upstreamConfig, MAX_RESPONSE_IMAGE_BYTES, MAX_RESPONSE_BODY_BYTES, NAVIGATION_TIMEOUT_MS } from '../../skills/chrome_browser/lib/server.mjs';
 import { MAX_DOCUMENT_ADDRESSES } from '../../skills/chrome_browser/lib/connection.mjs';
 import { DOWNLOAD_MAX_BYTES, MAX_BEGINS, MAX_CHAINS, MAX_RESPONSES, RESPONSE_STAGE_PATTERN } from '../../skills/chrome_browser/lib/download.mjs';
-import { noVerdictInputMessage, unverifiedInputMessage } from '../../skills/chrome_browser/lib/input.mjs';
+import { actionFailedInputMessage, noVerdictInputMessage, unconfirmedInputMessage, unverifiedInputMessage } from '../../skills/chrome_browser/lib/input.mjs';
 
 requirePinnedInstall();
 const TOKEN = 'e'.repeat(64);
@@ -2819,10 +2819,15 @@ async function clickAttempt(world) {
   const progress = { race: (promise) => promise, log() {}, signal: { aborted: false } };
   const action = { name: 'click' };
   const probe = await pointerHooks.beforePerform(element, progress, action);
+  // The page's answer alone: the attempt goes on (upstream waits for what the click started) and can still fail.
+  const read = async (events) => {
+    seen = events;
+    await pointerHooks.afterPerform(element, progress, action, probe);
+  };
   return {
+    read,
     answered: async (events) => {
-      seen = events;
-      await pointerHooks.afterPerform(element, progress, action, probe);
+      await read(events);
       pointerHooks.releaseProbe(probe);
     },
     failed: (error) => {
@@ -2957,6 +2962,130 @@ test('download: the report says nothing of the click\'s delivery, which the resu
   assert.deepEqual(pointerHooks.deliveriesSince(mark).map((entry) => entry.verdict), ['interrupted']);
   assert.deepEqual(chrome.fetchPatterns(TAB), PLAYWRIGHT_FETCH.patterns);
   dialogGone();
+  delete capture.settle;
+});
+
+// A click the page confirmed can still fail: upstream then waits for what the click started (a navigation, say), and that
+// wait ends with the click's own call. Mostly the tool call ends with that error, as upstream's own. Upstream also hands
+// a tool call back as soon as a dialog shows, and the click's failure after that is in no error of the call, while a
+// capture's wait can outlast the click's own time. The attempt already had its verdict, so nothing kept that failure,
+// and the result read as that of a click that went through. It is now an error that says both, and keeps what it held.
+test('download: a click whose action is known to have failed after its delivery verdict, when its result is written, is an error that says both and keeps the dialog, the report and its copy; upstream\'s own error for it is not said twice', async () => {
+  const world = await downloadReady({ downloadSettleMs: 300 });
+  const { chrome, call, core } = world;
+  const tab = core.connection.backend()._context.currentTab();
+  const { pointerHooks } = await core.runtime();
+  const ON_TARGET = [{ type: 'click', onTarget: true }];
+  const TIMEOUT = 'Timeout 5000ms exceeded.';
+  const DIALOG = { url: `${ALLOWED}/start`, message: 'Export now?', type: 'confirm', hasBrowserHandler: false, defaultPrompt: '' };
+  const BYTES = Buffer.from('exported before the dialog');
+  const clickThat = (script) => {
+    tab.targetLocator = async () => ({ locator: { click: script }, selector: '#export' });
+  };
+  const capturing = () => call('browser_click', { target: '#export', captureDownload: true });
+  let mark = pointerHooks.deliveryMark();
+  // What the hooks hold for the clicks since the mark: the verdict, and whether the attempt failed after it and how.
+  const kept = () => {
+    const entries = pointerHooks.deliveriesSince(mark).map((entry) => [entry.verdict, entry.thenFailed, entry.failure]);
+    mark = pointerHooks.deliveryMark();
+    return entries;
+  };
+  // What happens while a capture waits for Chrome's reports.
+  let whileWaiting = null;
+  const capture = core.connection.downloads();
+  capture.settle = async function(window, timeoutMs, signal) {
+    await whileWaiting?.();
+    return await Object.getPrototypeOf(capture).settle.call(capture, window, timeoutMs, signal);
+  };
+
+  // A click that went through: no note.
+  clickThat(async () => (await clickAttempt(world)).answered(ON_TARGET));
+  const plain = await capturing();
+  assert.equal(plain.isError, undefined, textOf(plain));
+  assert.doesNotMatch(textOf(plain), /Input delivery|BROWSER_INPUT/);
+  assert.deepEqual(kept(), [['confirmed', false, '']]);
+
+  // The page confirmed the click, and its call then ends in its timeout, which ends the tool call too. The result is
+  // upstream's own error, as it was: the hooks keep the failure, and the result does not say it a second time.
+  clickThat(async () => {
+    const attempt = await clickAttempt(world);
+    await attempt.read(ON_TARGET);
+    const error = new Error(TIMEOUT);
+    attempt.failed(error);
+    throw error;
+  });
+  const own = await capturing();
+  assert.equal(own.isError, true, textOf(own));
+  assert.match(textOf(own), /^### Error\n.*Timeout 5000ms exceeded\.$/m);
+  assert.equal(textOf(own).split(TIMEOUT).length - 1, 1, textOf(own));
+  assert.doesNotMatch(textOf(own), /Input delivery|BROWSER_INPUT/);
+  assert.deepEqual(kept(), [['confirmed', true, TIMEOUT]]);
+
+  // The page answers the delivery check, then a dialog shows and upstream hands the tool call back. The click's own call
+  // goes on, and ends in its timeout while the capture waits: the failure is known when the result is written.
+  let dialogsAtWait;
+  const failsUnderDialog = async (seen, before) => {
+    let timeOut;
+    let failedNow;
+    const failed = new Promise((resolve) => {
+      failedNow = resolve;
+    });
+    clickThat(async () => {
+      const attempt = await clickAttempt(world);
+      await attempt.read(seen);
+      await before?.();
+      chrome.emit(TAB, 'Page.javascriptDialogOpening', DIALOG);
+      const error = await new Promise((resolve) => {
+        timeOut = resolve;
+      });
+      attempt.failed(error);
+      failedNow();
+      throw error;
+    });
+    whileWaiting = async () => {
+      dialogsAtWait = tab.modalStates().length;
+      timeOut(new Error(TIMEOUT));
+      await failed;
+    };
+    try {
+      return await capturing();
+    } finally {
+      whileWaiting = null;
+    }
+  };
+  const known = await failsUnderDialog(ON_TARGET, async () => {
+    // A response is copied before the dialog shows, and Chrome's reports so far have reached the server.
+    await downloadFlow(world, { hops: [`${ALLOWED}/export.bin`], headers: attachment('export.bin', BYTES), body: BYTES, suggestedFilename: 'export.bin' });
+    await world.settle();
+  });
+  const [heading, line] = textOf(known).split('\n');
+  assert.equal(dialogsAtWait, 1, 'upstream had handed the call back for the dialog when the click\'s own call ended');
+  assert.equal(known.isError, true, textOf(known));
+  assert.deepEqual([heading, line], ['### Error', actionFailedInputMessage('click', 'confirmed', TIMEOUT)], textOf(known));
+  assert.match(line, /reached its target/);
+  assert.equal(textOf(known).split('BROWSER_INPUT_').length - 1, 1, textOf(known));
+  assert.equal(textOf(known).split(TIMEOUT).length - 1, 1, textOf(known));
+  assert.equal(sectionOf(known, 'Result'), [
+    `- Response 1: GET 200 from ${ALLOWED}/export.bin (application/zip)`,
+    copyLine(BYTES),
+    DOWNLOADS_HEADING,
+    `  - "export.bin" from ${ALLOWED}/export.bin: completed, as Chrome reported (${BYTES.length} bytes). Where Chrome saved it is not known here.`,
+  ].join('\n'), 'the report is as for any click');
+  assert.deepEqual(blobsOf(known), [BYTES.toString('base64')], 'the copy stays attached to the error');
+  assert.match(sectionOf(known, 'Modal state'), /"confirm" dialog with message "Export now\?".*browser_handle_dialog/);
+  assert.deepEqual(kept(), [['confirmed', true, TIMEOUT]], 'the verdict is kept as read, with what came after it');
+
+  // The same after any other verdict: that verdict's own note stands, and only a confirmed click is said to have
+  // reached its target.
+  chrome.emit(TAB, 'Page.javascriptDialogClosed', { result: true, userInput: '' });
+  await waitFor(() => !tab.modalStates().length, 'upstream to hear that the dialog closed');
+  const unseen = await failsUnderDialog([]);
+  assert.equal(unseen.isError, true, textOf(unseen));
+  assert.deepEqual(textOf(unseen).split('\n').slice(0, 3), ['### Error', unconfirmedInputMessage('click', []), actionFailedInputMessage('click', 'denied', TIMEOUT)], textOf(unseen));
+  assert.doesNotMatch(textOf(unseen), /reached its target/);
+  assert.match(sectionOf(unseen, 'Modal state'), /"confirm" dialog with message "Export now\?"/);
+  assert.deepEqual(kept(), [['denied', true, TIMEOUT]]);
+  assert.deepEqual(chrome.fetchPatterns(TAB), PLAYWRIGHT_FETCH.patterns, 'the captures closed');
   delete capture.settle;
 });
 

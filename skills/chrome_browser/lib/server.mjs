@@ -11,7 +11,7 @@ import path from 'node:path';
 import { BrowserConnection, redact } from './connection.mjs';
 import { BrowserGuard, INTAKE_MAX_FILES, INTAKE_MAX_BYTES } from './guard.mjs';
 import { DOWNLOAD_MAX_BYTES, DOWNLOAD_SETTLE_MS, MAX_BEGINS, MAX_CHAINS, MAX_RESPONSES, targetIdOf } from './download.mjs';
-import { createPointerHooks, InputFramePreparer, DELIVERY, noVerdictInputMessage, unconfirmedInputMessage, unverifiedInputMessage } from './input.mjs';
+import { createPointerHooks, InputFramePreparer, DELIVERY, actionFailedInputMessage, noVerdictInputMessage, unconfirmedInputMessage, unverifiedInputMessage } from './input.mjs';
 
 export const SERVER_NAME = 'chrome_browser';
 
@@ -503,6 +503,13 @@ function withheldResult(refusal, ran) {
 // failure's first line, if it threw, and without saying the click was sent: none, part or all of it may have gone out.
 // Mostly its call has by then ended with upstream's own error, since the click is not attempted again: the note stands
 // next to it, so the error is not read as "nothing happened".
+// thenFailed: an attempt that threw after its verdict was recorded (upstream's wait for the navigation the click started
+// outlasting the call, say). The verdict stays. A call that ended with that failure has it as upstream's own error,
+// unchanged, and nothing is added to a result that is an error already (a withheld one included). Upstream also hands a
+// call back as soon as a dialog or a file chooser opens, and a failure of the click after that is in no error of the
+// call. Known when such a result is written (a capture's wait can outlast the click's own time), it is said there, with
+// what the verdict says, and makes a plain click an error that keeps what the result holds, as above; without the note
+// that result reads as a click that went through.
 // noVerdict: a plain click's result that is not an error and has no verdict of its own when it is written (upstream
 // hands a call back as soon as a dialog or a file chooser opens, its click still under way or not yet dispatched). It
 // gets the one neutral note, whatever stands open by now: a result without a note otherwise reads as a confirmed click,
@@ -513,13 +520,15 @@ function withheldResult(refusal, ran) {
 function withDeliveryNotes(name, result, deliveries, noVerdict = false) {
   const denied = deliveries.filter((entry) => entry.verdict === DELIVERY.denied);
   const unverified = deliveries.filter((entry) => [DELIVERY.probeUnavailable, DELIVERY.probeUnreadable, DELIVERY.interrupted].includes(entry.verdict));
-  if (!denied.length && !unverified.length)
+  const thenFailed = result.isError ? [] : deliveries.filter((entry) => entry.thenFailed);
+  if (!denied.length && !unverified.length && !thenFailed.length)
     return noVerdict ? { ...result, content: [...(result.content || []), { type: 'text', text: `### Input delivery\n${noVerdictInputMessage()}` }] } : result;
   const lines = redact([
     ...denied.map((entry) => unconfirmedInputMessage(entry.action, entry.seen)),
     ...unverified.map((entry) => unverifiedInputMessage(entry.action, entry.verdict, entry.detail)),
+    ...thenFailed.map((entry) => actionFailedInputMessage(entry.action, entry.verdict, entry.failure)),
   ].join('\n'));
-  const failed = denied.length > 0 || unverified.some((entry) => entry.verdict === DELIVERY.interrupted);
+  const failed = denied.length > 0 || thenFailed.length > 0 || unverified.some((entry) => entry.verdict === DELIVERY.interrupted);
   if (failed && name === 'browser_click' && !result.isError)
     return { ...result, content: [{ type: 'text', text: `### Error\n${lines}` }, ...(result.content || [])], isError: true };
   return { ...result, content: [...(result.content || []), { type: 'text', text: `### Input delivery\n${lines}` }] };
@@ -1316,7 +1325,7 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
     // A plain click that is not an error and has no verdict of its own: upstream handed its call back before the click
     // ended (a click that ended has a verdict), whatever opened then and whether it is still open now.
     const noVerdict = name === 'browser_click' && !result.isError && !deliveries.length;
-    result = withDeliveryNotes(name, result, after ? deliveries.map((entry) => ({ ...entry, detail: '' })) : deliveries, noVerdict);
+    result = withDeliveryNotes(name, result, after ? deliveries.map((entry) => ({ ...entry, detail: '', failure: '' })) : deliveries, noVerdict);
     const blocked = guardBlocksSince(guard, mark);
     if (blocked.length) {
       const lines = blocked.map((entry) => `- ${entry.method} ${entry.where}: ${entry.block}`);
