@@ -254,14 +254,24 @@ dispatched. Playwright would send it again in the same call in two cases: for a 
 replaced right after the click that still shows the old state, and after an error at or
 after that point, such as Chrome failing to answer its mouse release or the modifier keys
 not being restored. In both the click is not repeated, and the call ends with Playwright's
-timeout error instead. An attempt that failed at or after that point is also reported as
-`BROWSER_INPUT_NOT_VERIFIED`, with the first line of that failure (omitted when the call's
-output is withheld), whichever error ends
-the call. That report does not say the click was sent: the click may have reached the page
-in full, in part or not at all. A double click is one input in this sense: neither of its
-two presses is sent again. What comes before that point (the checks above, pressing
-modifier keys) is retried as upstream retries it, and so is a click that upstream's
-hit-target check answers it stopped inside the page. That check stops the click's events
+timeout error instead. An attempt that failed at or after that point, before the page's
+answer to the delivery check was read, is also reported as `BROWSER_INPUT_NOT_VERIFIED`,
+with the first line of that failure (omitted when the call's output is withheld), whichever
+error ends the call; a call whose time ran out while that answer was being read is one.
+That report does not say the click was sent: the click may have reached the page
+in full, in part or not at all. Once the answer was read, it stands: if something later in
+the call fails (the navigation the click started does not finish in time, say), the call
+ends with that error, and a click the page confirmed gets no report. So after a call that
+ended in a timeout, take `browser_snapshot` before clicking again. A double click is one
+input in this sense: neither of its two presses is sent again.
+
+What comes before that point (the checks above, pressing modifier keys) is retried as
+upstream retries it, and so is a click that upstream's hit-target check answers it stopped
+inside the page, if that check was still the document's installed one when it was stopped. A
+document holds one such check at a time, and any other pointer action in it (another call's
+hover, say) puts its own in its place. A replaced check stops nothing more, so its answer
+does not show that the rest of the click stayed out of the page: that click is not sent
+again and is reported as `BROWSER_INPUT_NOT_VERIFIED`. The check stops the click's events
 in a capture listener on the window, ahead of the page's handlers on the target; a capture
 listener the page put on the window earlier may still have seen them, as it could before
 release 0.5.1.
@@ -473,11 +483,13 @@ the route are not judged; the agent cannot act in that moment.
   (whether Chrome hands over a frame of a tab that is not visible on that path was not shown: a
   capture it does not answer ends in Playwright's 5 s timeout, with no image). Those checks did not use stable Chrome, the pinned 157
   browser or the Web Store extension build; the download checks above used the Web Store build
-  0.5.0. That a click is not sent again once its dispatch was reached, that a call whose time ran
-  out while the delivery check was being installed sends none, and that a delivery report goes only
-  to its own call (release 0.5.1) was checked only on Playwright's pinned pointer path, mouse and
-  in-process channel with a stand-in page and session: no browser
-  was made to lose an answer, and how often Chrome does is not known. Windows/Linux desktops,
+  0.5.0. That a click is not sent again once its dispatch was reached (also when the hit-target
+  check that answered for it had been replaced), that a call whose time ran out while the delivery
+  check was being installed sends none and one whose time ran out while it was read back ends with
+  its timeout, and that a delivery report goes only to its own call (release 0.5.1) was checked only
+  on Playwright's pinned pointer path, mouse, page-side hit-target check and in-process channel with
+  a stand-in page and session: no browser was made to lose an answer or to run two pointer actions
+  at once, and how often either happens is not known. Windows/Linux desktops,
   hardware input and real signed-in sites were not tested. The
   headed evidence includes corrected interpretation of saved focus records, not a clean pass
   of every original test assertion or proof of all possible focus changes.
