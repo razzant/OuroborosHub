@@ -48,10 +48,11 @@
     // mount opens on the limit's own span — a week for a limit longer than a
     // day, else a day — until the reader picks one.
     var HORIZONS = ['24h', '7d'];
-    // The two futures the timeline can draw, both of the accounts read now.
+    // The two futures the timeline can draw, both of the accounts read now:
+    // the 48-hour typical pooled pace (default) and no new use (refills only).
     var SCENARIOS = [
-        { key: 'no_new_use' },
-        { key: 'recent_pace' }
+        { key: 'typical' },
+        { key: 'no_new_use' }
     ];
 
     var root = document.getElementById('root');
@@ -95,8 +96,8 @@
     var actionMessage = '';
     // The timeline: open on every mount. Its limit per family is the one the
     // reader picked, else the family's "lowest left"; the horizon is the
-    // reader's pick ('' = the limit's own); the scenario starts at "no new
-    // use". The last chart request asked on the reader's behalf is kept so a
+    // reader's pick ('' = the limit's own); the scenario starts at "typical".
+    // The last chart request asked on the reader's behalf is kept so a
     // mismatch is asked about once, never in a loop.
     var timelineOpen = true;
     // The timers of the pointer's and the focus's going off the card (a beat is kept so the edge does not flicker); the card the script drew last.
@@ -117,7 +118,7 @@
     var modelChoice = '';
     var kindChoice = 'text';
     var modelMenuOpen = false;
-    var scenario = 'no_new_use';
+    var scenario = 'typical';
     var detailsOpen = false;
     // The fold inside the Details ("How it is counted"), open or shut like the Details are.
     var howOpen = false;
@@ -431,12 +432,13 @@
         // is drawn inside the Details, where a cell is both and the later rule wins.
         ".tbl{width:100%;border-collapse:collapse;font-size:var(--type-meta);font-variant-numeric:tabular-nums}",
         ".tbl th,.tbl td{border-top:var(--border-w) solid var(--edge);text-align:left;color:var(--text-meta);vertical-align:top}",
-        ".schedule th,.schedule td{padding:5px var(--space-2) 5px 0}",
+        // The schedule of the drawn future and the table of reported reset times are one table part; only their role differs.
+        ".schedule th,.schedule td,.reported-times th,.reported-times td{padding:5px var(--space-2) 5px 0}",
         ".emph,.tbl th{font-weight:var(--weight-medium);color:var(--text-primary)}",
         ".tbl caption{text-align:left;font-weight:var(--weight-medium);color:var(--text-primary)}",
-        ".schedule caption{padding-bottom:var(--space-1);font-size:var(--type-body)}",
-        ".schedule td.n{text-align:right;color:var(--text-primary)}",
-        ".schedule th.n{text-align:right}",
+        ".schedule caption,.reported-times caption{padding-bottom:var(--space-1);font-size:var(--type-body)}",
+        ".schedule td.n,.reported-times td.n{text-align:right;color:var(--text-primary)}",
+        ".schedule th.n,.reported-times th.n{text-align:right}",
         /* kit: legend */
         // The quiet line, in the meta size and the meta ink: a legend, the notes under a table, the facts of a graph or of an
         // account, a stamp or a note. A part wears .meta-line and adds only its own layout (flex or grid, gap, margin); the
@@ -704,6 +706,10 @@
         ".chart-svg .reset-dot,.calm-legend .reset-dot{fill:var(--calm-b);stroke:var(--surface);stroke-width:var(--ring-w)}",
         // A reset in the field has the radius of the token; the legend's sample keeps the 3.5 the script writes in its 10px box.
         ".chart-svg .reset-dot{r:var(--chart-dot-reset)}",
+        // A reported reset of an account not read now (the calendar): a ring, counted in no line; wider than a reset's dot, so the two stand
+        // together at one time.
+        ".chart-svg .cal-dot,.calm-legend .cal-dot{fill:none;stroke:var(--calm-b);stroke-width:var(--ring-w)}",
+        ".chart-svg .cal-dot{r:calc(var(--chart-dot-reset) + var(--ring-w))}",
         ".chart-svg .area-scenario{fill:url(#qa-area);opacity:.4;stroke:none}",
         ".chart-svg .unit-text{fill:var(--text-meta);font-size:var(--type-meta);font-family:inherit}",
         ".tl-joint{display:grid;gap:var(--space-0);margin-top:var(--space-2)}",
@@ -783,6 +789,30 @@
         ".wt-controls>.tl-model{margin:0 0 0 auto}",
         ".wt-controls+.tl-model-panel{margin-top:var(--space-2)}",
         ".wt-controls~.tl-hero{margin-top:var(--space-3)}",
+        // Pre-first-reset verdict strip above the chart (typical pooled forecast and no-new-use summary).
+        ".tl-verdict{display:flex;align-items:center;justify-content:space-between;gap:var(--space-2) var(--space-4);margin-top:var(--space-2);padding:var(--space-2) var(--space-3);border-radius:var(--radius-row);background:var(--tint-2)}",
+        ".tl-verdict-main{min-width:0;flex:1 1 auto}",
+        ".tl-verdict-head{display:flex;align-items:center;gap:var(--space-1h);font-size:var(--type-body);font-weight:var(--weight-semibold);line-height:var(--lh-ui);color:var(--text-primary)}",
+        ".tl-verdict-head>span{min-width:0;overflow-wrap:anywhere}",
+        ".tl-verdict-head.warn{color:var(--warn-text)}",
+        ".tl-verdict-head.bad{color:var(--bad-text)}",
+        ".tl-verdict-head.ok{color:var(--status-ok)}",
+        ".tl-verdict-sub{margin-top:var(--space-0);font-size:var(--type-meta);line-height:var(--lh-ui);color:var(--text-meta);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}",
+        ".tl-verdict-figs{display:flex;flex-wrap:wrap;align-items:baseline;gap:var(--space-2) var(--space-4);flex:none;text-align:right;font-variant-numeric:tabular-nums}",
+        ".tl-vfig{display:flex;flex-direction:column;align-items:flex-end;gap:var(--space-0)}",
+        ".tl-vfig-k{font-size:var(--type-meta);line-height:var(--lh-tight);color:var(--text-meta);white-space:nowrap}",
+        ".tl-vfig-v{font-size:var(--type-section);font-weight:var(--weight-semibold);line-height:var(--lh-tight);color:var(--text-primary);white-space:nowrap}",
+        ".tl-vfig-v.warn{color:var(--warn-text)}",
+        ".tl-vfig-v.bad{color:var(--bad-text)}",
+        ".tl-vfig-v.ok{color:var(--status-ok)}",
+        // Active 48h typical forecast line uses the scenario ink (distinct from recorded history and idle refills); depletion markers use status inks.
+        ".tl-block[data-scenario=typical] .line-scenario,.tl-block[data-scenario=typical] .cursor-dot.line-scenario{stroke:var(--scenario-ink)}",
+        ".tl-block[data-scenario=typical] .cursor-dot.line-scenario,.tl-block[data-scenario=typical] .scenario-start{fill:var(--scenario-ink)}",
+        ".tl-block[data-scenario=typical] .area-scenario{fill:url(#qa-area-typical);opacity:.38}",
+        ".chart-svg .deplete-dot{r:var(--chart-dot-reset);fill:var(--surface);stroke:var(--warn-text);stroke-width:var(--ring-w)}",
+        ".chart-svg .deplete-dot.bad{stroke:var(--bad-text)}",
+        ".chart-svg .deplete-line{stroke:var(--bad-text);stroke-width:var(--ring-w);stroke-dasharray:var(--chart-dash-reset);opacity:.65}",
+        "@media(max-width:600px){.tl-verdict{flex-direction:column;align-items:stretch;gap:var(--space-1h)}.tl-verdict-figs{justify-content:flex-start;text-align:left;gap:var(--space-2) var(--space-4)}.tl-vfig{align-items:flex-start}.wt-controls>.tl-model{margin-left:0}}",
         "@media(max-width:520.98px){.tl-block{padding-inline:var(--space-1)}.reserve-detail{grid-template-columns:minmax(0,1fr)}.reserve-detail dt{padding-bottom:0;border-bottom:0}.reserve-detail dd{padding-top:var(--space-0)}.schedule-card{overflow-x:auto}.cp-tiles{grid-auto-flow:row}.cp-tile{padding:var(--space-2) var(--space-3)}.tl-model{max-width:100%}.tl-hero{display:block}.tl-next{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 var(--space-2);margin-top:var(--space-1);text-align:left}.tl-block .tl-controls{gap:var(--space-2)}}",
         /* capsule: account card */
         // On a narrow screen (520px and under) the stamp and the chart word take a row of their own, the words of the stamp and of the reset wrap: the card is narrower than the plate they stood in.
@@ -859,6 +889,11 @@
         // On a narrow screen (520px and under) a window of the card stands in two rows: the name (two lines where it needs them, whole, never cut), the meter and the share; under them the reset, the
         // whole width of the card, wrapped at its spaces (a word is broken only when it alone is wider than the card).
         "@media(max-width:520.98px){.acct-lim{grid-template-columns:72px minmax(32px,1fr) 40px;column-gap:var(--space-2);row-gap:var(--space-0)}.acct-lim .k{white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:break-word}.acct-lim .r{grid-column:1/-1;overflow-wrap:break-word}}",
+        // The picked account's card beside the bars (--q-card-w) is that narrow at every width of the window, so its details stand each window in the same two rows. The four columns above
+        // need more room than the card has: there the reason took no width, one letter under another, outside the card and under the bars.
+        ".q-more-body .acct-lim{grid-template-columns:72px minmax(32px,1fr) 40px;column-gap:var(--space-2);row-gap:var(--space-0)}",
+        ".q-more-body .acct-lim .k{white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:break-word}",
+        ".q-more-body .acct-lim .r{grid-column:1/-1;overflow-wrap:break-word}",
         /* capsule: accounts table */
         // The account list: every account, its share left in every limit.
         // The selected account's card stands in this table as one more band of it, as in the limits list (kit: panels and
@@ -990,9 +1025,13 @@
         ".q-step:hover{background:var(--q-capsule-hover)}",
         ".q-step.on{background:var(--q-sel);color:var(--q-sel-ink)}",
         ".q-step-dot{grid-row:span 2;width:var(--q-mark);height:var(--q-mark);border-radius:50%;background:var(--q-green);justify-self:center}",
+        // A step of the calendar (accounts not read now, their reported date only): the dot hollow, as on the chart.
+        ".q-step.cal .q-step-dot{box-sizing:border-box;border:var(--ring-w) solid var(--q-green);background:none}",
         ".q-step-when{font-size:var(--type-body);font-weight:var(--weight-semibold);line-height:var(--lh-ui);white-space:nowrap;font-variant-numeric:tabular-nums}",
         ".q-step-back{font-size:var(--type-meta);line-height:var(--lh-ui);color:var(--text-meta);white-space:nowrap;font-variant-numeric:tabular-nums}",
         ".q-step.on .q-step-back{color:var(--q-sel-meta)}",
+        // A date of the calendar is longer than a countdown: in the 96px rail (every width, not only a narrow screen) it wraps at its spaces inside the step.
+        ".q-step.cal{max-width:100%;grid-template-columns:var(--space-3) minmax(0,1fr)}.q-step.cal .q-step-when,.q-step.cal .q-step-back{white-space:normal;overflow-wrap:anywhere}",
         ".q-ladder-more{align-self:flex-start;margin:var(--space-0) 0 0 18px;padding:var(--space-0) var(--space-1h);border:0;border-radius:var(--radius-md);background:none;color:var(--text-meta);font:inherit;font-size:var(--type-meta);cursor:pointer}",
         ".q-ladder-more:hover{color:var(--text-primary);background:var(--q-capsule-hover)}",
         ".q-ladder-none{padding:var(--space-0) var(--space-1h);font-size:var(--type-meta);color:var(--text-meta)}",
@@ -1579,6 +1618,82 @@
         if (isNaN(at.getTime())) return '';
         return dateName('d', at.getDay()) + ' ' + at.getDate() + ' ' + dateName('m', at.getMonth()) + ' '
             + pad2(at.getHours()) + ':' + pad2(at.getMinutes());
+    }
+
+    // A reported instant as exact as the engine gave it: seconds when it has them, and its milliseconds when it has a fraction, so two
+    // instants of one second (.125 and .875) read apart.
+    function calendarWhen(ms) {
+        var at = new Date(Math.round(ms));
+        var frac = at.getMilliseconds();
+        return whenWords(at.toISOString()) + (at.getSeconds() || frac ? ':' + pad2(at.getSeconds()) : '')
+            + (frac ? '.' + ('00' + frac).slice(-3) : '');
+    }
+
+    // A reported instant said exactly as the skill wrote it (ISO, its fraction of a second whole: .000150 and .000200 read apart),
+    // seconds only where it has them. The clock is the reader's; the fraction is the instant's own.
+    function exactWhen(iso) {
+        var ms = isoMs(iso);
+        if (!isFinite(ms)) return '';
+        var m = /:(\d\d)(?:\.(\d+))?(?:Z|[+-]\d\d:?\d\d)$/.exec(String(iso));
+        if (!m) return calendarWhen(ms);
+        var frac = (m[2] || '').replace(/0+$/, '');
+        return whenWords(new Date(ms).toISOString()) + (m[1] !== '00' || frac ? ':' + m[1] : '') + (frac ? '.' + frac : '');
+    }
+
+    // Each instant's exact label (exactWhen); two different instants the local clock writes alike (a daylight-saving change
+    // repeats an hour) are told apart by their UTC offset, only then. iso -> label.
+    function exactLabels(isos) {
+        var labels = {};
+        var seen = {};
+        isos.forEach(function (iso) {
+            var label = exactWhen(iso);
+            labels[iso] = label;
+            (seen[label] = seen[label] || []).push(iso);
+        });
+        Object.keys(seen).forEach(function (label) {
+            var same = seen[label].filter(function (iso, i, all) { return all.indexOf(iso) === i; });
+            if (same.length > 1) same.forEach(function (iso) { labels[iso] = label + ' (' + utcOffsetWords(isoMs(iso)) + ')'; });
+        });
+        return labels;
+    }
+
+    function utcOffsetWords(ms) {
+        var off = -new Date(ms).getTimezoneOffset();
+        var abs = Math.abs(off);
+        return t('time.utc_offset', { offset: (off < 0 ? '\u2212' : '+') + pad2(Math.floor(abs / 60)) + ':' + pad2(abs % 60) });
+    }
+
+    // An exact instant as the reader sees it, its full ISO kept on it (a <time> element: datetime and title), so it can always be recovered.
+    function instantEl(iso, label) {
+        var node = el('time', null, label);
+        node.setAttribute('datetime', iso);
+        node.title = iso;
+        return node;
+    }
+
+    // The exact instant of an ISO date, or NaN.
+    function isoMs(iso) {
+        return Date.parse(iso || '');
+    }
+
+    // What a window's resolved date is when it has none to show: its reports disagree, they may have changed out of the kept
+    // history's sight, or a later report ended the cycle its reading's own date belonged to. '' when none of these.
+    function dateState(bar, lead) {
+        var words = bar.reset_conflict ? t('card.reset_conflict') : bar.dates_incomplete ? t('card.dates_incomplete')
+            : bar.reset_assumed ? t('card.reset_refuted') : '';
+        return words ? (lead || '') + words : '';
+    }
+
+    function inactiveResetFlag(flag) {
+        return flag === 'disabled' || flag === 'signed_out' || flag === 'auth_failed';
+    }
+
+    // The date a last-known bar may still show, marked last known: the skill's resolved date (reported_reset; a newer report may have
+    // replaced or ended its own), or — for a billing cycle, whose end is no reset date to resolve — its own end. Only while it is ahead.
+    function lastKnownDate(bar, cycle) {
+        if (!bar || bar.state !== 'last_known') return '';
+        var iso = cycle ? bar.resets_at : bar.reported_reset;
+        return iso && isoMs(iso) > Date.now() - 1000 ? iso : '';
     }
 
     // The whole moment, for a tooltip or a table: "Sat 27 Sep, 14:05".
@@ -2884,6 +2999,8 @@
         if (c.invalid) out.push(t('dv.unreadable', { n: c.invalid }));
         if (c.conflicting) out.push(t('dv.disagree', { n: c.conflicting }));
         if (c.reset_passed) out.push(t('dv.reset_since', { n: c.reset_passed }));
+        // Accounts known here only by a reported date (no amount): their own cause, never also counted above or as "other accounts".
+        if (c.calendar_only) out.push(t('dv.calendar_only', { n: c.calendar_only }));
         var lk = (g.last_known || {}).accounts;
         if (lk) out.push(t('dv.last_known', { n: lk }));
         var other = applicabilityUnknown(g);
@@ -2893,7 +3010,7 @@
 
     function unreadCount(g) {
         var c = g.coverage || {};
-        return (c.stale_only || 0) + (c.invalid || 0) + (c.conflicting || 0) + (c.reset_passed || 0);
+        return (c.stale_only || 0) + (c.invalid || 0) + (c.conflicting || 0) + (c.reset_passed || 0) + (c.calendar_only || 0);
     }
 
     // The accounts of the view by their key, for names.
@@ -2959,6 +3076,7 @@
             return t('bar.unknown', { name: name, row: rowName, why: t(UNKNOWN_WORDS[bar.why] || 'reading.why_not_read') })
                 + (last && typeof last.left === 'number' ? '; ' + t('bar.last_read', {
                     pct: exactPct(last.left * 100, last.left <= 0), when: relTime(last.observed_at) || '' }) : '')
+                + (bar.reported_reset ? ' · ' + t('bar.reported_reset', { when: exactWhen(bar.reported_reset) }) : dateState(bar, ' · '))
                 + ' — ' + t('bar.not_counted');
         }
         var left = Math.max(0, Math.min(1, bar.left));
@@ -2966,12 +3084,19 @@
         if (bar.state === 'last_known') {
             var then = t('bar.share_last', { name: name, pct: exactPct(left * 100, spent) })
                 + (spent ? ' (' + t('bar.limit_then') + ')' : '') + (bar.restricted ? ' — ' + t('aria_bar.restricted_now') : '');
-            if (bar.resets_at) then += ' · ' + t('bar.reported_reset', { when: whenWords(bar.resets_at) });
+            var lastDate = lastKnownDate(bar);
+            if (lastDate) then += ' · ' + t('bar.reported_reset', { when: exactWhen(lastDate) });
+            else then += dateState(bar, ' · ');
             return then + ' · ' + t('bar.dated', { when: relTime(bar.observed_at) || t('reading.time_unknown'), origin: originWords(bar.origin) });
         }
         var words = t('bar.share', { name: name, pct: exactPct(left * 100, spent) })
             + (spent ? ' — ' + t('aria_bar.at_limit') : '') + (bar.restricted ? ' — ' + t('aria_bar.restricted_now') : '');
-        if (bar.resets_at) words += ' · ' + t(spent ? 'bar.until' : 'bar.resets', { when: whenWords(bar.resets_at) });
+        // Its own reading's reset, unless no report confirms it any more: then it is only the forecast's assumption.
+        if (bar.resets_at && !bar.reset_assumed) words += ' · ' + t(spent ? 'bar.until' : 'bar.resets', { when: whenWords(bar.resets_at) });
+        else if (bar.resets_at) words += ' · ' + t('card.forecast_assumes', { when: whenWords(bar.resets_at) });
+        // Its share is counted; the date only another report gives is shown, not in the calculation.
+        if (bar.reported_reset) words += ' · ' + t('bar.counted_reported_reset', { when: exactWhen(bar.reported_reset) });
+        else words += dateState(bar, ' · ');
         if (bar.observed_at) words += ' · ' + t('budget.read', { when: relTime(bar.observed_at) });
         return words;
     }
@@ -4136,31 +4261,52 @@
     // steps with the same countdown label. Its sums are display groups, which can
     // exceed the server's next_reset_returns or individual chart schedule events.
     // The chart and next-reset row retain the server's original grouping.
+    // An account not read now gives only a date: the reset its last reading reported (carried as last known), or the one this answer reports
+    // with no usable share (reported_reset). A step of the calendar of its own (``cal``), which says how many accounts and gives back
+    // nothing, its share being counted in no figure (the chart marks the same dates apart, chart.calendar).
     function ladderOf(g) {
         if (!g || g.cycle) return null;
         var now = Date.now();
-        var rows = [];
+        // A kept screen (a failed read) draws no future: none of its bars is current, and no date of it is a step.
+        if (g.kept) return { steps: [], now: now };
+        var counted = [];
+        var calendar = [];
         barsOf(g).forEach(function (b) {
-            if (b.state !== 'current' || !b.account || typeof b.left !== 'number') return;
-            var at = Date.parse(b.resets_at || '');
-            if (isFinite(at) && at >= now - 1000) rows.push({ bar: b, at: at });
+            if (!b.account) return;
+            var countedReset = b.state === 'current' && typeof b.left === 'number' && !b.reset_assumed && b.resets_at;
+            var iso = countedReset || b.reported_reset;
+            var at = isoMs(iso);
+            if (!isFinite(at) || at < now - 1000) return;
+            var row = { bar: b, at: at, iso: iso };
+            (countedReset ? counted : calendar).push(row);
         });
-        rows.sort(function (a, b) { return a.at - b.at; });
+        var steps = ladderSteps(counted, now, false).concat(ladderSteps(calendar, now, true));
+        steps.sort(function (a, b) { return a.at - b.at || (a.cal ? 1 : 0) - (b.cal ? 1 : 0); });
+        return { steps: steps, now: now };
+    }
+
+    function sameStep(st, lit) {
+        return !!lit && !!st.cal === !!lit.cal && (st.cal ? st.iso === lit.iso : st.at === lit.at);
+    }
+
+    function ladderSteps(rows, now, cal) {
+        // The same instant is the same text (the skill writes each exactly): sorted by it too, so equal dates stand together.
+        rows.sort(function (a, b) { return a.at - b.at || (a.iso < b.iso ? -1 : a.iso > b.iso ? 1 : 0); });
         var steps = [];
         for (var i = 0; i < rows.length;) {
             var first = rows[i];
-            var step = { at: first.at, iso: first.bar.resets_at, accounts: [], back: 0, last: first.at, lastIso: first.bar.resets_at, count: 1 };
-            for (; i < rows.length && rows[i].at - first.at <= RESET_CLUSTER_SEC * 1000; i++) {
+            var step = { at: first.at, iso: first.iso, accounts: [], back: 0, last: first.at, lastIso: first.iso, count: 1, cal: cal };
+            for (; i < rows.length && (cal ? rows[i].iso === first.iso : rows[i].at - first.at <= RESET_CLUSTER_SEC * 1000); i++) {
                 step.accounts.push(rows[i].bar.account);
-                step.back += 1 - Math.max(0, Math.min(1, rows[i].bar.left));
+                if (!cal) step.back += 1 - Math.max(0, Math.min(1, rows[i].bar.left));
                 if (rows[i].at >= step.last) {
                     step.last = rows[i].at;
-                    step.lastIso = rows[i].bar.resets_at;
+                    step.lastIso = rows[i].iso;
                 }
             }
             // The steps come soonest first and the words are the same or longer step by step, so the ones that say the same stand side by side: glued to the step before.
             var before = steps[steps.length - 1];
-            if (before && untilWords(before.at, now) === untilWords(step.at, now)) {
+            if (!cal && before && untilWords(before.at, now) === untilWords(step.at, now)) {
                 step.accounts.forEach(function (key) {
                     if (before.accounts.indexOf(key) < 0) before.accounts.push(key);
                 });
@@ -4174,7 +4320,7 @@
             }
             steps.push(step);
         }
-        return { steps: steps, now: now };
+        return steps;
     }
 
     // The most steps the ladder draws, if the room allows; the rest of the resets (the steps over that number) are counted in "N more".
@@ -4370,7 +4516,7 @@
         var steps = lad ? lad.steps : [];
         // Refresh the selected step from this drawing's ladder, before its bars.
         if (qLit && qLit.limit === g.key) {
-            var picked = steps.find(function (st) { return st.at === qLit.at; });
+            var picked = steps.find(function (st) { return sameStep(st, qLit); });
             if (picked) qLit.accounts = picked.accounts.slice();
             else qLit = null;
         }
@@ -4379,25 +4525,31 @@
             return box;
         }
         var max = qLadderAll ? steps.length : LADDER_STEPS;
+        var calLabels = exactLabels(steps.filter(function (st) { return st.cal; }).map(function (st) { return st.iso; }));
         steps.slice(0, max).forEach(function (st) {
-            var key = 'step:' + g.key + ':' + st.at;
-            var on = !!qLit && qLit.limit === g.key && qLit.at === st.at;
+            // A step is its time and its kind: a counted step and a step of the calendar at one time are two steps, two keys.
+            // A step of the calendar is its exact instant (its ISO, finer than a millisecond); a counted step its time.
+            var key = 'step:' + g.key + ':' + (st.cal ? 'cal:' + st.iso : st.at);
+            var on = !!qLit && qLit.limit === g.key && sameStep(st, qLit);
             var names = st.accounts.map(function (a) { return accountName(ctx.index, a); });
             var amount = '+' + st.back.toFixed(st.back >= 10 ? 0 : 1);
             var when = untilWords(st.at, lad.now);
-            var b = el('button', 'q-step' + (on ? ' on' : ''));
+            var b = el('button', 'q-step' + (on ? ' on' : '') + (st.cal ? ' cal' : ''));
             b.setAttribute('type', 'button');
             b.setAttribute('aria-pressed', on ? 'true' : 'false');
             b.setAttribute('data-focus', key);
-            var said = t('ladder.step', { when: whenWords(st.iso), accounts: plural(st.accounts.length, 'account'), names: names.join(', '), amount: amount });
+            var said = st.cal
+                ? t('ladder.calendar_step', { when: calLabels[st.iso] || exactWhen(st.iso), accounts: plural(st.accounts.length, 'account'), names: names.join(', ') })
+                : t('ladder.step', { when: whenWords(st.iso), accounts: plural(st.accounts.length, 'account'), names: names.join(', '), amount: amount });
             b.setAttribute('aria-label', said);
             b.title = said;
             b.appendChild(el('span', 'q-step-dot'));
-            b.appendChild(el('span', 'q-step-when', when));
-            b.appendChild(el('span', 'q-step-back', st.accounts.length > 1 ? t('ladder.back_n', { amount: amount, n: st.accounts.length }) : amount));
+            b.appendChild(el('span', 'q-step-when', st.cal ? tipMoment(st.at / 1000, lad.now / 1000) : when));
+            b.appendChild(el('span', 'q-step-back', st.cal ? t('ladder.calendar_back', { n: st.accounts.length })
+                : st.accounts.length > 1 ? t('ladder.back_n', { amount: amount, n: st.accounts.length }) : amount));
             b.addEventListener('click', function (e) {
                 e.stopPropagation();
-                qLit = on ? null : { limit: g.key, at: st.at, accounts: st.accounts.slice() };
+                qLit = on ? null : { limit: g.key, at: st.at, iso: st.iso, cal: !!st.cal, accounts: st.accounts.slice() };
                 if (qLit && st.accounts.length === 1) {
                     selectAccount(st.accounts[0], key, g.key);
                 } else {
@@ -4703,19 +4855,48 @@
         card.appendChild(l1);
         var l2 = el('div', 'q-al');
         var at = bar ? Date.parse(bar.resets_at || '') : NaN;
-        if ((k.known || unlimited) && isFinite(at) && at > Date.now() - 1000) {
+        var lastDate = k.last ? lastKnownDate(bar, g.cycle) : '';
+        // A calendar date cannot tell this account when it will be available.
+        var reported = bar && !k.last && (bar.reported_reset
+            || ((bar.flags || []).some(inactiveResetFlag) && !bar.reset_assumed && bar.resets_at));
+        // The refill the forecast simulates for a share read now whose own reset no report confirms any more.
+        var assumed = bar && !k.last && bar.reset_assumed && bar.resets_at
+            ? ' · ' + t('card.forecast_assumes', { when: whenWords(bar.resets_at) }) : '';
+        if (lastDate) {
+            // A last-known value keeps the date it knows while it is ahead, said as last known as its value is.
+            var lastAt = isoMs(lastDate);
+            l2.appendChild(el('span', 'q-u', t(g.cycle ? 'card.cycle_ends_in' : 'card.resets_in', { when: untilWords(lastAt) })));
+            l2.appendChild(el('span', 'q-ck', ' · ' + clockAt(lastDate) + ' · ' + t('card.last_known')));
+            l2.title = exactWhen(lastDate);
+        } else if (!g.cycle && reported && isoMs(reported) > Date.now() - 1000) {
+            var states = (bar.flags || []).filter(inactiveResetFlag).map(flagWord);
+            // A share read now with a date only another report gives: the share is counted, the date is not in the calculation.
+            l2.textContent = t('bar.reported_reset', { when: exactWhen(reported) })
+                + (states.length ? ' · ' + states.join(' · ') : '')
+                + (!bar.reported_reset ? '' : k.known ? ' · ' + t('card.counted_date_apart') : ' · ' + t('bar.not_counted'))
+                + assumed;
+        } else if (assumed && k.known) {
+            l2.textContent = dateState(bar) + assumed;
+        } else if ((k.known || unlimited) && !k.last && isFinite(at) && at > Date.now() - 1000) {
             l2.appendChild(el('span', 'q-u', t(g.cycle ? 'card.cycle_ends_in' : (k.spent ? 'card.back_in' : 'card.resets_in'), { when: untilWords(at) })));
             l2.appendChild(el('span', 'q-ck', ' · ' + clockAt(bar.resets_at)));
             l2.title = whenWords(bar.resets_at);
         } else if (!k.known && !unlimited) {
-            l2.textContent = !bar ? t('acc.lim_none') : account.signed_in === false ? t('card.signed_out') : t('card.not_read');
+            // No share; what its dates say stays said (they disagree, or the kept ones are incomplete).
+            l2.textContent = (!bar ? t('acc.lim_none') : account.signed_in === false ? t('card.signed_out') : t('card.not_read'))
+                + (bar ? dateState(bar, ' · ') : '');
+        } else if (bar && dateState(bar)) {
+            // Its reported dates disagree, may be incomplete, or ended: none is shown, and it is not a window that reports none.
+            l2.textContent = dateState(bar);
         } else {
             l2.textContent = t('card.no_reset');
         }
         card.appendChild(l2);
         var l3 = el('div', 'q-al');
         if (account.plan) l3.appendChild(el('span', 'q-u', t('card.plan', { plan: planWord(account.plan, family) })));
-        var observed = bar && bar.observed_at ? bar.observed_at : quotaObservedAt(account);
+        // The age of the value the card shows: its window's own reading (the account's read for a budget with no time of its own). With no value here the window has no reading to
+        // date, so the time its account was read (its details say it) is not put on it as if it were.
+        var observed = !(k.known || unlimited) ? '' : bar && bar.observed_at ? bar.observed_at : quotaObservedAt(account);
         var ago = agoWords(observed);
         if (ago) {
             if (l3.firstChild) l3.appendChild(document.createTextNode(' · '));
@@ -4868,17 +5049,32 @@
     // says no time is reported; or null. A cell is `pre`, the value `b` (the figure), `post`.
     function limitReset(g) {
         var m = g.measured || {};
-        if (g.next_reset && g.next_reset.at) {
-            var n = g.next_reset.accounts || 0;
-            var back = g.next_reset_returns >= 0.005 ? amountWords(g.next_reset_returns) : '';
-            var when = whenWords(g.next_reset.at);
+        var fact = reportedNext(g);
+        var refill = g.next_reset && g.next_reset.at ? g.next_reset : null;
+        // The forecast's first refill is the reported date only when it is that very instant.
+        var same = !!(fact && refill && isoMs(fact.at) === isoMs(refill.at));
+        // What that refill gives back follows the refill: the reported date's when it is that instant, else the forecast's own words.
+        var back = refill && g.next_reset_returns >= 0.005 ? amountWords(g.next_reset_returns) : '';
+        var amount = back ? [boldAt(t('reset.if_unused', { amount: '+' + back }), '+' + back)] : [];
+        var assumes = refill && !same ? [{ pre: t('card.forecast_assumes', { when: whenWords(refill.at) }) }].concat(amount) : [];
+        if (fact) {
+            var n = fact.accounts || 0;
+            var when = whenWords(fact.at);
             var cells = [boldAt(t('reset.next', { when: when }), when)];
             if (n > 1) cells.push(boldAt(t('reset.accounts', { n: n }), String(n)));
-            if (back) cells.push(boldAt(t('reset.if_unused', { amount: '+' + back }), '+' + back));
-            return { cells: cells, title: back ? t('reset.hint_amount', { amount: back }) : t('reset.hint') };
+            return { cells: cells.concat(same ? amount : assumes),
+                title: same && back ? t('reset.hint_amount', { amount: back }) : t('reset.hint') };
         }
+        if (assumes.length) return { cells: [{ pre: t('reset.unconfirmed') }].concat(assumes), title: t('reset.hint') };
         if (m.accounts && g.reset_unknown === m.accounts) return { cells: [{ pre: t('reset.none') }], title: '' };
         return null;
+    }
+
+    // The soonest reported date of a limit's accounts (next_reported, as their dates resolve); an older answer without it
+    // has only its forecast's first refill (next_reset), which it called reported. Null when there is none.
+    function reportedNext(g) {
+        var fact = Object.prototype.hasOwnProperty.call(g, 'next_reported') ? g.next_reported : g.next_reset;
+        return fact && fact.at ? fact : null;
     }
 
     function cellText(cell) {
@@ -5475,9 +5671,21 @@
 
     // The scenario drawn: the reader's pick, from the skill's chart. None on
     // a chart with no current reading (a kept screen, or nothing current).
+    // Combined has no pooled 48h typical scenario (never silently substitutes
+    // No new use), and unknown Typical carries an empty line (never falls back
+    // to No new use's numeric curve or checkpoints).
     function scenarioOf(chart) {
         var all = chart && chart.scenarios;
-        return all && all[scenario] ? all[scenario] : null;
+        if (!all) return null;
+        if (chart.mode === 'joint' && scenario === 'typical') return null;
+        if (scenario === 'typical') return all.typical || null;
+        return all[scenario] || null;
+    }
+
+    function hasFutureLine(sc) {
+        if (!sc || !Array.isArray(sc.line) || sc.line.length === 0) return false;
+        if (sc.status && sc.status !== 'ok' && sc.status !== 'zero') return false;
+        return true;
     }
 
     // `quiet` keeps the group's name for a screen reader only: the options
@@ -5561,6 +5769,13 @@
         return jointUnit(joint, 'left');
     }
 
+    function jointUnknownList(joint) {
+        var reasons = (joint && joint.unknown_reasons) || {};
+        return Object.keys(reasons).map(function (why) {
+            return reasons[why] + ' ' + why.replace(/_/g, ' ');
+        }).join(', ');
+    }
+
     // The combined view's figures, once: the figure now and whose it is, the
     // conditional hours, who is left out and why, and what the number is not.
     // On a kept screen (`readAt`, the answer's moment) nobody is counted now:
@@ -5582,10 +5797,8 @@
                 known: hours.known, unknown: hours.unknown })));
         }
         box.appendChild(line);
-        var left = Object.keys(joint.unknown_reasons || {}).map(function (why) {
-            return joint.unknown_reasons[why] + ' ' + why.replace(/_/g, ' ');
-        });
-        if (left.length) box.appendChild(el('div', null, t('joint.left_out_why', { list: left.join(', ') })));
+        var left = jointUnknownList(joint);
+        if (left) box.appendChild(el('div', null, t('joint.left_out_why', { list: left })));
         var cal = joint.calibration || {};
         box.appendChild(el('div', null, t('joint.windows', { list: (joint.windows || []).map(function (w) { return w.label; }).join(' + ') })
             + (cal.calibrated !== undefined ? ' · ' + t('joint.calibrated', { accounts: plural(cal.calibrated, 'account') }) : '')
@@ -5771,8 +5984,12 @@
             : t('joint.counted', { known: joint.known, of: plural(joint.accounts, 'account') })
             + (joint.accounts > joint.known ? ' · ' + t('joint.left_out', { n: joint.accounts - joint.known }) : '');
         var next = null;
-        var first = sc && (sc.schedule || [])[0];
+        var schedSrc = hasFutureLine(sc) ? sc : (shown.scenarios && shown.scenarios.no_new_use);
+        var first = schedSrc && (schedSrc.schedule || [])[0];
+        // The next known reset, even past the span drawn (the 24 h chart can end before it).
+        var later = schedSrc && schedSrc.later;
         if (first) next = { iso: isoOf(first.at), accounts: first.accounts };
+        else if (later && typeof later.at === 'number') next = { iso: isoOf(later.at), accounts: later.accounts };
         var big = el('div', 'tl-num', figure);
         big.appendChild(el('span', 'meta-line tl-unit', unit));
         left.appendChild(big);
@@ -5790,15 +6007,339 @@
         return hero;
     }
 
+    // Compact local-time label for the verdict strip: clock time when within
+    // ~20 hours of now, else date and clock time so a reset days ahead is clear.
+    function shortMoment(sec, nowSec) {
+        if (typeof sec !== 'number' || !isFinite(sec)) return '';
+        var iso = isoOf(sec);
+        if (typeof nowSec === 'number' && isFinite(nowSec) && Math.abs(sec - nowSec) <= 20 * 3600) {
+            return clockAt(iso);
+        }
+        return whenWords(iso);
+    }
+
+    function gapWords(sec) {
+        var mins = Math.max(1, Math.round(sec / 60));
+        if (mins < 60) return t('ladder.in_min', { v: mins });
+        if (mins >= 24 * 60) {
+            var d = Math.floor(mins / (24 * 60));
+            var rh = Math.round((mins % (24 * 60)) / 60);
+            if (rh === 24) { d++; rh = 0; }
+            return rh ? t('ladder.in_day_hour', { d: d, h: rh }) : t('ladder.in_day', { v: d });
+        }
+        var h = Math.floor(mins / 60);
+        var m = mins % 60;
+        return m ? t('verdict.hm', { h: h, m: m }) : t('ladder.in_hour', { v: h });
+    }
+
+    // Valid hours are never said as more than were measured: floored to a tenth, and below a minimum not met
+    // (``cap``) never shown as that minimum ("11.9h valid of 12h needed", never "12h valid of 12h needed").
+    function validHoursWords(h, cap) {
+        var v = typeof h === 'number' && isFinite(h) ? Math.max(0, h) : 0;
+        var tenths = Math.floor(v * 10 + 1e-6);
+        if (typeof cap === 'number' && isFinite(cap) && cap > 0 && tenths >= cap * 10) tenths = cap * 10 - 1;
+        var label = tenths % 10 === 0 ? String(tenths / 10) : (tenths / 10).toFixed(1);
+        return t('verdict.valid_hours', { h: label });
+    }
+
+    // Account-windows to two decimals: a positive amount that rounds to 0.00 is
+    // "<0.01" (amountWords), never a zero that is not there; a real zero stays 0.00.
+    function winVal(v) {
+        return v !== null && v !== undefined ? t('verdict.win_val', { v: amountWords(v) }) : '—';
+    }
+
+    // A pace in windows per hour to three decimals, "<0.001" for a positive pace
+    // that rounds to 0.000 (the skill keeps such a pace positive).
+    function rateWords(r) {
+        if (typeof r !== 'number' || !isFinite(r)) return '';
+        var text = r.toFixed(3);
+        return text === '0.000' && r > 0 ? '<0.001' : text;
+    }
+
+    // A stop of usable reserve this long or longer is drawn as bad; a shorter
+    // real stop as a warning (quota_forecast.VERDICT_GAP_BAD_SEC).
+    var GAP_BAD_SEC = 900;
+
+    function stopTone(gap) {
+        return typeof gap === 'number' && isFinite(gap) && gap < GAP_BAD_SEC ? 'warn' : 'bad';
+    }
+
+    // Pre-first-reset verdict strip placed between the controls and the plot.
+    function forecastVerdict(shown, sc, limitName) {
+        if (!shown || shown.kept) return null;
+        if (shown.mode === 'joint') {
+            if (scenario !== 'typical') return null;
+            var jStrip = el('div', 'tl-verdict');
+            jStrip.setAttribute('role', 'status');
+            var jMain = el('div', 'tl-verdict-main');
+            var jHead = el('div', 'tl-verdict-head');
+            jHead.appendChild(stateDot('muted', false));
+            jHead.appendChild(el('span', null, t('verdict.joint_head')));
+            jMain.appendChild(jHead);
+            var hasJointRefills = !!(shown.scenarios && shown.scenarios.no_new_use);
+            var jSub;
+            if (hasJointRefills) {
+                jSub = t('verdict.joint_sub');
+            } else {
+                var jWhy = jointUnknownList(shown.joint_note);
+                jSub = jWhy
+                    ? t('verdict.joint_no_refills_sub', { why: jWhy })
+                    : t('verdict.joint_no_refills_plain_sub');
+            }
+            jMain.appendChild(el('div', 'tl-verdict-sub', jSub));
+            jStrip.appendChild(jMain);
+            return jStrip;
+        }
+        if (!sc && scenario === 'typical' && shown.scenarios && shown.scenarios.no_new_use) {
+            var legStrip = el('div', 'tl-verdict');
+            legStrip.setAttribute('role', 'status');
+            var legMain = el('div', 'tl-verdict-main');
+            var legHead = el('div', 'tl-verdict-head');
+            legHead.appendChild(stateDot('muted', false));
+            legHead.appendChild(el('span', null, t('verdict.insufficient_head', { limit: limitName })));
+            legMain.appendChild(legHead);
+            legMain.appendChild(el('div', 'tl-verdict-sub', t('verdict.insufficient_sub', { valid: validHoursWords(0), min: 12 })));
+            legStrip.appendChild(legMain);
+            return legStrip;
+        }
+        var v = sc && sc.verdict;
+        if (!v) return null;
+        var strip = el('div', 'tl-verdict');
+        strip.setAttribute('role', 'status');
+        var main = el('div', 'tl-verdict-main');
+        var resetShort = v.first_reset_at ? shortMoment(v.first_reset_at, shown.now) : '';
+        var emptyShort = v.empty_at ? shortMoment(v.empty_at, shown.now) : '';
+        var resumesShort = v.resumes_at ? shortMoment(v.resumes_at, shown.now) : '';
+        var hoursText = validHoursWords(v.valid_hours);
+        var tone = 'ok';
+        var headline = '';
+        var sub = '';
+        var st = v.state;
+        var unknownTypical = scenario === 'typical' && (st === 'insufficient' || st === 'unavailable' || st === 'held');
+
+        if (scenario === 'no_new_use' || st === 'no_new_use' || st === 'no_new_use_no_reset') {
+            tone = 'ok';
+            if (v.first_reset_at) {
+                headline = t('verdict.no_new_use_head', { left: winVal(v.before_first_reset), reset: resetShort });
+                sub = t('verdict.no_new_use_sub', {
+                    limit: limitName,
+                    when: whenWords(isoOf(v.first_reset_at)),
+                    adds: amountWords(v.first_reset_adds !== null && v.first_reset_adds !== undefined ? v.first_reset_adds : v.first_reset_accounts),
+                    after: winVal(v.after_first_reset)
+                });
+            } else {
+                headline = t('verdict.no_new_use_no_reset_head', { left: winVal(v.current) });
+                sub = t('verdict.no_new_use_no_reset_sub', { limit: limitName });
+            }
+        } else if (st === 'runs_out') {
+            // Any real stop before the reset is said as one, however short: its length sets only the tone.
+            tone = stopTone(v.gap_seconds);
+            headline = t('verdict.runs_out_head', { limit: limitName, gap: gapWords(v.gap_seconds), reset: resetShort });
+            sub = t('verdict.runs_out_sub', { empty: emptyShort, rate: rateWords(v.rate_per_hour), hours: hoursText });
+        } else if (st === 'blocked_gap') {
+            // No usable reserve for a stretch: what can run is spent, the rest is on restricted accounts, or the
+            // reset does not bring it back (that account is restricted then). It ends at the first event that brings
+            // usable reserve back, or no known event does.
+            tone = stopTone(v.gap_seconds);
+            if (v.empty_at !== null && v.empty_at <= shown.now + 1) {
+                headline = v.resumes_at
+                    ? t('verdict.blocked_now_head', { limit: limitName, resumes: resumesShort })
+                    : t('verdict.blocked_now_no_resume_head', { limit: limitName });
+            } else {
+                headline = v.resumes_at
+                    ? t('verdict.blocked_gap_head', { limit: limitName, empty: emptyShort, resumes: resumesShort })
+                    : t('verdict.blocked_gap_no_resume_head', { limit: limitName, empty: emptyShort });
+            }
+            sub = v.locked_at_empty !== null && v.locked_at_empty !== undefined
+                ? t('verdict.blocked_gap_sub', { locked: winVal(v.locked_at_empty), rate: rateWords(v.rate_per_hour), hours: hoursText })
+                : t('verdict.runs_out_sub', { empty: emptyShort, rate: rateWords(v.rate_per_hour), hours: hoursText });
+        } else if (st === 'unknown_gap') {
+            // What the accounts known to be able to run hold is spent; the rest is on accounts another limit of which is
+            // not known now. Whether work stops then is a condition: a warning, never a confirmed outage.
+            tone = 'warn';
+            headline = v.empty_at !== null && v.empty_at <= shown.now + 1
+                ? t('verdict.unknown_now_head', { limit: limitName })
+                : t('verdict.unknown_gap_head', { limit: limitName, empty: emptyShort });
+            var lockedNow = v.locked_at_empty !== null && v.locked_at_empty !== undefined;
+            if (v.unknown_at_empty !== null && v.unknown_at_empty !== undefined) {
+                sub = t(lockedNow ? 'verdict.unknown_locked_sub' : 'verdict.unknown_gap_sub', {
+                    unknown: winVal(v.unknown_at_empty), locked: winVal(v.locked_at_empty),
+                    rate: rateWords(v.rate_per_hour), hours: hoursText
+                });
+            } else {
+                // Nothing is on such accounts when it starts; one refills or comes off restriction before the known return.
+                sub = (lockedNow
+                    ? t('verdict.blocked_gap_sub', { locked: winVal(v.locked_at_empty), rate: rateWords(v.rate_per_hour), hours: hoursText })
+                    : t('verdict.runs_out_sub', { empty: emptyShort, rate: rateWords(v.rate_per_hour), hours: hoursText }))
+                    + ' · ' + t(v.unknown_refilled === false ? 'verdict.unknown_unblocks' : 'verdict.unknown_refills');
+            }
+        } else if (st === 'tight') {
+            // Reserve stays above zero until the reset or unlock (or touches it right there): a margin, not a stop.
+            tone = 'warn';
+            if (v.tight_unlock_at) {
+                var tightUnlock = shortMoment(v.tight_unlock_at, shown.now);
+                var unlockLeft = v.before_tight_unlock !== undefined && v.before_tight_unlock !== null ? v.before_tight_unlock : v.before_first_reset;
+                headline = t('verdict.tight_unlock_head', { limit: limitName, when: tightUnlock });
+                sub = v.usable_before_unlock !== undefined && v.usable_before_unlock !== null
+                    ? t('verdict.tight_unlock_usable_sub', { usable: winVal(v.usable_before_unlock), when: tightUnlock, left: winVal(unlockLeft), rate: rateWords(v.rate_per_hour), hours: hoursText })
+                    : t('verdict.tight_unlock_sub', { when: tightUnlock, left: winVal(unlockLeft), rate: rateWords(v.rate_per_hour), hours: hoursText });
+            } else {
+                var tightReset = v.tight_reset_at ? shortMoment(v.tight_reset_at, shown.now) : resetShort;
+                var tightLeft = v.before_tight_reset !== undefined && v.before_tight_reset !== null ? v.before_tight_reset : v.before_first_reset;
+                headline = t('verdict.tight_head', { limit: limitName, reset: tightReset });
+                sub = v.usable_before_reset !== undefined && v.usable_before_reset !== null
+                    ? t('verdict.tight_usable_sub', { usable: winVal(v.usable_before_reset), left: winVal(tightLeft), rate: rateWords(v.rate_per_hour), hours: hoursText })
+                    : t('verdict.tight_sub', { left: winVal(tightLeft), rate: rateWords(v.rate_per_hour), hours: hoursText });
+            }
+        } else if (st === 'lasts') {
+            tone = 'ok';
+            headline = t('verdict.lasts_head', { limit: limitName, reset: resetShort });
+            sub = t('verdict.lasts_sub', { left: winVal(v.before_first_reset), rate: rateWords(v.rate_per_hour), hours: hoursText });
+        } else if (st === 'empty_now') {
+            tone = 'bad';
+            if (v.first_reset_at) {
+                headline = t('verdict.empty_now_head', { limit: limitName, reset: resetShort });
+                sub = t('verdict.empty_now_sub', {
+                    when: whenWords(isoOf(v.first_reset_at)),
+                    adds: amountWords(v.first_reset_adds !== null && v.first_reset_adds !== undefined ? v.first_reset_adds : v.first_reset_accounts),
+                    after: winVal(v.after_first_reset)
+                });
+            } else {
+                headline = t('verdict.empty_now_no_reset_head', { limit: limitName });
+                sub = t('verdict.empty_now_no_reset_sub');
+            }
+        } else if (st === 'runs_out_no_reset') {
+            tone = v.empty_at && v.empty_at <= shown.end ? 'bad' : 'warn';
+            headline = t('verdict.runs_out_no_reset_head', { limit: limitName, 'in': gapWords(Math.max(60, v.empty_at - shown.now)) });
+            sub = t('verdict.runs_out_no_reset_sub', { empty: emptyShort, rate: rateWords(v.rate_per_hour), hours: hoursText });
+        } else if (st === 'lasts_no_reset') {
+            tone = 'muted';
+            headline = t('verdict.lasts_no_reset_head', { limit: limitName, rate: rateWords(v.rate_per_hour) });
+            sub = t('verdict.lasts_no_reset_sub', { hours: hoursText });
+        } else if (st === 'zero_pace') {
+            tone = 'ok';
+            headline = v.first_reset_at
+                ? t('verdict.zero_head', { limit: limitName, reset: resetShort })
+                : t('verdict.zero_no_reset_head', { limit: limitName });
+            sub = t('verdict.zero_sub', { hours: hoursText });
+        } else if (st === 'unavailable') {
+            tone = 'muted';
+            headline = t('verdict.unavailable_head', { limit: limitName });
+            sub = t(v.reason === 'history_truncated' ? 'verdict.truncated_sub' : 'verdict.unavailable_sub');
+        } else if (st === 'held') {
+            tone = 'muted';
+            var hKey = v.held_reason === 'scope_not' ? 'verdict.held_scope_not_head'
+                : v.held_reason === 'scope_unknown' ? 'verdict.held_scope_unknown_head'
+                : v.held_reason === 'other_limit_spent' ? 'verdict.held_other_spent_head'
+                : v.held_reason === 'restricted' ? 'verdict.held_restricted_head'
+                : v.held_reason === 'mixed' ? 'verdict.held_mixed_head'
+                : 'verdict.held_window_unknown_head';
+            headline = t(hKey, { limit: limitName });
+            var hBase = v.rate_per_hour !== null && v.rate_per_hour !== undefined
+                ? t('verdict.held_sub_rate', { rate: rateWords(v.rate_per_hour), hours: hoursText })
+                : t('verdict.held_sub_plain');
+            var hCounts = v.held_reason === 'mixed' ? heldCountsWords(v) : [];
+            sub = hCounts.length ? hCounts.join(' · ') + ' · ' + hBase : hBase;
+        } else if (v.reason === 'all_observed_at_limit') {
+            // The hours were watched, but every account sat at its limit: its use could not be seen. Said apart from
+            // "not enough history", which a watched-hours count would wrongly suggest.
+            tone = 'muted';
+            headline = t('verdict.at_limit_head', { limit: limitName });
+            sub = t('verdict.at_limit_sub');
+        } else {
+            tone = 'muted';
+            headline = t('verdict.insufficient_head', { limit: limitName });
+            sub = t('verdict.insufficient_sub', { valid: validHoursWords(v.valid_hours, v.min_valid_hours || 12), min: v.min_valid_hours || 12 });
+        }
+
+        var extra = [];
+        if (!unknownTypical && v.first_reset_at && v.first_reset_in_horizon === false && shown.horizon === '24h') {
+            extra.push(t('verdict.beyond_span'));
+        }
+        if (scenario === 'typical' && !unknownTypical && st !== 'empty_now') {
+            // A shorter stop before the one said stays in view, said once and briefly.
+            // A shorter stop that depends on accounts of unknown availability is said as the condition it is.
+            if (v.earlier_empty_at && v.earlier_resumes_at) {
+                var earlierTo = { from: shortMoment(v.earlier_empty_at, shown.now), to: shortMoment(v.earlier_resumes_at, shown.now) };
+                extra.push(v.earlier_empty_at <= shown.now + 1
+                    ? t(v.earlier_unknown ? 'verdict.earlier_unknown_now' : 'verdict.earlier_stop_now', earlierTo)
+                    : t(v.earlier_unknown ? 'verdict.earlier_unknown' : 'verdict.earlier_stop', earlierTo));
+            }
+            if (v.other_binding_labels && v.other_binding_labels.length) {
+                extra.push(t('verdict.other_binding', { limits: v.other_binding_labels.join(', ') }));
+            }
+            if (v.held_accounts) extra.push(t('verdict.partial_held', { n: v.held_accounts }));
+            if (v.blocked_accounts && st !== 'blocked_gap') extra.push(t('verdict.partial_blocked', { n: v.blocked_accounts }));
+            if (v.unknown_accounts && st !== 'unknown_gap') extra.push(t('verdict.partial_unknown', { n: v.unknown_accounts }));
+        }
+        if (extra.length) sub = sub + ' · ' + extra.join(' · ');
+        // The first reset the verdict names is the first of the accounts it counts. When the calendar of the accounts not read now has an
+        // earlier date, or the verdict counts none, it says so: those dates are shown, never counted.
+        var cal = calendarFirst(shown);
+        if (cal && cal.accounts && (!v.first_reset_at || cal.at < v.first_reset_at)) {
+            sub = (sub ? sub + ' · ' : '') + calendarLead(cal);
+        }
+
+        var head = el('div', 'tl-verdict-head' + (tone === 'muted' ? '' : ' ' + tone));
+        head.appendChild(stateDot(tone, false));
+        head.appendChild(el('span', null, headline));
+        main.appendChild(head);
+        main.appendChild(el('div', 'tl-verdict-sub', sub));
+        strip.appendChild(main);
+
+        if (!unknownTypical) {
+            var figs = el('div', 'tl-verdict-figs');
+            function addFig(label, value, cls) {
+                var f = el('div', 'tl-vfig');
+                f.appendChild(el('span', 'tl-vfig-k', label));
+                f.appendChild(el('span', 'tl-vfig-v' + (cls ? ' ' + cls : ''), value));
+                figs.appendChild(f);
+            }
+            if (st === 'blocked_gap' || st === 'unknown_gap') {
+                var unsure = st === 'unknown_gap';
+                if (v.empty_at !== null && v.empty_at > shown.now + 1) {
+                    addFig(t(unsure ? 'verdict.fig_known_empty' : 'verdict.fig_usable_empty'), '~' + emptyShort, tone);
+                } else if (unsure && v.unknown_at_empty !== null && v.unknown_at_empty !== undefined) {
+                    addFig(t('verdict.fig_unknown'), winVal(v.unknown_at_empty), tone);
+                } else if (v.locked_at_empty !== null && v.locked_at_empty !== undefined) {
+                    addFig(t('verdict.fig_locked'), winVal(v.locked_at_empty), tone);
+                }
+                if (v.resumes_at) {
+                    addFig(t('verdict.fig_resumes'), '~' + resumesShort, '');
+                }
+                // The first reported reset and what is left just before it, read off the same future.
+                if (v.first_reset_at && v.before_first_reset !== null && v.before_first_reset !== undefined) {
+                    addFig(t('verdict.fig_before', { reset: resetShort }), winVal(v.before_first_reset), '');
+                }
+            } else {
+                if (v.first_reset_at) {
+                    var figTone = scenario === 'no_new_use' || tone === 'muted'
+                        || (st === 'tight' && (
+                            (v.usable_before_reset !== undefined && v.usable_before_reset !== null)
+                            || (v.usable_before_unlock !== undefined && v.usable_before_unlock !== null)
+                        )) ? '' : tone;
+                    addFig(t('verdict.fig_before', { reset: resetShort }), winVal(v.before_first_reset), figTone);
+                }
+                if (v.empty_at !== null && st !== 'empty_now' && scenario === 'typical') {
+                    addFig(t('verdict.fig_empty'), '~' + emptyShort, tone === 'muted' ? '' : tone);
+                } else if (v.first_reset_at && v.after_first_reset !== null) {
+                    addFig(t('verdict.fig_after', { reset: resetShort }), winVal(v.after_first_reset), '');
+                }
+            }
+            if (figs.childNodes.length) strip.appendChild(figs);
+        }
+        return strip;
+    }
+
     // The calm timeline of the charted limit, right under its plate and the
     // plate's own continuation, not a second plate: it has no head of its own (the
     // window is chosen in the row above and its figures stand on the plate), so it
     // opens with one row of controls — the span, the future, Combined, and the model
     // choice across from them; the combined view's headline with its nearest reset
-    // (only there: its numbers are not the plate's); the chart with one short
-    // legend. Everything longer — the combined figures' caveats, the long legend,
-    // the reset schedule, the details and data — is folded under Details, never
-    // thrown away.
+    // (only there: its numbers are not the plate's); the verdict strip; the chart
+    // with one short legend. Everything longer — the combined figures' caveats, the
+    // long legend, the reset schedule, the details and data — is folded under
+    // Details, never thrown away.
     function timelineBlock(ctx, g) {
         var box = el('div', 'tl-block');
         box.setAttribute('role', 'group');
@@ -5813,10 +6354,12 @@
         var lent = onHand || !chart || !familyOf(chart.group_key) || !familyOf(g.key) || familyOf(chart.group_key) === familyOf(g.key);
         var joint = jointOf(lent ? chart && chart.analytics : null);
         var menu = modelMenu(ctx);
-        // What the plot draws is known before the row of controls is: the row says when a pace nobody has measured
-        // makes Recent pace the same line as No new use.
+        // What the plot draws is known before the row of controls is: the row says when Typical
+        // draws no forecast line (insufficient 48h history, unavailable, held, or Combined).
         var shown = onHand ? drawnChart(chart) : null;
-        var idle = paceIdle(shown);
+        var idle = typicalIdle(shown);
+        var activeTypical = scenario === 'typical' && hasFutureLine(scenarioOf(shown)) && !!shown && shown.mode !== 'joint';
+        box.setAttribute('data-scenario', activeTypical ? 'typical' : 'no_new_use');
 
         box.appendChild(el('h4', 'q-hist-title', t('chart.history')));
         var controls = el('div', 'tl-controls wt-controls');
@@ -5830,12 +6373,12 @@
         }));
         controls.appendChild(segControl(t('chart.future'), SCENARIOS.map(function (s) {
             var said = scenarioName(s.key);
-            if (s.key === 'recent_pace' && idle) {
-                var why = t(PACE_IDLE[paceIdleWhy(shown)].title);
+            if (s.key === 'typical' && idle) {
+                var why = t(TYPICAL_IDLE[typicalIdleWhy(shown)].title);
                 return { key: s.key, name: said, idle: true, title: why, spoken: said + ' — ' + why };
             }
             return { key: s.key, name: said, title: t(s.key === 'no_new_use' ? 'chart.future_title_no_new_use'
-                : 'chart.future_title_recent_pace') };
+                : 'chart.future_title_typical') };
         }), scenario, 'scenario:', function (picked) {
             scenario = picked;
             rerender();
@@ -5874,6 +6417,10 @@
         var updating = scopeStale(chart);
         var sc = scenarioOf(shown);
         if (shown.joint_note) box.appendChild(timelineHero(shown, sc));
+        // While the answer for a newly chosen model or request kind is read, the verdict of the previous choice is
+        // neither shown nor spoken (the note below says the graph is still the previous one).
+        var verdictNode = updating ? null : forecastVerdict(shown, sc, name);
+        if (verdictNode) box.appendChild(verdictNode);
         var body = el('div', 'tl-body' + (updating ? ' is-updating' : ''));
         if (updating) {
             body.setAttribute('aria-busy', 'true');
@@ -5895,40 +6442,91 @@
             facts.shown.forEach(function (f) { said.appendChild(el('div', f[1] || null, f[0])); });
             front.push(said);
         }
-        if (sc) {
+        if (hasFutureLine(sc)) {
             var cp = checkpointLine(sc, shown);
             if (cp) front.push(cp);
             front.push(scheduleTable(sc, shown, horizon));
             var note = scheduleNote(g, sc, ctx, horizon);
             if (note) front.push(note);
         }
+        var calendarTable = reportedResetTable(shown);
+        if (calendarTable) front.push(calendarTable);
         box.appendChild(detailsBlock(g, shown, sc, ctx, facts.notes, front));
         return box;
     }
 
-    // Whether the pace line of what the plot draws is no line of its own: no
-    // account runs at a measured pace, so Recent pace holds every account and
-    // is the same line as No new use. Read from the scenarios drawn (the
-    // window's or Combined's), never from the mode.
-    function paceIdle(chart) {
-        var pace = chart && chart.scenarios && chart.scenarios.recent_pace;
-        return !!pace && pace.at_pace === 0;
+    // Whether Typical cannot draw a forecast line (Combined view, insufficient
+    // 48h valid pool history, history unavailable, or all accounts held by scope
+    // or another unknown/unreset binding window). Measured zero pace IS drawn.
+    function typicalIdle(chart) {
+        if (!chart || chart.kept) return false;
+        if (chart.mode === 'joint') return true;
+        if (!chart.scenarios) return false;
+        var typ = chart.scenarios.typical;
+        if (!typ) return true;
+        return !hasFutureLine(typ);
     }
 
-    // Why an idle pace line is the line of No new use, as the skill counted it
-    // (pace_held, zero_growth): a pace is measured but a limit or the request's
-    // scope holds those accounts; the measured pace shows no growth; or no
-    // account has a measured pace at all. An answer without these counts says
-    // the last.
-    var PACE_IDLE = {
-        held: { title: 'chart.pace_held_title', legend: 'chart.condition_held' },
-        zero: { title: 'chart.pace_zero_title', legend: 'chart.condition_zero' },
-        none: { title: 'chart.pace_idle_title', legend: 'chart.condition_idle' }
+    var TYPICAL_IDLE = {
+        joint: { title: 'chart.typical_joint_title', legend: 'chart.legend_typical_joint' },
+        held: { title: 'chart.typical_held_title', legend: 'chart.legend_typical_held' },
+        mixed: { title: 'chart.typical_mixed_title', legend: 'chart.legend_typical_held' },
+        truncated: { title: 'chart.typical_truncated_title', legend: 'chart.legend_typical_truncated' },
+        unavailable: { title: 'chart.typical_unavailable_title', legend: 'chart.legend_typical_unavailable' },
+        at_limit: { title: 'chart.typical_at_limit_title', legend: 'chart.legend_typical_at_limit' },
+        none: { title: 'chart.typical_idle_title', legend: 'chart.legend_typical_idle' }
     };
 
-    function paceIdleWhy(chart) {
-        var pace = (chart && chart.scenarios && chart.scenarios.recent_pace) || {};
-        return pace.pace_held ? 'held' : pace.zero_growth ? 'zero' : 'none';
+    function typicalIdleWhy(chart) {
+        if (!chart) return 'none';
+        if (chart.mode === 'joint') return 'joint';
+        var typ = (chart.scenarios && chart.scenarios.typical) || {};
+        if (typ.status === 'held') return typ.held_reason === 'mixed' ? 'mixed' : 'held';
+        if (typ.status === 'unavailable') return typ.reason === 'history_truncated' ? 'truncated' : 'unavailable';
+        if (typ.reason === 'all_observed_at_limit') return 'at_limit';
+        return 'none';
+    }
+
+    // Reported reset events actually plotted on the chart (from the active
+    // scenario when drawn, else from No new use so calmLegend and drawChart agree).
+    // The reported resets of the accounts not read now (chart.calendar): a calendar drawn apart from the resets the futures count, whatever
+    // future is drawn or none, never on the combined view or a kept answer. A date only: nothing of it is in any line, figure or verdict.
+    function calendarMarks(chart, fallbackEnd) {
+        if (!chart || chart.kept || chart.mode === 'joint' || !Array.isArray(chart.calendar)) return [];
+        var now = chart.now;
+        var end = typeof chart.end === 'number' && isFinite(chart.end) ? chart.end
+            : (typeof fallbackEnd === 'number' && isFinite(fallbackEnd) ? fallbackEnd : Infinity);
+        return chart.calendar.filter(function (r) {
+            // The skill keeps only dates ahead of its exact now; chart.now is rounded (up to half a second later), so it is no bound here.
+            return !!(r && typeof r.at === 'number' && isFinite(r.at) && r.at > now - 1 && r.at <= end);
+        });
+    }
+
+    // Name the first reported-only date even when it falls outside this span.
+    function calendarFirst(chart) {
+        var cal = calendarMarks(chart);
+        if (cal.length) return { at: cal[0].at, iso: cal[0].iso, accounts: cal.reduce(function (sum, r) { return sum + (r.accounts || 0); }, 0) };
+        var later = chart && !chart.kept && chart.mode !== 'joint' && chart.calendar_later;
+        return later && isFinite(later.at) && later.at > chart.end ? { at: later.at, iso: later.iso, accounts: later.accounts, later: true } : null;
+    }
+
+    function calendarLead(cal) {
+        return t(cal.later ? 'verdict.calendar_later_note' : 'verdict.calendar_note', {
+            n: cal.accounts, accounts: plural(cal.accounts, 'account'), when: cal.iso ? exactWhen(cal.iso) : calendarWhen(cal.at * 1000)
+        });
+    }
+
+    function drawnResets(chart, sc, fallbackEnd) {
+        var resetSrc = hasFutureLine(sc) ? sc : (!chart.kept && chart.scenarios ? chart.scenarios.no_new_use : null);
+        if (!resetSrc || !(resetSrc.schedule && resetSrc.schedule.length)) return [];
+        var now = chart.now;
+        var resetStart = resetSrc.line && resetSrc.line.length ? Math.min(now, resetSrc.line[0][0]) : now;
+        var resetEnd = typeof chart.end === 'number' && isFinite(chart.end)
+            ? chart.end
+            : (typeof fallbackEnd === 'number' && isFinite(fallbackEnd) ? fallbackEnd : Math.ceil((now || 0) / 3600) * 3600);
+        return resetSrc.schedule.filter(function (r) {
+            return !!(r && typeof r.at === 'number' && isFinite(r.at) && r.at >= resetStart && r.at <= resetEnd);
+        });
     }
 
     // One short line under the plot: only what is drawn, each in a few words.
@@ -5946,20 +6544,31 @@
         if (drawn) item(legendSwatch('line-observed'), t('chart.recorded'));
         if (carried) item(legendSwatch('line-carried'), t('chart.carried'));
         if (!drawn && !carried) item(null, t('chart.no_record'));
-        if (sc) {
-            item(legendSwatch('line-scenario'), t(scenario === 'recent_pace' && paceIdle(chart)
-                ? PACE_IDLE[paceIdleWhy(chart)].legend : 'chart.condition',
-                { name: scenarioName(scenario).toLowerCase() }));
-            if ((sc.schedule || []).length) item(resetSwatch(), t('chart.reported_reset'));
+        if (hasFutureLine(sc)) {
+            var scText;
+            if (scenario === 'no_new_use') {
+                scText = t('chart.legend_no_new_use');
+            } else if (sc.status === 'zero') {
+                scText = t('chart.legend_typical_zero');
+            } else {
+                scText = t('chart.legend_typical', { rate: rateWords(sc.rate_per_hour) });
+            }
+            item(legendSwatch('line-scenario'), scText);
+        } else if (!chart.kept && scenario === 'typical' && (chart.mode === 'joint' || (chart.scenarios && chart.scenarios.no_new_use))) {
+            item(null, t(TYPICAL_IDLE[typicalIdleWhy(chart)].legend, { name: scenarioName(scenario).toLowerCase() }));
+        } else if (!chart.kept && chart.mode === 'joint' && !(chart.scenarios && chart.scenarios.no_new_use)) {
+            item(null, t('chart.no_future_joint'));
         } else {
             item(null, t('chart.no_future'));
         }
+        if (drawnResets(chart, sc).length) item(resetSwatch(), t(chart.assumed_resets ? 'chart.reset_in_forecast' : 'chart.reported_reset'));
+        if (calendarMarks(chart).length) item(resetSwatch('cal-dot'), t('chart.legend_calendar'));
         return legend;
     }
 
-    function resetSwatch() {
+    function resetSwatch(cls) {
         var svg = svgCanvas('0 0 10 10', 10, 10);
-        svg.appendChild(svgEl('circle', { cx: 5, cy: 5, r: 3.5, 'class': 'reset-dot' }));
+        svg.appendChild(svgEl('circle', { cx: 5, cy: 5, r: 3.5, 'class': cls || 'reset-dot' }));
         return svg;
     }
 
@@ -5984,7 +6593,7 @@
         } else {
             item('', t('chart.no_record'));
         }
-        item(sc ? 'line-scenario' : '', lead);
+        item(hasFutureLine(sc) ? 'line-scenario' : '', lead);
         return legend;
     }
 
@@ -6006,8 +6615,8 @@
     }
 
     // The future line's legend entry (lead): its name, whom it covers and what
-    // it assumes, in one line — the only place that says so; in pace mode one
-    // more line: who runs out, when. Every longer caveat is a note under
+    // it assumes, in one line — the only place that says so; in typical mode
+    // one more line if the pool runs out. Every longer caveat is a note under
     // Details. With no future drawn, the lead says why.
     function timelineFacts(g, chart, sc, ctx) {
         var shown = [];
@@ -6015,39 +6624,47 @@
         var lead;
         var notCurrent = Math.max(0, (chart.y_max || 0) - (chart.accounts || 0));
         if (!sc) {
-            lead = chart.kept
-                ? t('fact.no_future_kept', { when: clockAt(isoOf(chart.now)) })
-                : chart.history ? t('fact.no_future_history')
-                    : t('fact.no_future_record', { accounts: plural(chart.past_accounts || 0, 'account') });
+            if (!chart.kept && chart.mode === 'joint' && scenario === 'typical') {
+                lead = scenarioName(scenario).toLowerCase() + ' · ' + heldWhy(chart, sc);
+            } else {
+                lead = chart.kept
+                    ? t('fact.no_future_kept', { when: clockAt(isoOf(chart.now)) })
+                    : chart.history ? t('fact.no_future_history')
+                        : t('fact.no_future_record', { accounts: plural(chart.past_accounts || 0, 'account') });
+            }
             return { lead: lead, shown: shown, notes: notes };
         }
-        var span = chart.pace_words
-            || spanWords((g.recent_pace || {}).span_min_seconds, (g.recent_pace || {}).span_max_seconds);
         var scenarioWord = scenarioName(scenario).toLowerCase() + ' · ';
-        if (scenario === 'no_new_use') {
+        if (scenario === 'no_new_use' && hasFutureLine(sc)) {
             lead = scenarioWord + (sc.accounts === 1
                 ? t('fact.keeps_one', { accounts: plural(sc.accounts, 'current account') })
                 : t('fact.keeps_many', { accounts: plural(sc.accounts, 'current account') }));
-        } else if (!sc.at_pace) {
-            lead = scenarioWord + (sc.accounts === 1
-                ? t('fact.held_one', { accounts: plural(sc.accounts, 'current account') })
-                : t('fact.held_many', { accounts: plural(sc.accounts, 'current account') })) + ' '
-                + heldWhy(g, chart, sc);
+        } else if (!hasFutureLine(sc)) {
+            if (scenario === 'typical' && chart.scenarios && chart.scenarios.no_new_use) {
+                lead = scenarioWord + heldWhy(chart, sc);
+                notes.push(t('fact.note_typical'));
+            } else {
+                lead = chart.kept
+                    ? t('fact.no_future_kept', { when: clockAt(isoOf(chart.now)) })
+                    : chart.history ? t('fact.no_future_history')
+                        : t('fact.no_future_record', { accounts: plural(chart.past_accounts || 0, 'account') });
+                return { lead: lead, shown: shown, notes: notes };
+            }
+        } else if (sc.status === 'zero') {
+            lead = scenarioWord + t('fact.typical_zero_lead', {
+                hours: validHoursWords(sc.valid_hours),
+                accounts: plural(sc.accounts, 'current account')
+            });
+            notes.push(t('fact.note_typical'));
         } else {
-            // The skill's own split of the accounts not drained (pace_unknown and the rest): the ones whose measured
-            // pace showed no growth are said apart from the held ones. An older answer counts them among its at_pace.
-            var counted = typeof sc.pace_unknown === 'number';
-            var zero = counted ? sc.zero_growth || 0 : 0;
-            var heldN = Math.max(0, (sc.held || 0) - zero);
-            lead = scenarioWord + t(chart.pace_words ? 'fact.pace_over' : 'fact.pace_last', { at_pace: sc.at_pace,
-                accounts: sc.accounts, span: span,
-                held: (zero ? ', ' + t('fact.zero_count', { n: zero }) : '') + (heldN ? ', ' + t('fact.held_count', { n: heldN }) : '') });
+            lead = scenarioWord + t('fact.typical_lead', {
+                rate: rateWords(sc.rate_per_hour),
+                hours: validHoursWords(sc.valid_hours),
+                accounts: plural(sc.accounts, 'current account')
+            });
             var runs = runsOutWords(sc, ctx);
             if (runs) shown.push([runs, 'warn']);
-            notes.push(t('fact.note_pace'));
-            if (sc.zero_growth) {
-                notes.push(t('fact.note_zero', { accounts: plural(sc.zero_growth, 'account') }));
-            }
+            notes.push(t('fact.note_typical'));
         }
         notes.push(t('fact.note_reset'));
         if (notCurrent) {
@@ -6066,49 +6683,60 @@
         return { lead: lead, shown: shown, notes: notes };
     }
 
-    // Why no account is drained in the future drawn, one reason. With the skill's split (pace_held, zero_growth,
-    // pace_unknown) it says what the accounts' own paces were: measured but held, measured with no growth, or not
-    // measured; an older answer keeps the older order of reasons.
-    function heldWhy(g, chart, sc) {
+    function heldCountsWords(v) {
+        var parts = [];
+        if (v && v.held_accounts) parts.push(t('verdict.held_n_endless', { n: v.held_accounts }));
+        if (v && v.unknown_accounts) parts.push(t('verdict.held_n_unknown', { n: v.unknown_accounts }));
+        return parts;
+    }
+
+    // Why Typical draws no future line, one clear reason.
+    function heldWhy(chart, sc) {
+        if (chart.mode === 'joint') return t('fact.r_typical_joint');
         if (chart.scope_applies === false) return t('fact.r_scope_not');
         if (chart.scope_applies === null) return t('fact.r_applic_unknown');
-        if (typeof sc.pace_unknown === 'number') {
-            if (chart.mode === 'joint') return t(sc.zero_growth && !sc.pace_unknown ? 'fact.r_zero' : 'fact.r_joint');
-            if (sc.pace_held) return t('fact.r_pace_held');
-            if (sc.zero_growth) return t('fact.r_zero');
-            return t('fact.r_no_pace', { why: paceStateWords(g) });
+        var typ = (chart.scenarios && chart.scenarios.typical) || sc || {};
+        if (typ.status === 'held') {
+            if (typ.held_reason === 'mixed') {
+                var counts = heldCountsWords(typ.verdict || typ);
+                if (counts.length) return t('fact.r_typical_mixed', { counts: counts.join(', ') });
+            }
+            return t(typ.held_reason === 'restricted' ? 'fact.r_typical_restricted' : 'fact.r_typical_held');
         }
-        return chart.held_to_other_windows ? t('fact.r_binding_unknown')
-            : chart.mode === 'joint' ? t('fact.r_joint')
-            : (g.recent_pace || {}).state === 'ok' ? t('fact.r_no_positive')
-            : t('fact.r_no_pace', { why: paceStateWords(g) });
+        if (typ.status === 'unavailable') {
+            return t(typ.reason === 'history_truncated' ? 'fact.r_typical_truncated' : 'fact.r_typical_unavailable');
+        }
+        if (typ.reason === 'all_observed_at_limit') return t('fact.r_typical_at_limit');
+        return t('fact.r_typical_insufficient', { valid: validHoursWords(typ.valid_hours, typ.min_valid_hours || 12), min: typ.min_valid_hours || 12 });
     }
 
-    function paceStateWords(g) {
-        var pace = g.recent_pace || {};
-        if (pace.state === 'warming_up') return t('pace.why_warming');
-        if (pace.state === 'unavailable') return t('pace.why_unavailable');
-        if (pace.state === 'ok') return t('pace.why_ok');
-        return t('pace.why_none');
-    }
-
-    // When accounts run out at this pace, inside what is drawn.
+    // Future moments inside what is drawn when the shared pool runs out at this typical pace (an already-active stop
+    // at now is shown in the verdict strip): each stop is said once, by what keeps the rest, and every following one
+    // (including one after an active stop at now) as "again". A stop that depends on accounts of unknown availability
+    // distinguishes reserve held at the start from an unknown account becoming relevant later in the stop.
     function runsOutWords(sc, ctx) {
-        var before = (sc.runs_out || []).filter(function (r) { return !r.after_refill && r.reset_reported; });
-        var none = (sc.runs_out || []).filter(function (r) { return !r.reset_reported; });
-        var again = (sc.runs_out || []).filter(function (r) { return r.after_refill; });
-        var parts = [];
-        if (before.length) parts.push(t('runs.before', { n: before.length, when: whenWords(isoOf(before[0].at)) }));
-        if (none.length) parts.push(t('runs.none', { n: none.length, when: whenWords(isoOf(none[0].at)) }));
-        if (again.length) parts.push(t('runs.again', { n: again.length, when: whenWords(isoOf(again[0].at)) }));
-        return parts.length ? t('runs.lead', { parts: parts.join('; ') }) : '';
+        var rows = sc.runs_out || [];
+        if (!rows.length) return '';
+        // The pool's sentences have keys of their own: a translation pinned for the older per-account ones
+        // ("{n} accounts would run out …") never stands in for them.
+        function said(r, again) {
+            var when = { when: whenWords(isoOf(r.at)) };
+            if (r.unknown_later) return t(again ? 'runs.pool_unknown_later_again' : 'runs.pool_unknown_later', when);
+            if (r.unknown) return t(again ? 'runs.pool_unknown_again' : 'runs.pool_unknown', when);
+            if (r.blocked_only) return t(again ? 'runs.pool_blocked_again' : 'runs.pool_blocked', when);
+            if (again) return t(r.after_refill ? 'runs.pool_again' : 'runs.pool_later', when);
+            return t(r.reset_reported ? 'runs.pool_before' : 'runs.pool_none', when);
+        }
+        var parts = rows.map(function (r, idx) { return said(r, idx > 0 || !!r.again); });
+        return t('runs.pool_lead', { parts: parts.join('; ') });
     }
 
     // The reset schedule of the scenario drawn: when, how many accounts,
     // what each event gives back in this scenario, and the total after it.
     function scheduleTable(sc, chart, horizon) {
         var table = el('table', 'tbl schedule');
-        table.appendChild(el('caption', null, t('sched.caption', { name: scenarioName(scenario).toLowerCase() })));
+        table.appendChild(el('caption', null, t(chart && chart.assumed_resets ? 'sched.caption_forecast' : 'sched.caption',
+            { name: scenarioName(scenario).toLowerCase() })));
         var head = el('tr');
         [[t('sched.when'), ''], [t('sched.accounts'), 'n'], [t('sched.back'), 'n'], [t('sched.total_after'), 'n']].forEach(function (h) {
             var th = el('th', h[1] || null, h[0]);
@@ -6130,7 +6758,7 @@
             tr.appendChild(when);
             tr.appendChild(el('td', 'n', String(row.accounts)));
             tr.appendChild(el('td', 'n', row.adds === null ? t('common.unknown') : '+' + amountWords(row.adds)));
-            tr.appendChild(el('td', 'n', t('sched.total_of', { total: row.total_after === null ? t('common.unknown') : num(row.total_after, 2),
+            tr.appendChild(el('td', 'n', t('sched.total_of', { total: row.total_after === null ? t('common.unknown') : amountWords(row.total_after),
                 of: chart.y_max }) + (row.unknown_after ? ' · ' + t('sched.n_unknown', { n: row.unknown_after }) : '')));
             body.appendChild(tr);
         });
@@ -6141,7 +6769,7 @@
             moreCell.setAttribute('colspan', '4');
             var more = el('button', 'pill-btn btn-compact-wide schedule-more', scheduleAll ? t('sched.show_first', { n: SCHEDULE_ROWS })
                 : t('sched.more', { more: plural(rows.length - shown.length, 'more reset'), when: eventWhen(last),
-                    total: num(last.total_after, 2), of: chart.y_max }));
+                    total: last.total_after === null ? t('common.unknown') : amountWords(last.total_after), of: chart.y_max }));
             more.setAttribute('type', 'button');
             more.setAttribute('aria-expanded', scheduleAll ? 'true' : 'false');
             more.setAttribute('data-focus', 'schedule-all');
@@ -6169,6 +6797,92 @@
         table.appendChild(body);
         // The table stands in a white card of its own (.schedule-card), the table its only child: caption, head and rows are the card's lines.
         var card = el('div', 'schedule-card tile');
+        card.appendChild(table);
+        return card;
+    }
+
+    // Plot markers can overlap on a week. Give each actual instant its own
+    // readable row in the existing Details, separate from simulated refills.
+    function reportedResetTable(chart) {
+        if (chart && !chart.kept && chart.mode !== 'joint' && Array.isArray(chart.reported_resets)) return allResetsTable(chart);
+        var rows = calendarMarks(chart);
+        var next = calendarFirst(chart);
+        if (!rows.length && !next) return null;
+        var card = el('div', 'schedule-card tile calendar-card');
+        var table = el('table', 'tbl reported-times');
+        table.appendChild(el('caption', null, t('sched.calendar_caption')));
+        var head = el('tr');
+        [t('sched.when'), t('sched.accounts')].forEach(function (label, i) {
+            var th = el('th', i ? 'n' : null, label);
+            th.setAttribute('scope', 'col');
+            head.appendChild(th);
+        });
+        var thead = el('thead');
+        thead.appendChild(head);
+        table.appendChild(thead);
+        var body = el('tbody');
+        rows.forEach(function (row) {
+            var tr = el('tr');
+            tr.appendChild(el('td', null, row.iso ? exactWhen(row.iso) : calendarWhen(row.at * 1000)));
+            tr.appendChild(el('td', 'n', String(row.accounts) + (row.inactive
+                ? ' · ' + t('sched.calendar_inactive', { n: row.inactive }) : '')));
+            body.appendChild(tr);
+        });
+        if (!rows.length) {
+            var tr = el('tr');
+            var td = el('td', null, calendarLead(next));
+            td.setAttribute('colspan', '2');
+            tr.appendChild(td);
+            body.appendChild(tr);
+        }
+        table.appendChild(body);
+        card.appendChild(table);
+        return card;
+    }
+
+    // Every reset time ahead the window's accounts reported (chart.reported_resets, 0.14.1): exact, one row per identical instant,
+    // the accounts whose reset the calculation counts said apart from those whose date is only shown. The plot and both futures keep
+    // their own grouping; this is the list a reader checks a time against. Whether the kept history of dates may miss some is said here.
+    function allResetsTable(chart) {
+        var rows = chart.reported_resets.filter(function (r) {
+            return !!(r && typeof r.at === 'number' && isFinite(r.at) && r.at > chart.now - 1);
+        });
+        if (!rows.length && !chart.calendar_partial) return null;
+        var card = el('div', 'schedule-card tile calendar-card');
+        var table = el('table', 'tbl reported-times');
+        table.appendChild(el('caption', null, t('sched.reported_caption')));
+        var head = el('tr');
+        [t('sched.when'), t('sched.accounts')].forEach(function (label, i) {
+            var th = el('th', i ? 'n' : null, label);
+            th.setAttribute('scope', 'col');
+            head.appendChild(th);
+        });
+        var thead = el('thead');
+        thead.appendChild(head);
+        table.appendChild(thead);
+        var body = el('tbody');
+        var labels = exactLabels(rows.filter(function (row) { return !!row.iso; }).map(function (row) { return row.iso; }));
+        rows.forEach(function (row) {
+            var tr = el('tr');
+            var cell = el('td');
+            if (row.iso) cell.appendChild(instantEl(row.iso, labels[row.iso]));
+            else cell.textContent = calendarWhen(row.at * 1000);
+            tr.appendChild(cell);
+            var said = [String(row.accounts)];
+            if (row.inactive) said.push(t('sched.calendar_inactive', { n: row.inactive }));
+            said.push(row.counted && row.reported ? t('sched.split', { counted: row.counted, reported: row.reported })
+                : row.counted ? t('sched.counted') : t('sched.not_counted'));
+            tr.appendChild(el('td', 'n', said.join(' · ')));
+            body.appendChild(tr);
+        });
+        if (chart.calendar_partial) {
+            var tr = el('tr');
+            var td = el('td', null, t('sched.calendar_partial'));
+            td.setAttribute('colspan', '2');
+            tr.appendChild(td);
+            body.appendChild(tr);
+        }
+        table.appendChild(body);
         card.appendChild(table);
         return card;
     }
@@ -6211,7 +6925,7 @@
         // A caption and one white tile for each moment: the number whole in its node (the point in a span of its own, as the plate's figure
         // has it), under it the moment and what it is of. The caption names the group for a reader that has no eyes: the tiles read in order,
         // "1.47", "in 24 h · of 20", so the scenario, the moment, the value and the total are all said.
-        var caption = scenario === 'no_new_use' ? t('fact.left_nothing') : t('fact.left_pace');
+        var caption = scenario === 'no_new_use' ? t('fact.left_nothing') : t('fact.left_typical');
         var box = el('div', 'checkpoints');
         box.setAttribute('role', 'group');
         box.setAttribute('aria-label', caption);
@@ -6219,7 +6933,7 @@
         var tiles = el('div', 'cp-tiles');
         points.forEach(function (cp) {
             var tile = el('div', 'cp-tile tile');
-            tile.appendChild(figureNode(cp.value === null ? t('common.unknown') : num(cp.value, 2), cp.value === null, { num: 'cp-num', dot: 'cp-dot' }));
+            tile.appendChild(figureNode(cp.value === null ? t('common.unknown') : amountWords(cp.value), cp.value === null, { num: 'cp-num', dot: 'cp-dot' }));
             tile.appendChild(el('span', 'meta-line cp-when', t('fact.tile_when', { when: offsetWords(cp.after_seconds), total: chart.y_max })));
             tiles.appendChild(tile);
         });
@@ -6304,10 +7018,14 @@
         }
         if (g.possible_duplicates) item(t('detail.shared'), t('dv.shared', { n: g.possible_duplicates }));
         var resets = [];
-        if (g.next_reset && g.next_reset.at) {
-            resets.push(g.next_reset.accounts > 1
-                ? t('dv.next_n', { when: formatResetAt(g.next_reset.at), accounts: plural(g.next_reset.accounts, 'account') })
-                : t('dv.next', { when: formatResetAt(g.next_reset.at) }));
+        var fact = reportedNext(g);
+        if (fact) {
+            resets.push(fact.accounts > 1
+                ? t('dv.next_n', { when: formatResetAt(fact.at), accounts: plural(fact.accounts, 'account') })
+                : t('dv.next', { when: formatResetAt(fact.at) }));
+        }
+        if (g.next_reset && g.next_reset.at && !(fact && isoMs(fact.at) === isoMs(g.next_reset.at))) {
+            resets.push(t('card.forecast_assumes', { when: formatResetAt(g.next_reset.at) }));
         }
         if (g.reset_unknown) resets.push(t('dv.no_reset', { n: g.reset_unknown }));
         item(t('detail.resets'), resets.join(' · '));
@@ -6397,7 +7115,7 @@
         box.appendChild(el('p', 'chart-notes', t('table.changes', { n: rows.length, total: recorded })));
         var table = el('table', 'tbl');
         var head = el('tr');
-        [t('table.time'), t('table.recorded'), t('table.no_new_use'), t('table.recent_pace'), t('table.event')].forEach(function (h) {
+        [t('table.time'), t('table.recorded'), t('table.typical'), t('table.no_new_use'), t('table.event')].forEach(function (h) {
             var th = el('th', null, h);
             th.setAttribute('scope', 'col');
             head.appendChild(th);
@@ -6406,15 +7124,15 @@
         thead.appendChild(head);
         table.appendChild(thead);
         var body = el('tbody');
-        function cell(value) { return value === undefined || value === null ? '' : num(value, 2); }
+        function cell(value) { return value === undefined || value === null ? '' : amountWords(value); }
         (chart.table || []).forEach(function (row) {
             if (row.sighting) return;
             var tr = el('tr');
             var at = Date.parse(String(row.at || ''));
             [isFinite(at) ? momentWords(at / 1000) : row.at,
              row.observed === undefined ? '' : (row.observed === null ? 'gap' : num(row.observed, 2)),
+             cell(row.scenario_typical),
              cell(row.scenario_no_new_use),
-             cell(row.scenario_recent_pace),
              (row.event || '') + (row.until ? ' (to ' + clockAt(row.until) + ')' : '')
             ].forEach(function (text) { tr.appendChild(el('td', null, text)); });
             body.appendChild(tr);
@@ -6436,25 +7154,26 @@
         (chart.table || []).forEach(function (row) {
             var at = Date.parse(String(row.at || '')) / 1000;
             if (!isFinite(at) || at < chart.now
-                    || (row.scenario_no_new_use === undefined && row.scenario_recent_pace === undefined)) return;
-            rows.push({ at: at, noUse: row.scenario_no_new_use, pace: row.scenario_recent_pace,
+                    || (row.scenario_no_new_use === undefined && row.scenario_typical === undefined)) return;
+            rows.push({ at: at, typ: row.scenario_typical, noUse: row.scenario_no_new_use,
                 event: row.event === 'now' ? t('table.future_starts') : (row.event || '') });
         });
         rows.sort(function (a, b) { return a.at - b.at; });
         var box = el('div');
         box.appendChild(el('p', 'chart-notes', t('table.changes', { n: recorded.length, total: details.length }) + ' ' + t('table.carried')));
         var table = el('table', 'tbl'), thead = el('thead'), head = el('tr');
-        [t('table.time'), t('table.history'), t('table.no_new_use'), t('table.recent_pace'), t('table.context')].forEach(function (text) {
+        [t('table.time'), t('table.history'), t('table.typical'), t('table.no_new_use'), t('table.context')].forEach(function (text) {
             var th = el('th', null, text); th.setAttribute('scope', 'col'); head.appendChild(th);
         });
         thead.appendChild(head); table.appendChild(thead);
         var body = el('tbody');
         rows.forEach(function (row) {
             var d = row.history;
+            var isFuture = row.noUse !== undefined || row.typ !== undefined;
             var tr = el('tr');
             [momentWords(row.at), d ? (d.value === null ? 'gap' : num(d.value, 2) + ' of ' + d.accounts) : '',
-             row.noUse === null ? 'unknown' : num(row.noUse, 2),
-             row.pace === null ? 'unknown' : num(row.pace, 2), row.event].forEach(function (text) {
+             !isFuture ? '' : (row.typ === null || row.typ === undefined ? t('common.unknown') : amountWords(row.typ)),
+             !isFuture ? '' : (row.noUse === null || row.noUse === undefined ? t('common.unknown') : amountWords(row.noUse)), row.event].forEach(function (text) {
                 tr.appendChild(el('td', null, text));
             });
             body.appendChild(tr);
@@ -6624,7 +7343,10 @@
             var v = observedAt(chart, t);
             rows.push(['recorded', v === null || v === undefined ? null : v]);
         }
-        if (sc && t >= chart.now) rows.push([scenarioName(scenario).toLowerCase(), lineAt(sc.line, t)]);
+        if (t >= chart.now && (hasFutureLine(sc) || (scenario === 'typical' && chart.scenarios && chart.scenarios.no_new_use))) {
+            var lineT = hasFutureLine(sc) && t === chart.now && sc.line[0][0] > t && sc.line[0][0] - t <= 0.5 ? sc.line[0][0] : t;
+            rows.push([scenarioName(scenario).toLowerCase(), hasFutureLine(sc) ? lineAt(sc.line, lineT) : null]);
+        }
         return { future: t > chart.now, rows: rows };
     }
 
@@ -6642,10 +7364,10 @@
         var words = at.rows.map(function (r) {
             if (r[0] === 'recorded') {
                 return r[1] === null ? t('chart.readout_recorded_gap')
-                    : t('chart.readout_recorded', { value: num(r[1], 2), accounts: plural(recordedCount(chart, secs), 'account') });
+                    : t('chart.readout_recorded', { value: amountWords(r[1]), accounts: plural(recordedCount(chart, secs), 'account') });
             }
             return r[1] === null ? t('chart.readout_not_drawn', { name: r[0] })
-                : t('chart.readout_scenario_value', { name: r[0], value: num(r[1], 2), accounts: plural(sc.accounts, 'current account') });
+                : t('chart.readout_scenario_value', { name: r[0], value: amountWords(r[1]), accounts: plural(sc.accounts, 'current account') });
         });
         if (!words.length) words.push(at.future ? t('chart.readout_no_future') : t('chart.tip_no_record'));
         var provenance = secs <= chart.now ? historyWords(historyDetailAt(chart, secs), secs) : [];
@@ -6808,7 +7530,7 @@
         plot.setAttribute('tabindex', '0');
         plot.setAttribute('data-focus', 'chart-plot');
         plot.setAttribute('role', 'group');
-        plot.setAttribute('aria-label', sc
+        plot.setAttribute('aria-label', hasFutureLine(sc)
             ? t('chart.aria_plot_ahead', { name: name, unit: chartUnitText(chart), scenario: scenarioName(scenario).toLowerCase() })
             : t('chart.aria_plot', { name: name, unit: chartUnitText(chart) }));
         var svg = svgCanvas('0 0 ' + W + ' ' + H, W, H);
@@ -6819,6 +7541,10 @@
         fade.appendChild(svgEl('stop', { offset: '0', style: 'stop-color:var(--calm-a);stop-opacity:.30' }));
         fade.appendChild(svgEl('stop', { offset: '1', style: 'stop-color:var(--calm-a);stop-opacity:.02' }));
         defs.appendChild(fade);
+        var fadeTyp = svgEl('linearGradient', { id: 'qa-area-typical', x1: 0, y1: 0, x2: 0, y2: 1 });
+        fadeTyp.appendChild(svgEl('stop', { offset: '0', style: 'stop-color:var(--scenario-ink);stop-opacity:.28' }));
+        fadeTyp.appendChild(svgEl('stop', { offset: '1', style: 'stop-color:var(--scenario-ink);stop-opacity:.02' }));
+        defs.appendChild(fadeTyp);
         // The plot area's rounded corners: a clip of the area's rectangle (a line wider each way, so a base line and a cap line keep their whole
         // width), which only the background layers wear - the tint of the future, the lines of the axes and of the days, the marks of the
         // resets. The labels, the ticks, the record and the scenario stand outside it, so nothing of them is cut. The corner is the token
@@ -6859,12 +7585,16 @@
             svg.appendChild(label);
         });
 
-        if (sc) {
-            (sc.schedule || []).forEach(function (r) {
-                svg.appendChild(svgEl('line', { x1: x(r.at), x2: x(r.at), y1: pt, y2: bottom, 'class': 'reset-line', 'clip-path': inField }));
-                svg.appendChild(svgEl('circle', { cx: x(r.at).toFixed(1), cy: bottom.toFixed(1), r: 4.5, 'class': 'reset-dot' }));
-            });
-        }
+        var resetEnd = typeof chart.end === 'number' && isFinite(chart.end) ? chart.end : t1;
+        // A date of the calendar is a ring on the axis, with no line up the plot: nothing of it is in the line above. Drawn first and wider
+        // than a counted reset's dot, so at one time both stand: the dot in the ring.
+        calendarMarks(chart, t1).forEach(function (r) {
+            svg.appendChild(svgEl('circle', { cx: x(r.at).toFixed(1), cy: bottom.toFixed(1), r: 6.5, 'class': 'cal-dot' }));
+        });
+        drawnResets(chart, sc, t1).forEach(function (r) {
+            svg.appendChild(svgEl('line', { x1: x(r.at), x2: x(r.at), y1: pt, y2: bottom, 'class': 'reset-line', 'clip-path': inField }));
+            svg.appendChild(svgEl('circle', { cx: x(r.at).toFixed(1), cy: bottom.toFixed(1), r: 4.5, 'class': 'reset-dot' }));
+        });
         svg.appendChild(svgEl('line', { x1: x(now), x2: x(now), y1: pt, y2: bottom + 4, 'class': 'now-line' }));
         var nowLab = svgEl('text', { x: x(now), y: H - 6, 'text-anchor': 'middle', 'class': 'axis-text now' });
         // A kept chart stays on the time axis of its own answer.
@@ -6879,7 +7609,7 @@
         if (d) svg.appendChild(svgEl('path', { d: d, 'class': 'line-observed' }));
         var carried = runPath(history.carried);
         if (carried) svg.appendChild(svgEl('path', { d: carried, 'class': 'line-carried' }));
-        if (sc && sc.line && sc.line.length) {
+        if (hasFutureLine(sc)) {
             // Futures can lose a known zero at an uncalibrated refill. Null
             // breaks the line/fill, just as it breaks the record; y(null)
             // would silently paint a numeric zero and the cursor must not
@@ -6895,8 +7625,26 @@
             var futureArea = runArea(futureRuns, bottom);
             if (futureArea) svg.appendChild(svgEl('path', { d: futureArea, 'class': 'area-scenario' }));
             if (path) svg.appendChild(svgEl('path', { d: path, 'class': 'line-scenario' }));
+            var startAt = sc.line[0][0];
             if (sc.line[0][1] !== null) svg.appendChild(svgEl('circle', {
-                cx: x(now).toFixed(1), cy: y(sc.line[0][1]).toFixed(1), r: 5, 'class': 'scenario-start' }));
+                cx: x(startAt).toFixed(1), cy: y(sc.line[0][1]).toFixed(1), r: 5, 'class': 'scenario-start' }));
+            var dv = sc.verdict;
+            // The first stop's mark stands on the line drawn: inside the chart's own end (the axis runs on to a whole
+            // hour past it), never past the line's last point.
+            // A stop that depends on accounts of unknown availability is a warning, never drawn as bad.
+            if (scenario === 'typical' && chart.mode !== 'joint' && dv && dv.empty_at && dv.empty_at > startAt && dv.empty_at <= resetEnd
+                    && (dv.state === 'runs_out' || dv.state === 'runs_out_no_reset' || dv.state === 'blocked_gap'
+                        || dv.state === 'unknown_gap')) {
+                var ex = x(dv.empty_at);
+                var stays = (dv.locked_at_empty || 0) + (dv.unknown_at_empty || 0);
+                var ey = stays > 0 ? y(stays) : bottom;
+                var badDeplete = dv.state !== 'unknown_gap' && (dv.state === 'runs_out_no_reset' || stopTone(dv.gap_seconds) === 'bad');
+                if (badDeplete) {
+                    svg.appendChild(svgEl('line', { x1: ex, x2: ex, y1: pt, y2: bottom, 'class': 'deplete-line', 'clip-path': inField }));
+                }
+                svg.appendChild(svgEl('circle', { cx: ex.toFixed(1), cy: ey.toFixed(1), r: 4.5,
+                    'class': badDeplete ? 'deplete-dot bad' : 'deplete-dot' }));
+            }
         }
 
         var cursor = svgEl('line', { x1: 0, x2: 0, y1: pt, y2: bottom, 'class': 'cursor-line', visibility: 'hidden' });
@@ -6940,8 +7688,11 @@
                 var row = el('span', 'tip-row');
                 var none = r[1] === null || r[1] === undefined;
                 var detail = r[0] === 'recorded' ? historyDetailAt(chart, secs) : null;
-                row.appendChild(legendSwatch(r[0] === 'recorded' ? (detail && detail.carried ? 'line-carried' : 'line-observed') : 'line-scenario'));
-                row.appendChild(el('span', 'tip-val', none ? (r[0] === 'recorded' ? t('chart.tip_no_record') : t('chart.tip_not_drawn')) : num(r[1], 2)));
+                if (r[0] === 'recorded' || !none) {
+                    row.appendChild(legendSwatch(r[0] === 'recorded' ? (detail && detail.carried ? 'line-carried' : 'line-observed') : 'line-scenario'));
+                }
+                // A little reserve reads "<0.01", never a zero that is not there.
+                row.appendChild(el('span', 'tip-val', none ? (r[0] === 'recorded' ? t('chart.tip_no_record') : t('chart.tip_not_drawn')) : amountWords(r[1])));
                 if (!none) row.appendChild(el('span', 'tip-of', t('chart.tip_of', { n: ymax })));
                 row.appendChild(el('span', 'tip-name', r[0] === 'recorded' ? (detail && detail.carried ? t('chart.tip_carried') : t('chart.recorded')) : r[0]));
                 tip.appendChild(el('span', 'tip-sep', '·'));
@@ -7055,11 +7806,21 @@
                 : (known ? '' : ' meta')), known ? leftPct(bar.left * 100) + '%' : '?'));
             var rest = el('span', 'r');
             var parts = [];
+            var tableDate = bar.state === 'last_known' ? lastKnownDate(bar, false) : bar.reported_reset;
+            if (tableDate) {
+                parts.push([t(bar.state === 'current' ? 'acc.lim_counted_reported_reset' : 'acc.lim_reported_reset',
+                    { when: exactWhen(tableDate) }), '']);
+            } else if (dateState(bar)) {
+                parts.push([dateState(bar), '']);
+            }
             if (!known) {
                 parts.push([t(UNKNOWN_WORDS[bar.why] || 'acc.lim_no_usable'), '']);
             } else {
-                if (bar.resets_at) {
-                    parts.push([t(bar.state === 'last_known' ? 'acc.lim_reported_reset' : (bar.at_limit ? 'acc.lim_until' : 'acc.lim_resets'),
+                if (bar.resets_at && bar.state !== 'last_known' && bar.reset_assumed) {
+                    parts.push([t('card.forecast_assumes', { when: whenWords(bar.resets_at) }), 'est']);
+                } else if (bar.resets_at && bar.state !== 'last_known') {
+                    parts.push([t((bar.flags || []).some(inactiveResetFlag) ? 'acc.lim_reported_reset'
+                        : (bar.at_limit ? 'acc.lim_until' : 'acc.lim_resets'),
                         { when: whenWords(bar.resets_at) }), '']);
                 }
                 if (bar.state === 'last_known') {
@@ -7893,6 +8654,11 @@
 
     // One bar of a kept screen, by the skill's own carry rule (carry_verdict).
     function keptBar(b, windowSeconds, nowMs) {
+        // An unknown bar keeps its record, never a date of the calendar: a kept screen draws no future.
+        if (b && b.state === 'unknown' && b.reported_reset) {
+            b = Object.assign({}, b);
+            delete b.reported_reset;
+        }
         if (!b || b.state === 'unknown') return b;
         var left = typeof b.left === 'number' && isFinite(b.left) ? b.left : null;
         var observed = Date.parse(String(b.observed_at || ''));
@@ -7911,6 +8677,14 @@
                 last_reading: left === null ? null : { left: left, observed_at: b.observed_at,
                                                        resets_at: b.resets_at || null, origin: origin } });
         }
+        // The date the card may keep, marked last known: a current bar's own reset, else the date it was shown with from another report
+        // (reported_reset: a share read without a date), or a last-known bar's resolved date. Only while it is ahead; no future is drawn.
+        var keptDate = (b.state === 'current' && !b.reset_assumed && b.resets_at) || b.reported_reset;
+        if (keptDate && isoMs(keptDate) > nowMs) base.reported_reset = keptDate;
+        // Still disagreeing, incomplete or ended dates: never "no reset reported", and no forecast of a kept screen.
+        if (b.reset_conflict) base.reset_conflict = true;
+        if (b.dates_incomplete) base.dates_incomplete = true;
+        if (b.reset_assumed) base.reset_assumed = true;
         return Object.assign(base, { state: 'last_known', left: left, at_limit: !!b.at_limit,
             resets_at: b.resets_at || null, origin: origin,
             age_seconds: isFinite(observed) ? Math.max(0, Math.round((nowMs - observed) / 1000)) : null });
@@ -7936,6 +8710,7 @@
         windows = Math.round(windows * 10000) / 10000;
         var coverage = g.coverage || {};
         return Object.assign({}, g, {
+            kept: true,
             bars: known.concat(unknown),
             measured: { accounts: 0, windows: 0, average_remaining_pct: null, at_limit: 0 },
             shares: [],
@@ -7947,6 +8722,7 @@
             restrictions: {},
             observed: { newest_at: null, oldest_at: null, stale_newest_at: newest || null },
             next_reset: null,
+            next_reported: null,
             next_reset_returns: null,
             reset_unknown: 0,
             pace_to_reset: null,
@@ -7973,7 +8749,8 @@
             past_basis: chart.past_accounts ? 'last_known' : 'none',
             scenarios: null,
             no_new_use: null, recent_pace: null, recent_pace_refill_scenario: null, cohort_past: null,
-            recent_pace_note: '', resets: [], reset_events: [],
+            recent_pace_note: '', resets: [], reset_events: [], calendar: [], calendar_later: null,
+            reported_resets: [], calendar_partial: false,
             recent_pace_scope: { accounts: 0, of: 0, slots: scope.slots, until: null, stops_at_reset: false, excluded: {} },
             table: (chart.table || []).filter(function (row) {
                 return row && row.observed !== undefined && row.event !== 'now';

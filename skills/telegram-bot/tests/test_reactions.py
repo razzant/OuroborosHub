@@ -561,7 +561,7 @@ def test_react_declares_a_gesture_and_the_mixed_operation_stays_a_write(tmp_path
     from test_plugin import FakeApi
     tools = _manifest_tools()
     assert {key: tools["telegram_react"][key] for key in ("effect", "target", "conversation", "thread", "message")} == {
-        "effect": "gesture", "target": "chat_id", "conversation": "chat_id", "thread": "topic_id", "message": "message_id"}
+        "effect": "gesture", "target": ["account_id", "chat_id"], "conversation": "chat_id", "thread": "topic_id", "message": "message_id"}
     assert tools["telegram_operation"]["effect"] == "write" and "message" not in tools["telegram_operation"]
     skill = Path(__file__).resolve().parents[1]
     spec = importlib.util.spec_from_file_location("telegram_react_registered", skill / "plugin.py",
@@ -579,7 +579,7 @@ def test_react_declares_a_gesture_and_the_mixed_operation_stays_a_write(tmp_path
     assert "gesture, not speech" in registered["telegram_react"]["description"]
     assert 'telegram_receipt(operation="operation"' in registered["telegram_react"]["description"]
     # The old door keeps both methods for callers written against it.
-    assert registered["telegram_operation"]["schema"]["properties"]["method"]["enum"] == ["editMessageText", "setMessageReaction"]
+    assert registered["telegram_operation"]["schema"]["properties"]["method"]["enum"] == ["editMessageText", "editMessageCaption", "setMessageReaction"]
     api.unload()
 
 
@@ -2011,7 +2011,9 @@ def test_private_topic_lookup_reads_no_message_outside_topics(tmp_path):
         commit(store, said(chat=PRIVATE, topic=5, message_id=1))
         commit(store, said(21, chat=PRIVATE, message_id=2))
         with sqlite3.connect(store.path) as db:
-            ordinary = db.execute("SELECT * FROM telegram_messages WHERE message_id=2").fetchone()
+            ordinary = db.execute(
+                "SELECT account_id, chat_id, message_id, topic_id, chat_forum, author_id, author_name, is_self, text,"
+                " media_group_id FROM telegram_messages WHERE message_id=2").fetchone()
             db.executemany(_REMEMBER_MESSAGE, [(*ordinary[:2], message_id, *ordinary[3:])
                                                for message_id in range(3, size)])
         Counted.steps, Counted.statements = 0, []

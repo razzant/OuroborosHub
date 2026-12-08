@@ -2,15 +2,26 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import pathlib
 import re
-from typing import Any
+import sqlite3
+from typing import Any, Callable, Optional
 
-from . import outbox_files
+from . import forwarding, outbox_files
 from .api import CLOUD_PHOTO_UPLOAD_LIMIT, CLOUD_UPLOAD_LIMIT, MEDIA_METHODS
 from .custody import CustodyStore
 from .delivery import tool_origin
 from .formatting import prepare_caption
+from .owner_feed import (
+    SOURCE_OWNER_BOT,
+    SOURCE_STANDALONE,
+    canonical_bot_id,
+    normalize_place_binding,
+    owner_state_dir,
+    owner_store_exists,
+    owner_store_path,
+)
 
 
 SEND_KINDS = ("message", *MEDIA_METHODS, "album")
@@ -18,6 +29,13 @@ SEND_KINDS = ("message", *MEDIA_METHODS, "album")
 ALBUM_KINDS = ("photo", "video", "audio", "document")
 # Telegram plays a voice message from OGG/Opus, MP3 or M4A (https://core.telegram.org/bots/api#sendvoice).
 _VOICE_SUFFIXES = (".ogg", ".oga", ".opus", ".mp3", ".m4a")
+ACCOUNT_ID_SCHEMA = {
+    "type": "string",
+    "description": (
+        "Optional exact numeric Telegram bot account ID. Required when acting through the connected "
+        "owner-bot group feed so the Host guard checks that exact place; omit for legacy standalone bot calls."
+    ),
+}
 
 
 class SendRefused(ValueError):
@@ -30,6 +48,317 @@ class SendRefused(ValueError):
 
     def answer(self) -> dict[str, Any]:
         return {"ok": False, "code": self.code, "error": str(self), **self.facts}
+
+
+@dataclass(frozen=True)
+class ToolSource:
+    """Resolved target profile for one tool call (standalone B or owner-bot group feed A)."""
+
+    source: str
+    state_dir: pathlib.Path
+    store_path: pathlib.Path
+    account_id: str
+    explicit: bool
+    group_only: bool
+    turn_bound: bool = False
+
+    @property
+    def expose_account(self) -> bool:
+        """A legacy call through B keeps its response shape even when its queued row pins the bot."""
+        return self.source == SOURCE_OWNER_BOT or self.explicit
+
+    @property
+    def pin_account(self) -> bool:
+        return self.expose_account or self.turn_bound
+
+
+def _persisted_owner_account(root: pathlib.Path) -> str:
+    if not owner_store_exists(root):
+        return ""
+    try:
+        record = CustodyStore.shared(owner_store_path(root)).confirmed_owner_bot()
+    except Exception:
+        return ""
+    return canonical_bot_id(record.get("account_id") if isinstance(record, dict) else "")
+
+
+def _turn_event(ctx: Any) -> dict[str, Any]:
+    metadata = getattr(ctx, "task_metadata", None) or {}
+    event = (metadata.get("presence") or {}).get("event") or {} if isinstance(metadata, dict) else {}
+    return event if isinstance(event, dict) and event.get("provider") == "telegram" else {}
+
+
+def _turn_account_id(ctx: Any) -> str:
+    return canonical_bot_id(_turn_event(ctx).get("account_id"))
+
+
+def _owner_turn(root: pathlib.Path, ctx: Any) -> Optional[bool]:
+    """Whether this turn's event came through the owner's own bot: its event is in that bot's own store (every event
+    there keeps its place binding). An unreadable store leaves the source unknown."""
+    source = str(_turn_event(ctx).get("source_event_id") or "")
+    if not source:
+        return False
+    try:
+        if not owner_store_exists(root):
+            return False
+        return CustodyStore.shared(owner_store_path(root)).inbox_place_binding(source) is not None
+    except Exception:
+        return None
+
+
+@dataclass(frozen=True)
+class TurnTarget:
+    """This turn's own event, when a call acts on it: the store that holds it (``source``), the bot it came through
+    and, for the owner's bot, the exact place connection it arrived under (``binding``)."""
+
+    source: str
+    account_id: str
+    binding: Optional[dict[str, Any]] = None
+
+
+def _turn_source_unavailable() -> SendRefused:
+    return SendRefused(
+        "turn_source_unavailable",
+        "Could not verify the source of this Telegram turn's action. Nothing was done; try again when its history can be read.",
+    )
+
+
+def turn_target(root: pathlib.Path, ctx: Any, chat_id: Any, *, topic_id: Any = None,
+                message_id: Any = None) -> Optional[TurnTarget]:
+    """This turn's own event when the call acts in that event's own chat and topic (a send, typing) or on that event's
+    own message (``message_id``: a reaction, a deletion); else ``None``. Read from the store that kept the event, so the
+    answer keeps the bot and connection the event arrived under, whichever bots are active now."""
+    event = _turn_event(ctx)
+    source_id, chat = str(event.get("source_event_id") or ""), str(chat_id or "").strip()
+    if not source_id or not chat or str(event.get("conversation_id") or "") != chat:
+        return None
+    target = message_id if message_id is not None else topic_id
+    address = str(target).strip() if target not in (None, "") else ""
+
+    def address_of(payload: dict[str, Any]) -> Any:
+        if message_id is None:
+            return payload.get("thread_id")
+        message = payload.get("message")
+        return message.get("message_id") if isinstance(message, dict) else None
+
+    for kind, path in ((SOURCE_OWNER_BOT, owner_store_path(root)), (SOURCE_STANDALONE, root / "custody.sqlite3")):
+        try:
+            if not path.is_file():
+                continue
+            record = CustodyStore.shared(path).inbox_event(source_id)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            # The Host event can rule out this target, but only readable custody can choose its bot/connection.
+            declared = address_of(event)
+            if declared is not None and str(declared) != address:
+                return None
+            raise _turn_source_unavailable() from exc
+        if record is None:
+            continue
+        payload, binding = record
+        if str(address_of(payload) or "") != address:
+            return None
+        account = canonical_bot_id(payload.get("account_id"))
+        if not account:
+            raise _turn_source_unavailable()
+        if kind == SOURCE_STANDALONE:
+            return TurnTarget(kind, account)
+        thread = str(payload.get("thread_id") or "")
+        binding = normalize_place_binding(binding, account_id=account, conversation_id=chat, thread_id=thread)
+        if binding is None:
+            raise _turn_source_unavailable()
+        return TurnTarget(kind, account, binding)
+    return None
+
+
+def _not_this_turns_route(account: str) -> SendRefused:
+    return SendRefused(
+        "account_not_active",
+        f"The bot this turn came through ({account}) is not your connected bot for it now. Nothing was queued; this "
+        "conversation is not continued through another bot.",
+    )
+
+
+def resolve_tool_source(
+    root_state_dir: Any,
+    *,
+    account_id: Any = "",
+    ctx: Any = None,
+    standalone_account: Callable[[], str] = lambda: "",
+    owner_account: Callable[[], str] = lambda: "",
+    standalone_configured: Optional[Callable[[], bool]] = None,
+    turn: Optional[TurnTarget] = None,
+) -> ToolSource:
+    """Resolve explicit A vs standalone B without ever selecting A behind the Host guard.
+
+    - Explicit ``account_id`` must match confirmed A or confirmed B (never falls back to another bot).
+    - A call acting on this turn's own event (``turn``, see ``turn_target``) that names the bot the event came
+      through keeps that event's route: the owner bot's store for an owner-bot event, the standalone one's for its
+      own, whatever role that bot has now; otherwise it is refused.
+    - Omitted ``account_id`` never routes to A: if the turn came from A, or A is active without standalone B,
+      refuses with ``account_id_required`` so callers pass explicit ``account_id`` at the Host guard.
+    - An omitted standalone B account retains the bot of its exact turn target, if known; other legacy B calls
+      remain unpinned.
+    """
+    root = pathlib.Path(root_state_dir)
+    raw = str(account_id or "").strip() if account_id is not None else ""
+    if raw and not canonical_bot_id(raw):
+        raise SendRefused("invalid_account_id", "account_id must be a positive numeric Telegram bot id")
+    req = canonical_bot_id(raw) if raw else ""
+
+    bot_b = canonical_bot_id(standalone_account())
+    bot_a = canonical_bot_id(owner_account()) or _persisted_owner_account(root)
+
+    def _source_a() -> ToolSource:
+        return ToolSource(
+            source=SOURCE_OWNER_BOT,
+            state_dir=owner_state_dir(root),
+            store_path=owner_store_path(root),
+            account_id=bot_a,
+            explicit=True,
+            group_only=True,
+        )
+
+    def _source_b(resolved_id: str, *, explicit: bool, turn_bound: bool = False) -> ToolSource:
+        return ToolSource(
+            source=SOURCE_STANDALONE,
+            state_dir=root,
+            store_path=root / "custody.sqlite3",
+            account_id=resolved_id,
+            explicit=explicit,
+            group_only=False,
+            turn_bound=turn_bound,
+        )
+
+    turn_account = _turn_account_id(ctx)
+    owner_turn = turn.source == SOURCE_OWNER_BOT if turn is not None else _owner_turn(root, ctx)
+    if req:
+        if turn is not None:
+            # This turn's own event, through the bot it came through: only that event's own route. A bot that now
+            # has the other role (or another bot in this one) is never a way to continue it.
+            if req != turn.account_id:
+                raise SendRefused(
+                    "turn_account_mismatch",
+                    f"This action belongs to the bot that received the message ({turn.account_id}). Nothing was queued.",
+                )
+            if owner_turn and req == bot_a:
+                return _source_a()
+            if not owner_turn and req == bot_b:
+                return _source_b(bot_b, explicit=True, turn_bound=True)
+            raise _not_this_turns_route(req)
+        if bot_a and req == bot_a and req != bot_b:
+            return _source_a()
+        if bot_b and req == bot_b:
+            return _source_b(bot_b, explicit=True)
+        if owner_turn and req == turn_account:
+            # The owner's bot this turn came through is not the one connected now: its conversation is not moved to
+            # another bot.
+            raise _not_this_turns_route(req)
+        active = sorted({acc for acc in (bot_a, bot_b) if acc})
+        known = ", ".join(active) if active else "none confirmed yet"
+        raise SendRefused(
+            "unknown_account_id",
+            f"account_id {req} does not match an active Telegram bot in this skill (active: {known}).",
+        )
+
+    # An omitted account_id is refused only for a turn that came through the owner's bot (its event is in that bot's
+    # store, whichever bot is active now: the hint names the turn's own bot, never the current one), or while only the
+    # owner's bot is set up. A standalone-B turn and any call while a standalone token is set keep the 0.13.1 path,
+    # also before getMe confirmed that bot.
+    if owner_turn or (turn is None and turn_account and bot_a and turn_account == bot_a and turn_account != bot_b):
+        raise SendRefused(
+            "account_id_required",
+            f"Pass explicit account_id='{turn_account}' when acting through the owner bot so the Host guard checks that exact place.",
+        )
+    if turn is not None and turn.source == SOURCE_STANDALONE:
+        if (bot_b and bot_b != turn.account_id) or (bot_a == turn.account_id and not bot_b):
+            raise _not_this_turns_route(turn.account_id)
+        return _source_b(turn.account_id, explicit=False, turn_bound=True)
+    b_configured = bool(standalone_configured()) if callable(standalone_configured) else bool(bot_b)
+    if bot_a and not b_configured and not bot_b:
+        raise SendRefused(
+            "account_id_required",
+            f"Pass explicit account_id='{bot_a}' when acting through the owner bot so the Host guard checks that exact place.",
+        )
+    return _source_b(bot_b, explicit=False)
+
+
+def enforce_source_chat_policy(source: ToolSource, chat_id: str) -> None:
+    """Owner-bot group feed tools only target negative numeric group/supergroup chat IDs."""
+    if source.group_only and re.fullmatch(r"-[0-9]+", str(chat_id or "").strip()) is None:
+        raise SendRefused(
+            "owner_bot_group_only",
+            "The connected owner bot only acts in numeric Telegram group or supergroup chats (negative chat_id); "
+            "private chats stay on the built-in owner bridge.",
+        )
+
+
+def bind_owner_place_or_refuse(
+    source: ToolSource,
+    chat_id: str,
+    *,
+    topic_id: Any = "",
+    owner_place_binder: Optional[Callable[[str, str, str], dict[str, Any]]] = None,
+) -> Optional[dict[str, Any]]:
+    """Obtain and validate the exact wire-v2 ``owner_bot`` place binding before queueing or copying files.
+
+    Returns ``None`` for standalone B (unchanged). For owner-bot A, refuses with a typed ``SendRefused``
+    whenever the exact ``owner_bot`` place is not connected, auth-blocked, or unavailable.
+    """
+    if source.source != SOURCE_OWNER_BOT:
+        return None
+    if not callable(owner_place_binder):
+        raise SendRefused(
+            "place_binding_unavailable",
+            "Owner-bot place binder is unavailable. Nothing was queued.",
+        )
+    thread = str(topic_id).strip() if topic_id not in (None, "") else ""
+    if thread and re.fullmatch(r"[1-9][0-9]*", thread) is None:
+        raise SendRefused("invalid_topic_id", "topic_id must be a positive numeric forum topic id")
+    verdict = owner_place_binder(source.account_id, str(chat_id).strip(), thread)
+    if not isinstance(verdict, dict):
+        raise SendRefused(
+            "place_binding_unavailable",
+            "Presence Host did not return a valid owner-bot place binding. Nothing was queued.",
+        )
+    binding = normalize_place_binding(
+        verdict.get("binding"),
+        account_id=source.account_id,
+        conversation_id=str(chat_id).strip(),
+        thread_id=thread,
+    )
+    state = str(verdict.get("state") or "").strip()
+    if binding is not None and (verdict.get("allowed") is True or state in {"active", "silent", "paused"}):
+        return binding
+    code = str(verdict.get("code") or "").strip() or "place_not_connected"
+    error = str(verdict.get("error") or "").strip() or (
+        "Connect this group chat for the owner bot in Places first. Nothing was queued."
+        if code == "place_not_connected"
+        else f"Could not bind owner-bot place ({code}). Nothing was queued."
+    )
+    raise SendRefused(code, error)
+
+
+def turn_place_or_bind(
+    source: ToolSource,
+    turn: Optional[TurnTarget],
+    chat_id: str,
+    *,
+    topic_id: Any = "",
+    owner_place_binder: Optional[Callable[[str, str, str], dict[str, Any]]] = None,
+) -> Optional[dict[str, Any]]:
+    """The place connection an owner-bot call acts under. A call on this turn's own event (its chat and topic, or its
+    message), through the owner's bot that event came through, keeps the connection the event arrived under: it is never
+    bound again to a newer one, and if that connection has ended the row ends unsent. Any other call is bound now."""
+    thread = str(topic_id).strip() if topic_id not in (None, "") else ""
+    if source.source == SOURCE_OWNER_BOT and turn is not None:
+        if (turn.binding is None or turn.binding["conversation_id"] != str(chat_id).strip()
+                or turn.binding["thread_id"] != thread):
+            raise SendRefused(
+                "turn_topic_mismatch",
+                "Use the chat and topic of the original Telegram message. Nothing was queued.",
+            )
+        return turn.binding
+    return bind_owner_place_or_refuse(source, chat_id, topic_id=topic_id, owner_place_binder=owner_place_binder)
 
 
 def _upload_limit(kind: str) -> int:
@@ -143,6 +472,7 @@ TELEGRAM_TYPING_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
     "properties": {
+        "account_id": ACCOUNT_ID_SCHEMA,
         "chat_id": {"type": "string", "description": "This turn's own Telegram chat ID, as in the event."},
         "topic_id": {"type": "integer", "description": "This turn's forum topic, as in the event; omit outside a forum topic."},
     },
@@ -150,14 +480,24 @@ TELEGRAM_TYPING_SCHEMA = {
 }
 
 
-def make_typing_tool(api: Any):
+def make_typing_tool(
+    api: Any,
+    *,
+    standalone_account: Callable[[], str] = lambda: "",
+    owner_account: Callable[[], str] = lambda: "",
+    standalone_configured: Optional[Callable[[], bool]] = None,
+    owner_place_binder: Optional[Callable[[str, str, str], dict[str, Any]]] = None,
+):
     """Ask the runtime to show "typing…" for the calling turn. The call records a request and contacts no one, so it
     answers ``requested``. Not speech: no outbox row, no receipt, no delivery report."""
-    def telegram_typing(ctx: Any = None, *, chat_id: str, topic_id: int | None = None) -> dict[str, Any]:
+    def telegram_typing(
+        ctx: Any = None, *, chat_id: str, topic_id: int | None = None, account_id: str = "",
+    ) -> dict[str, Any]:
         metadata = getattr(ctx, "task_metadata", None) or {}
         event = (metadata.get("presence") or {}).get("event") or {} if isinstance(metadata, dict) else {}
         turn = str(getattr(ctx, "task_id", "") or "").strip()
         own_chat, own_topic = str(event.get("conversation_id") or ""), str(event.get("thread_id") or "")
+        own_account = canonical_bot_id(event.get("account_id"))
         if event.get("provider") != "telegram" or not turn or not own_chat:
             return {"ok": False, "code": "no_turn", "error": "typing shows only during a Telegram Presence turn, in "
                     "its own chat. Nothing was shown."}
@@ -165,16 +505,56 @@ def make_typing_tool(api: Any):
             where = f"chat {own_chat}" + (f", topic {own_topic}" if own_topic else "")
             return {"ok": False, "code": "other_conversation", "error": f"typing shows only in this turn's {where}. "
                     "Nothing was shown."}
-        store = CustodyStore.shared(pathlib.Path(api.get_state_dir()) / "custody.sqlite3")
-        source = str(event.get("source_event_id") or "")
-        if not store.turn_live(source, turn):
-            return {"ok": False, "code": "turn_ended", "error": "this turn is no longer live here. Nothing was shown."}
+        raw_account = str(account_id or "").strip()
+        if raw_account and own_account and raw_account != own_account:
+            return {"ok": False, "code": "other_conversation",
+                    "error": f"typing shows only under this turn's bot account {own_account}. Nothing was shown."}
+        try:
+            root = pathlib.Path(api.get_state_dir())
+            own = turn_target(root, ctx, own_chat, topic_id=own_topic)
+            source = resolve_tool_source(
+                root,
+                account_id=raw_account,
+                ctx=ctx,
+                standalone_account=standalone_account,
+                owner_account=owner_account,
+                standalone_configured=standalone_configured,
+                turn=own,
+            )
+            enforce_source_chat_policy(source, own_chat)
+            store = CustodyStore.shared(source.store_path, owner_bot=source.source == SOURCE_OWNER_BOT)
+            source_event_id = str(event.get("source_event_id") or "")
+            if not store.turn_live(source_event_id, turn):
+                return {"ok": False, "code": "turn_ended", "error": "this turn is no longer live here. Nothing was shown."}
+            place_binding: Optional[dict[str, Any]] = None
+            if source.source == SOURCE_OWNER_BOT:
+                # The turn's own event decides: its bot and the place connection it arrived under, never the bot or
+                # place active now.
+                if own is None or own.binding is None or own.account_id != source.account_id:
+                    return {"ok": False, "code": "turn_place_unknown",
+                            "error": "this turn's own bot and place connection are not the ones connected here now. "
+                                     "Nothing was shown."}
+                place_binding = own.binding
+        except SendRefused as refusal:
+            return refusal.answer()
         # The forum topic of the turn's event, never a reply chain (events.py keeps that as reply_chain_id).
-        store.request_typing(chat_id=own_chat, topic_id=own_topic, turn_ref=turn, source_event_id=source)
-        return {"ok": True, "typing": "requested", "chat_id": own_chat, **({"topic_id": int(own_topic)} if own_topic else {}),
-                "note": "Nothing was sent yet. The transport shows it while this turn runs and this place may act, until "
-                        "your next message here is delivered (one already queued counts: ask again after it), the turn's "
-                        "end or about 2 minutes. It is not speech and does not replace a reply."}
+        store.request_typing(
+            chat_id=own_chat,
+            topic_id=own_topic,
+            turn_ref=turn,
+            source_event_id=source_event_id,
+            place_binding=place_binding,
+        )
+        return {
+            "ok": True,
+            "typing": "requested",
+            **({"account_id": source.account_id} if source.expose_account else {}),
+            "chat_id": own_chat,
+            **({"topic_id": int(own_topic)} if own_topic else {}),
+            "note": "Nothing was sent yet. The transport shows it while this turn runs and this place may act, until "
+                    "your next message here is delivered (one already queued counts: ask again after it), the turn's "
+                    "end or about 2 minutes. It is not speech and does not replace a reply.",
+        }
 
     return telegram_typing
 
@@ -182,6 +562,7 @@ def make_typing_tool(api: Any):
 MODERATION_SCHEMA = {
     "type": "object",
     "properties": {
+        "account_id": ACCOUNT_ID_SCHEMA,
         "action": {
             "type": "string",
             "enum": ["delete_message", "restrict_member", "ban_member", "unban_member"],
@@ -224,12 +605,18 @@ TELEGRAM_OPERATION_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
     "properties": {
-        "method": {"type": "string", "enum": ["editMessageText", "setMessageReaction"]},
+        "account_id": ACCOUNT_ID_SCHEMA,
+        "method": {"type": "string", "enum": ["editMessageText", "editMessageCaption", "setMessageReaction"],
+                   "description": "editMessageText changes a text message; editMessageCaption changes or removes the caption of this bot's own photo, video, document, audio, voice or animation message, without a new post (the owner's group-feed bot cannot)."},
         "chat_id": {"type": "string", "description": "Exact numeric Telegram chat ID."},
         "message_id": {"type": "integer", "description": "Exact provider message ID."},
-        "text": {"type": "string", "description": "Replacement text for editMessageText."},
+        "text": {"type": "string", "description": "Replacement text for editMessageText; for editMessageCaption the whole new caption (up to 1024 UTF-16 units after formatting), the only words the Host sees."},
         "parse_mode": {"type": "string", "enum": ["HTML", "MarkdownV2"],
-                       "description": "Optional text formatting for edits; omit for plain text."},
+                       "description": "Optional text formatting for editMessageText; omit for plain text. Not for editMessageCaption: it uses markdown."},
+        "clear_caption": {"type": "boolean", "default": False,
+                          "description": "editMessageCaption only: remove the caption. Leave text out; an empty text alone is refused."},
+        "markdown": {"type": "boolean", "default": True,
+                     "description": "editMessageCaption only: render standard Markdown, as telegram_send does; false keeps punctuation literal."},
         "topic_id": {"type": "integer", "description": "Known forum topic of the target. Checked against this topic's place and used for local ordering and history; never sent to Telegram. A reaction in a forum needs it unless the message is in General."},
         "reaction": {"type": "array", "maxItems": 1, "items": {"type": "object", "additionalProperties": True}, "description": "At most one Telegram reaction: {\"type\":\"emoji\",\"emoji\":...} or {\"type\":\"custom_emoji\",\"custom_emoji_id\":...}. It replaces this bot's earlier reaction; [] removes it. Paid reactions are not available to bots."},
         "is_big": {"type": "boolean", "default": False},
@@ -249,12 +636,21 @@ def _positive_id(value: Any, name: str) -> int:
     return parsed
 
 
-def make_moderation_tool(api: Any):
+def make_moderation_tool(
+    api: Any,
+    *,
+    standalone_account: Callable[[], str] = lambda: "",
+    owner_account: Callable[[], str] = lambda: "",
+    standalone_configured: Optional[Callable[[], bool]] = None,
+    owner_place_binder: Optional[Callable[[str, str, str], dict[str, Any]]] = None,
+):
     def telegram_moderate(
+        ctx: Any = None,
         *,
         action: str,
         chat_id: str,
         request_id: str,
+        account_id: str = "",
         message_id: int = 0,
         user_id: int = 0,
         permissions: dict[str, bool] | None = None,
@@ -262,9 +658,22 @@ def make_moderation_tool(api: Any):
         revoke_messages: bool = False,
     ) -> dict[str, Any]:
         try:
+            root = pathlib.Path(api.get_state_dir())
+            # Deleting this turn's own message acts on that event, under the bot and connection it came through.
+            turn = turn_target(root, ctx, chat_id, message_id=message_id) if action == "delete_message" else None
+            source = resolve_tool_source(
+                root,
+                account_id=account_id,
+                ctx=ctx,
+                standalone_account=standalone_account,
+                owner_account=owner_account,
+                standalone_configured=standalone_configured,
+                turn=turn,
+            )
             target = str(chat_id).strip()
             if re.fullmatch(r"-?[0-9]+", target) is None:
                 raise ValueError("chat_id must be an exact numeric Telegram id")
+            enforce_source_chat_policy(source, target)
             if not str(request_id).strip():
                 raise ValueError("request_id is required for a retryable operation")
             parameters: dict[str, Any] = {"chat_id": target}
@@ -299,37 +708,446 @@ def make_moderation_tool(api: Any):
                     parameters["only_if_banned"] = True
             else:
                 raise ValueError("unsupported Telegram moderation action")
+            store = CustodyStore.shared(source.store_path, owner_bot=source.source == SOURCE_OWNER_BOT)
+            # Deleting a known message acts in its own topic's place; member actions act on the whole group, so they
+            # need the group's own place (no topic).
+            local_topic = ""
+            if source.source == SOURCE_OWNER_BOT and action == "delete_message":
+                if turn is not None and turn.binding is not None and turn.account_id == source.account_id:
+                    local_topic = turn.binding["thread_id"]
+                else:
+                    known = store.reaction_target(source.account_id, target, parameters["message_id"])
+                    if known.get("retained") and known.get("topic_id"):
+                        local_topic = str(known["topic_id"])
+            place_binding = turn_place_or_bind(
+                source,
+                turn,
+                target,
+                topic_id=local_topic,
+                owner_place_binder=owner_place_binder,
+            )
+        except SendRefused as refusal:
+            return refusal.answer()
         except (TypeError, ValueError) as exc:
             return {"ok": False, "error": str(exc)}
         receipt = str(request_id).strip()
-        inserted = CustodyStore.shared(
-            pathlib.Path(api.get_state_dir()) / "custody.sqlite3"
-        ).enqueue_outbox(
+        payload: dict[str, Any] = {
+            "kind": "moderation",
+            "chat_id": target,
+            "action": action,
+            "parameters": parameters,
+        }
+        if source.pin_account:
+            payload["account_id"] = source.account_id
+        if local_topic:
+            payload["topic_id"] = local_topic
+        if place_binding is not None:
+            payload["_place_binding"] = place_binding
+        inserted = store.enqueue_outbox(
             f"telegram-moderate:{receipt}",
-            {
-                "kind": "moderation",
-                "chat_id": target,
-                "action": action,
-                "parameters": parameters,
-            },
+            payload,
         )
         return {
             "ok": True,
             "state": "queued" if inserted else "already_queued",
             "request_id": receipt,
             "action": action,
+            **({"account_id": source.account_id} if source.expose_account else {}),
         }
 
     return telegram_moderate
 
 
+TELEGRAM_FORWARD_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "account_id": {
+            "type": "string",
+            "description": (
+                "Exact numeric Telegram id of the separate bot that knows the chosen messages and repeats them. "
+                "A call without it queues and shows nothing and answers with it in retry_arguments."
+            ),
+        },
+        "chat_id": {"type": "string", "description": "Exact numeric Telegram chat ID to repeat the messages into."},
+        "topic_id": {"type": "integer", "description": "Forum topic of chat_id to repeat them into; omit for none."},
+        "from_chat_id": {"type": "string", "description": "Exact numeric Telegram chat ID the chosen messages are in."},
+        "from_topic_id": {
+            "type": "integer",
+            "description": "Forum topic the chosen messages are in, as this bot recorded it (retry_arguments names it).",
+        },
+        "message_ids": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": forwarding.MAX_MESSAGES,
+            "items": {"type": "integer"},
+            "description": (
+                "Exact IDs of the messages to repeat, all in one chat and topic: one post, or chosen parts of one "
+                "album. Separate posts are refused (one call each); other parts of an album are never added."
+            ),
+        },
+        "mode": {
+            "type": "string",
+            "enum": list(forwarding.MODES),
+            "default": "forward",
+            "description": (
+                "forward (default): Telegram repeats them under its \"Forwarded from\" header. copy: without that "
+                "header; only when a copy was asked for. Neither is ever used in place of the other."
+            ),
+        },
+        "caption": {
+            "type": "string",
+            "description": (
+                "copy only. Omit to keep captions; \"\" removes them; any other text, sent as plain text up to 1024 "
+                "characters, replaces the caption of one copied media message."
+            ),
+        },
+        "source": {
+            "type": "object",
+            "description": (
+                "The chosen messages as this bot recorded them: pass retry_arguments.source unchanged. It is given "
+                "only to a call naming this bot and where the messages are, and checked against this bot's records "
+                "now and again before Telegram is asked."
+            ),
+        },
+        "request_id": {
+            "type": "string",
+            "description": (
+                "Stable identity of this repost; reuse it only to ask for the same repost again. Its outcome is "
+                "telegram_receipt(operation=\"forward\")."
+            ),
+        },
+    },
+    "required": ["chat_id", "from_chat_id", "message_ids", "request_id"],
+}
+# What makes two calls the same repost: the bot, both ends and the exact messages, the mode and its caption. Where the
+# messages are (from_topic_id) and their description follow from these.
+_FORWARD_IDENTITY = ("account_id", "chat_id", "topic_id", "from_chat_id", "message_ids", "mode", "caption")
+
+
+def _numeric_chat(value: Any, name: str) -> str:
+    text = "" if value is None or isinstance(value, bool) else str(value).strip()
+    if re.fullmatch(r"-?[0-9]+", text) is None or int(text) == 0:
+        raise ValueError(f"{name} must be an exact numeric Telegram chat id")
+    return str(int(text))
+
+
+def _optional_topic(value: Any, name: str) -> str:
+    return "" if value in (None, "") else str(_positive_id(value, name))
+
+
+def _forward_message_ids(message_ids: Any) -> list[int]:
+    if not isinstance(message_ids, list) or not message_ids:
+        raise ValueError("message_ids must list 1 to 10 exact Telegram message IDs")
+    if len(message_ids) > forwarding.MAX_MESSAGES:
+        raise SendRefused(
+            "too_many_messages",
+            f"One repost repeats at most {forwarding.MAX_MESSAGES} messages (an album's size). Nothing was queued.",
+        )
+    ids = [_positive_id(value, "message_ids") for value in message_ids]
+    if len(set(ids)) != len(ids):
+        raise ValueError("message_ids names a message twice")
+    # Telegram repeats several messages in increasing ID order (forwardMessages, copyMessages).
+    return sorted(ids)
+
+
+def _forward_caption(mode: str, caption: Any) -> Optional[str]:
+    if mode not in forwarding.MODES:
+        raise ValueError("mode must be forward or copy")
+    if caption is None:
+        return None
+    if not isinstance(caption, str):
+        raise ValueError("caption must be a string")
+    if mode == "forward":
+        raise SendRefused(
+            "caption_needs_copy",
+            "A forward repeats every message exactly as its sender made it, captions included; omit caption. Only a "
+            "copy (mode=copy, when a copy was asked for) can keep, remove or replace captions. Nothing was queued.",
+        )
+    if caption and not caption.strip():
+        raise SendRefused(
+            "caption_blank",
+            "caption holds only spaces; pass \"\" to remove captions, or the new caption's text. Nothing was queued.",
+        )
+    if caption:
+        try:
+            prepare_caption(caption, markdown=False)
+        except ValueError as exc:
+            raise SendRefused("caption_too_long", f"{exc}. Nothing was queued.") from exc
+    return caption
+
+
+def _owner_bot_cannot_repost() -> SendRefused:
+    return SendRefused(
+        "owner_bot_cannot_repost",
+        "The owner's bot (its group feed) does not repost messages; the separate bot does, for messages it knows "
+        "itself, in chats it reaches. Nothing was queued.",
+    )
+
+
+def _forward_answer(state: str, receipt: str, request: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "state": state,
+        "request_id": receipt,
+        "account_id": request["account_id"],
+        "chat_id": request["chat_id"],
+        "mode": request["mode"],
+        "message_ids": list(request["message_ids"]),
+        "note": "Queued is not sent: telegram_receipt(operation=\"forward\") reads what Telegram did.",
+    }
+
+
+def make_forward_tool(
+    api: Any,
+    *,
+    standalone_account: Callable[[], str] = lambda: "",
+    owner_account: Callable[[], str] = lambda: "",
+    standalone_configured: Optional[Callable[[], bool]] = None,
+    owner_place_binder: Optional[Callable[[str, str, str], dict[str, Any]]] = None,
+):
+    """telegram_forward: repeat exact messages this separate bot knows, by Telegram's own forward (or copy, asked for).
+
+    A call that does not name the canonical bot and conversations queues nothing and shows nothing of the messages: it
+    answers ``needs_arguments`` with them in ``retry_arguments``. A call naming them but not the chosen messages'
+    recorded description (``source``) is answered with it, so the Host checks the repost with what it repeats and where
+    it is read from. A call naming all of them queues one row bound to that description; the outbox repeats the
+    messages only while it still holds. The owner's bot (group feed) never reposts.
+    """
+    del owner_place_binder  # The owner's bot is refused before any place is bound.
+
+    def telegram_forward(
+        ctx: Any = None,
+        *,
+        chat_id: str,
+        from_chat_id: str,
+        message_ids: list,
+        request_id: str,
+        account_id: str = "",
+        topic_id: Any = None,
+        from_topic_id: Any = None,
+        mode: str = "forward",
+        caption: Optional[str] = None,
+        source: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        try:
+            receipt = str(request_id or "").strip()
+            if not receipt:
+                raise ValueError("request_id is required: it names this repost for its receipt and any retry")
+            chat = _numeric_chat(chat_id, "chat_id")
+            topic = _optional_topic(topic_id, "topic_id")
+            origin_chat = _numeric_chat(from_chat_id, "from_chat_id")
+            origin_topic = _optional_topic(from_topic_id, "from_topic_id")
+            ids = _forward_message_ids(message_ids)
+            selected_mode = str(mode or "forward").strip()
+            new_caption = _forward_caption(selected_mode, caption)
+            root = pathlib.Path(api.get_state_dir())
+            turn = turn_target(root, ctx, chat, topic_id=topic)
+            try:
+                route = resolve_tool_source(
+                    root,
+                    account_id=account_id,
+                    ctx=ctx,
+                    standalone_account=standalone_account,
+                    owner_account=owner_account,
+                    standalone_configured=standalone_configured,
+                    turn=turn,
+                )
+            except SendRefused as refusal:
+                if turn is not None and turn.source == SOURCE_OWNER_BOT and refusal.code in (
+                        "account_id_required", "turn_account_mismatch"):
+                    # This turn's own chat under the owner's bot is answered only through that bot: it never reposts.
+                    raise _owner_bot_cannot_repost() from None
+                if refusal.code != "account_id_required":
+                    raise
+                separate = canonical_bot_id(standalone_account())
+                raise SendRefused(
+                    "account_id_required",
+                    "Reposts go through the separate bot, never the owner's bot. "
+                    + (f"Pass account_id='{separate}' if that bot knows these messages. " if separate else "")
+                    + "Nothing was queued.",
+                ) from None
+            if route.source == SOURCE_OWNER_BOT:
+                raise _owner_bot_cannot_repost()
+            account = route.account_id
+            if not account:
+                raise SendRefused(
+                    "bot_unconfirmed",
+                    "The separate bot is not running or has not confirmed its identity with Telegram yet (it does when "
+                    "it starts with its token), so its records cannot be read. Nothing was queued; try again once it "
+                    "is running.",
+                )
+            if getattr(ctx, "owner_dm_condition", None) is not None:
+                raise SendRefused(
+                    "owner_dm_not_for_reposts",
+                    "This call's direct-chat condition belongs to plain text replies; a repost is checked as itself. "
+                    "Nothing was queued.",
+                )
+        except SendRefused as refusal:
+            return refusal.answer()
+        except (TypeError, ValueError) as exc:
+            return {"ok": False, "error": f"{exc}. Nothing was queued."}
+
+        request: dict[str, Any] = {
+            "account_id": account, "chat_id": chat, "topic_id": topic, "from_chat_id": origin_chat,
+            "message_ids": ids, "mode": selected_mode,
+        }
+        if new_caption is not None:
+            request["caption"] = new_caption
+        delivery_id = f"telegram-forward:{receipt}"
+        try:
+            store = CustodyStore.shared(route.store_path)
+            saved = store.outbox_request_record(delivery_id)
+            if saved is not None:
+                # This request ID already names a queued repost: the same one is answered from it, never queued again,
+                # whatever happened to its messages since; another one is refused.
+                held = saved[0].get(forwarding.REQUEST_KEY) if isinstance(saved[0], dict) else None
+                if not isinstance(held, dict) or any(held.get(key) != request.get(key) for key in _FORWARD_IDENTITY):
+                    return {"ok": False, "code": "request_id_conflict", "request_id": receipt,
+                            "error": "This request ID belongs to a different saved request. Nothing was queued; use a "
+                                     "new request_id for a new repost."}
+                return _forward_answer("already_queued", receipt, held)
+            records = store.forward_sources(account, origin_chat, ids)
+        except (OSError, sqlite3.Error, ValueError):
+            return {"ok": False, "code": "source_records_unavailable",
+                    "error": "Could not read this bot's records of the chosen messages. Nothing was queued; try again."}
+
+        # Where the messages are is what this bot recorded: a call naming another topic is answered with it.
+        topics = {str(records[mid]["topic_id"] or "") for mid in ids if records.get(mid)}
+        recorded_topic = next(iter(topics)) if len(topics) == 1 else origin_topic
+        retry: dict[str, Any] = {
+            "account_id": account, "chat_id": chat, **({"topic_id": int(topic)} if topic else {}),
+            "from_chat_id": origin_chat, **({"from_topic_id": int(recorded_topic)} if recorded_topic else {}),
+            "message_ids": ids, "mode": selected_mode, **({"caption": new_caption} if new_caption is not None else {}),
+            "request_id": receipt,
+        }
+        given_account = str(account_id or "").strip() if account_id is not None else ""
+        named = {
+            "chat_id": str(chat_id).strip(), "topic_id": topic_id, "from_chat_id": str(from_chat_id).strip(),
+            "from_topic_id": from_topic_id, "message_ids": message_ids,
+        }
+        canonical_places = (named["chat_id"] == chat and named["from_chat_id"] == origin_chat
+                            and named["topic_id"] == retry.get("topic_id") and named["from_topic_id"] == retry.get(
+                                "from_topic_id") and named["message_ids"] == ids)
+        if given_account != account or not canonical_places:
+            # The Host checks a call by the bot and places it names: what the messages say is read and shown only in a
+            # call that names this bot and where they are, never with the correction of either.
+            return {
+                "ok": False,
+                "status": "needs_arguments",
+                "account_id": account,
+                "code": "canonical_account_required" if given_account != account else "canonical_conversation_required",
+                "message": "Retry with the bot and conversations below; the chosen messages' recorded description "
+                           "comes in the answer to that call. Nothing was queued.",
+                "retry_arguments": retry,
+            }
+        try:
+            current = forwarding.assess(account, origin_chat, recorded_topic, ids, records,
+                                        mode=selected_mode, caption=new_caption)
+        except forwarding.ForwardRefused as refusal:
+            return {"ok": False, "code": refusal.code, "error": f"{refusal} Nothing was queued.", **refusal.facts}
+        if not (isinstance(source, dict) and forwarding.snapshot_json(source) == forwarding.snapshot_json(current)):
+            return {
+                "ok": False,
+                "status": "needs_arguments",
+                "account_id": account,
+                "code": "canonical_content_required",
+                "message": "Retry with the chosen messages' recorded description below; nothing was queued.",
+                "retry_arguments": {**retry, "source": current},
+            }
+
+        request["from_topic_id"] = recorded_topic
+        payload: dict[str, Any] = {
+            "kind": forwarding.FORWARD_KIND,
+            "account_id": account,
+            "chat_id": chat,
+            "from_chat_id": origin_chat,
+            "message_ids": ids,
+            "mode": selected_mode,
+            forwarding.SOURCE_KEY: current,
+            forwarding.REQUEST_KEY: request,
+            "_reporting": {"version": -1, "origin": tool_origin(ctx), "account_id": account},
+        }
+        if topic:
+            payload["topic_id"] = topic
+        if recorded_topic:
+            payload["from_topic_id"] = recorded_topic
+        change = forwarding.caption_change(selected_mode, new_caption)
+        if change is not None:
+            payload["caption"] = change
+        try:
+            inserted = store.enqueue_outbox(delivery_id, payload)
+        except (OSError, sqlite3.Error):
+            return {"ok": False, "code": "queue_unavailable",
+                    "error": "Could not queue the repost. Read telegram_receipt(operation=\"forward\") for this "
+                             "request_id before asking again with it."}
+        if not inserted:
+            # Another call with this request ID queued first: the same repost is answered from it, never twice.
+            saved = store.outbox_request_record(delivery_id)
+            held = saved[0].get(forwarding.REQUEST_KEY) if saved and isinstance(saved[0], dict) else None
+            if not isinstance(held, dict) or any(held.get(key) != request.get(key) for key in _FORWARD_IDENTITY):
+                return {"ok": False, "code": "request_id_conflict", "request_id": receipt,
+                        "error": "This request ID belongs to a different saved request. Nothing was queued."}
+            return _forward_answer("already_queued", receipt, held)
+        return _forward_answer("queued", receipt, request)
+
+    return telegram_forward
+
+
+# Each is the delivery_id prefix ``telegram-<operation>:`` its tool queues under.
+RECEIPT_OPERATIONS = ("send", "moderate", "operation", "forward")
+
+
+def _receipt_matches_account(receipt: dict[str, Any], account_id: str) -> bool:
+    reporting = receipt.get("delivery_reporting")
+    recorded = canonical_bot_id(receipt.get("account_id")) or canonical_bot_id(
+        reporting.get("account_id") if isinstance(reporting, dict) else ""
+    )
+    return bool(recorded and recorded == account_id)
+
+
 def make_receipt_tool(api: Any):
-    def telegram_receipt(*, request_id: str, operation: str = "send") -> dict[str, Any]:
-        if operation not in {"send", "moderate", "operation"}:
-            return {"ok": False, "error": "operation must be send, moderate, or operation"}
-        return CustodyStore.shared(
-            pathlib.Path(api.get_state_dir()) / "custody.sqlite3"
-        ).delivery_receipt(f"telegram-{operation}:{str(request_id).strip()}")
+    def telegram_receipt(ctx=None, *, request_id: str, operation: str = "send", account_id: str = "") -> dict[str, Any]:
+        if operation not in RECEIPT_OPERATIONS:
+            return {"ok": False, "error": "operation must be send, moderate, operation or forward"}
+        root = pathlib.Path(api.get_state_dir())
+        delivery_id = f"telegram-{operation}:{str(request_id).strip()}"
+        standalone_store = root / "custody.sqlite3"
+        raw_account = str(account_id or "").strip() if account_id is not None else ""
+        if not raw_account:
+            owner_turn = _owner_turn(root, ctx)
+            if owner_turn is None:
+                return {"ok": False, "code": "receipt_source_unavailable",
+                        "error": "Could not verify this Telegram turn's bot. Pass the known account_id."}
+            if owner_turn:
+                # A retained turn in this store knows its own bot, even if the same request_id exists in B.
+                account = _turn_account_id(ctx)
+                receipt = CustodyStore.shared(owner_store_path(root)).delivery_receipt(delivery_id)
+                return receipt if _receipt_matches_account(receipt, account) else {"state": "not_found"}
+            # Ordinary lookups keep the legacy standalone default, also for rows that named no bot.
+            receipt = CustodyStore.shared(standalone_store).delivery_receipt(delivery_id)
+            if receipt.get("state") == "not_found" and owner_store_exists(root):
+                receipt = CustodyStore.shared(owner_store_path(root)).delivery_receipt(delivery_id)
+            return receipt
+        req = canonical_bot_id(raw_account)
+        if not req:
+            return {"ok": False, "code": "invalid_account_id", "error": "account_id must be a positive numeric Telegram bot id"}
+
+        # The exact receipt must identify the bot; current roles cannot disambiguate historical rows.
+        matches = []
+        try:
+            for path in (standalone_store, owner_store_path(root)):
+                if path.is_file():
+                    receipt = CustodyStore.shared(path).delivery_receipt(delivery_id)
+                    if _receipt_matches_account(receipt, req):
+                        matches.append(receipt)
+        except (OSError, sqlite3.Error, ValueError):
+            return {"ok": False, "code": "receipt_source_unavailable",
+                    "error": "Could not verify the source of this receipt. Try reading it again when the delivery history is available."}
+        if len(matches) > 1:
+            return {"ok": False, "code": "receipt_source_ambiguous",
+                    "error": "This account and request ID match receipts in both Telegram roles. No receipt was selected."}
+        return matches[0] if matches else {"state": "not_found"}
 
     return telegram_receipt
 
@@ -387,17 +1205,52 @@ def _reaction_conversation(known: dict[str, Any], chat_id: str, message_id: int,
     return given, "unresolved"
 
 
-def make_operation_tool(api: Any, confirmed_account=lambda: ""):
-    def telegram_operation(
-        ctx: Any = None,
-        *, method: str, chat_id: str, message_id: int, request_id: str,
-        text: str = "", parse_mode: str = "", topic_id: int | None = None,
-        reaction: list[dict[str, Any]] | None = None, is_big: bool = False,
-        original_delivery_id: str = "",
+def _owner_bot_cannot_edit_caption() -> SendRefused:
+    return SendRefused(
+        "owner_bot_cannot_edit_caption",
+        "The owner's group-feed bot reaches Telegram through the Host's relay, which offers no editMessageCaption. "
+        "Only the separate bot edits a caption, of its own message. Nothing was queued.",
+    )
+
+
+def _caption_before(known: dict[str, Any]) -> dict[str, Any]:
+    """What this bot's records show of the caption being replaced, or that they cannot: never guessed."""
+    snapshot = known.get("snapshot")
+    media = snapshot or known.get("send_media") or {}
+    shown: dict[str, Any] = {"previous_media": [str(item.get("kind") or "file") for item in media.get("media") or []]}
+    if snapshot is not None and known.get("edits") == "settled":
+        shown["previous_caption"] = str(snapshot.get("text") or "")
+    else:
+        shown["previous_caption_unknown"] = True  # an edit of it is unconfirmed, so the recorded words may be stale
+    return shown
+
+
+def make_operation_tool(
+    api: Any,
+    confirmed_account: Callable[[], str] = lambda: "",
+    *,
+    owner_account: Callable[[], str] = lambda: "",
+    standalone_configured: Optional[Callable[[], bool]] = None,
+    owner_place_binder: Optional[Callable[[str, str, str], dict[str, Any]]] = None,
+):
+    def caption_edit(
+        ctx: Any, *, chat_id: str, message_id: int, request_id: str, account_id: str, text: str, parse_mode: str,
+        topic_id: int | None, original_delivery_id: str, clear_caption: Any, markdown: Any,
     ) -> dict[str, Any]:
+        """Change or remove the caption of a media message this bot recorded putting into a chat: one outbox row, one
+        Telegram call. The caption is rendered and its UTF-16 length checked now, then frozen in the row. Whatever the
+        bot's records cannot show to be its own, captioned media (not forwarded) is refused, never tried; nothing falls
+        back to a new post."""
         try:
-            if method not in {"editMessageText", "setMessageReaction"}:
-                raise ValueError("unsupported Telegram operation")
+            if parse_mode:
+                raise SendRefused("parse_mode_not_for_captions", "A caption is formatted with markdown (true by default; "
+                                  "false keeps it literal), not parse_mode. Nothing was queued.")
+            if not isinstance(markdown, bool) or not isinstance(clear_caption, bool):
+                raise ValueError("markdown and clear_caption must be booleans")
+            words = str(text or "")
+            if clear_caption and words:
+                raise SendRefused("caption_clear_with_text", "clear_caption removes the caption: leave text out, or "
+                                  "drop clear_caption to replace it. Nothing was queued.")
             target = str(chat_id).strip()
             if re.fullmatch(r"-?[0-9]+", target) is None:
                 raise ValueError("chat_id must be an exact numeric Telegram id")
@@ -405,9 +1258,158 @@ def make_operation_tool(api: Any, confirmed_account=lambda: ""):
             receipt = str(request_id or "").strip()
             if not receipt:
                 raise ValueError("request_id is required for a retryable operation")
+            local_topic: int | None = _positive_id(topic_id, "topic_id") if topic_id is not None else None
+            rendered = {"text": "", "parse_mode": ""} if clear_caption else frozen_caption(words.replace("\x00", ""), markdown)
+            if not clear_caption and not forwarding.caption_visible(rendered["text"], rendered["parse_mode"]).strip():
+                raise SendRefused("caption_blank", "The rendered caption is blank. To remove it pass clear_caption=true; "
+                                  "to replace it give the new caption. Nothing was queued.")
+            root = pathlib.Path(api.get_state_dir())
+            turn = turn_target(root, ctx, target, message_id=message)
+            try:
+                source = resolve_tool_source(
+                    root, account_id=account_id, ctx=ctx, standalone_account=confirmed_account,
+                    owner_account=owner_account, standalone_configured=standalone_configured, turn=turn)
+            except SendRefused as refusal:
+                if turn is not None and turn.source == SOURCE_OWNER_BOT and refusal.code in (
+                        "account_id_required", "turn_account_mismatch"):
+                    raise _owner_bot_cannot_edit_caption() from None
+                if refusal.code == "account_id_required":
+                    separate = canonical_bot_id(confirmed_account())
+                    if not separate:
+                        if not standalone_configured or not standalone_configured():
+                            raise _owner_bot_cannot_edit_caption() from None
+                        raise SendRefused("bot_unconfirmed", "The separate bot must first confirm its identity. "
+                                          "Nothing was queued.") from None
+                    raise SendRefused("account_id_required", f"Caption edits use the separate bot. Pass "
+                                      f"account_id='{separate}' if it sent the post. Nothing was queued.") from None
+                raise
+            if source.source == SOURCE_OWNER_BOT:
+                raise _owner_bot_cannot_edit_caption()
+            account = source.account_id
+            if not account:
+                raise SendRefused("bot_unconfirmed", "The separate bot is not running or has not confirmed its identity "
+                                  "with Telegram yet, so its records of the message cannot be read. Nothing was queued; "
+                                  "try again once it is running.")
+            parameters: dict[str, Any] = {"chat_id": target, "message_id": message, "caption": rendered["text"]}
+            if rendered["parse_mode"]:
+                parameters["parse_mode"] = rendered["parse_mode"]
+            delivery_id = f"telegram-operation:{receipt}"
+            original = str(original_delivery_id or "")
+            given_topic = str(local_topic or "")
+            if str(account_id or "").strip() != account:
+                retry = {"method": "editMessageCaption", "chat_id": target, "message_id": message, "account_id": account,
+                         **({"topic_id": local_topic} if local_topic else {}), "request_id": receipt,
+                         **({"original_delivery_id": original_delivery_id} if original_delivery_id else {}),
+                         **({"clear_caption": True} if clear_caption else {"text": words, "markdown": markdown})}
+                return {"ok": False, "status": "needs_arguments", "code": "canonical_account_required",
+                        "account_id": account, "retry_arguments": retry,
+                        "message": "Retry with the bot named here, so the Host checks that exact place. Nothing was queued."}
+            store = CustodyStore.shared(source.store_path)
+            try:
+                saved = store.outbox_request_record(delivery_id)
+                known = store.caption_edit_target(account, target, message,
+                                                  original_delivery_id=original) if saved is None else None
+            except (OSError, sqlite3.Error, ValueError):
+                raise SendRefused("source_records_unavailable", "Could not read this bot's records of the message. "
+                                  "Nothing was queued; try again.") from None
+            result = {"ok": True, "request_id": receipt, "method": "editMessageCaption",
+                      "chat_id": target, "message_id": message, "account_id": account}
+
+            def replay(held: Any) -> dict[str, Any]:
+                if (not isinstance(held, dict) or held.get("method") != "editMessageCaption"
+                        or held.get("account_id") != account
+                        or str(held.get("topic_id") or "") != given_topic or held.get("parameters") != parameters
+                        or held.get("text") != words
+                        or str(held.get("original_delivery_id") or "") != original):
+                    raise SendRefused("request_id_conflict", "This request ID belongs to a different saved request. "
+                                      "Nothing was queued; use its exact arguments or a new request_id.", request_id=receipt)
+                return {**result, "state": "already_queued", **(held.get("_caption_before") or {})}
+
+            if saved is not None:
+                return replay(saved[0])
+            assert known is not None
+            if not known["retained"]:
+                raise SendRefused("message_not_recorded", "This bot has no record of the message. Nothing was queued.")
+            # Read no caption for a different topic than the one the Host just checked.
+            held_topic, _ = _reaction_conversation(known, target, message, local_topic)
+            refusal = forwarding.caption_target_refusal(known)
+            if refusal:
+                code, reason = refusal
+                raise SendRefused(code, f"{reason} Nothing was queued.")
+            if original and not known.get("send_media"):
+                raise SendRefused("original_delivery_mismatch", "The supplied delivery is not the ordinary send of "
+                                  "this bot's exact media message and topic. Nothing was queued.")
+            if known["edits"] == "changing":
+                raise SendRefused("edit_pending", "An earlier edit of this message is still queued or being sent. Read "
+                                  "its telegram_receipt, then ask again. Nothing was queued.")
+            place_binding = turn_place_or_bind(source, turn, target, topic_id=held_topic)
+            before = _caption_before(known)
+            payload: dict[str, Any] = {
+                "kind": "operation", "chat_id": target, "method": "editMessageCaption", "parameters": parameters,
+                "text": words, "account_id": account, "_caption_before": before,
+                "_caption_revision": forwarding.revision(account, target, message, held_topic,
+                                                         known["snapshot"] or known["send_media"]),
+                "_caption_edit_state": known["edits"],
+                "_reporting": {"version": -1, "origin": tool_origin(ctx), "account_id": account},
+            }
+            if place_binding is not None:
+                payload["_place_binding"] = place_binding
+            if original:
+                payload["original_delivery_id"] = original
+            if held_topic:
+                payload["topic_id"] = int(held_topic)
+            if store.enqueue_outbox(delivery_id, payload):
+                return {**result, "state": "queued", **before}
+            # Another writer won the ID between our read and insert. Repeat the same identity check, not the edit.
+            saved = store.outbox_request_record(delivery_id)
+            return replay(saved[0] if saved else {})
+        except SendRefused as refusal:
+            return refusal.answer()
+        except (TypeError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def telegram_operation(
+        ctx: Any = None,
+        *, method: str, chat_id: str, message_id: int, request_id: str,
+        account_id: str = "",
+        text: str = "", parse_mode: str = "", topic_id: int | None = None,
+        reaction: list[dict[str, Any]] | None = None, is_big: bool = False,
+        original_delivery_id: str = "", clear_caption: bool = False, markdown: bool = True,
+    ) -> dict[str, Any]:
+        if method == "editMessageCaption":
+            return caption_edit(
+                ctx, chat_id=chat_id, message_id=message_id, request_id=request_id, account_id=account_id,
+                text=text, parse_mode=parse_mode, topic_id=topic_id, original_delivery_id=original_delivery_id,
+                clear_caption=clear_caption, markdown=markdown)
+        if clear_caption:
+            return {"ok": False, "code": "clear_caption_requires_caption_edit",
+                    "error": "clear_caption is only for editMessageCaption. Nothing was queued."}
+        try:
+            root = pathlib.Path(api.get_state_dir())
+            # Actions on the turn's own message keep its bot and connection. An edit of another message is bound now.
+            turn = turn_target(root, ctx, chat_id, message_id=message_id)
+            source = resolve_tool_source(
+                root,
+                account_id=account_id,
+                ctx=ctx,
+                standalone_account=confirmed_account,
+                owner_account=owner_account,
+                standalone_configured=standalone_configured,
+                turn=turn,
+            )
+            if method not in {"editMessageText", "setMessageReaction"}:
+                raise ValueError("unsupported Telegram operation")
+            target = str(chat_id).strip()
+            if re.fullmatch(r"-?[0-9]+", target) is None:
+                raise ValueError("chat_id must be an exact numeric Telegram id")
+            enforce_source_chat_policy(source, target)
+            message = _positive_id(message_id, "message_id")
+            receipt = str(request_id or "").strip()
+            if not receipt:
+                raise ValueError("request_id is required for a retryable operation")
             parameters: dict[str, Any] = {"chat_id": target, "message_id": message}
-            local_topic_id = _positive_id(topic_id, "topic_id") if topic_id is not None else None
-            store = CustodyStore.shared(pathlib.Path(api.get_state_dir()) / "custody.sqlite3")
+            local_topic_id: Any = _positive_id(topic_id, "topic_id") if topic_id is not None else None
+            store = CustodyStore.shared(source.store_path, owner_bot=source.source == SOURCE_OWNER_BOT)
             reaction_target, album = None, ""
             if method == "editMessageText":
                 if not str(text or "").strip():
@@ -415,22 +1417,48 @@ def make_operation_tool(api: Any, confirmed_account=lambda: ""):
                 parameters["text"] = str(text)
                 if parse_mode:
                     parameters["parse_mode"] = str(parse_mode)
+                if source.source == SOURCE_OWNER_BOT:
+                    # The owner's bot edits a known message under the place of the topic it is in, never another's.
+                    known = store.reaction_target(source.account_id, target, message)
+                    if known.get("retained"):
+                        held_topic = str(known.get("topic_id") or "")
+                        if local_topic_id is not None and str(local_topic_id) != held_topic:
+                            where = f"topic {held_topic}" if held_topic else "this chat's General conversation"
+                            raise ValueError(f"forum_topic_mismatch: message {message} is in {where}; "
+                                             f"pass topic_id={held_topic or 'nothing'}")
+                        local_topic_id = held_topic or None
             else:
                 parameters["reaction"] = _reaction_values_or_refuse(reaction)
                 parameters["is_big"] = bool(is_big)
-                account = confirmed_account()
+                account = source.account_id
                 known = store.reaction_target(account, target, message) if account else {"unconfirmed": True}
                 local_topic_id, resolution = _reaction_conversation(known, target, message, local_topic_id)
                 reaction_target = {"message_id": str(message), "resolution": resolution}
                 album = known.get("media_group_id", "")
+            place_binding = turn_place_or_bind(
+                source,
+                turn,
+                target,
+                topic_id=local_topic_id,
+                owner_place_binder=owner_place_binder,
+            )
+        except SendRefused as refusal:
+            return refusal.answer()
         except (TypeError, ValueError) as exc:
             return {"ok": False, "error": str(exc)}
         origin = tool_origin(ctx)
+        reporting: dict[str, Any] = {"version": -1, "origin": origin}
+        if source.pin_account:
+            reporting["account_id"] = source.account_id
         payload = {
             "kind": "operation", "chat_id": target, "method": method,
             "parameters": parameters, "text": str(text or ""),
-            "_reporting": {"version": -1, "origin": origin},
+            "_reporting": reporting,
         }
+        if source.pin_account:
+            payload["account_id"] = source.account_id
+        if place_binding is not None:
+            payload["_place_binding"] = place_binding
         if reaction_target:
             payload["_reaction_target"] = reaction_target
         if album:
@@ -442,12 +1470,20 @@ def make_operation_tool(api: Any, confirmed_account=lambda: ""):
             # keep the known topic only as a local ordering and history fact, never
             # as an unsupported Bot API argument.
             payload["topic_id"] = local_topic_id
-        inserted = store.enqueue_outbox(
-            f"telegram-operation:{receipt}", payload,
-        )
-        return {"ok": True, "state": "queued" if inserted else "already_queued",
-                "request_id": receipt, "method": method, "chat_id": target,
-                "message_id": message}
+        delivery_id = f"telegram-operation:{receipt}"
+        inserted = store.enqueue_outbox(delivery_id, payload)
+        if not inserted and store.outbox_payload(delivery_id).get("method") == "editMessageCaption":
+            return SendRefused("request_id_conflict", "This request ID belongs to a saved caption edit. "
+                               "Nothing was queued; use a new request_id.", request_id=receipt).answer()
+        return {
+            "ok": True,
+            "state": "queued" if inserted else "already_queued",
+            "request_id": receipt,
+            "method": method,
+            "chat_id": target,
+            "message_id": message,
+            **({"account_id": source.account_id} if source.expose_account else {}),
+        }
 
     return telegram_operation
 
@@ -456,6 +1492,7 @@ TELEGRAM_REACT_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
     "properties": {
+        "account_id": ACCOUNT_ID_SCHEMA,
         "action": {"type": "string", "enum": ["set", "clear"],
                    "description": "set puts this bot's one reaction on the message, replacing its earlier one; clear removes it."},
         "chat_id": {"type": "string", "description": "Exact numeric Telegram chat ID."},
@@ -475,6 +1512,7 @@ def make_react_tool(operation: Any):
     def telegram_react(
         ctx: Any = None,
         *, action: str, chat_id: str, message_id: int, request_id: str,
+        account_id: str = "",
         topic_id: int | None = None, emoji: str = "", custom_emoji_id: str = "", is_big: bool = False,
     ) -> dict[str, Any]:
         emoji, custom = str(emoji or "").strip(), str(custom_emoji_id or "").strip()
@@ -488,7 +1526,17 @@ def make_react_tool(operation: Any):
             reaction = []
         else:
             return {"ok": False, "error": "action must be set or clear"}
-        return operation(ctx, method="setMessageReaction", chat_id=chat_id, message_id=message_id,
-                         request_id=request_id, topic_id=topic_id, reaction=reaction, is_big=is_big)
+        kwargs: dict[str, Any] = {
+            "method": "setMessageReaction",
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "request_id": request_id,
+            "topic_id": topic_id,
+            "reaction": reaction,
+            "is_big": is_big,
+        }
+        if account_id:
+            kwargs["account_id"] = account_id
+        return operation(ctx, **kwargs)
 
     return telegram_react

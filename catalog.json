@@ -1,7 +1,7 @@
 {
   "description": "Official Ouroboros skills catalog.",
   "name": "OuroborosHub",
-  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/482dbb9394da5b3ddc1673571b481ec66f2c6219",
+  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/afa524a15948b3c21cbd451357a0760efc79928d",
   "schema_version": 1,
   "skills": [
     {
@@ -172,6 +172,22 @@
       "type": "instruction",
       "version": "0.1.0",
       "when_to_use": "Review external code changes, assess a project or library for adoption, or check research and analysis code, including folders without Git."
+    },
+    {
+      "description": "How to add AgentMail's official MCP server to Ouroboros: give the agent its own email inboxes to send, receive, reply and forward mail, keep drafts, a calendar and files, and sign up to apps with an inbox. For anyone who wants the agent to have its own address; a free plan with 3 inboxes, sign-in or API key.",
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "c714ec9012f3ef5e38f556781e5a64719853f7c25a3a420c2302a0f3670d6580",
+          "size": 7724
+        }
+      ],
+      "name": "agentmail-mcp-guide",
+      "slug": "agentmail-mcp-guide",
+      "title": "AgentMail MCP: email inboxes for the agent",
+      "type": "instruction",
+      "version": "0.1.0",
+      "when_to_use": "A person wants Ouroboros to have its own email address for sending and receiving mail, or asks to connect AgentMail's MCP server. AgentMail inboxes belong to the AgentMail account; this is not access to the person's existing mailbox."
     },
     {
       "connects": [
@@ -531,8 +547,8 @@
       "files": [
         {
           "path": "SKILL.md",
-          "sha256": "5d923bbe53cb1fbd15c55adf42eb296d181ce8d83a18c6df71e1735aa782d21f",
-          "size": 68459
+          "sha256": "f1f11552897fbfdbdba0d3477f74c22198a86e61babee08305eaeeb8cf9941a7",
+          "size": 71268
         },
         {
           "path": "accounts.py",
@@ -541,8 +557,8 @@
         },
         {
           "path": "conflicts.py",
-          "sha256": "342155f09fddb03247208e5ada60f2338ec8e8f1e58c252e02c1f8fbdd2be6ec",
-          "size": 20481
+          "sha256": "0c91fbb22af4ed2bc493ec720b575f922f355e77d8d703edc563c3729b7aa046",
+          "size": 21215
         },
         {
           "path": "credentials.py",
@@ -561,8 +577,8 @@
         },
         {
           "path": "links.py",
-          "sha256": "5d462e00701f61e87a726541c50373891acba3e8102bfa2d2b413e93e8d03bb4",
-          "size": 5516
+          "sha256": "bf506b58cd68919756b9928761fbcaa729e5946c8b069c120d8b6b691cde7b8d",
+          "size": 6305
         },
         {
           "path": "management.py",
@@ -571,13 +587,13 @@
         },
         {
           "path": "model.py",
-          "sha256": "932ded73f1096f9d6f72d31e72fe7d190c57aec2e76c4391b431757ed8a0cc14",
-          "size": 30529
+          "sha256": "73ed521e98e3cd58e4c1a3cdf2fcf536206deba99032ea7bd2434805f704faee",
+          "size": 32518
         },
         {
           "path": "ops.py",
-          "sha256": "471399d2ee23a623c38739d2d1625a70318de05f851b6a0ba0c54eb2125bedc2",
-          "size": 104940
+          "sha256": "dec9bcedadf7bb44c8fc328488c820c101a4cd695d780ec8ccabea8210c7d371",
+          "size": 137841
         },
         {
           "path": "plugin.py",
@@ -586,33 +602,33 @@
         },
         {
           "path": "providers.py",
-          "sha256": "efa27d7330672aa893cf64e0130aa41580e818e140c8ed7ce018b110d3441cec",
-          "size": 59707
+          "sha256": "58dbcc2f932bf70cbae992e08f235860ee9c59c315b60ee21fa83c9fd51a9020",
+          "size": 60923
         },
         {
           "path": "providers_google.py",
-          "sha256": "34fcf8b86cb6d59184dc10dbe7bc323fac1fb1dbbd15c0cc53d3b0abb682b47e",
-          "size": 50106
+          "sha256": "7eff40dadd86d330d01669a2cafd228a63736d3098ee0a7eac42bec6304ab6fd",
+          "size": 51190
         },
         {
           "path": "reminders.py",
-          "sha256": "9d94d7fd9f5de52f21afc29323fe2b5ae7d627c05f976b4ce0f2cfdcf340591b",
-          "size": 26593
+          "sha256": "3f457435bbbcbd810f232e2350a19aa8e3cf83bdcd187d76679fb250c49f4442",
+          "size": 26732
         },
         {
           "path": "routes.py",
-          "sha256": "dcada341a57292feecd0dcc13b4d03be287b6eb6ac86bbe318daa189c0b261cd",
-          "size": 20759
+          "sha256": "e8e2c3305b11ecf89d1ea6b1cd121098f6d7db726411c247df5c1b68cf50068f",
+          "size": 21337
         },
         {
           "path": "scripts/worker.py",
-          "sha256": "a7a7a866f704b00a1722e72a3b15c3f95d08f6919cfc556f7603f30297019d76",
-          "size": 39804
+          "sha256": "a19ca7f00873507abed6d012f828e26cac423eb028efb67a70bb102c28b089ce",
+          "size": 67463
         },
         {
           "path": "store.py",
-          "sha256": "1a3cde617862718553668c88a01cd301acf000ad9402b3682dd58efb25a64844",
-          "size": 80668
+          "sha256": "848c0bb7b064b1b7b1adc90381c0187d8451d5a1037f54375b84204e2bb686fa",
+          "size": 94031
         },
         {
           "path": "tests/conftest.py",
@@ -810,6 +826,11 @@
           "size": 14289
         },
         {
+          "path": "tests/test_google_date_transitions.py",
+          "sha256": "7bf857685f4dc174db74a74b21a78918adc13b4dd5f61b0b1252cb116c26b9a0",
+          "size": 25741
+        },
+        {
           "path": "tests/test_google_host_continuity.py",
           "sha256": "bf9e4851c02f16418aa79ca2ae5849244ab10781fad5ca1b7cc60c8e7f04b06d",
           "size": 85600
@@ -818,6 +839,11 @@
           "path": "tests/test_google_vault.py",
           "sha256": "c4b9dec5578ecccf8fe1dc10eedd1852b621209fde3f966fbffef5b62c514eb6",
           "size": 6438
+        },
+        {
+          "path": "tests/test_held_google_instances.py",
+          "sha256": "f5a83e802f7f5557b2ced2c5d78b7839e6b20b98bdb5b992d49bd17db79c17f6",
+          "size": 71225
         },
         {
           "path": "tests/test_host_sign_in.py",
@@ -848,6 +874,11 @@
           "path": "tests/test_projection_clocks.py",
           "sha256": "542047e2d10ce637a7f6964c8acae243c03c0db9124013071abe389288ab1b1e",
           "size": 6486
+        },
+        {
+          "path": "tests/test_received_date_identity.py",
+          "sha256": "9db0ab74484eb350ca27813e75211e15e1683eeb03d7ada3dd111271d19c2e90",
+          "size": 16713
         },
         {
           "path": "tests/test_reconcile_retention.py",
@@ -916,8 +947,8 @@
         },
         {
           "path": "tools.py",
-          "sha256": "2f4f30660570317b010913943a061f7d47ddb9dcbaeff0fdb2a95d46404bb628",
-          "size": 60925
+          "sha256": "18d1463909ab6639fed474171cfcab326513fde102d9bd7ba6feb81414d08089",
+          "size": 62120
         },
         {
           "path": "widget.js",
@@ -933,7 +964,7 @@
       "name": "calendar",
       "slug": "calendar",
       "type": "extension",
-      "version": "2.1.0",
+      "version": "2.1.1",
       "when_to_use": "Владелец говорит «что у меня сегодня / завтра / на неделе», «поставь / создай / забей встречу, обед, тренировку на 16», «найди окно на час», «перенеси … на 17», «отмени …», «напомни о …», «покажи мою занятость в рабочем календаре», «обычно я завтракаю в 6:30» (служебное событие-распорядок), «подключи Яндекс / Google»."
     },
     {
@@ -1112,8 +1143,8 @@
       "files": [
         {
           "path": "SKILL.md",
-          "sha256": "e3ac95da282655bd14c8d429b6fa19ca71675f78bf71194daf46862c19ff4581",
-          "size": 98469
+          "sha256": "951f978b57d792520ab98c2cce5591afe2d3bb12c64614fc8f9b88b0c229aef1",
+          "size": 116797
         },
         {
           "path": "conftest.py",
@@ -1122,33 +1153,38 @@
         },
         {
           "path": "plugin.py",
-          "sha256": "06869595fc0e9d7a908b7c5cc935fb6f8c9f67798b4cf0e2162589a59785ce7d",
-          "size": 113226
+          "sha256": "73afa576773ee50114d4947179c0bb76b55a9f6bbe53ccb2a0a7b9e6301f6669",
+          "size": 114843
         },
         {
           "path": "quota_analytics.py",
-          "sha256": "7892143a92d223a75a6b816c7d4824a8ca091308aa72b364cf74250568fe57e5",
-          "size": 38564
+          "sha256": "0516a1d019726c1f88a84204a123b6b7ef7d52ecaf911f03bf8000c84475268f",
+          "size": 48944
         },
         {
           "path": "quota_chip.py",
-          "sha256": "b88ba4c821a66a1d01518f5d5c26682171c263f19e2def64517e2d84a39700bc",
-          "size": 4475
+          "sha256": "d3238c1d30a0b6a5a692e73ee27b6655791f2f1401dbf744310089246623bdf3",
+          "size": 4661
         },
         {
           "path": "quota_context.py",
-          "sha256": "ae5994c4bf7842b7741492006fbef38a4de517b05bb46bfaf4f8db7b3a4e640c",
-          "size": 40639
+          "sha256": "786a50861bb275547bfd9f0af0164502a03a5db3c3e89ff33160873c7c1647b7",
+          "size": 41191
+        },
+        {
+          "path": "quota_forecast.py",
+          "sha256": "a43837de287e8294a6c79ca4afd4693c26f74b24e72e7900141647506fd022a0",
+          "size": 73951
         },
         {
           "path": "quota_history.py",
-          "sha256": "a583b82be8d4d48cb33877e64e7be43e8db74b2280a96f3209fa5dd24b070b62",
-          "size": 35558
+          "sha256": "3dd468bff017a4e648f1863eac82d716747cf8c28cda2757620fee8100dc61d2",
+          "size": 64431
         },
         {
           "path": "quota_joint.py",
-          "sha256": "aeb6b6e16d8ffad73b0dc6f3db619815db613cefd80f4fdb87debd779b79ee5b",
-          "size": 12893
+          "sha256": "c4f007f6bb5a609d6cb1aaaa866138b9a2e074f98c05a72c561929c6237142a7",
+          "size": 13040
         },
         {
           "path": "quota_resources.py",
@@ -1162,13 +1198,13 @@
         },
         {
           "path": "quota_summary.py",
-          "sha256": "c733194b95a722ddac4ed263bbd6850d824149e41cef338bf05bb681eada4b7e",
-          "size": 169469
+          "sha256": "a316cade93acfa24717862da224055d442b71829b39100913e5c4dd85c655cfa",
+          "size": 199281
         },
         {
           "path": "strings_en.json",
-          "sha256": "9fafc7e1c08c076e60750f794698f73e09416b5c2e0736845724e4e4ec4d08c3",
-          "size": 41249
+          "sha256": "a2f90ae7833803f7aa2ca29e2f23ebb1281d7db85d54c59972ed0fab3d17081c",
+          "size": 52187
         },
         {
           "path": "test_account_list.py",
@@ -1182,8 +1218,8 @@
         },
         {
           "path": "test_bar_pick.py",
-          "sha256": "2adb20203df8deac081cf45eb5b6ee7a2f4390d6f3fbfeafad0191af5412e4b2",
-          "size": 17225
+          "sha256": "07d8904657d1e1a848febcfd256dc32ed35fcdfb30fdc62227ef968b6326c001",
+          "size": 17375
         },
         {
           "path": "test_bars.py",
@@ -1192,13 +1228,18 @@
         },
         {
           "path": "test_card.py",
-          "sha256": "6864300fac89ca44de17368fd1a12d555b9d178d6e7544e027644444c71834a5",
-          "size": 27981
+          "sha256": "94e81350efcbc2fe97835f2471b8e9879c189b33c8a9e0db21b634d533307114",
+          "size": 34834
+        },
+        {
+          "path": "test_carried_resets.py",
+          "sha256": "f12d2b75fe7d2eefef10d1ce4c0ba07b05d7bea615cf117e54a1fe5a95cbff77",
+          "size": 23133
         },
         {
           "path": "test_chart_polish.py",
-          "sha256": "1e5d2168b8e47eaa4a0368389f6b366f799bb7a878245ccdd696b070a5171074",
-          "size": 22096
+          "sha256": "c6af093b6d027ab0b167cbb75cb50a2dc003ba0b83a35b96e440b4db6323412c",
+          "size": 22893
         },
         {
           "path": "test_chip.py",
@@ -1226,6 +1267,11 @@
           "size": 22322
         },
         {
+          "path": "test_date_marks.py",
+          "sha256": "c498033ff362d4f0d2649a279b617ff63569370af3b93a5cd2320f9e255feb3d",
+          "size": 89409
+        },
+        {
           "path": "test_family_tabs.py",
           "sha256": "1779f4de2386d3e2d7b2eb6e41e0d191f47aea0ba38fb03bf3e586f7fae5e424",
           "size": 17558
@@ -1237,13 +1283,13 @@
         },
         {
           "path": "test_history_widget.py",
-          "sha256": "ebf42af9fe35a953382d07943a5cd8474b7a4b9bb6e72ea5b3a15b4fcfd0e222",
-          "size": 10774
+          "sha256": "3e498d10806a4affedb74bdf0573367f0210cf78eb4afb4752bcfc481541d5ea",
+          "size": 10859
         },
         {
           "path": "test_i18n.py",
-          "sha256": "7b271cc1c9ddeea18ca1ef130831c48f7c1fe5f0ebd195f09423d4fffb4383e8",
-          "size": 57332
+          "sha256": "3b641f77a4e2a1ee754dd5c469ae56e7e63cf44a4c8787c051e918e3359f144b",
+          "size": 57357
         },
         {
           "path": "test_inspector_placement.py",
@@ -1252,8 +1298,8 @@
         },
         {
           "path": "test_joint_math.py",
-          "sha256": "3892bc6d2cda0736f3b836b9d10820a27ff41a00207b77ef462e4b9cf4a0f44d",
-          "size": 10951
+          "sha256": "30a185f10a624d9b6b64dfa31c263a0624c876f80d77a23622ba4de603195f77",
+          "size": 12974
         },
         {
           "path": "test_joint_oracle_cases.py",
@@ -1262,13 +1308,13 @@
         },
         {
           "path": "test_joint_view.py",
-          "sha256": "5bf2d346b4aa028ddddc0508042a7485b20e802ca784ed801211f3ec84795475",
-          "size": 8951
+          "sha256": "9216b13bf6e1a8a67fdfce306fcfb4ad0b19ef155c91e0ab11b5c2627f9d4018",
+          "size": 13113
         },
         {
           "path": "test_kept_chart.py",
-          "sha256": "030c152e57ac43bc1cc7ecc9d1c8c6f33c466e8cded3787e4671f5bc1c807ec8",
-          "size": 12876
+          "sha256": "b096829e2fb79ffe84285caa6236da204faefc5c509ae6902ca6a4604d60ebf6",
+          "size": 13088
         },
         {
           "path": "test_last_known.py",
@@ -1282,8 +1328,8 @@
         },
         {
           "path": "test_order_focus.py",
-          "sha256": "b8057f4f880aad2733f18574931182bad47fa7cfacea4c8d2d50d08a37a242ce",
-          "size": 32643
+          "sha256": "b10e8f1d8df2c4a6b11d5cc1be00b95b9bffabdf416bcc3202ff9bdedbd3ef07",
+          "size": 32640
         },
         {
           "path": "test_part_holds.py",
@@ -1317,28 +1363,28 @@
         },
         {
           "path": "test_recent_pace_widget.py",
-          "sha256": "fa99a285034dac000dc6a4fcb68ff849dacb65766767fece35d8eec4835e86c0",
-          "size": 11846
+          "sha256": "fbfdb884d4626dfb00937fb816de19281f51101a169219a6795fab4fa2811a69",
+          "size": 13394
         },
         {
           "path": "test_repair_r2.py",
-          "sha256": "24218dd6da3202cdb0625ba30cfc3e1adb3f2e8d1773bc80f806136a0af5821f",
-          "size": 17565
+          "sha256": "1450c8f05b8b3893580b88beb19d595ee736aedd221bd40ab205196bbc6522a9",
+          "size": 17930
         },
         {
           "path": "test_repair_r3.py",
-          "sha256": "1ae6edef4ac55223be5af27c0bcd0c981982df8a72fe40eda00852b81cbb10d6",
-          "size": 25936
+          "sha256": "05f3b4e8d76240eed7b8cc13d5869d0cf2dccfe5537a7b096d9f1a7c99718ccd",
+          "size": 25973
         },
         {
           "path": "test_repair_r4.py",
-          "sha256": "8c636e9f70d1cd99d9f0a73d8ab1876d03cb4161625135a6f69d2272f2b01c5d",
-          "size": 20848
+          "sha256": "5c03aadb41241ece55ed4e2fd17672875d285205680c92cd7a0f5d7574f8bbec",
+          "size": 20887
         },
         {
           "path": "test_reserve.py",
-          "sha256": "f09ef254d044b060a5633c0ba751c90b97bafcca6f9ea4b2c9dad67651203ce4",
-          "size": 229273
+          "sha256": "413dd466386ace28da314f3e8d263dbda49e4bbb114be9908e66b2e278338202",
+          "size": 233144
         },
         {
           "path": "test_reset_credits.py",
@@ -1367,8 +1413,8 @@
         },
         {
           "path": "test_semantic_repair.py",
-          "sha256": "ec8d5d476d248632a1bf1338d0d24d335b5e893292cd25b63c6eb70c0409d27e",
-          "size": 20436
+          "sha256": "c4106f6838418ca653521b1fec968a3e51058b11360df36006e453a0f3d71e2b",
+          "size": 20521
         },
         {
           "path": "test_shell_card.py",
@@ -1377,8 +1423,8 @@
         },
         {
           "path": "test_snapshot_boundaries.py",
-          "sha256": "bde3cc3604cb0f84d491b66aaf66a87c059bf32520974534d77b208f9d4eec9a",
-          "size": 28839
+          "sha256": "ab8133914781c6a6935e6b9137df8e13cb2fa243be5e104a4ea5e0039adf1c76",
+          "size": 29132
         },
         {
           "path": "test_steady_snapshot_text.py",
@@ -1396,39 +1442,85 @@
           "size": 64006
         },
         {
+          "path": "test_typical_estimator.py",
+          "sha256": "fce9c39aebbd2b1f68d0dad0cb2ec13cf27ba4258701418ba8f3b87d4c9d7e87",
+          "size": 80053
+        },
+        {
+          "path": "test_typical_events.py",
+          "sha256": "a5187a43230e17476cf81fd3923f2c6efde586cce279842d6ba62f75b66dab6f",
+          "size": 34448
+        },
+        {
+          "path": "test_typical_events_browser.py",
+          "sha256": "b925819f9805d76ee38b9dea203ece0d7f32fe3f3ef32731eb3ebb3386e568b0",
+          "size": 17101
+        },
+        {
+          "path": "test_typical_forecast.py",
+          "sha256": "0f39775190e1cc4a49f450ada2c78a6a22ffe3acb37147fe4de33e2803150c40",
+          "size": 46555
+        },
+        {
+          "path": "test_typical_stops.py",
+          "sha256": "394345da1bb21116d7d3db546f24d55c8ec6623395ef5d9bf8dadbaa6efc2a79",
+          "size": 52839
+        },
+        {
           "path": "test_ui_timeline.py",
-          "sha256": "fc1a0f3201b8ce2a5a2c5123a1814b6cabb3b74b1d5bf2f61438cfa401566fe0",
-          "size": 32420
+          "sha256": "3a64a82374ca64c1723a1220ae61b48bbaea346692e1f4f43fa8166f5c60fc31",
+          "size": 34340
         },
         {
           "path": "test_window_tabs.py",
-          "sha256": "79ff4fd8ac14c803f50339245f88f76b8cefb50a1fef0de0515e2a5be441d35c",
-          "size": 46040
+          "sha256": "859d8693ea3374943b528c509a4e9b0d8b8498a819b9b8dba1d0c706ccd0b34d",
+          "size": 46779
         },
         {
           "path": "widget.js",
-          "sha256": "563680b2c7db683470421f8b4c57ee5849c8814acbc8a30327b08a71807e6421",
-          "size": 524625
+          "sha256": "6113cbb584f1305e28bdfb998e41e7f90b801dc4f474d6a472e0e514c9eeea81",
+          "size": 575968
         }
       ],
       "name": "claudexor_quotas",
       "slug": "claudexor_quotas",
       "type": "extension",
-      "version": "0.13.2",
+      "version": "0.14.1",
       "when_to_use": "The owner wants quota windows, resets and remaining reserve of the authorized Claudexor accounts; or, before choosing executors, the model wants measured reserve by family and limit. Advisory only: never a dispatch guarantee or a pin change."
     },
     {
-      "description": "Read, search and author Confluence Cloud pages, comments and attachments using an existing personal or scoped API token.",
+      "description": "How to add CoinMarketCap's official MCP server to Ouroboros: crypto quotes, market and derivatives metrics, technical analysis, news, narratives, holder data and hosted analysis skills. For anyone following crypto markets; a free Basic key or sign-in works, paid plans from US$29 a month billed yearly; market data only.",
       "files": [
         {
           "path": "SKILL.md",
-          "sha256": "59e478bcedcf3a389a567dd9b2fa316f3926de583b34a7b26d539a54d8495e52",
-          "size": 6606
+          "sha256": "67108a398688c8f0133a70969abe4992155189b58aac8ff4e190bc3f842b2bbb",
+          "size": 7356
+        }
+      ],
+      "name": "coinmarketcap-mcp-guide",
+      "slug": "coinmarketcap-mcp-guide",
+      "title": "CoinMarketCap MCP: crypto market data",
+      "type": "instruction",
+      "version": "0.1.0",
+      "when_to_use": "A person wants current crypto prices, market overviews, technical indicators, news or on-chain holder data from CoinMarketCap, or asks to connect its MCP server. Not for trading: the server cannot place orders or move funds."
+    },
+    {
+      "description": "Read, search and author Confluence Cloud pages, comments and attachments with an existing Confluence API token, or inspect and remove one selected Jira web link through a signed-in Atlassian TWG CLI without Confluence credentials.",
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "1c142b3febd474027c369240c8ea6c6531f65cb60c22c6e8f45f1f9437a18231",
+          "size": 15666
         },
         {
           "path": "client.py",
           "sha256": "b8c5d02e1f30d5d7989895dc0b4d6b205ceb2b9b9f778ee9556635516e8c5b8e",
           "size": 11167
+        },
+        {
+          "path": "jira_weblinks.py",
+          "sha256": "bdce098c8a3a2eacb50215ad27e812c7ba49c3d45870d83774cd2325d9951f26",
+          "size": 25816
         },
         {
           "path": "operations.py",
@@ -1446,9 +1538,19 @@
           "size": 252
         },
         {
+          "path": "tests/fake_twg.py",
+          "sha256": "bbdcdd2f9dd7924215e44db31050071390195135931a8ab5b5e5a28d8263ed19",
+          "size": 9989
+        },
+        {
           "path": "tests/test_confluence.py",
           "sha256": "933941140078258bbab1c146784bc7bbcfa284d7e9f1f14e2dcd7d437ecb7057",
           "size": 21324
+        },
+        {
+          "path": "tests/test_jira_weblinks.py",
+          "sha256": "92f63ba96339ab53359209f9911e15fc36ea013c57c38d78c2395f478506dd8a",
+          "size": 33221
         }
       ],
       "install_specs": [
@@ -1456,8 +1558,9 @@
       ],
       "name": "confluence",
       "slug": "confluence",
+      "title": "Atlassian: Confluence & Jira",
       "type": "extension",
-      "version": "0.1.2"
+      "version": "0.2.0"
     },
     {
       "description": "Read-only chart of model-request input sizes from the local usage store, with honest freshness and coverage.",
@@ -1615,33 +1718,33 @@
       "files": [
         {
           "path": "CHANGELOG.md",
-          "sha256": "248f086cf21ba2f5ed9b6da78eb78ccb47060a2fe49f9b1d65ef77296add34bc",
-          "size": 23799
+          "sha256": "827dde425a5308a9d92a10993ac42392edd5cfc2edefc9cb7c4a2f2f8abd35b3",
+          "size": 34522
         },
         {
           "path": "README.md",
-          "sha256": "4a9c41fafee47edec1c94718996fe20cfe48c70197c1032746167cf88d1c3290",
-          "size": 2429
+          "sha256": "be27175bf6cd0d6f8fd06c87a024e29b5232bfa7c562d15059afa335df6e1d8a",
+          "size": 2936
         },
         {
           "path": "SKILL.md",
-          "sha256": "8d0605740aea327bbb88d94afb31d6505d7269027d046a1ee52a5592fded54c1",
-          "size": 48664
+          "sha256": "3a35d380ab7dc99b6cc7de77dc1ad97a5927f8138e5ac23be41ec9dccc3e040a",
+          "size": 61724
         },
         {
           "path": "lib/accounts.py",
-          "sha256": "949c2276621ec33965ebca3e080de58abd172cad56cb39aabe6472705d9379c6",
-          "size": 21520
+          "sha256": "f70c1fbf84b1b046a6d80fdcf81dd1d99ff6e6d96e8f9481f058ef1ef2d8b4b8",
+          "size": 36131
         },
         {
           "path": "lib/client.py",
-          "sha256": "744a4ee71eaf81561fda670954567b0e97ea0ba3529add430d02fad8af40ae27",
-          "size": 33128
+          "sha256": "f175ce17f11c58047746cb43e7f5870b59e0aca51c220f8713d921572874fc6d",
+          "size": 33382
         },
         {
           "path": "lib/delivery.py",
-          "sha256": "8e687834d8cf5411ac4bc43792ac58a420797788f8fcd2effc99b59c4f7ed34a",
-          "size": 2798
+          "sha256": "383729182a2853febb7a7e889b8db95784b9db49f5ceb976c4a00409a26a4d87",
+          "size": 3277
         },
         {
           "path": "lib/ews.py",
@@ -1665,13 +1768,18 @@
         },
         {
           "path": "lib/gmail.py",
-          "sha256": "0a61567a56b3a060b973f109d919ef2fdcb06d1ecfb4f3fd33944d6f2e0c4f3b",
-          "size": 35380
+          "sha256": "6c330e6655ac7666181d463ff8c6b92b6497b8d15f32b8489b718e01228d8adb",
+          "size": 63709
+        },
+        {
+          "path": "lib/gmail_host.py",
+          "sha256": "d63bcd069f3aa3759d5fa14bbeb49eea14ead3c71e1b0582e907d08899f394e6",
+          "size": 60830
         },
         {
           "path": "lib/google_auth.py",
-          "sha256": "58e474942d031064ca0102a08ef0914bd8ad0fd95f24681d96fd631ce86999c4",
-          "size": 9398
+          "sha256": "3fcb699b77fd71fd35058d3b6946946f83ca904d40523459317ed13a22951ca0",
+          "size": 11286
         },
         {
           "path": "lib/host_adapter.py",
@@ -1680,8 +1788,13 @@
         },
         {
           "path": "lib/mime.py",
-          "sha256": "ab6cec8f6b50e80603727be78cb31169419074f932b683c97d1d056fb21b1adb",
-          "size": 40245
+          "sha256": "698ad6853ea47ba3ef1c3143e0e74bb7f9717ad1b521ea5d07727771916d6f46",
+          "size": 40356
+        },
+        {
+          "path": "lib/owner_notice.py",
+          "sha256": "43506dbd794d6cd2ab09199bd30678fbb753eef12ad7ca7db35c076d98c5e0c0",
+          "size": 6594
         },
         {
           "path": "lib/retained.py",
@@ -1690,13 +1803,13 @@
         },
         {
           "path": "lib/runtime.py",
-          "sha256": "44883613747561616b3462647387403b063cd659a98ac41464f24185c3cde48f",
-          "size": 37233
+          "sha256": "1541c537de565a9a05c9b8502d5df51272f8efcb6fda9f7e7b3105adec39c3b4",
+          "size": 45608
         },
         {
           "path": "lib/service.py",
-          "sha256": "892233a7f512606418f22acc8a8773e0d61015a69a71c758f0fda4addb91b56e",
-          "size": 55769
+          "sha256": "4888871de179a42f5554c64fb4e56b072f01fd1b318847696bf2e7c8371a00f8",
+          "size": 74389
         },
         {
           "path": "lib/settings.py",
@@ -1705,23 +1818,23 @@
         },
         {
           "path": "lib/store.py",
-          "sha256": "dffea824b454708d5e47148c49af80c86efc65afe375e95ac78b2ee1f24afc38",
-          "size": 49953
+          "sha256": "2244e30d5252c7d7c24e0c8b70028ffe654f9b55b79e513d1e488496f7942da8",
+          "size": 79629
         },
         {
           "path": "plugin.py",
-          "sha256": "bb287d426f561e0048d23ae64f2addd66fae6829581caadd215a0df3a0a2975b",
-          "size": 13969
+          "sha256": "ea41ffc2625ed2316587476096e560d70c9deb46a819804de966d16403d8f3fa",
+          "size": 16516
         },
         {
           "path": "scripts/email_daemon.py",
-          "sha256": "07249b1166962428e295b5c1ef2101a1febec2623c36617f8a29ea2d35f0352f",
-          "size": 5469
+          "sha256": "2263db988667b725324611b04ee23921748726678fd29b457deafae3c37f1bb8",
+          "size": 8836
         },
         {
           "path": "tests/child_identity_cases.py",
-          "sha256": "4d10fea449a430cf908d7a603c872328f167236e3b2f9f3a3fd496e75979b5aa",
-          "size": 5843
+          "sha256": "065c7d7c5b68cdb327b14a794e5aba35ede19ef85f03d29ab60c213de5360625",
+          "size": 5882
         },
         {
           "path": "tests/conftest.py",
@@ -1730,8 +1843,8 @@
         },
         {
           "path": "tests/isolated_authority_probe.py",
-          "sha256": "287daef3d2544514246cb455c31bfdb73d2ca98119cdbcc07afe2d6816412466",
-          "size": 13401
+          "sha256": "e4c2996df46b359059169ae495a87652cbfc9d2cea6e95de3d9622a393525963",
+          "size": 14091
         },
         {
           "path": "tests/isolated_tool_probe.py",
@@ -1740,8 +1853,8 @@
         },
         {
           "path": "tests/test_account_routes.py",
-          "sha256": "f66caa8082d7d165b9e5d289111b0c14c6d5b5d91c9a0d64c0f82218b9410524",
-          "size": 9656
+          "sha256": "c17d06e81bf18ed5481d60078de06914ea660578c67a0248a40ca0984083cb87",
+          "size": 13271
         },
         {
           "path": "tests/test_accounts.py",
@@ -1760,8 +1873,8 @@
         },
         {
           "path": "tests/test_auth.py",
-          "sha256": "421dc29db26086515ad15116d2bde0be88e1b4148845079ea40ed5712b057d0d",
-          "size": 2066
+          "sha256": "a6ea16a01c32c43f8d10e24484ef107a6126949d84d7fd40f40f630f5cdbb491",
+          "size": 20884
         },
         {
           "path": "tests/test_binding.py",
@@ -1800,8 +1913,8 @@
         },
         {
           "path": "tests/test_declared_target_preparation.py",
-          "sha256": "191af1188a0c0c6fdcf40775305b52630e5d6486a31adac19da6bca1392ffca8",
-          "size": 15036
+          "sha256": "b993d22cb9c537e9c68a2089330f0236fafff801eb9fb1bbdb84bddd8cbc8a52",
+          "size": 15054
         },
         {
           "path": "tests/test_deferred_observation_custody.py",
@@ -1880,13 +1993,13 @@
         },
         {
           "path": "tests/test_foundation.py",
-          "sha256": "f091c2c728b60c53ad8f414e2b06df39036ee4e97e8060387ee30f8d6124fd3a",
-          "size": 15132
+          "sha256": "e041bf1cf784274f758471f5785e30cae3a73a7156c8706b2368caa40fa3de79",
+          "size": 15131
         },
         {
           "path": "tests/test_gmail.py",
-          "sha256": "667069e671f45effa85eee676761fd38289ea2749bfd0b9604f8563d4306bd45",
-          "size": 15818
+          "sha256": "475129967cd5b6b88f8ae49f8614a213308fd18d013df06841db65ddff9e71e0",
+          "size": 19491
         },
         {
           "path": "tests/test_gmail_draft_deletion.py",
@@ -1905,8 +2018,18 @@
         },
         {
           "path": "tests/test_gmail_message_delete.py",
-          "sha256": "e699fbc701f45114e33e00aab1cbd46df95fdffeb824f3596b21065f2aa45a8f",
-          "size": 8209
+          "sha256": "678a0b1cb1c94b779a28c66918413c2a77238a7381520e8d578868388649cbc0",
+          "size": 8414
+        },
+        {
+          "path": "tests/test_gmail_transition.py",
+          "sha256": "fb01fb2e04602ce8a88877f58e5f38f617b00f86a74271367168babf46c8a65a",
+          "size": 68076
+        },
+        {
+          "path": "tests/test_gmail_transition_repairs.py",
+          "sha256": "7a5cc7c0de48ae62df5e3f02b1902f883152946e0c867623ff94aec48988a1da",
+          "size": 43967
         },
         {
           "path": "tests/test_gmail_trash_spam_targets.py",
@@ -2045,13 +2168,13 @@
         },
         {
           "path": "tests/test_reply_all_envelope.py",
-          "sha256": "efc85806aa74e00b26598136a9e6ffe71e933d0abef1453190e78c2daf181a6a",
-          "size": 14304
+          "sha256": "03472f98f688865ae431c9754990c21a6ed1ed4dc132a278962a3a73310253f4",
+          "size": 14956
         },
         {
           "path": "tests/test_reply_identity_compatibility.py",
-          "sha256": "718b6e01046260dff5ad5603caac9db604e38383a1846f15a3dd6fbb089cc588",
-          "size": 19117
+          "sha256": "aef0697f1f54fa7d6cd3ac34261c6c87e72cdc24f1541f418f2f98221aaff8ae",
+          "size": 19724
         },
         {
           "path": "tests/test_reply_source_authority.py",
@@ -2090,8 +2213,8 @@
         },
         {
           "path": "tests/test_store.py",
-          "sha256": "d395d4073f4412682be41bf2c686b989dc3ffca20de66be83fb6c97126204ec8",
-          "size": 914
+          "sha256": "b2b784bf5e74d811d56ac0fcc39ac089906817c8116f06bd1955acee6179144b",
+          "size": 1221
         },
         {
           "path": "tests/test_tool_abi.py",
@@ -2104,9 +2227,19 @@
           "size": 13585
         },
         {
+          "path": "tests/test_unsent_mail_rule_a.py",
+          "sha256": "17b9be76f3cab9f5f080a544f7e4dda9cc3ea143c87a33ede3cea903c3ff5530",
+          "size": 26732
+        },
+        {
+          "path": "tests/test_unsent_mail_rule_a_repairs.py",
+          "sha256": "15f605b45a4a0da7a6eb90c6d721105bc09044e0a145d180b9ac715907c45c66",
+          "size": 42308
+        },
+        {
           "path": "tests/test_write_targets.py",
-          "sha256": "86f4311c8a6b872bd7dd8d26097064f8cff56313253ee3b3974aeeaa05cafad0",
-          "size": 33916
+          "sha256": "4809d61b1fe439ad8e7ac75a9a7b90fd1434b71774bffd22fb2cd60129ead795",
+          "size": 34279
         },
         {
           "path": "ui/accounts.css",
@@ -2115,8 +2248,8 @@
         },
         {
           "path": "ui/accounts.js",
-          "sha256": "7c05097d0e081f6ca84d6dbe98836a3b3946cc8944c935e2ef7a504e8485fdcc",
-          "size": 20290
+          "sha256": "898043f6f95f8012e8530427c58fb934f7fce8f21110f7300a562c3f9bb15029",
+          "size": 23012
         },
         {
           "path": "ui/icon.svg",
@@ -2135,7 +2268,7 @@
       "name": "email-presence",
       "slug": "email-presence",
       "type": "extension",
-      "version": "0.10.11",
+      "version": "0.11.0",
       "when_to_use": "User wants to read, compose, organize or configure mailboxes, or receive and reply to incoming mail through a Place."
     },
     {
@@ -2271,6 +2404,22 @@
       "type": "extension",
       "version": "0.1.0",
       "when_to_use": "User wants Ouroboros to work in a Freshdesk helpdesk: read, search or summarize tickets, look up customers or knowledge-base articles, reply to customers, write notes, change ticket fields, or be present in the helpdesk and hear new tickets and replies."
+    },
+    {
+      "description": "How to add GARANT's official MCP server to Ouroboros with an API token: search Russian legislation and court practice in the GARANT system, read and export documents, track changes, add links to legal references in a text and read the PRIME news feed. For GARANT subscribers with Garant Connect (API) access: no separate MCP price; Garant Connect is sold inside regional LegalTech service packages, and the servicing organization issues the token.",
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "397d5acca4ec2f55ef64b20a30d1a32d0558478eddc2bb2df9ab99cb9caa9483",
+          "size": 6191
+        }
+      ],
+      "name": "garant-mcp-guide",
+      "slug": "garant-mcp-guide",
+      "title": "GARANT MCP: Russian legal database",
+      "type": "instruction",
+      "version": "0.1.0",
+      "when_to_use": "A person with GARANT API access wants Ouroboros to search or cite Russian legal documents and court practice in the GARANT system, or asks how to connect GARANT's MCP server. Needs a GARANT API token."
     },
     {
       "description": "GDELT Cloud geopolitical intelligence: conflict events, news stories, entity graph, energy infrastructure, macro-finance, prediction markets, and web research via MCP Progressive Discovery.",
@@ -2532,13 +2681,13 @@
       "files": [
         {
           "path": "README.md",
-          "sha256": "553a8f50d0416e13e55f6094e8f08fabbcfb1d62257e1d3f980382741b8678f9",
-          "size": 18962
+          "sha256": "5f7e047be90ef8c81968774f6056f87b10fd298a9a08e4c5048a93606a3a48e6",
+          "size": 25364
         },
         {
           "path": "SKILL.md",
-          "sha256": "d7b7afcfe5a76f40e3e967f9f3fe57ff6588866be92c7ef4a1d0176cf64205d7",
-          "size": 5391
+          "sha256": "0bafd2f34f230781f3fa385145f1283dd4ebc2c0a1c7d9e94956a7912f147dbe",
+          "size": 10106
         },
         {
           "path": "__init__.py",
@@ -2547,18 +2696,23 @@
         },
         {
           "path": "auth.py",
-          "sha256": "3d25caf14ab1596c14e248bf9e0a8ad1a0f08e4a21ac0036ce3c6243907902b8",
-          "size": 11340
+          "sha256": "c031d1093f1746ac913d1abc44dc0e44bf7ded61a7391ee39d947e26a0b316b4",
+          "size": 13005
         },
         {
           "path": "client.py",
-          "sha256": "992404e76b32cb5812f23563ecf94027be6621377440809b34377fac904471eb",
-          "size": 30697
+          "sha256": "731c836769dc611c4c40d675b0c8e65218f07da8b728245243f74a83e1b66623",
+          "size": 32468
+        },
+        {
+          "path": "host_sign_in.py",
+          "sha256": "1a78481bf85c0762e60c9af79a081e611434878560d4c7b048ae273370a6792b",
+          "size": 8399
         },
         {
           "path": "plugin.py",
-          "sha256": "360bffe739aaf1078094d9faed12c34e61d0cf5fc9017b21e82d75616bdaf62e",
-          "size": 38776
+          "sha256": "f1529d7b9b5d812e15ccc1886df15ee446564da243a33cfcaa3127ac380da738",
+          "size": 49088
         },
         {
           "path": "results.py",
@@ -2572,18 +2726,23 @@
         },
         {
           "path": "tests/isolated_signing_probe.py",
-          "sha256": "cff980dad64336edbb3d63f5066a687c10089f0c2189ae9e0342e33f63c535d2",
-          "size": 10794
+          "sha256": "b7931838ff978b1fb1c50cde032b8608e60245166743d3393114296e330e6189",
+          "size": 11020
         },
         {
           "path": "tests/test_actor_result_readback.py",
-          "sha256": "0cb0e65fcdc574be5cfd67d2c41b9c365caa90a4cd1a9e857bc1b17cd05fceb9",
-          "size": 5325
+          "sha256": "17363098179660ee4a773763e575309d4ef58ad07991323875f9e8481f3f8e96",
+          "size": 4941
         },
         {
           "path": "tests/test_google_workspace.py",
           "sha256": "04fbd2015e286eacdce8f5a1660891044a59db4d79306101bb152bc43941492c",
           "size": 35142
+        },
+        {
+          "path": "tests/test_host_sign_in.py",
+          "sha256": "1f9def0c7251dc524a7669c9fba833d05e27a74d47db1c657bb06e3be5ed0130",
+          "size": 77023
         },
         {
           "path": "tests/test_isolated_signing.py",
@@ -2597,13 +2756,18 @@
         },
         {
           "path": "tests/test_user_oauth.py",
-          "sha256": "ed24717be8e9546a3a6cfc2161425c532f686a91fdd24e5e11557c216aae2e75",
-          "size": 15965
+          "sha256": "95b05db79c5f385799cf3facb3439f8d99acdc00551ea58616def35a820e5aba",
+          "size": 16192
         },
         {
           "path": "tests/workspace_fixtures.py",
           "sha256": "643ee2302d8ebd3e2d797c7f404371a5b693f09d388c6d8c9a93e265fc0cb734",
           "size": 914
+        },
+        {
+          "path": "user_oauth.py",
+          "sha256": "f218602d64ca8475143a0ba952359246f7e8fa396cb90255b01b09cce2cc210c",
+          "size": 66516
         }
       ],
       "install_specs": [
@@ -2613,7 +2777,7 @@
       "name": "google-workspace",
       "slug": "google-workspace",
       "type": "extension",
-      "version": "0.3.0"
+      "version": "0.4.0"
     },
     {
       "description": "Comprehensive, charming, and fully playable Happy Farm game widget with crops, livestock, economy, orders, day-night/weather cycles, and audio.",
@@ -2754,6 +2918,22 @@
       "type": "extension",
       "version": "0.4.0",
       "when_to_use": "Focused fact checks, finding primary sources, documentation lookup, reading a known URL, site/date-filtered retrieval, or supplying sources for Ouroboros's own research. Use live fetch for current pages and a focused extraction question for a section beyond the excerpt. Choose a broader research workflow when the task needs many searches and a synthesized report."
+    },
+    {
+      "description": "How to add Lenta's official MCP server to Ouroboros: search the Lenta storefront for a delivery address or a store, read product cards and categories, list stores, and create a cart link to order on lenta.com. For shoppers at Lenta in Russia; no account for these, and Lenta names no fee.",
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "0b36708aecd8380832c1c23752626ef465f0d05214651368163f33a6edf48de9",
+          "size": 4794
+        }
+      ],
+      "name": "lenta-mcp-guide",
+      "slug": "lenta-mcp-guide",
+      "title": "Lenta MCP: groceries, stores and cart links",
+      "type": "instruction",
+      "version": "0.1.0",
+      "when_to_use": "A person wants groceries or household goods found and compared at Lenta, a Russian retail chain, a nearby store found, or a cart prepared for ordering on lenta.com, or asks to connect Lenta's MCP server."
     },
     {
       "description": "Структурирует OCR-текст лабораторных анализов и объясняет отклонения; не заменяет врача или экстренную помощь.",
@@ -2951,8 +3131,8 @@
       "files": [
         {
           "path": "SKILL.md",
-          "sha256": "c1d9ce9c415fc6428536296629c24ab0b54b0a4a6baa3449b110f275dd5e3e62",
-          "size": 14597
+          "sha256": "9bf2870989ce0017c62cdf6d0fe298cdeca441caef93f7234aee2e42c76b7bdf",
+          "size": 14817
         },
         {
           "path": "plugin.py",
@@ -2972,13 +3152,17 @@
         },
         {
           "kind": "pip",
+          "package": "lxml<6.2"
+        },
+        {
+          "kind": "pip",
           "package": "openpyxl>=3.1.5,<3.2"
         }
       ],
       "name": "office_reader",
       "slug": "office_reader",
       "type": "extension",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "when_to_use": "The user points at a .pptx, .xls, .html or Outlook .msg file, or wants any office file (.docx, .xlsx, .csv included) as one Markdown text to read, quote or summarize, or asks for a new Excel workbook built from data you already have. For heading-aware DOCX work or DOCX creation use word_tools; for filtering, grouping or aggregating a table use table_tools; for PDF use pdf_tools."
     },
     {
@@ -3025,6 +3209,22 @@
       "type": "script",
       "version": "0.1.0",
       "when_to_use": "The user attached a PDF and asks to read, summarize, search, or compare it, or asks to produce or export a PDF."
+    },
+    {
+      "description": "How to add PEK's official MCP server to Ouroboros: estimate the cost and transit time of a freight shipment in Russia, check a cargo's status by its number and find the nearest PEK branches. For anyone shipping with PEK; free per PEK, no account, read-only.",
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "f68e98823e69d4ee1fb96956b23a4477430729663722bc1a5c3a908e56bb453c",
+          "size": 3911
+        }
+      ],
+      "name": "pecom-mcp-guide",
+      "slug": "pecom-mcp-guide",
+      "title": "PEK MCP: freight cost, cargo tracking and branches",
+      "type": "instruction",
+      "version": "0.1.0",
+      "when_to_use": "A person wants to estimate a PEK freight delivery, check a cargo's status by its tracking number or find a PEK branch, or asks to connect PEK's MCP server. Not for placing an order: ordering and payment stay on the PEK website."
     },
     {
       "description": "Deep web research via OpenRouter web_search server tool. Uses any model + grounded search with citations. Requires OPENROUTER_API_KEY in Settings.",
@@ -3141,6 +3341,22 @@
       "when_to_use": "Use when a claim depends on a shipped artifact, binary or package behavior, decompilation, runtime observation, browser capture, or a version comparison that ordinary source-repository tools cannot establish."
     },
     {
+      "description": "How to add Readwise's official MCP server to Ouroboros and sign in: search and read highlights and Reader documents, save, tag, move and annotate them, and manage a Readwise Books library and reading sessions. Highlights and Reader are free for 30 days, then from US$7.99 a month billed yearly for one or US$9.99 for both; Readwise Books is free without a subscription (in invite-only beta, with direct access for Readwise subscribers).",
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "3e013bbe1155b7b6a6dd83cd9c22c7cd8ca5d5dcdce632e92c9ed7c63e3d9dfd",
+          "size": 6653
+        }
+      ],
+      "name": "readwise-mcp-guide",
+      "slug": "readwise-mcp-guide",
+      "title": "Readwise MCP: highlights, Reader and Books",
+      "type": "instruction",
+      "version": "0.1.0",
+      "when_to_use": "A person wants Ouroboros to search or use their Readwise highlights, Reader library or Readwise Books, save something to Reader, or asks how to connect Readwise's MCP server. Needs the person's Readwise account and sign-in."
+    },
+    {
       "description": "Оркестратор автоматического бронирования ресторанов: нормализует список ресторанов, формирует задачу для агента-исполнителя и валидирует результат.",
       "files": [
         {
@@ -3182,6 +3398,22 @@
       "slug": "roadmap_analyst",
       "type": "extension",
       "version": "2.2.0"
+    },
+    {
+      "description": "How to add RuSender's official MCP server to Ouroboros and sign in: create, schedule and send email campaigns, manage contacts, lists, segments, templates, senders and domains, send transactional email and read statistics. For senders of newsletters and transactional email; free plans cover 500 contacts for campaigns and 100 transactional sends a month.",
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "7eef8027702b043c6fb6e0219701f6107f854905f055ac29af98fb6cc0d321fd",
+          "size": 7929
+        }
+      ],
+      "name": "rusender-mcp-guide",
+      "slug": "rusender-mcp-guide",
+      "title": "RuSender MCP: email campaigns and transactional email",
+      "type": "instruction",
+      "version": "0.1.0",
+      "when_to_use": "A person runs email newsletters or transactional email with RuSender, a Russian email service, and wants Ouroboros to manage campaigns, contacts or statistics or to send email, or asks how to connect RuSender's MCP server. Needs the person's RuSender account and sign-in."
     },
     {
       "description": "Инструкция по публичному MCP-серверу Самоката: подключение в одном из пяти поддерживаемых клиентов, минимальные права, работа с общей корзиной и оформление заказа только после явного подтверждения.",
@@ -3414,6 +3646,22 @@
       "when_to_use": "The user asks for papers, studies, preprints or open-access PDFs on a topic, wants a reference resolved from a DOI, PMID, PMCID, arXiv id or OpenAlex id, or asks how often a paper is cited and by whom. Not for general web search."
     },
     {
+      "description": "How to add SingularityApp's official MCP server to Ouroboros and sign in: read, create and edit tasks, checklists, projects, habits, tags and Kanban boards, with an optional batch mode. For SingularityApp users; MCP is marked for the Pro and Elite plans, from US$3.33 a month billed annually.",
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "e0170386050f170930f5996217f5b50a9d08cb664f13fa50fd378265da20b209",
+          "size": 5429
+        }
+      ],
+      "name": "singularityapp-mcp-guide",
+      "slug": "singularityapp-mcp-guide",
+      "title": "SingularityApp MCP: tasks, projects and habits",
+      "type": "instruction",
+      "version": "0.1.0",
+      "when_to_use": "A person wants Ouroboros to read or manage their SingularityApp tasks, projects, habits or Kanban boards, or asks how to connect SingularityApp's MCP server. Needs the person's SingularityApp account and sign-in."
+    },
+    {
       "connects": [
         "Slack"
       ],
@@ -3421,13 +3669,13 @@
       "files": [
         {
           "path": "CHANGELOG.md",
-          "sha256": "2074f1b31bc3a52629b6972f96497ac6a79af22cbb0b41e81650673b32a478c0",
-          "size": 21897
+          "sha256": "55b38ab2599b442dbdfc498569b70d4e875973c8c8d31c1ae38cb5226994e2f1",
+          "size": 22716
         },
         {
           "path": "SKILL.md",
-          "sha256": "e6cba190c001f19a878494fcd7ede7ee278b284274e544d7ee0acc5e81ee1c50",
-          "size": 67347
+          "sha256": "64162833595ca8b559c726e6944834017f02e99799f343b732c26e18ae3480e8",
+          "size": 68066
         },
         {
           "path": "lib/__init__.py",
@@ -3481,8 +3729,8 @@
         },
         {
           "path": "lib/runtime.py",
-          "sha256": "cbfcfe2e485c766adb0765236d7ea33682fbf10d408be156f40e177e4fd19afb",
-          "size": 58842
+          "sha256": "a5d7d0cd1f0838150fd351da1619132e3570a6588fc3527a2ba4a5ef202519ed",
+          "size": 60570
         },
         {
           "path": "lib/slack_api.py",
@@ -3531,8 +3779,8 @@
         },
         {
           "path": "tests/README.md",
-          "sha256": "0bf33c5070a0c82cd4b93449bb37738e5b878f2a5c63699e99a4727fd042896e",
-          "size": 7977
+          "sha256": "56ab11a0171b5aafb4820e80e21e89dd53164f6e4095331487af4c28ab74f5b3",
+          "size": 8233
         },
         {
           "path": "tests/card_text.py",
@@ -3721,8 +3969,8 @@
         },
         {
           "path": "tests/test_upload_completion.py",
-          "sha256": "a83bbf57c8e8d086c887076ccd623a5a92bedf6ae06a2331d520237f131082ca",
-          "size": 7874
+          "sha256": "9527b00cd4815aa4adea0b9097d7a6a28aea4c3f93727b91cf5434e7f09e475a",
+          "size": 14004
         },
         {
           "path": "tests/test_upload_recovery.py",
@@ -3758,7 +4006,7 @@
       "name": "slack-bridge",
       "slug": "slack-bridge",
       "type": "extension",
-      "version": "1.13.0",
+      "version": "1.13.1",
       "when_to_use": "User wants Ouroboros to receive Slack messages or files, reply in Slack conversations and threads, or send proactive Slack text messages."
     },
     {
@@ -3875,12 +4123,12 @@
       "connects": [
         "Telegram"
       ],
-      "description": "Telegram bot connector for Places: private chats people open with the bot, groups and channels, with typed direct-message, mention and reply facts, optional literal word signals, durable media delivery and live place-state holds. The Bot API cannot read earlier history. Owner chat uses the built-in Telegram bridge.",
+      "description": "Connect Telegram groups to Places using your connected bot on a compatible Ouroboros, or use a separate bot for groups, channels, and private chats people open with it. Both group paths support topics and durable media delivery. The Bot API cannot read earlier history.",
       "files": [
         {
           "path": "CHANGELOG.md",
-          "sha256": "b662df19aec11e33d3d97fa50b5ef61bc6ba90dabab015b5e493683be190ab13",
-          "size": 29172
+          "sha256": "16655277c67920b64d3aebb26cc6a1150ec117d7c04f40148bdd0022f5ad592a",
+          "size": 36271
         },
         {
           "path": "FORMATTER_PROVENANCE.md",
@@ -3894,18 +4142,18 @@
         },
         {
           "path": "README.md",
-          "sha256": "2a46917b05c4b7232e9b7058f4feb0884775cec3045f50b00751f8335a548783",
-          "size": 2770
+          "sha256": "72b4a80fb595955680e57865fd23c2dd3430b90cfc9b312125a15b630a0357a2",
+          "size": 3816
         },
         {
           "path": "SKILL.md",
-          "sha256": "5c510ad44a521085ed77529594ad826690ba2c3ff6463abcf7f5dbb8277e0555",
-          "size": 53699
+          "sha256": "75ed8dc78e60a28619f3516869950c5d9e675fd08957caff7da8a88a5af2ccf4",
+          "size": 75021
         },
         {
           "path": "plugin.py",
-          "sha256": "e00b2765c56a62d05ccf5980aac08b22448451ef761a48e95f0211eed70d349f",
-          "size": 22962
+          "sha256": "7a0ea657f0dd159fe2bc1dcd56a9487dcd38b4d94ebcdf33be330f30312d7743",
+          "size": 34923
         },
         {
           "path": "telegram_bot/__init__.py",
@@ -3914,28 +4162,28 @@
         },
         {
           "path": "telegram_bot/api.py",
-          "sha256": "d32edc4fd834186b13dc6ba09dd24a63bbbe147142d89cce868520bac4821937",
-          "size": 39676
+          "sha256": "ee2dd9996d0167a941fb36773a972a1f8b16d3c61e5830472add657949894140",
+          "size": 42958
         },
         {
           "path": "telegram_bot/custody.py",
-          "sha256": "817a483b2bab3580659705f818d5ab9646259eb5887454c3e183ae3b8ded9979",
-          "size": 92804
+          "sha256": "5cebca3ada55d4898d917e84d1ad8310306d7f3d0d927e90eb54e3fd50d743e9",
+          "size": 131763
         },
         {
           "path": "telegram_bot/delivery.py",
-          "sha256": "fb1d4ab3bb8c83312dc9d7068c7b2e544fb3815f8277ea9c0a5c877c72d0120a",
-          "size": 7173
+          "sha256": "9dd5b8c11043badc85aab3e94b2150f3739e39f8290cc131a484cce5d9a7d7bb",
+          "size": 8460
         },
         {
           "path": "telegram_bot/discovery.py",
-          "sha256": "22992aeee92d1e0f5c97490c6de0221936f32e7d8da7ac44c85d5aff93f6e4e8",
-          "size": 10823
+          "sha256": "933d1586d30b539ac2a2b5d49ba072cc9dde32064b6158698feb32bcf5500b4b",
+          "size": 12825
         },
         {
           "path": "telegram_bot/events.py",
-          "sha256": "f89f9006a2e83d4f0c311786117563d1ab5ab59cb50db25959d79400647732cb",
-          "size": 30200
+          "sha256": "89ecd771b6213a1955ea2009de807f9a6f28f7aa573c2e4285f44a7d105099e2",
+          "size": 31998
         },
         {
           "path": "telegram_bot/formatting.py",
@@ -3943,9 +4191,14 @@
           "size": 19417
         },
         {
+          "path": "telegram_bot/forwarding.py",
+          "sha256": "64dd73870a060258c578a3a8955ba4be530c351a507a39b5a8fd4a84e056971a",
+          "size": 34015
+        },
+        {
           "path": "telegram_bot/host.py",
-          "sha256": "90e67d8dec37f0448c5237fb9c37b0200f2e7976b56b37ba18e117a1e022b201",
-          "size": 26276
+          "sha256": "c66f7bc092087ebb3052ff10bf7447746e581379320b70a240b7aafdb174d959",
+          "size": 41437
         },
         {
           "path": "telegram_bot/outbox_files.py",
@@ -3953,9 +4206,14 @@
           "size": 4458
         },
         {
+          "path": "telegram_bot/owner_feed.py",
+          "sha256": "ed9dce95cba77fd0080ea8084f36698731e1eaaf0716514bf6182fbc51c2a608",
+          "size": 40222
+        },
+        {
           "path": "telegram_bot/runtime.py",
-          "sha256": "3bc9538929293e320c4d1928e127a5cc42817575f38a2360a072543220aa547e",
-          "size": 82570
+          "sha256": "dc6c9883fb0c3bfb73e20b10a004fc1a6e6e6feaa4537239b2df3c60cf27a28a",
+          "size": 168973
         },
         {
           "path": "telegram_bot/settings.py",
@@ -3964,13 +4222,13 @@
         },
         {
           "path": "telegram_bot/status_summary.py",
-          "sha256": "af33ed5184d778c412d81f94d3db656d10b1ff1d881390d3387efd351d0d48f8",
-          "size": 14494
+          "sha256": "f98cc6ece5013521761ba18d9c2fb6d0d9c9b6c67c245a55a318a5d0d87b6e0d",
+          "size": 21915
         },
         {
           "path": "telegram_bot/tools.py",
-          "sha256": "09a5d543188c0d742e018ee58b628e47d5f4af3799ba3d0473b962e8b9160bfa",
-          "size": 26376
+          "sha256": "136319d8ea90059cad69b40ce7772f0cdef5875a2f981945cb267e449b5e9c0e",
+          "size": 81180
         },
         {
           "path": "tests/conftest.py",
@@ -3986,6 +4244,11 @@
           "path": "tests/test_api.py",
           "sha256": "0b9de7ceb88a7beea7f56f0beb44596f3b5d617f767ef7993935189c2852224e",
           "size": 6070
+        },
+        {
+          "path": "tests/test_caption_edit.py",
+          "sha256": "31a3f3e2dca1033c9fcc0e159e0c2520210e63df17d25b3a8bd29290263f230a",
+          "size": 47243
         },
         {
           "path": "tests/test_context.py",
@@ -4023,14 +4286,19 @@
           "size": 3067
         },
         {
+          "path": "tests/test_forward.py",
+          "sha256": "1f1ab6ca4d8f7ee7d0b7e14ee37677f8609baf9ec8d23acd55cf9d311dbdee9a",
+          "size": 66014
+        },
+        {
           "path": "tests/test_group_discovery.py",
           "sha256": "10fdcbba0dbeda714ca3fa287030894929bebdd350a72f3fb1e6afecc5fe7778",
           "size": 34092
         },
         {
           "path": "tests/test_host.py",
-          "sha256": "fffc5b1ac9aee3f9830be8bf7d01283ea9b07fa420077801def0b042c713a3ba",
-          "size": 6351
+          "sha256": "de769903ac26b6f8d6e45cbde39f24ee9c68de2ba3f22c7c5ebbe6e0dc152f36",
+          "size": 6575
         },
         {
           "path": "tests/test_identity.py",
@@ -4058,14 +4326,24 @@
           "size": 19380
         },
         {
+          "path": "tests/test_owner_feed_contracts.py",
+          "sha256": "177d9d0ecc85b8bb94308d3d44745e0372f04eb28b53c9597c8d2685eeb89072",
+          "size": 40962
+        },
+        {
+          "path": "tests/test_owner_group_feed.py",
+          "sha256": "c952e6d3d6195dcfda1582c8aceb2e77cf0ce1acf8621c3e2db10d5eb08339d2",
+          "size": 125770
+        },
+        {
           "path": "tests/test_places.py",
           "sha256": "935431bfab81b455c8a4f4d5a42983810eb18b63f354b82485f7f5ae1e69ea65",
           "size": 13462
         },
         {
           "path": "tests/test_plugin.py",
-          "sha256": "e4c550d99f98990e098dc44e250eb4af3c363ac3cd0431179a94e2eff7be40a9",
-          "size": 10163
+          "sha256": "50266d9d6487081106878382c7ce9b5144b1a6cacb4a289789338d2c2e3b2231",
+          "size": 10800
         },
         {
           "path": "tests/test_presence_continuation.py",
@@ -4074,8 +4352,8 @@
         },
         {
           "path": "tests/test_reactions.py",
-          "sha256": "6a524a07ebca97da65a415d008938bf37998b54626514e8e4d57f22b662e6a5c",
-          "size": 110746
+          "sha256": "dbcb5eada0575f098323cafdcc08961f0c4d641e49d8001d8a61be37b64350e4",
+          "size": 110927
         },
         {
           "path": "tests/test_retained_custody.py",
@@ -4104,8 +4382,8 @@
         },
         {
           "path": "tests/test_unknown_outcomes.py",
-          "sha256": "0c8ebda3943b6007cbe4fba12d33a424659d6ef5f573ac6cd325b64e677411d7",
-          "size": 82607
+          "sha256": "1f865407d63743c74bc98acef031a0d00ee7c13935f46c9f5a23697b78697696",
+          "size": 82914
         },
         {
           "path": "tests/test_upload_transfer.py",
@@ -4119,8 +4397,8 @@
         },
         {
           "path": "tests/test_widget_card.py",
-          "sha256": "79a4c01a4508048774cafcc40928f1399f575c7f2cbd6d4bf7f8bd108874d7d4",
-          "size": 5283
+          "sha256": "30c5d8934d616554d67b76482c3bceaeb0e3746b5e62ee09a929237526f3b473",
+          "size": 7646
         },
         {
           "path": "tests/test_words.py",
@@ -4139,15 +4417,15 @@
         },
         {
           "path": "widget.js",
-          "sha256": "3fa18d6f771f04cfcfd6eca23f9167be0efd8de862dcae3121131102716b753b",
-          "size": 65508
+          "sha256": "2f9880cc1dfe749d69c49519284d6237af8acd542a24c6eb2cb042ae1b593dc3",
+          "size": 74297
         }
       ],
       "icon": "ui/icon.svg",
       "name": "telegram-bot",
       "slug": "telegram-bot",
       "type": "extension",
-      "version": "0.13.1"
+      "version": "0.15.1"
     },
     {
       "connects": [
@@ -4348,6 +4626,38 @@
       "version": "0.4.5"
     },
     {
+      "description": "Connect T-Bank's official T-Invest MCP server from Settings → Extensions → MCP servers. Read portfolio and market data or use a trading token to place and manage orders. Includes sandbox setup and the Russian Trusted Root CA prerequisite.",
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "3e41abb5c4f34d4cd959cdfdee36f1d1cc03387c17dc0c2660980f16f4d43739",
+          "size": 6410
+        }
+      ],
+      "name": "tinvest-mcp-guide",
+      "slug": "tinvest-mcp-guide",
+      "title": "T-Invest MCP: portfolios, markets and orders",
+      "type": "instruction",
+      "version": "0.1.0",
+      "when_to_use": "The user wants to connect T-Bank's T-Invest MCP server in Ouroboros, understand the bank's access-token options, or fix a certificate verification error when adding or testing the server. Covers the Extra certificate bundle setting for the Russian Trusted Root CA. Not for trading advice; the token is always the user's own, created in T-Bank."
+    },
+    {
+      "description": "How to add Todoist's official MCP server to Ouroboros and sign in: find, add, edit, complete and reschedule tasks and work with projects, sections, comments, labels, filters and reminders. For Todoist users on any plan, including the free one; the sign-in asks for read and write access.",
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "a8eed76f95e3b5f5cde24b5b49316a1e4041c908ebf55152c09b49b0799ae22b",
+          "size": 6142
+        }
+      ],
+      "name": "todoist-mcp-guide",
+      "slug": "todoist-mcp-guide",
+      "title": "Todoist MCP: tasks and projects",
+      "type": "instruction",
+      "version": "0.1.0",
+      "when_to_use": "A person wants Ouroboros to read or manage their Todoist tasks and projects, or asks how to connect Todoist's MCP server. Needs the person's own Todoist account and sign-in."
+    },
+    {
       "description": "Token Observatory — Liquid Glass dashboard for recorded Ouroboros token usage, tasks and models.",
       "files": [
         {
@@ -4426,6 +4736,38 @@
       "type": "extension",
       "version": "1.2.0",
       "when_to_use": "Inspect token usage across Ouroboros models, harnesses, projects and tasks over the retained history."
+    },
+    {
+      "description": "How to add trivago's official MCP server to Ouroboros: hotel search across booking sites with prices and deal links on trivago, and monthly price forecasts for a destination. For anyone planning a stay; free, no account, read-only.",
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "744ed6af515f1349ff0241ebc82d2924a22a46c9b4dc6b3b9194b539ce99fb3a",
+          "size": 3848
+        }
+      ],
+      "name": "trivago-mcp-guide",
+      "slug": "trivago-mcp-guide",
+      "title": "trivago MCP: hotel search and price trends",
+      "type": "instruction",
+      "version": "0.1.0",
+      "when_to_use": "A person wants to find or compare hotels, check prices for dates or plan when to travel, and asks to use trivago or to connect its MCP server. Not for booking or payment: results return deal links on trivago, where the person continues to a partner booking site or books through trivago Book & Go."
+    },
+    {
+      "description": "How to add Tutu.ru's official MCP server to Ouroboros: search flights, Russian Railways trains, buses, commuter trains and hotels, compare routes, read seat maps and get a checkout link to tutu.ru. For travellers booking on Tutu.ru; no account, and the vendor names no fee; an opt-in tool registers passengers (creating an unpaid order for flights, reserving seats for trains, or creating a cart for buses and hotels), while payment always stays with the user.",
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "dacc43e31e270f571c2bc886bd18d319cc7f384859fb7e4711e342f175bf64d7",
+          "size": 5900
+        }
+      ],
+      "name": "tutu-mcp-guide",
+      "slug": "tutu-mcp-guide",
+      "title": "Tutu MCP: trains, flights, buses and hotels",
+      "type": "instruction",
+      "version": "0.1.0",
+      "when_to_use": "A person wants tickets or hotels found and compared on Tutu.ru, a Russian travel service, or asks to connect Tutu's MCP server. Payment always happens on tutu.ru through a link."
     },
     {
       "description": "Generate a short video clip via OpenRouter's video generation API using Seedance 2.0 (bytedance/seedance-2.0). Output is saved to the skill state directory.",
@@ -4515,6 +4857,22 @@
       "when_to_use": "User wants to generate a photorealistic cinematic video, film scene, documentary, live-action style video, or realistic narrative with consistent characters, Gemini multimodal quality control, and Hollywood-grade production quality. Separate from anime_studio which generates 2D anime cartoons."
     },
     {
+      "description": "How to add VK WorkSpace's official MCP server to Ouroboros and sign in with a company account: read and send messages and email, manage chats, mail threads and files, share files and change access, and create, change and delete calendar events. For organizations on VK WorkSpace with the paid Assistant option on the Extended or Individual plan.",
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "e0a7b0f87fbb6f21dcdd7c3da73a49cb454f4c1be5e4c32c85e7b5ce84bd2570",
+          "size": 6302
+        }
+      ],
+      "name": "vk-workspace-mcp-guide",
+      "slug": "vk-workspace-mcp-guide",
+      "title": "VK WorkSpace MCP: messenger, mail, disk and calendar",
+      "type": "instruction",
+      "version": "0.1.0",
+      "when_to_use": "A person whose organization uses VK WorkSpace wants Ouroboros to read, send or manage company messages, mail, files or calendar events, or asks how to connect VK WorkSpace's MCP server. Needs a company account and the Assistant option enabled by the organization's administrator."
+    },
+    {
       "description": "Поиск товаров ВкусВилл, просмотр деталей (состав, КБЖУ, цена, рейтинг) и создание ссылки на корзину через официальный MCP API ВкусВилл.",
       "files": [
         {
@@ -4537,6 +4895,22 @@
       "slug": "vkusvill",
       "type": "extension",
       "version": "1.0.1"
+    },
+    {
+      "description": "How to add VseInstrumenti.ru's official MCP server to Ouroboros: search, compare and find alternatives among tools, machines and supplies for building, repair and DIY, with reviews, prices and availability for Moscow (city). For buyers of tools and building supplies; no account, the vendor names no fee, and no ordering.",
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "99998a75c9fccf74fbbb595722cd604908a8da82f68d0deb35aafe9ad3128a8c",
+          "size": 4077
+        }
+      ],
+      "name": "vseinstrumenti-mcp-guide",
+      "slug": "vseinstrumenti-mcp-guide",
+      "title": "VseInstrumenti MCP: tools and building supplies",
+      "type": "instruction",
+      "version": "0.1.0",
+      "when_to_use": "A person wants tools, machines, consumables or building materials found, compared or replaced with alternatives at VseInstrumenti.ru, a Russian retailer, or asks to connect its MCP server. Not for ordering or payment, and not for goods outside building, repair and DIY."
     },
     {
       "description": "Wide polished weather widget — current conditions, compact forecast, astronomy, and resilient wttr.in cache (no API key).",
@@ -4679,6 +5053,22 @@
       "type": "script",
       "version": "0.1.0",
       "when_to_use": "The user attached a Word document and asks to read, summarize, search, compare, or revise its contents, or asks to create a Word or DOCX file."
+    },
+    {
+      "description": "How to add Yandex 360's official MCP servers to Ouroboros with a token: Mail, Calendar, Disk and Telemost with a paid Yandex 360 subscription, organization management for Yandex 360 for Business, and Wiki, Forms and Tracker for organizations on Yandex 360 for Business or Yandex Cloud. No separate MCP fee is stated; preview.",
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "f573ab03971f49f197b2eeae57f4405574e149033add3932ace2bf12546add41",
+          "size": 9290
+        }
+      ],
+      "name": "yandex-360-mcp-guide",
+      "slug": "yandex-360-mcp-guide",
+      "title": "Yandex 360 MCP: Mail, Calendar, Disk, Tracker and more",
+      "type": "instruction",
+      "version": "0.1.0",
+      "when_to_use": "A person with Yandex 360 or a Yandex Cloud organization wants Ouroboros to work with their Yandex Mail, Calendar, Disk, Telemost, Wiki, Forms, Tracker or organization settings, or asks how to connect Yandex 360's MCP servers."
     },
     {
       "description": "Read-only observer for a YYLO-orchestrated coding workspace. Explains the typed task and merge lifecycle and how to answer status questions with the yylo CLI's read-only commands (info, task doctor, task status, merge status, wiki). Never mutates task, merge, Kanban, or Git state.",

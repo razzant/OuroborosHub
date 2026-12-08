@@ -16,10 +16,11 @@ from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Sequence, Any, Dict, Iterator, List, Optional, Tuple
 
-from . import discovery, outbox_files
-from .delivery import stored_answers
+from . import discovery, forwarding, outbox_files
+from .delivery import delivery_report, stored_answers
 from .events import ALBUM_POSITION_KEY, TelegramEvent
 from .formatting import prepare_text
+from .owner_feed import OWNER_BOT_SUBDIR, canonical_bot_id
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,7 @@ class InboxLease:
     event_id: str
     payload: Dict[str, Any]
     attempts: int
+    place_binding: Optional[Dict[str, Any]] = None
 
 
 @dataclass(frozen=True)
@@ -40,6 +42,8 @@ class OutboxLease:
     # A send row (text, file or album): an earlier attempt left no reliable proof that it did nothing, so it may
     # have reached Telegram (see claim_outbox).
     unrecorded_attempt: bool = False
+    # The guarded sender must enforce the stored condition, even if it cannot read it from the payload.
+    conditional: bool = False
 
 
 @dataclass(frozen=True)
@@ -75,6 +79,33 @@ CREATE TABLE IF NOT EXISTS {name}(
 )"""
 
 
+# An older worker can neither claim nor requeue either private state.
+_OUTBOX_PENDING = "('pending','direct_pending')"
+_OUTBOX_LEASED = "('leased','direct_leased')"
+_OUTBOX_REQUEUE = "CASE state WHEN 'direct_leased' THEN 'direct_pending' ELSE 'pending' END"
+_OUTBOX_TABLE = """
+CREATE TABLE {name}(
+    delivery_id TEXT PRIMARY KEY,
+    payload_json TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(
+        state IN ('pending','leased','direct_pending','direct_leased','delivered','failed')
+    ),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    available_at REAL NOT NULL,
+    lease_until REAL NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    delivered_at REAL,
+    failed_at REAL,
+    provider_receipt_json TEXT NOT NULL DEFAULT '',
+    last_error TEXT NOT NULL DEFAULT '',
+    reports_json TEXT NOT NULL DEFAULT '[]',
+    report_due_at REAL NOT NULL DEFAULT 0,
+    transfer_json TEXT NOT NULL DEFAULT '',
+    hold_kind TEXT NOT NULL DEFAULT '',
+    hold_kind_due REAL NOT NULL DEFAULT 0
+)"""
+
+
 # The retained answer to "which conversation is this message in, who wrote it and what did it
 # say", by exact account, chat and message. Own messages live only in outbox JSON, so nothing
 # else can answer it without scanning. Rows older than this table stay unknown, never guessed.
@@ -90,8 +121,15 @@ CREATE TABLE IF NOT EXISTS telegram_messages(
     is_self INTEGER NOT NULL DEFAULT 0,
     text TEXT NOT NULL DEFAULT '',
     media_group_id TEXT NOT NULL DEFAULT '',
+    source_json TEXT NOT NULL DEFAULT '',
+    source_recorded_at REAL NOT NULL DEFAULT 0,
     PRIMARY KEY(account_id, chat_id, message_id)
 )"""
+# 0.15.0: what the bot last saw (forwarding.py), and the local time of its last direct send/edit confirmation.
+# Every earlier version writes rows with _REMEMBER_MESSAGE, whose REPLACE leaves both at their defaults: a message an
+# earlier version recorded again has no description and cannot be reposted until this version records it again. Only
+# the separate bot's store records them: the owner bot's store never reposts (CustodyStore.owner_bot).
+_MESSAGE_SOURCE_COLUMNS = (("source_json", "TEXT NOT NULL DEFAULT ''"), ("source_recorded_at", "REAL NOT NULL DEFAULT 0"))
 # A private message outside a topic records no forum fact, so the newest row that does is found without reading those.
 _MESSAGES_FORUM_INDEX = """
 CREATE INDEX IF NOT EXISTS telegram_messages_forum
@@ -107,6 +145,46 @@ _REMEMBER_MESSAGE = """
 INSERT OR REPLACE INTO telegram_messages(
     account_id, chat_id, message_id, topic_id, chat_forum, author_id, author_name, is_self, text, media_group_id
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
+_REMEMBER_SOURCE = """
+INSERT OR REPLACE INTO telegram_messages(
+    account_id, chat_id, message_id, topic_id, chat_forum, author_id, author_name, is_self, text, media_group_id,
+    source_json, source_recorded_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
+# The current provider call, stored before dispatch and removed only with its accepted result or proven refusal.
+# An open marker may have reached Telegram and is not replayed (runtime.py).
+CALL_STARTED = "_call_started"
+# The bot's own text and caption edits of chosen messages of one chat, through an index of edit
+# rows only: reactions and other operations are never read. A query repeats the index's three row terms, without which
+# SQLite cannot use a partial index.
+_EDIT_ROWS = ("delivery_id>='telegram-operation:' AND delivery_id<'telegram-operation;' "
+              f"AND json_extract(payload_json,'$.method') IN {forwarding.EDIT_METHODS}")
+_OUTBOX_EDITS_INDEX = ("CREATE INDEX IF NOT EXISTS outbox_text_caption_edits ON outbox("
+                       "CAST(json_extract(payload_json,'$.parameters.chat_id') AS TEXT), "
+                       f"json_extract(payload_json,'$.parameters.message_id')) WHERE {_EDIT_ROWS}")
+_EDITS_OF_MESSAGES = (
+    "SELECT rowid, state, delivered_at, failed_at, json_extract(payload_json,'$.parameters.message_id') AS message_id, "
+    "IFNULL(json_extract(payload_json,'$._terminal_outcome'),'') AS outcome, "
+    f"json_extract(payload_json,'$.{forwarding.EDIT_REFRESHED}') AS refreshed, "
+    f"json_extract(payload_json,'$.{forwarding.EDIT_BEGUN}') AS begun, "
+    f"json_extract(payload_json,'$.{forwarding.EDIT_UNKNOWN}') AS unknown, "
+    f"json_type(payload_json,'$.{CALL_STARTED}') AS call_started, "
+    "json_extract(payload_json,'$.chat_id') AS lane_chat, "
+    "CAST(COALESCE(json_extract(payload_json,'$.topic_id'),'') AS TEXT) AS lane_topic "
+    f"FROM outbox WHERE {_EDIT_ROWS} "
+    "AND CAST(json_extract(payload_json,'$.parameters.chat_id') AS TEXT)=? "
+    "AND json_extract(payload_json,'$.parameters.message_id') IN ({marks}) "
+    # Only a private chat's message IDs are bot-local. Keep the existing explicit-account scope for groups/channels.
+    "AND COALESCE(CASE WHEN ? THEN COALESCE("
+    "NULLIF(json_extract(payload_json,'$.account_id'),''), CASE "
+    # Before a claim handles them, mixed or multiple unmarked attempts cannot be scoped by the latest report.
+    "WHEN attempts>MAX(1,COALESCE(json_extract(payload_json,'$._attempts_marked'),0)) THEN NULL "
+    f"WHEN json_extract(payload_json,'$.{forwarding.EDIT_UNKNOWN}') THEN "
+    f"NULLIF(json_extract(payload_json,'$.{forwarding.EDIT_ACCOUNT}'),'') ELSE COALESCE("
+    f"NULLIF(json_extract(payload_json,'$.{forwarding.EDIT_ACCOUNT}'),''), "
+    "NULLIF(json_extract(payload_json,'$._reporting.account_id'),'')) END) "
+    "ELSE json_extract(payload_json,'$.account_id') END,'') IN ('', ?)")
+_ALBUM_MEMBERS = ("SELECT message_id FROM telegram_messages WHERE account_id=? AND chat_id=? AND media_group_id=? "
+                  "AND media_group_id<>'' ORDER BY message_id")
 # One row per attachment whose download failed: how often while Telegram answered the bot (own_failures, from
 # first_failed_at) and the newest failure of any kind. The runtime turns it into a terminal record (runtime.py).
 _DOWNLOAD_FAILURES_TABLE = """
@@ -139,7 +217,7 @@ _HELD_REPORTS = (
 _REACTION_EXCERPT_CHARS = 500
 # How an outbox attempt that got no answer is recorded; a provider refusal or a hold names itself instead.
 _UNANSWERED_ATTEMPT = frozenset({"released_at_runtime_start", "worker_cancelled"})
-# The attempts count a reaction or send row had when this version last claimed it. Each attempt of this version
+# The attempts count a journaled row had when this version last claimed it. Each attempt of this version
 # stores the call marker before Telegram can be asked, so while the count is unchanged the row's own record says
 # whether it was. Attempts past it are another version's, such as 0.9.0 or 0.12.0 after a rollback, which store none.
 REACTION_ATTEMPTS_MARKED = "_attempts_marked"
@@ -149,11 +227,6 @@ _STAMP_PATH = "$." + REACTION_ATTEMPTS_MARKED
 # accounts for file attempts made with strict replies. Keep the shared stamp for rollback readers.
 _FILE_ATTEMPTS_MARKED = "_file_attempts_marked"
 _FILE_STAMP_PATH = "$." + _FILE_ATTEMPTS_MARKED
-# A send row's record of the provider call this version is about to make: {"part", "method"}, part being the text
-# chunk's index (0 for a file or an album). It is stored before the call and removed only in the commit that records
-# Telegram's accepted message, or after Telegram answered that it did nothing. A row that still holds it may have
-# reached Telegram, and that call is never made again (runtime.py).
-CALL_STARTED = "_call_started"
 # 0.9.0 stored no marker and kept only its newest attempt's error, in its client's words before Telegram's
 # description. Only these prove that attempt did nothing: Telegram's 400, 401, 403, 404 or 429 to this call,
 # or a failure before the call.
@@ -162,6 +235,8 @@ _UNMARKED_NO_EFFECT = re.compile(
     r"|(?:getMe|deleteWebhook) failed \(\w+\)): |RuntimeError: telegram token is unavailable\Z")
 _PREFLIGHT_NO_EFFECT = (r"TelegramApiError: Telegram (?:getMe|deleteWebhook) failed \(\w+\): "
                         r"|RuntimeError: telegram token is unavailable\Z")
+_LEGACY_EDIT_NO_EFFECT = re.compile(
+    r"TelegramApiError: Telegram editMessageText failed \((?:400|401|403|404|429)\): |" + _PREFLIGHT_NO_EFFECT)
 # Keep the earlier text-send upgrade rule; file calls below require proof about the original upload.
 _UNRECORDED_TEXT_NO_EFFECT = re.compile(
     r"TelegramApiError: Telegram (?:sendMessage failed \((?:400|401|403|404|429)\): |upload failed \(transport\): )"
@@ -171,11 +246,16 @@ _LEGACY_FILE_PREFLIGHT_FAILURE = re.compile(
 _LEGACY_FILE_BUILD_FAILURE = re.compile(
     r"Telegram(?:ApiError|RequestNotSent): Telegram upload failed \(transport\): "
     r"|(?:FileNotFoundError|IsADirectoryError|NotADirectoryError|PermissionError): ")
-# The rows whose calls are recorded before they are made: text, every file kind (api.MEDIA_METHODS) and albums.
+# The rows whose calls are recorded before they are made: text, every file kind (api.MEDIA_METHODS), albums and
+# reposts (forwarding.py).
 _FILE_SEND_KINDS = frozenset({"photo", "document", "video", "audio", "voice", "animation", "album"})
-_SEND_KINDS = _FILE_SEND_KINDS | {"message"}
+_SEND_KINDS = _FILE_SEND_KINDS | {"message", forwarding.FORWARD_KIND}
 # An inbox row kept on a Host that cannot hold it as context-only; it is never submitted later.
 REACTION_WITHHELD = "reaction_host_context_unavailable"
+# An owner-bot inbox row that came through a bot the bridge no longer reads: the bridge confirmed another bot since, so
+# it is neither downloaded nor handed over through that one. Ouroboros did not refuse it, so it is not counted as
+# refused; the row keeps its own bot, place, revision and any file already fetched.
+OWNER_BOT_CHANGED = "owner_bot_changed"
 # The Widgets card lists terminal problems of the last day as attention; older ones are history in the totals.
 RECENT_PROBLEM_WINDOW_S = 86400
 # A mark 0.13.1 writes with a row's settlement (an inbox row's ``last_stage``, an outbox hold's ``hold_kind``) counts
@@ -258,12 +338,47 @@ def recorded_calls(payload: Dict[str, Any]) -> bool:
     return str(payload.get("kind") or "message") in _SEND_KINDS
 
 
+def recorded_caption_edit(payload: Dict[str, Any]) -> bool:
+    """A caption edit row (``editMessageCaption``, either bot): its provider call is recorded before dispatch, so a
+    crash or restart after Telegram may have taken it ends the row ``uncertain`` instead of editing again."""
+    return payload.get("kind") == "operation" and payload.get("method") == "editMessageCaption"
+
+
+def caption_recorded_end(payload: Dict[str, Any], *, terminal_error: str = "") -> Tuple[str, Any]:
+    """What the durable caption evidence says, even if a rolled-back worker wrote a different outcome."""
+    if isinstance(payload.get("_operation_result"), dict):
+        return "delivered", {"kind": "operation", "method": "editMessageCaption", "result": payload["_operation_result"]}
+    if CALL_STARTED in payload:
+        reason = terminal_error if payload.get("_terminal_outcome") == "uncertain" else ""
+        return "uncertain", reason or "Telegram editMessageCaption has no confirmed answer; nothing is sent again."
+    if payload.get(forwarding.CAPTION_REFUSED):
+        return "failed", str(payload[forwarding.CAPTION_REFUSED])[:500]
+    return "", None
+
+
+def recorded_owner_mutation(payload: Dict[str, Any]) -> bool:
+    """An owner-bot A edit or moderation row whose provider call is recorded before dispatch.
+
+    Standalone B text edits and moderation keep their existing handling unchanged.
+    Reactions (``setMessageReaction``) keep their own dedicated path.
+    """
+    if not isinstance(payload.get("_place_binding"), dict):
+        return False
+    kind = str(payload.get("kind") or "message")
+    return kind == "moderation" or (kind == "operation" and payload.get("method") == "editMessageText")
+
+
+def private_text_edit(payload: Dict[str, Any]) -> bool:
+    """Private message IDs are relative to the bot, unlike group and channel message IDs."""
+    return (payload.get("kind") == "operation" and payload.get("method") == "editMessageText"
+            and str(payload.get("chat_id", "")).isdigit())
+
+
 def _held_by(attempts: Optional[int]) -> tuple:
-    """The WHERE term (and its argument) that keeps an outbox write to the attempt holding the row: the attempts count
-    its claim set, as start_outbox_call checks. A send attempt passes it, so after another claim of its row (an
-    overlapping reload or an expired lease) its writes change nothing there. Callers that name no attempt (edits,
-    moderation, reactions) keep their earlier writes."""
-    return ("", ()) if attempts is None else (" AND attempts=?", (int(attempts),))
+    """The lease predicate and its arguments; a write without an attempt cannot match a direct lease."""
+    if attempts is None:
+        return "state='leased'", ()
+    return f"state IN {_OUTBOX_LEASED} AND attempts=?", (int(attempts),)
 
 
 def _unproven_earlier_attempt(payload: Dict[str, Any], attempts: int, last_error: str, no_effect: "re.Pattern") -> bool:
@@ -308,16 +423,81 @@ def _unproven_file_attempt(payload: Dict[str, Any], attempts: int, last_error: s
     )
 
 
-def _remember_event(conn: sqlite3.Connection, event: TelegramEvent) -> None:
+def _remember_event(conn: sqlite3.Connection, event: TelegramEvent, *, describe: bool = True) -> None:
+    """Retain a received message (or Telegram's later edit of it). ``describe`` also records its description for
+    reposts, unless the one recorded is newer by Telegram's own times: a delayed update of an earlier edit then
+    changes nothing."""
     actor = event.actor
     name = " ".join(part for part in (str(actor.get("first_name") or ""), str(actor.get("last_name") or "")) if part)
-    conn.execute(_REMEMBER_MESSAGE, (
+    row = (
         event.account_id, event.conversation_id, int(event.message["message_id"]), event.thread_id,
         _chat_forum(event.conversation.get("chat_type"), event.conversation.get("is_forum"), event.thread_id),
         str(actor.get("platform_actor_id") or ""),
         name or str((actor.get("sender_chat") or {}).get("title") or ""), 0, event.text,
         str(event.message.get("media_group_id") or ""),
-    ))
+    )
+    if not describe:
+        conn.execute(_REMEMBER_MESSAGE, row)
+        return
+    snapshot = forwarding.snapshot_from_event(event)
+    held = _retained_message(conn, event.account_id, event.conversation_id, event.message["message_id"])
+    previous = forwarding.read_snapshot(held["source_json"]) if held is not None else None
+    if not forwarding.supersedes(snapshot, previous):
+        return
+    if held is not None and held["is_self"]:
+        # A sender_chat update neither proves nor erases the earlier exact send receipt. Keep the receipt's words
+        # for reactions (a forward has none), and the incoming sender/content for the repost description.
+        row = (*row[:5], held["author_id"], held["author_name"], 1, held["text"], row[9])
+        snapshot["sender"]["self"] = True
+        if forwarding.confirms_media_send(previous):
+            snapshot["confirmed_media_send"] = True
+    conn.execute(_REMEMBER_SOURCE, (*row, forwarding.snapshot_json(snapshot),
+                                    held["source_recorded_at"] if held is not None else 0))
+
+
+def _edit_state(edits: Sequence[sqlite3.Row], confirmed_at: float, *, after: Optional[tuple] = None) -> str:
+    """Whether this bot's own edits of a message leave its recorded description current: ``settled``, ``changing``
+    (an edit is queued or being sent) or ``unknown`` (after the description was recorded, an edit ended uncertain, one
+    began without its answer being stored (forwarding.EDIT_UNKNOWN), or one was confirmed without the result
+    recorded). ``after`` is the requesting outbox row as ``(rowid, (chat, topic))``: unfinished later edits in its
+    own lane wait behind it (_claimable_outbox), and an edit never waits for its own row.
+    Only a later directly confirmed snapshot clears an unknown edit; an update's local arrival time says nothing
+    about when Telegram applied the edit that lost its answer."""
+    state = "settled"
+    for edit in edits:
+        if edit["state"] not in ("delivered", "failed"):
+            if after is not None and edit["rowid"] >= after[0] and (edit["lane_chat"], edit["lane_topic"]) == after[1]:
+                continue
+            return "changing"
+        ended = (edit["delivered_at"] if edit["state"] == "delivered" else edit["failed_at"]) or 0
+        if ended < confirmed_at:
+            continue
+        if edit["state"] == "delivered" and not edit["refreshed"]:
+            state = "unknown"
+        if edit["state"] == "failed" and (edit["outcome"] == "uncertain" or edit["begun"] or edit["unknown"]
+                                          or edit["call_started"]):
+            state = "unknown"
+    return state
+
+
+def _message_edits(conn: sqlite3.Connection, account_id: str, chat_id: str,
+                   ids: Sequence[int]) -> Dict[int, List[sqlite3.Row]]:
+    edits: Dict[int, List[sqlite3.Row]] = {}
+    if ids:
+        for edit in conn.execute(_EDITS_OF_MESSAGES.format(marks=",".join("?" * len(ids))),
+                                 (str(chat_id), *ids, str(chat_id).isdigit(), str(account_id))):
+            edits.setdefault(int(edit["message_id"]), []).append(edit)
+    return edits
+
+
+def _outbox_lane(conn: sqlite3.Connection, delivery_id: str) -> Optional[tuple]:
+    if not delivery_id:
+        return None
+    lane = conn.execute(
+        "SELECT rowid, json_extract(payload_json,'$.chat_id') AS chat, "
+        "CAST(COALESCE(json_extract(payload_json,'$.topic_id'),'') AS TEXT) AS topic "
+        "FROM outbox WHERE delivery_id=?", (str(delivery_id),)).fetchone()
+    return (lane["rowid"], (lane["chat"], lane["topic"])) if lane is not None else None
 
 
 def _with_album_position(conn: sqlite3.Connection, event: TelegramEvent) -> TelegramEvent:
@@ -342,6 +522,89 @@ def _retained_message(conn: sqlite3.Connection, account_id: str, chat_id: str, m
     ).fetchone()
 
 
+def _legacy_send_media(conn: sqlite3.Connection, delivery_id: str, message: sqlite3.Row) -> Optional[Dict[str, Any]]:
+    """One exact outbox lookup for ordinary send provenance; a send's caption is never a current read."""
+    if not delivery_id.startswith("telegram-send:"):
+        return None
+    row = conn.execute("SELECT payload_json, provider_receipt_json FROM outbox WHERE delivery_id=? AND state='delivered'",
+                       (delivery_id,)).fetchone()
+    if row is None:
+        return None
+    payload, receipt = json.loads(row["payload_json"]), json.loads(row["provider_receipt_json"] or "{}")
+    kind = payload.get("kind")
+    if (kind != receipt.get("kind") or (kind != "album" and kind not in forwarding.CAPTIONED)
+            or str(payload.get("chat_id")) != message["chat_id"]
+            or str(payload.get("topic_id") or "") != message["topic_id"]):
+        return None
+    account = message["account_id"]
+    reporting = payload.get("_reporting") or {}
+    recorded_accounts = [recorded for recorded in (payload.get("account_id"), reporting.get("account_id")) if recorded]
+    if any(canonical_bot_id(recorded) != account for recorded in recorded_accounts):
+        return None
+    results = receipt.get("messages") if kind == "album" else [receipt.get("message")]
+    if not isinstance(results, list):
+        return None
+    matches = [item for item in results if isinstance(item, dict) and type(item.get("message_id")) is int
+               and item["message_id"] == message["message_id"]]
+    if len(matches) != 1:
+        return None
+    item = matches[0]
+    chat = item.get("chat") or {}
+    is_topic = item.get("is_topic_message") is True
+    topic = item.get("message_thread_id") if is_topic else None
+    if (str(chat.get("id")) != message["chat_id"] or str(topic or "") != message["topic_id"]
+            or (is_topic and (type(topic) is not int or topic <= 0))
+            or str(item.get("media_group_id") or "") != message["media_group_id"]
+            or type(item.get("date")) is not int or item["date"] <= 0 or "text" in item):
+        return None
+    # Non-channel send answers name the bot. Channel sends may name only the channel. Require the send's own
+    # recorded account, or an own-message index row from when that bot wrote the send answer (older Hosts).
+    sender = item.get("from") or {}
+    if chat.get("type") == "channel":
+        if not recorded_accounts and not (message["is_self"] and message["author_id"] == account):
+            return None
+    elif str(sender.get("id")) != account or sender.get("is_bot") is not True:
+        return None
+    media = forwarding.snapshot_from_message(item, account, forwarding.SENT)
+    identity = forwarding.media_identity(media)
+    if (forwarding.caption_media_refusal(media) or not identity or not all(uid for _, uid in identity)
+            or (kind != "album" and kind not in {media_kind for media_kind, _ in identity})):
+        return None
+    return media
+
+
+def _remember_confirmed_edit(conn: sqlite3.Connection, refresh: Sequence[Any]) -> bool:
+    account, chat, message, topic, forum, description = refresh
+    snapshot = forwarding.read_snapshot(description)
+    if snapshot is None:
+        return False
+    held = _retained_message(conn, account, chat, message)
+    previous = forwarding.read_snapshot(held["source_json"]) if held is not None else None
+    if not forwarding.supersedes(snapshot, previous):
+        return True  # a newer description is already retained; don't advance its direct confirmation time
+    sender = snapshot["sender"]
+    if not sender["id"] and previous is not None:
+        sender = snapshot["sender"] = dict(previous["sender"])
+    author_id, author_name = sender["id"], str(sender.get("name") or "")
+    words = snapshot["text"]
+    # A channel sender (or an absent sender) does not say who published the message. Preserve the independent
+    # evidence of our own send, and its exact words for the reaction history.
+    is_self = bool(sender.get("is_bot") and not sender.get("is_chat") and author_id == account)
+    if held is not None and held["is_self"]:
+        author_id, author_name, words, is_self = held["author_id"], held["author_name"], held["text"], True
+        if forwarding.confirms_media_send(previous):
+            snapshot["confirmed_media_send"] = True
+    elif forwarding.confirms_media_send(snapshot):
+        # The validated caption answer inherits ownership from its exact original send, even when a legacy
+        # channel update replaced the earlier own-message index row.
+        author_id, is_self = account, True
+    if is_self:
+        sender["self"] = True
+    conn.execute(_REMEMBER_SOURCE, (account, chat, message, topic, forum, author_id, author_name, int(is_self),
+                                    words, snapshot.get("album", ""), forwarding.snapshot_json(snapshot), time.time()))
+    return True
+
+
 def _newest_chat_forum(conn: sqlite3.Connection, event: Any) -> Optional[int]:
     newest = conn.execute(
         "SELECT chat_forum FROM telegram_messages WHERE account_id=? AND chat_id=? "
@@ -352,9 +615,12 @@ def _newest_chat_forum(conn: sqlite3.Connection, event: Any) -> Optional[int]:
 
 
 def _with_reaction_target(conn: sqlite3.Connection, event: TelegramEvent) -> TelegramEvent:
-    """Add what an exact retained record proves about the target; a miss changes nothing."""
+    """Add matching retained facts; never replace a topic already resolved by the owner feed."""
     fact = event.message["reaction"]
     row = _retained_message(conn, event.account_id, event.conversation_id, event.message["message_id"])
+    if event.thread_id and (row is None or str(row["topic_id"]) != event.thread_id):
+        return replace(event, message={**event.message, "reaction": {
+            **fact, "target": {**fact["target"], "resolution": "resolved"}}})
     if row is None:
         if fact["target"]["resolution"] == "resolved" and _newest_chat_forum(conn, event) == 1:
             # The update named no forum, yet this chat has shown topics: the conversation is unproven.
@@ -370,9 +636,7 @@ def _with_reaction_target(conn: sqlite3.Connection, event: TelegramEvent) -> Tel
                               "truncated": len(words) > _REACTION_EXCERPT_CHARS}} if words.strip() else {})}
     topic = str(row["topic_id"])
     return replace(
-        event, thread_id=topic,
-        conversation_key=f"telegram:{event.account_id}:{event.conversation_id}:{topic or '0'}",
-        conversation={**event.conversation, "topic_id": int(topic) if topic else None},
+        event.in_thread(topic),
         message={**event.message, "reaction": {**fact, "target": target},
                  "target_lookup": {"source": "telegram-bot custody", "text": words, "topic_id": topic,
                                    "author_id": row["author_id"], "author_name": row["author_name"],
@@ -383,7 +647,7 @@ def _with_reaction_target(conn: sqlite3.Connection, event: TelegramEvent) -> Tel
 # Candidates of the three claims, oldest first. A claim reads its query plainly first and takes the write
 # lock only when it found a row; under that lock the same query decides again (see _claim_candidate).
 _CLAIMABLE_INBOX = """
-SELECT event_id, payload_json, attempts
+SELECT event_id, payload_json, attempts, place_binding_json
 FROM inbox AS candidate
 WHERE (
     (candidate.state='pending' AND candidate.available_at<=?)
@@ -409,22 +673,56 @@ WHERE (state='pending' AND available_at<=?)
 ORDER BY available_at ASC, created_at ASC
 LIMIT 1
 """
-_CLAIMABLE_OUTBOX = """
+
+
+def _same(path: str, default: str = "''") -> str:
+    """SQL: the earlier row and the candidate name the same value at ``path``, compared as text: earlier versions
+    kept a forum topic as a JSON number in some rows and as a string in others."""
+    return (f"CAST(COALESCE(json_extract(earlier.payload_json, '{path}'), {default}) AS TEXT) = "
+            f"CAST(COALESCE(json_extract(candidate.payload_json, '{path}'), {default}) AS TEXT)")
+
+
+def _claimable_outbox(*lane: str, supports_conditional: bool = False) -> str:
+    """The outbox claim: a row waits behind the unfinished earlier rows of its own destination (``lane``)."""
+    pending = _OUTBOX_PENDING if supports_conditional else "('pending')"
+    leased = _OUTBOX_LEASED if supports_conditional else "('leased')"
+    same = "\n      AND ".join(lane)
+    return f"""
 SELECT candidate.delivery_id, candidate.payload_json, candidate.attempts,
        candidate.state, candidate.last_error
 FROM outbox AS candidate
-WHERE ((candidate.state='pending' AND candidate.available_at<=?)
-   OR (candidate.state='leased' AND candidate.lease_until<=?))
+WHERE ((candidate.state IN {pending} AND candidate.available_at<=?)
+   OR (candidate.state IN {leased} AND candidate.lease_until<=?))
 AND NOT EXISTS (
     SELECT 1 FROM outbox AS earlier
     WHERE earlier.rowid < candidate.rowid
-      AND earlier.state IN ('pending','leased')
-      AND json_extract(earlier.payload_json, '$.chat_id') = json_extract(candidate.payload_json, '$.chat_id')
-      AND COALESCE(json_extract(earlier.payload_json, '$.topic_id'), '') = COALESCE(json_extract(candidate.payload_json, '$.topic_id'), '')
+      AND (earlier.state IN {pending} OR earlier.state IN {leased})
+      AND {same}
 )
 ORDER BY candidate.created_at ASC, candidate.rowid ASC
 LIMIT 1
 """
+
+
+# The standalone bot's store holds one bot: its destination is the chat and its forum topic, as 0.13.1 ordered it, so
+# a row whose caller named the bot and one whose caller left it out keep their order.
+_STANDALONE_OUTBOX_LANE = (
+    "json_extract(earlier.payload_json, '$.chat_id') = json_extract(candidate.payload_json, '$.chat_id')",
+    _same("$.topic_id"),
+)
+# The owner bot's store (owner_feed.OWNER_BOT_SUBDIR) can hold several of the owner's bots and connections over time:
+# its destination is also the bot and the exact place connection a row was bound to, so a row of an ended connection
+# or an earlier bot never holds back the current one.
+_OWNER_BOT_OUTBOX_LANE = (
+    *_STANDALONE_OUTBOX_LANE,
+    _same("$.account_id"),
+    _same("$._place_binding.place_id"),
+    _same("$._place_binding.connected_revision", "-1"),
+)
+_CLAIMABLE_OUTBOX = _claimable_outbox(*_STANDALONE_OUTBOX_LANE)
+_CLAIMABLE_OUTBOX_OWNER_BOT = _claimable_outbox(*_OWNER_BOT_OUTBOX_LANE)
+_CLAIMABLE_CONDITIONAL_OUTBOX = _claimable_outbox(*_STANDALONE_OUTBOX_LANE, supports_conditional=True)
+_CLAIMABLE_CONDITIONAL_OUTBOX_OWNER_BOT = _claimable_outbox(*_OWNER_BOT_OUTBOX_LANE, supports_conditional=True)
 
 # This process's store of each custody file, for as long as something holds it (see CustodyStore.shared).
 _SHARED: "weakref.WeakValueDictionary[str, CustodyStore]" = weakref.WeakValueDictionary()
@@ -442,15 +740,19 @@ class CustodyStore:
     someone's name or an acknowledged update be lost.
     """
 
-    def __init__(self, path: pathlib.Path):
+    def __init__(self, path: pathlib.Path, *, owner_bot: Optional[bool] = None):
         self.path = pathlib.Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        # Which bot's custody this is decides how its outbox is ordered (_CLAIMABLE_OUTBOX*): the owner bot's store
+        # lives in its own folder (owner_feed.owner_store_path); a caller that knows the profile may say so.
+        self.owner_bot = self.path.parent.name == OWNER_BOT_SUBDIR if owner_bot is None else bool(owner_bot)
+        self._claimable_outbox = _CLAIMABLE_OUTBOX_OWNER_BOT if self.owner_bot else _CLAIMABLE_OUTBOX
         self._lock = threading.Lock()
         self._conn: Optional[sqlite3.Connection] = None
         self._initialize()
 
     @classmethod
-    def shared(cls, path: pathlib.Path) -> "CustodyStore":
+    def shared(cls, path: pathlib.Path, *, owner_bot: Optional[bool] = None) -> "CustodyStore":
         """The store of this file that something in this process already holds, else a new one.
 
         The runtime, the status route and the tools of one process then share one connection,
@@ -460,7 +762,7 @@ class CustodyStore:
         with _SHARED_LOCK:
             store = _SHARED.get(key)
             if store is None:
-                store = _SHARED[key] = cls(path)
+                store = _SHARED[key] = cls(path, owner_bot=owner_bot)
             return store
 
     def __del__(self) -> None:
@@ -476,46 +778,117 @@ class CustodyStore:
             if conn is not None:
                 conn.close()
 
-    def commit_update(self, update_id: int, event: Optional[TelegramEvent],
-                      groups: Sequence[discovery.GroupSighting] = ()) -> bool:
-        """Atomically deduplicate an event, note its groups and advance the provider offset."""
+    def commit_update(
+        self,
+        update_id: int,
+        event: Optional[TelegramEvent],
+        groups: Sequence[discovery.GroupSighting] = (),
+        *,
+        advance_offset: bool = True,
+        feed_cursor: Optional[Tuple[str, int]] = None,
+        sighting_order: Optional[int] = None,
+        place_binding: Optional[Dict[str, Any]] = None,
+        position: Optional[TelegramEvent] = None,
+    ) -> bool:
+        """Atomically deduplicate an event, note its groups and advance the provider offset or owner-feed offset.
+
+        ``position`` is a live location's move, which is no event (events.parse_telegram_update): only its message's
+        description is recorded again, in this commit, and nothing is queued or woken."""
         now = time.time()
         inserted = False
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if position is not None and not self.owner_bot:
+                _remember_event(conn, position)
             if event is not None:
                 if "reaction" in event.message:
                     event = _with_reaction_target(conn, event)
                 else:
                     event = _with_album_position(conn, event)
-                    _remember_event(conn, event)
+                    _remember_event(conn, event, describe=not self.owner_bot)
+                stored_binding = dict(place_binding) if isinstance(place_binding, dict) else None
+                if stored_binding is not None and str(event.thread_id or "") and not str(stored_binding.get("thread_id") or ""):
+                    stored_binding["thread_id"] = str(event.thread_id)
                 cursor = conn.execute(
                     """
                     INSERT OR IGNORE INTO inbox(
-                        event_id, update_id, conversation_key, payload_json,
+                        event_id, update_id, conversation_key, payload_json, place_binding_json,
                         state, attempts, available_at, received_at
-                    ) VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?)
                     """,
                     (
                         event.source_event_id,
                         int(update_id),
                         event.conversation_key,
                         _json(event.to_dict()),
+                        _json(stored_binding) if stored_binding is not None else "",
                         now,
                         now,
                     ),
                 )
                 inserted = cursor.rowcount == 1
-            discovery.record_sightings(conn, int(update_id), groups)
-            current = self._metadata_int(conn, "telegram_offset")
-            next_offset = max(current, int(update_id) + 1)
-            conn.execute(
-                "INSERT INTO metadata(key, value) VALUES('telegram_offset', ?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (str(next_offset),),
-            )
+            discovery.record_sightings(conn, int(sighting_order if sighting_order is not None else update_id), groups)
+            if advance_offset:
+                current = self._metadata_int(conn, "telegram_offset")
+                next_offset = max(current, int(update_id) + 1)
+                conn.execute(
+                    "INSERT INTO metadata(key, value) VALUES('telegram_offset', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (str(next_offset),),
+                )
+            if feed_cursor is not None:
+                account_id, next_feed_offset = str(feed_cursor[0]), max(0, int(feed_cursor[1]))
+                key = f"owner_feed_offset:{account_id}"
+                current_feed = self._metadata_int(conn, key)
+                conn.execute(
+                    "INSERT INTO metadata(key, value) VALUES(?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (key, str(max(current_feed, next_feed_offset))),
+                )
             conn.commit()
         return inserted
+
+    def owner_feed_offset(self, account_id: str) -> int:
+        """Next feed offset for ``account_id`` in the isolated owner-bot store (never touches ``telegram_offset``)."""
+        with self._connect() as conn:
+            return self._metadata_int(conn, f"owner_feed_offset:{str(account_id)}")
+
+    def record_confirmed_owner_bot(self, account_id: str, username: str = "", label: str = "") -> None:
+        """Persist confirmed owner-bot metadata for pooled workers and status reads."""
+        record = {
+            "account_id": str(account_id),
+            "username": str(username or "").strip().lstrip("@"),
+            "label": str(label or "").strip() or (f"@{str(username).strip().lstrip('@')}" if username else str(account_id)),
+        }
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO metadata(key, value) VALUES('confirmed_owner_bot', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (_json(record),),
+            )
+
+    def forget_confirmed_owner_bot(self) -> None:
+        """Clear the active confirmed owner-bot marker while keeping all retained custody rows."""
+        with self._connect() as conn:
+            conn.execute("DELETE FROM metadata WHERE key='confirmed_owner_bot'")
+
+    def confirmed_owner_bot(self) -> Optional[Dict[str, str]]:
+        """Confirmed owner-bot metadata persisted by the running feed, or ``None``."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT value FROM metadata WHERE key='confirmed_owner_bot'").fetchone()
+        if row is None:
+            return None
+        try:
+            parsed = json.loads(row["value"])
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(parsed, dict) or not str(parsed.get("account_id") or "").strip():
+            return None
+        return {
+            "account_id": str(parsed["account_id"]).strip(),
+            "username": str(parsed.get("username") or "").strip(),
+            "label": str(parsed.get("label") or "").strip(),
+        }
 
     def telegram_offset(self) -> int:
         with self._connect() as conn:
@@ -582,7 +955,27 @@ class CustodyStore:
                 event_id=str(row["event_id"]),
                 payload=json.loads(row["payload_json"]),
                 attempts=int(row["attempts"]) + 1,
+                place_binding=_parse_optional_dict(row["place_binding_json"]),
             )
+
+    def inbox_place_binding(self, event_id: str) -> Optional[Dict[str, Any]]:
+        """Retained wire-v2 place binding for an owner-bot inbox event, else ``None``."""
+        record = self.inbox_event(event_id)
+        return record[1] if record is not None else None
+
+    def inbox_event(self, event_id: str) -> Optional[Tuple[Dict[str, Any], Optional[Dict[str, Any]]]]:
+        """One retained event as received (its payload) and its place binding (owner bot only), else ``None``."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT payload_json, place_binding_json FROM inbox WHERE event_id=?",
+                (str(event_id or ""),),
+            ).fetchone()
+        if row is None:
+            return None
+        payload = _parse_optional_dict(row["payload_json"])
+        if payload is None:
+            raise ValueError("Retained Telegram event is unreadable")
+        return payload, _parse_optional_dict(row["place_binding_json"])
 
     def release_inbox(
         self, event_id: str, *, reason: str, retry_after_sec: float, stage: str = ""
@@ -631,9 +1024,9 @@ class CustodyStore:
         a single owner: only one runtime's workers claim rows for this state
         dir, so a lease that exists before they start belongs to a runtime
         that is no longer running.  Waiting for its expiry would hold the
-        conversation's FIFO for up to the full Host-turn lease.  Only ``leased``
-        rows move to ``pending``; attempts, send checkpoints, receipts, and
-        report state are left unchanged, and the next claim counts the retry.
+        conversation's FIFO for up to the full Host-turn lease. Leased rows return
+        to their own pending state; attempts, send checkpoints, receipts and
+        reports are unchanged, and the next claim counts the retry.
 
         Residual: if an extension reload starts the new runtime before the old
         one has stopped, this can release a live lease -- the same outcome as a
@@ -646,9 +1039,12 @@ class CustodyStore:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             for table in ("inbox", "outbox", "presence_work"):
+                requeue, leased = (
+                    (_OUTBOX_REQUEUE, _OUTBOX_LEASED) if table == "outbox" else ("'pending'", "('leased')")
+                )
                 cursor = conn.execute(
-                    f"UPDATE {table} SET state='pending', available_at=?, lease_until=0, "
-                    "last_error='released_at_runtime_start' WHERE state='leased'",
+                    f"UPDATE {table} SET state={requeue}, available_at=?, lease_until=0, "
+                    f"last_error='released_at_runtime_start' WHERE state IN {leased}",
                     (now,),
                 )
                 released[table] = cursor.rowcount
@@ -691,13 +1087,29 @@ class CustodyStore:
             if conn.execute("SELECT 1 FROM download_failures WHERE event_id=? LIMIT 1", (event_id,)).fetchone():
                 conn.execute("DELETE FROM download_failures WHERE event_id=?", (event_id,))
 
-    def request_typing(self, *, chat_id: str, topic_id: str, turn_ref: str, source_event_id: str) -> None:
+    def request_typing(
+        self,
+        *,
+        chat_id: str,
+        topic_id: str,
+        turn_ref: str,
+        source_event_id: str,
+        place_binding: Optional[Dict[str, Any]] = None,
+    ) -> None:
         """Ask the runtime to show "typing…" for this turn; a repeated call renews its two-minute window."""
         with self._connect() as conn:
             conn.execute(
-                "INSERT OR REPLACE INTO typing_requests(chat_id, topic_id, turn_ref, source_event_id, requested_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (str(chat_id), str(topic_id or ""), str(turn_ref), str(source_event_id or ""), time.time()),
+                "INSERT OR REPLACE INTO typing_requests("
+                "chat_id, topic_id, turn_ref, source_event_id, requested_at, place_binding_json"
+                ") VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    str(chat_id),
+                    str(topic_id or ""),
+                    str(turn_ref),
+                    str(source_event_id or ""),
+                    time.time(),
+                    _json(place_binding) if isinstance(place_binding, dict) else "",
+                ),
             )
 
     def typing_requests(self) -> List[Dict[str, Any]]:
@@ -764,13 +1176,16 @@ class CustodyStore:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT payload_json FROM inbox WHERE event_id=? AND state='leased'",
+                "SELECT payload_json, place_binding_json FROM inbox WHERE event_id=? AND state='leased'",
                 (event_id,),
             ).fetchone()
             if row is None:
                 conn.rollback()
                 raise ValueError("inbox event is not leased")
             event = json.loads(row["payload_json"])
+            place_binding = _parse_optional_dict(row["place_binding_json"])
+            if place_binding is not None:
+                event["_place_binding"] = place_binding
             self._add_work(conn, event_id, binding_id, turn_ref, "turn", event, mode, now)
             if child_ref and child_ref != turn_ref:
                 self._add_work(conn, event_id, binding_id, child_ref, "child", event, mode, now)
@@ -841,13 +1256,16 @@ class CustodyStore:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT payload_json FROM inbox WHERE event_id=? AND state='leased'",
+                "SELECT payload_json, place_binding_json FROM inbox WHERE event_id=? AND state='leased'",
                 (event_id,),
             ).fetchone()
             if row is None:
                 conn.rollback()
                 raise ValueError("inbox event is not leased")
             event = json.loads(row["payload_json"])
+            place_binding = _parse_optional_dict(row["place_binding_json"])
+            if place_binding is not None:
+                event["_place_binding"] = place_binding
             event["_reporting"] = {
                 "version": delivery_reporting_version,
                 "account_id": event.get("account_id", ""),
@@ -895,10 +1313,11 @@ class CustodyStore:
                 raise ValueError("inbox event lease changed")
             conn.commit()
 
-    def enqueue_outbox(self, delivery_id: str, payload: Dict[str, Any]) -> bool:
+    def enqueue_outbox(self, delivery_id: str, payload: Dict[str, Any], *, conditional: bool = False) -> bool:
+        """Store the normal payload and its private queue class in the same insert."""
         now = time.time()
         with self._connect() as conn:
-            cursor = self._enqueue_outbox(conn, delivery_id, payload, now)
+            cursor = self._enqueue_outbox(conn, delivery_id, payload, now, conditional=conditional)
             return cursor.rowcount == 1
 
     @staticmethod
@@ -907,14 +1326,16 @@ class CustodyStore:
         delivery_id: str,
         payload: Dict[str, Any],
         now: float,
+        *,
+        conditional: bool = False,
     ) -> sqlite3.Cursor:
         return conn.execute(
             """
             INSERT OR IGNORE INTO outbox(
                 delivery_id, payload_json, state, attempts, available_at, created_at
-            ) VALUES (?, ?, 'pending', 0, ?, ?)
+            ) VALUES (?, ?, ?, 0, ?, ?)
             """,
-            (delivery_id, _json(payload), now, now),
+            (delivery_id, _json(payload), "direct_pending" if conditional else "pending", now, now),
         )
 
     def claim_work(self, *, lease_sec: float = 90.0) -> Optional[WorkLease]:
@@ -1055,14 +1476,21 @@ class CustodyStore:
                     event, text, _anchor_message_id(conn, event, reply_anchor)), now)
             conn.commit()
 
-    def claim_outbox(self, *, lease_sec: float = 90.0) -> Optional[OutboxLease]:
+    def claim_outbox(
+        self, *, lease_sec: float = 90.0, supports_conditional: bool = False,
+    ) -> Optional[OutboxLease]:
         now = time.time()
+        query = self._claimable_outbox
+        if supports_conditional:
+            query = _CLAIMABLE_CONDITIONAL_OUTBOX_OWNER_BOT if self.owner_bot else _CLAIMABLE_CONDITIONAL_OUTBOX
         with self._connect() as conn:
-            row = self._claim_candidate(conn, _CLAIMABLE_OUTBOX, now)
+            row = self._claim_candidate(conn, query, now)
             if row is None:
                 return None
             payload = json.loads(row["payload_json"])
-            unanswered = row["state"] == "leased" or row["last_error"] in _UNANSWERED_ATTEMPT
+            state = row["state"]
+            conditional = state in ("direct_pending", "direct_leased")
+            unanswered = state in ("leased", "direct_leased") or row["last_error"] in _UNANSWERED_ATTEMPT
             unrecorded = False
             marked = None
             if _unmarked_reaction(payload):
@@ -1071,11 +1499,15 @@ class CustodyStore:
                 if not unanswered:
                     payload = {**payload, REACTION_ATTEMPTS_MARKED: row["attempts"] + 1}
                     marked = _json(payload)
-            elif recorded_calls(payload) and CALL_STARTED not in payload:
+            elif (recorded_calls(payload) or recorded_caption_edit(payload)) and CALL_STARTED not in payload:
                 # A missing marker settles only attempts whose reader used the applicable record protocol.
                 # Do not stamp an uncertain prior attempt: a crash before settlement must not authorize a retry.
                 file_send = payload.get("kind") in _FILE_SEND_KINDS
-                if file_send:
+                if payload.get("kind") == forwarding.FORWARD_KIND or recorded_caption_edit(payload):
+                    # Each method was introduced with its call marker. A rolled-back worker refuses an unknown
+                    # kind or method before asking Telegram anything, so a claim alone never means it was sent.
+                    unrecorded = False
+                elif file_send:
                     unrecorded = _unproven_file_attempt(payload, row["attempts"], row["last_error"])
                 else:
                     unrecorded = _unproven_earlier_attempt(
@@ -1085,17 +1517,45 @@ class CustodyStore:
                     if file_send:
                         payload[_FILE_ATTEMPTS_MARKED] = row["attempts"] + 1
                     marked = _json(payload)
+            elif recorded_owner_mutation(payload) and CALL_STARTED not in payload:
+                # Owner-bot A edit/moderation: a call records CALL_STARTED before dispatch.
+                # Any unrecorded prior attempt without a stored provider result settles uncertain.
+                if "_operation_result" not in payload and "_moderation_result" not in payload:
+                    stamp = payload.get(REACTION_ATTEMPTS_MARKED)
+                    other = row["attempts"] - (stamp if type(stamp) is int else 0)
+                    unrecorded = other != 0
+                    if not unrecorded:
+                        payload = {**payload, REACTION_ATTEMPTS_MARKED: row["attempts"] + 1}
+                        marked = _json(payload)
+            elif not self.owner_bot and not conditional and private_text_edit(payload):
+                stamp = payload.get(REACTION_ATTEMPTS_MARKED)
+                earlier = row["attempts"] - (stamp if type(stamp) is int else 0)
+                reporting = payload.get("_reporting") or {}
+                answered = "_operation_result" in payload
+                # 0.14.1 resolved reporting before asking Telegram, but did not mark private edits. Its last error
+                # or answer describes only the latest such attempt. Keep uncertainty before stamping this claim.
+                if (earlier and reporting.get("version") != -1 and (not answered or earlier > 1 and not stamp)
+                        and (unanswered or _unproven_earlier_attempt(
+                            payload, row["attempts"], row["last_error"], _LEGACY_EDIT_NO_EFFECT))):
+                    payload[forwarding.EDIT_UNKNOWN] = True
+                    past = canonical_bot_id(payload.get("account_id"))
+                    if row["attempts"] == earlier == 1:
+                        past = past or canonical_bot_id(reporting.get("account_id"))
+                    if past:
+                        payload[forwarding.EDIT_ACCOUNT] = past
+                    else:
+                        payload.pop(forwarding.EDIT_ACCOUNT, None)
+                payload[REACTION_ATTEMPTS_MARKED] = row["attempts"] + 1
+                marked = _json(payload)
             updated = conn.execute(
                 """
                 UPDATE outbox
-                SET state='leased', lease_until=?, attempts=attempts+1, last_error='',
+                SET state=?, lease_until=?, attempts=attempts+1, last_error='',
                     payload_json=COALESCE(?, payload_json)
-                WHERE delivery_id=? AND (
-                    (state='pending' AND available_at<=?)
-                    OR (state='leased' AND lease_until<=?)
-                )
+                WHERE delivery_id=? AND state=?
                 """,
-                (now + max(1.0, lease_sec), marked, row["delivery_id"], now, now),
+                ("direct_leased" if conditional else "leased",
+                 now + max(1.0, lease_sec), marked, row["delivery_id"], state),
             )
             conn.commit()
             if updated.rowcount != 1:
@@ -1106,6 +1566,7 @@ class CustodyStore:
                 attempts=int(row["attempts"]) + 1,
                 previous_unanswered=unanswered,
                 unrecorded_attempt=unrecorded,
+                conditional=conditional,
             )
 
     def release_outbox(
@@ -1115,11 +1576,11 @@ class CustodyStore:
         held, args = _held_by(attempts)
         with self._connect() as conn:
             updated = conn.execute(
-                """
+                f"""
                 UPDATE outbox
-                SET state='pending', available_at=?, lease_until=0, last_error=?
-                WHERE delivery_id=? AND state='leased'
-                """ + held,
+                SET state={_OUTBOX_REQUEUE}, available_at=?, lease_until=0, last_error=?
+                WHERE delivery_id=? AND {held}
+                """,
                 (
                     time.time() + max(0.0, retry_after_sec),
                     str(reason)[:500],
@@ -1129,19 +1590,27 @@ class CustodyStore:
             )
             return updated.rowcount == 1
 
-    def hold_outbox(self, delivery_id: str, reason: str, *, attempts: Optional[int] = None, kind: str = "") -> bool:
+    def hold_outbox(
+        self,
+        delivery_id: str,
+        reason: str,
+        *,
+        attempts: Optional[int] = None,
+        kind: str = "",
+        retry_after_sec: float = 5.0,
+    ) -> bool:
         # A hold returns its attempt to the count; stamps for that attempt move with it. ``kind`` names the Host
         # answer type of a hold only the owner can end (host.OWNER_HOLD_KINDS), "" otherwise.
         held, args = _held_by(attempts)
-        due = time.time() + 5
+        due = time.time() + max(1.0, float(retry_after_sec))
         with self._connect() as conn:
             updated = conn.execute(
-                "UPDATE outbox SET state='pending',available_at=?,lease_until=0,hold_kind=?,hold_kind_due=?,"
+                f"UPDATE outbox SET state={_OUTBOX_REQUEUE},available_at=?,lease_until=0,hold_kind=?,hold_kind_due=?,"
                 "last_error=?,attempts=MAX(0,attempts-1),payload_json=CASE "
                 "WHEN json_extract(payload_json,?)=attempts "
                 "THEN json_set(payload_json,?,MAX(0,attempts-1),?,MAX(0,attempts-1)) "
                 "WHEN json_extract(payload_json,?)=attempts THEN json_set(payload_json,?,MAX(0,attempts-1)) "
-                "ELSE payload_json END WHERE delivery_id=? AND state='leased'" + held,
+                f"ELSE payload_json END WHERE delivery_id=? AND {held}",
                 (due, str(kind or ""), due, reason, _FILE_STAMP_PATH, _FILE_STAMP_PATH, _STAMP_PATH,
                  _STAMP_PATH, _STAMP_PATH, delivery_id, *args))
             return updated.rowcount == 1
@@ -1153,18 +1622,18 @@ class CustodyStore:
         held, args = _held_by(attempts)
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT payload_json FROM outbox WHERE delivery_id=? AND state='leased'" + held,
+            row = conn.execute(f"SELECT payload_json FROM outbox WHERE delivery_id=? AND {held}",
                                (delivery_id, *args)).fetchone() if state == "uncertain" else None
             payload = json.loads(row[0]) if row is not None else None
             if payload is not None:
                 payload["_terminal_outcome"] = "uncertain"
             updated = conn.execute(
-                """
+                f"""
                 UPDATE outbox
                 SET state='failed', lease_until=0, failed_at=?, last_error=?,
                     payload_json=COALESCE(?,payload_json)
-                WHERE delivery_id=? AND state='leased'
-                """ + held,
+                WHERE delivery_id=? AND {held}
+                """,
                 (time.time(), str(reason)[:500], _json(payload) if payload is not None else None,
                  delivery_id, *args),
             )
@@ -1180,7 +1649,7 @@ class CustodyStore:
         stored, when this attempt no longer holds the lease (the row was released or claimed again)."""
         with self._connect() as conn:
             updated = conn.execute(
-                "UPDATE outbox SET payload_json=? WHERE delivery_id=? AND state='leased' AND attempts=?",
+                f"UPDATE outbox SET payload_json=? WHERE delivery_id=? AND state IN {_OUTBOX_LEASED} AND attempts=?",
                 (_json(payload), delivery_id, int(attempts)),
             )
             return updated.rowcount == 1
@@ -1195,35 +1664,45 @@ class CustodyStore:
         with self._connect() as conn:
             updated = conn.execute(
                 "UPDATE outbox SET transfer_json=?, lease_until=MAX(lease_until, ?) "
-                "WHERE delivery_id=? AND state='leased' AND attempts=?",
+                f"WHERE delivery_id=? AND state IN {_OUTBOX_LEASED} AND attempts=?",
                 (_json(transfer), time.time() + max(0.0, lease_sec), delivery_id, int(attempts)),
             )
             return updated.rowcount == 1
 
     def checkpoint_outbox(self, delivery_id: str, payload: Dict[str, Any], *, report=None,
-                          sent: Optional[Sequence[Any]] = None, attempts: Optional[int] = None) -> bool:
+                          sent: Optional[Sequence[Any]] = None, attempts: Optional[int] = None,
+                          refresh: Optional[Sequence[Any]] = None) -> bool:
         """Retain confirmed text chunks before attempting the next provider call.
 
         ``sent`` remembers a just-confirmed own message: its exact creation receipt is what
         later identifies a reaction on it as a reaction on this bot's words. An album confirms
         several at once: then ``report`` and ``sent`` are lists, one entry per message. With
         ``attempts`` nothing at all is stored unless that attempt holds the row (``False``).
+        A ``sent`` row of 12 values also records the message's description for reposts
+        (forwarding.py). ``refresh`` is ``(account_id, chat_id, message_id, topic_id, forum, description)``: a
+        confirmed edit's new description of the message it changed, stored in the same commit
+        unless the recorded one is newer by Telegram's times. The owner bot's store keeps
+        neither (it never reposts).
         """
         reports = report if isinstance(report, list) else [report] if report else []
         rows = sent if isinstance(sent, list) else [sent] if sent else []
         held, args = _held_by(attempts)
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if refresh:
+                if not self.owner_bot and _remember_confirmed_edit(conn, refresh):
+                    payload = {**payload, forwarding.EDIT_REFRESHED: True}
             updated = conn.execute(
-                "UPDATE outbox SET payload_json=? WHERE delivery_id=? AND state='leased'" + held,
+                f"UPDATE outbox SET payload_json=? WHERE delivery_id=? AND {held}",
                 (_json(payload), delivery_id, *args),
             )
-            if attempts is not None and updated.rowcount != 1:
+            if (attempts is not None or refresh) and updated.rowcount != 1:
                 conn.rollback()
                 return False
             for row in rows:
                 if row:
-                    conn.execute(_REMEMBER_MESSAGE, row)
+                    described = len(row) == 12 and not self.owner_bot
+                    conn.execute(_REMEMBER_SOURCE if described else _REMEMBER_MESSAGE, row if described else row[:10])
             self._add_reports(conn, delivery_id, [entry for entry in reports if entry])
             conn.commit()
             return updated.rowcount == 1
@@ -1235,12 +1714,12 @@ class CustodyStore:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             updated = conn.execute(
-                """
+                f"""
                 UPDATE outbox
                 SET state='delivered', lease_until=0, delivered_at=?,
                     provider_receipt_json=?, last_error=''
-                WHERE delivery_id=? AND state='leased'
-                """ + held,
+                WHERE delivery_id=? AND {held}
+                """,
                 (time.time(), _json(provider_receipt), delivery_id, *args),
             )
             if attempts is not None and updated.rowcount != 1:
@@ -1265,17 +1744,59 @@ class CustodyStore:
 
     @staticmethod
     def _write_reports(conn, delivery_id, entries):
-        due = min((x["available_at"] for x in entries if not x["acked"]), default=0)
+        due = min((x["available_at"] for x in entries if not (x["acked"] or x.get("superseded"))), default=0)
         conn.execute("UPDATE outbox SET reports_json=?, report_due_at=? WHERE delivery_id=?", (_json(entries), due, delivery_id))
 
     def next_delivery_report(self):
+        now = time.time()
         with self._connect() as conn:
-            row = conn.execute("SELECT delivery_id,reports_json FROM outbox WHERE report_due_at>0 AND report_due_at<=? ORDER BY report_due_at LIMIT 1", (time.time(),)).fetchone()
-        if row:
-            for index, entry in enumerate(json.loads(row["reports_json"])):
-                if not entry["acked"] and entry["available_at"] <= time.time():
-                    return row["delivery_id"], index, entry["payload"]
+            row = conn.execute("SELECT delivery_id,reports_json FROM outbox "
+                               "WHERE report_due_at>0 AND report_due_at<=? ORDER BY report_due_at LIMIT 1", (now,)).fetchone()
+            if row:
+                delivery_id = row["delivery_id"]
+                entries = json.loads(row["reports_json"])
+                for index, entry in enumerate(entries):
+                    if entry["acked"] or entry.get("superseded") or entry["available_at"] > now:
+                        continue
+                    report = entry["payload"]
+                    if (report.get("message") or {}).get("method") == "editMessageCaption":
+                        return self._caption_report(conn, delivery_id, index, now)
+                    return delivery_id, index, report
         return None
+
+    def _caption_report(self, conn, delivery_id, index, now):
+        """Reconcile an obsolete pending report before handing any payload to the Host."""
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT payload_json,last_error,reports_json FROM outbox WHERE delivery_id=?",
+                           (delivery_id,)).fetchone()
+        entries = json.loads(row["reports_json"])
+        entry = entries[index]
+        if entry["acked"] or entry.get("superseded") or entry["available_at"] > now:
+            return delivery_id, index, None
+        payload = json.loads(row["payload_json"])
+        end, value = caption_recorded_end(payload, terminal_error=row["last_error"])
+        report = entry["payload"]
+        if not end:
+            return delivery_id, index, report
+        desired = (delivery_report(delivery_id, payload, part_id="0", state=end, receipt=value["result"])
+                   if end == "delivered" else delivery_report(delivery_id, payload, part_id="status", state=end, error=value))
+        if desired == report:
+            return delivery_id, index, report
+        entry["superseded"] = True
+        # An acknowledged Host key is immutable, even if it has an obsolete reason. Never claim we corrected it.
+        host_key = ("account_id", "part_id", "state")  # delivery_id is shared by all entries of this row
+        if desired and not any(
+            e["payload"] == desired and not e.get("superseded")
+            or e["acked"] and all(e["payload"][key] == desired[key] for key in host_key)
+            for e in entries
+        ):
+            entries.append({"payload": desired, "acked": False, "attempts": 0, "available_at": now, "error": ""})
+            index, report = len(entries) - 1, desired
+        else:
+            report = None
+        self._write_reports(conn, delivery_id, entries)
+        conn.commit()
+        return delivery_id, index, report
 
     def finish_delivery_report(self, delivery_id, index, *, error=""):
         with self._connect() as conn:
@@ -1301,10 +1822,75 @@ class CustodyStore:
             scope = SimpleNamespace(account_id=account_id, conversation_id=chat_id)
             return {"retained": False, "forum": _newest_chat_forum(conn, scope)}
 
-    def outbox_payload(self, delivery_id):
+    def caption_edit_target(self, account_id: str, chat_id: str, message_id: int, *,
+                            queued: str = "", original_delivery_id: str = "") -> Dict[str, Any]:
+        """Read the target and its indexed edit state; a worker's own row is not an earlier edit."""
         with self._connect() as conn:
-            row = conn.execute("SELECT payload_json FROM outbox WHERE delivery_id=?", (delivery_id,)).fetchone()
-        return json.loads(row[0]) if row else {}
+            conn.execute("BEGIN")
+            row = _retained_message(conn, account_id, chat_id, message_id)
+            if row is None:
+                return {"retained": False}
+            snapshot = forwarding.read_snapshot(row["source_json"])
+            send_media = _legacy_send_media(conn, original_delivery_id, row) if original_delivery_id else None
+            if send_media and snapshot and (forwarding.media_identity(send_media) != forwarding.media_identity(snapshot)
+                                            or send_media.get("album") != snapshot.get("album")):
+                send_media = None
+            own = bool(row["is_self"] or send_media)
+            edits = _message_edits(conn, account_id, chat_id, (message_id,)) if own else {}
+            return {"retained": True, "own": own, "topic_id": str(row["topic_id"] or ""),
+                    "snapshot": snapshot, "send_media": send_media,
+                    "edits": _edit_state(edits.get(message_id, ()), float(row["source_recorded_at"] or 0),
+                                         after=_outbox_lane(conn, queued))}
+
+    def forward_sources(self, account_id: str, chat_id: str, message_ids: Sequence[int], *,
+                        queued: str = "") -> Dict[int, Optional[Dict[str, Any]]]:
+        """forwarding.assess's records of these messages of one chat under one bot, read in one transaction.
+
+        Per message: ``None`` when this bot retains no row for it, else its ``topic_id``, its ``snapshot`` (``None``
+        when no current description is recorded), ``edits`` (_edit_state) and ``album_known``, the members of its album
+        this bot knows. ``queued`` is the repost row asking, from the outbox. A few indexed reads, whatever the
+        history: the messages by key, this bot's edits of the chosen IDs (including channel posts), each album once.
+        """
+        ids = [int(message_id) for message_id in message_ids]
+        records: Dict[int, Optional[Dict[str, Any]]] = {message_id: None for message_id in ids}
+        if not ids:
+            return records
+        marks = ",".join("?" * len(ids))
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            rows = {int(row["message_id"]): row for row in conn.execute(
+                "SELECT message_id, topic_id, media_group_id, source_json, source_recorded_at "
+                f"FROM telegram_messages WHERE account_id=? AND chat_id=? AND message_id IN ({marks})",
+                (str(account_id), str(chat_id), *ids))}
+            edits = _message_edits(conn, account_id, chat_id, ids)
+            after = _outbox_lane(conn, queued)
+            albums: Dict[str, List[int]] = {}
+            for message_id, row in rows.items():
+                album = str(row["media_group_id"] or "")
+                if album and album not in albums:
+                    albums[album] = [int(member[0]) for member in conn.execute(
+                        _ALBUM_MEMBERS, (str(account_id), str(chat_id), album))]
+                records[message_id] = {
+                    "topic_id": str(row["topic_id"] or ""),
+                    "snapshot": forwarding.read_snapshot(row["source_json"]),
+                    "edits": _edit_state(edits.get(message_id, ()), float(row["source_recorded_at"] or 0), after=after),
+                    "album_known": albums.get(album, []),
+                }
+            conn.execute("COMMIT")
+        return records
+
+    def outbox_request_record(self, delivery_id: str) -> Optional[tuple[Dict[str, Any], bool]]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT payload_json, state FROM outbox WHERE delivery_id=?", (delivery_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return json.loads(row["payload_json"]), row["state"] in ("direct_pending", "direct_leased")
+
+    def outbox_payload(self, delivery_id):
+        record = self.outbox_request_record(delivery_id)
+        return record[0] if record is not None else {}
 
     def delivery_receipt(self, delivery_id: str) -> Dict[str, Any]:
         with self._connect() as conn:
@@ -1315,6 +1901,7 @@ class CustodyStore:
             ).fetchone()
         if row is None:
             return {"state": "not_found"}
+        state = {"direct_pending": "pending", "direct_leased": "leased"}.get(row["state"], row["state"])
         payload = json.loads(row["payload_json"])
         reaction = payload.get("kind") == "operation" and payload.get("method") == "setMessageReaction"
         reporting = payload.get("_reporting") or {}
@@ -1322,34 +1909,69 @@ class CustodyStore:
         # accepted album's that ended uncertain, are in this same record. An answer stored without its message id (an
         # earlier version kept any ok) is shown apart, as stored, and confirms nothing.
         answers = stored_answers(payload)
+        provider_receipt = json.loads(row["provider_receipt_json"] or "{}")
+        error = str(row["last_error"])
+        note = ""
+        if payload.get("kind") == forwarding.FORWARD_KIND:
+            if answers is not None:
+                # A repost's new messages as its receipt names them, each once: never the repeated words or the files'
+                # handles again.
+                answers = ([forwarding.receipt_message(answer) for answer in forwarding.confirmed_messages(payload)],
+                           answers[1])
+            if state == "failed" and payload.get("_terminal_outcome") != "uncertain":
+                recorded, outcome = forwarding.recorded_end(payload, call_open=CALL_STARTED in payload)
+                if recorded:
+                    cause = "" if recorded == "delivered" else str(outcome)[:500]
+                    if recorded != state or cause != error:
+                        note = f"Read from this repost's own record ({recorded}); nothing is sent again."
+                    if recorded == "delivered":
+                        provider_receipt = provider_receipt or outcome
+                    state, error = recorded, cause
+        elif recorded_caption_edit(payload) and state in ("delivered", "failed"):
+            recorded, outcome = caption_recorded_end(payload, terminal_error=error)
+            if recorded == "delivered":
+                provider_receipt = outcome
+                if state != recorded:
+                    note = "Read from this caption edit's confirmed answer; nothing is sent again."
+                state, error = recorded, ""
+            elif recorded == "uncertain":
+                state, error = recorded, outcome
+            elif recorded == "failed":
+                state, error = recorded, outcome
         # The bytes a file send was queued with (0.12.1); a row queued earlier names only its path, unproven.
         files = [{"file_name": pathlib.PurePath(str(item["path"])).name, "source_path": str(item.get("source") or ""),
                   "copy_path": str(item["path"]), "sha256": str(item.get("sha256") or ""),
                   "size_bytes": item.get("size")} for item in outbox_files.records(payload)]
+        recorded_account = canonical_bot_id(payload.get(forwarding.EDIT_ACCOUNT) or payload.get("account_id"))
+        uncertain = payload.get("_terminal_outcome") == "uncertain" and not (
+            recorded_caption_edit(payload) and state == "delivered")
         return {
             # -1: the outbox has not yet asked this Host.
             **({"history_limitation": "Host history for reactions is unavailable: this receipt stays local."}
-               if reaction and (reporting.get("version") != -1 or row["state"] != "pending")
+               if reaction and (reporting.get("version") != -1 or state != "pending")
                and reporting.get("explicit_completion") != 1
                and not any(entry["acked"] for entry in json.loads(row["reports_json"])) else {}),
-            "state": "held" if row["state"] == "pending" and str(row["last_error"]).startswith("Held:") else "uncertain" if payload.get("_terminal_outcome") == "uncertain" else str(row["state"]),
+            **({"account_id": recorded_account} if recorded_account else {}),
+            "state": ("held" if state == "pending" and str(row["last_error"]).startswith("Held:")
+                      else "uncertain" if uncertain else state),
             "attempts": int(row["attempts"]),
             "queued_at": _timestamp(row["created_at"]),
             "delivered_at": _timestamp(row["delivered_at"]),
-            "provider_receipt": json.loads(row["provider_receipt_json"] or "{}"),
+            "provider_receipt": provider_receipt,
             **({"confirmed_messages": answers[0], **({"answers_without_message_id": answers[1]} if answers[1] else {})}
-               if answers is not None and row["state"] != "delivered" else {}),
+               if answers is not None and state != "delivered" else {}),
             **({"files": files} if files else {}),
             **_transfer_receipt(row["transfer_json"]),
-            "error": str(row["last_error"]),
+            "error": error,
+            **({"note": note} if note else {}),
             "delivery_reporting": payload.get("_reporting", {"version": 0, "status": "legacy_unconfirmed"}),
             "history_reports": json.loads(row["reports_json"]),
         }
 
-    def offered_groups(self, account_id: str) -> List[Dict[str, str]]:
+    def offered_groups(self, account_id: str, *, group_only: bool = False) -> List[Dict[str, str]]:
         """Connect choices of one bot; reads its chat projection, never message history."""
         with self._connect() as conn:
-            return discovery.offered_groups(conn, account_id)
+            return discovery.offered_groups(conn, account_id, group_only=group_only)
 
     def card_snapshot(self, now: Optional[float] = None, window_s: float = RECENT_PROBLEM_WINDOW_S) -> Dict[str, Any]:
         """Additive status facts for the Widgets card: recent terminal problems with their time, and every hold reason.
@@ -1388,15 +2010,18 @@ class CustodyStore:
 
         ``failed`` (_FAILED_PASS): failed rows, of them uncertain, recent failed, recent uncertain, and recent failed /
         uncertain confirmed in part; ``inbox_failed``: refused rows that are withheld reactions, refused rows (not
-        withheld) within the window; ``held``: each hold note with its count and kind.
+        withheld, nor left with an earlier owner bot) within the window, rows left with an earlier owner bot
+        (OWNER_BOT_CHANGED); ``held``: each hold note with its count and kind.
         """
         failed = tuple(int(value) for value in conn.execute(_FAILED_PASS, (since, since)).fetchone())
         inbox_failed = tuple(int(value) for value in conn.execute(
-            "SELECT IFNULL(SUM(last_error=?),0), IFNULL(SUM(last_error<>? AND failed_at>=?),0) FROM inbox "
-            "WHERE state='failed'", (REACTION_WITHHELD, REACTION_WITHHELD, since)).fetchone())
+            "SELECT IFNULL(SUM(last_error=?),0), IFNULL(SUM(last_error NOT IN (?,?) AND failed_at>=?),0), "
+            "IFNULL(SUM(last_error=?),0) FROM inbox WHERE state='failed'",
+            (REACTION_WITHHELD, REACTION_WITHHELD, OWNER_BOT_CHANGED, since, OWNER_BOT_CHANGED)).fetchone())
         # Each reason once, with the Host answer type it came from (hold_kind; a row held before 0.13.1 kept none).
         held = conn.execute(
-            f"SELECT last_error, COUNT(*), MAX({_HOLD_KIND}) FROM outbox WHERE state='pending' AND last_error LIKE 'Held:%' "
+            f"SELECT last_error, COUNT(*), MAX({_HOLD_KIND}) FROM outbox "
+            f"WHERE state IN {_OUTBOX_PENDING} AND last_error LIKE 'Held:%' "
             "GROUP BY last_error ORDER BY COUNT(*) DESC, last_error").fetchall()
         return {"failed": failed, "inbox_failed": inbox_failed, "held": held}
 
@@ -1419,8 +2044,8 @@ class CustodyStore:
         # The newest failed send of either kind, by the same order the two queries use.
         newest_send = max((row for row in (newest_failed, newest_uncertain) if row is not None),
                           key=lambda row: (row["failed_at"] or 0, row["rowid"]), default=None)
-        newest_in = one("SELECT failed_at, last_error FROM inbox WHERE state='failed' AND last_error<>? "
-                        "ORDER BY failed_at DESC, update_id DESC LIMIT 1", (REACTION_WITHHELD,))
+        newest_in = one("SELECT failed_at, last_error FROM inbox WHERE state='failed' AND last_error NOT IN (?,?) "
+                        "ORDER BY failed_at DESC, update_id DESC LIMIT 1", (REACTION_WITHHELD, OWNER_BOT_CHANGED))
         # Waiting updates whose last attempt failed, by where it stopped (_INBOX_RETRYING). The error shown is the
         # latest failed attempt's (by when it ended; rows whose end was not recorded come after, newest update first).
         handoff = one(
@@ -1476,7 +2101,7 @@ class CustodyStore:
 
     def _status_counts(self, conn: sqlite3.Connection, shared: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         shared = self._shared_facts(conn, time.time()) if shared is None else shared
-        failed, withheld = shared["failed"], shared["inbox_failed"][0]
+        failed, withheld, retired = shared["failed"], shared["inbox_failed"][0], shared["inbox_failed"][2]
         inbox = {
             str(row["state"]): int(row["count"])
             for row in conn.execute(
@@ -1511,12 +2136,14 @@ class CustodyStore:
                 "SELECT COUNT(DISTINCT event_id) FROM presence_work "
                 "WHERE role IN ('turn','child') AND state IN ('pending','leased')"
             ).fetchone()[0],
-            "inbox_failed": inbox.get("failed", 0) - withheld,
+            "inbox_failed": inbox.get("failed", 0) - withheld - retired,
             "reactions_withheld": withheld,
-            "outbox_waiting": outbox.get("pending", 0),
+            # The owner bot's store only: updates left with a bot the bridge no longer reads (OWNER_BOT_CHANGED).
+            **({"inbox_retired": retired} if self.owner_bot else {}),
+            "outbox_waiting": outbox.get("pending", 0) + outbox.get("direct_pending", 0),
             # The same held rows the card groups by reason (_shared_facts).
             "outbox_held": sum(int(row[1]) for row in shared["held"]),
-            "outbox_leased": outbox.get("leased", 0),
+            "outbox_leased": outbox.get("leased", 0) + outbox.get("direct_leased", 0),
             "outbox_delivered": outbox.get("delivered", 0),
             # The shared pass over the failed rows (_FAILED_PASS): all of them, and those whose outcome is unknown.
             "outbox_failed": failed[0] - failed[1],
@@ -1563,21 +2190,6 @@ class CustodyStore:
                 + """;
                 CREATE INDEX IF NOT EXISTS presence_work_ready_idx
                     ON presence_work(state, available_at, lease_until, created_at);
-                CREATE TABLE IF NOT EXISTS outbox(
-                    delivery_id TEXT PRIMARY KEY,
-                    payload_json TEXT NOT NULL,
-                    state TEXT NOT NULL CHECK(state IN ('pending','leased','delivered','failed')),
-                    attempts INTEGER NOT NULL DEFAULT 0,
-                    available_at REAL NOT NULL,
-                    lease_until REAL NOT NULL DEFAULT 0,
-                    created_at REAL NOT NULL,
-                    delivered_at REAL,
-                    failed_at REAL,
-                    provider_receipt_json TEXT NOT NULL DEFAULT '',
-                    last_error TEXT NOT NULL DEFAULT ''
-                );
-                CREATE INDEX IF NOT EXISTS outbox_ready_idx
-                    ON outbox(state, available_at, lease_until, created_at);
                 """
                 + discovery.GROUPS_TABLE
                 + ";"
@@ -1592,34 +2204,66 @@ class CustodyStore:
                 + _TYPING_TABLE
             )
             conn.execute("BEGIN IMMEDIATE")
-            columns = {r[1] for r in conn.execute("PRAGMA table_info(outbox)")}
-            if "reports_json" not in columns:
-                conn.execute("ALTER TABLE outbox ADD COLUMN reports_json TEXT NOT NULL DEFAULT '[]'")
-                conn.execute("ALTER TABLE outbox ADD COLUMN report_due_at REAL NOT NULL DEFAULT 0")
-            if "transfer_json" not in columns:
-                # A file request's last observation (record_transfer). No checkpoint or end of the row writes it.
-                conn.execute("ALTER TABLE outbox ADD COLUMN transfer_json TEXT NOT NULL DEFAULT ''")
-            conn.execute("CREATE INDEX IF NOT EXISTS outbox_reports_due ON outbox(report_due_at)")
+            self._ensure_outbox_schema(conn)
             inbox_columns = {r[1] for r in conn.execute("PRAGMA table_info(inbox)")}
             if "host_receipt_json" not in inbox_columns:
                 conn.execute("ALTER TABLE inbox ADD COLUMN host_receipt_json TEXT NOT NULL DEFAULT ''")
-            # 0.13.1: the status reads each kind's newest failed send by walking this index from the newest end,
-            # instead of reading the outcome mark of every failed row (measured: perf_status_read.py).
-            conn.execute("CREATE INDEX IF NOT EXISTS outbox_failed_idx ON outbox(state, failed_at)")
             # 0.13.1 marks and their stamps (see _STAGE): additive, with defaults, so 0.13.0's inserts still work.
-            outbox_columns = {r[1] for r in conn.execute("PRAGMA table_info(outbox)")}
-            for column, kind in (("hold_kind", "TEXT NOT NULL DEFAULT ''"), ("hold_kind_due", "REAL NOT NULL DEFAULT 0")):
-                if column not in outbox_columns:
-                    conn.execute(f"ALTER TABLE outbox ADD COLUMN {column} {kind}")
             for column, kind in (("last_stage", "TEXT NOT NULL DEFAULT ''"), ("last_stage_at", "REAL NOT NULL DEFAULT 0"),
-                                 ("last_stage_due", "REAL NOT NULL DEFAULT 0")):
+                                 ("last_stage_due", "REAL NOT NULL DEFAULT 0"),
+                                 ("place_binding_json", "TEXT NOT NULL DEFAULT ''")):
                 if column not in inbox_columns:
                     conn.execute(f"ALTER TABLE inbox ADD COLUMN {column} {kind}")
+            message_columns = {r[1] for r in conn.execute("PRAGMA table_info(telegram_messages)")}
+            for column, kind in _MESSAGE_SOURCE_COLUMNS:
+                if column not in message_columns:
+                    conn.execute(f"ALTER TABLE telegram_messages ADD COLUMN {column} {kind}")
+            typing_columns = {r[1] for r in conn.execute("PRAGMA table_info(typing_requests)")}
+            if "place_binding_json" not in typing_columns:
+                conn.execute("ALTER TABLE typing_requests ADD COLUMN place_binding_json TEXT NOT NULL DEFAULT ''")
             if "role" not in {r[1] for r in conn.execute("PRAGMA table_info(presence_work)")}:
                 self._key_work_by_reference(conn)
             conn.commit()
             self._import_legacy_offset(conn)
         discovery.backfill_legacy(self._connect)
+
+    @staticmethod
+    def _ensure_outbox_schema(conn: sqlite3.Connection) -> None:
+        """Widen the outbox CHECK in the setup transaction; preserve rowids and retained receipts."""
+        table = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='outbox'").fetchone()
+        if table is None:
+            conn.execute(_OUTBOX_TABLE.format(name="outbox"))
+        else:
+            # These are the existing additive upgrades, independent of the state CHECK.
+            columns = {r[1] for r in conn.execute("PRAGMA table_info(outbox)")}
+            for column, definition in (
+                ("reports_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("report_due_at", "REAL NOT NULL DEFAULT 0"),
+                ("transfer_json", "TEXT NOT NULL DEFAULT ''"),
+                ("hold_kind", "TEXT NOT NULL DEFAULT ''"),
+                ("hold_kind_due", "REAL NOT NULL DEFAULT 0"),
+            ):
+                if column not in columns:
+                    conn.execute(f"ALTER TABLE outbox ADD COLUMN {column} {definition}")
+            if "'direct_pending'" not in table[0]:
+                fields = (
+                    "rowid, delivery_id, payload_json, state, attempts, available_at, lease_until, created_at, "
+                    "delivered_at, failed_at, provider_receipt_json, last_error, reports_json, report_due_at, "
+                    "transfer_json, hold_kind, hold_kind_due"
+                )
+                conn.execute(_OUTBOX_TABLE.format(name="outbox_with_direct_states"))
+                conn.execute(f"INSERT INTO outbox_with_direct_states({fields}) SELECT {fields} FROM outbox")
+                conn.execute("DROP TABLE outbox")
+                conn.execute("ALTER TABLE outbox_with_direct_states RENAME TO outbox")
+        conn.execute("CREATE INDEX IF NOT EXISTS outbox_ready_idx "
+                     "ON outbox(state, available_at, lease_until, created_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS outbox_reports_due ON outbox(report_due_at)")
+        # 0.13.1: the status reads each kind's newest failed send by walking this index from the newest end,
+        # instead of reading the outcome mark of every failed row (measured: perf_status_read.py).
+        conn.execute("CREATE INDEX IF NOT EXISTS outbox_failed_idx ON outbox(state, failed_at)")
+        # 0.15.1: replace the text-only partial index; older readers can recreate their own after rollback.
+        conn.execute(_OUTBOX_EDITS_INDEX)
+        conn.execute("DROP INDEX IF EXISTS outbox_message_edits")
 
     @staticmethod
     def _key_work_by_reference(conn: sqlite3.Connection) -> None:
@@ -1714,6 +2358,16 @@ def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+def _parse_optional_dict(raw: Any) -> Optional[Dict[str, Any]]:
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
 def _card_error(row: Any, state: str) -> Optional[Dict[str, Any]]:
     return {"at": _timestamp(row["failed_at"]), "state": state, "text": str(row["last_error"] or "")} if row else None
 
@@ -1767,6 +2421,10 @@ def _anchor_message_id(
 
 
 def _reply_payload(event: Dict[str, Any], text: str, reply_to: Any = None) -> Dict[str, Any]:
+    """An automatic or deferred answer to ``event``. It keeps the bot the event came through, and the owner bot's
+    exact place connection, so it is sent by that bot on that connection or not at all, never through another
+    (runtime._ensure_pinned_account): for either bot and from any caller. A row an earlier version queued without a
+    bot stays as it is, neither migrated nor guessed."""
     payload: Dict[str, Any] = {
         "kind": "message",
         "chat_id": str(event.get("conversation_id") or ""),
@@ -1775,6 +2433,12 @@ def _reply_payload(event: Dict[str, Any], text: str, reply_to: Any = None) -> Di
         "_rendered_chunks": prepare_text(str(text)),
         "_reporting": event.get("_reporting", {"version": 0}),
     }
+    account_id = canonical_bot_id(event.get("account_id"))
+    if account_id:
+        payload["account_id"] = account_id
+    place_binding = event.get("_place_binding")
+    if isinstance(place_binding, dict):
+        payload["_place_binding"] = dict(place_binding)
     thread_id = str(event.get("thread_id") or "").strip()
     if thread_id:
         payload["topic_id"] = thread_id

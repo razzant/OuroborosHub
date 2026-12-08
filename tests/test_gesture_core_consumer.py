@@ -83,7 +83,7 @@ def test_only_a_core_that_knows_gestures_offers_the_reaction_door(facts):
     if facts["knows_gesture"]:
         assert facts["gesture_doors"] == GESTURES
         assert "gesture: ext_" in speak["slack-bridge"] and "channel=C1, ts=1712.5)" in speak["slack-bridge"]
-        assert "chat_id=55, message_id=7)" in speak["telegram-bot"]
+        assert "chat_id=55, account_id=9, message_id=7)" in speak["telegram-bot"]
         for line in speak.values():
             assert "words: ext_" in line and "A gesture is a response, not speech." in line
     else:
@@ -91,9 +91,9 @@ def test_only_a_core_that_knows_gestures_offers_the_reaction_door(facts):
         for line in speak.values():  # its own older wording of the word doors, and no reaction door
             assert "gesture" not in line and "_send (" in line
             assert not any(name in line for names in GESTURES.values() for name in names)
-    # The word doors are unchanged, and no reaction tool is counted among them.
+    # A repost is a word door like a send; no reaction tool is counted among them.
     assert facts["send_doors"] == {"slack-bridge": ["slack_file_upload", "slack_message_edit", "slack_send"],
-                                   "telegram-bot": ["telegram_send"]}
+                                   "telegram-bot": ["telegram_forward", "telegram_send"]}
 
 
 def test_the_place_guard_holds_every_reaction_door_outside_an_active_acting_place(facts):

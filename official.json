@@ -26,7 +26,7 @@
       "recommended": false
     },
     {
-      "digest": "5f49593e46c8471eb6a65c2c09a08923c3d12b92d49f9c18ac9bd5a87a906d5c",
+      "digest": "e8ace0e176bb0766353e05a6dfc5180b5e587981bdd9dc5418217e32d2c02729",
       "name": "calendar",
       "recommended": false
     },
@@ -36,12 +36,12 @@
       "recommended": true
     },
     {
-      "digest": "d37dbb1de24ed4efdab5703d1e7398dd865cac8047858fc582cba4995bf92185",
+      "digest": "ac7f80b2bd5669221b79a00d0be39b79a1b9ea3595a534c5426b99e6f6cb676c",
       "name": "claudexor_quotas",
       "recommended": false
     },
     {
-      "digest": "890d0acfb25d40d481684863ce8d1e75cacd4a54908c7aabe2d2f08ec2653a22",
+      "digest": "a3c3094c03b155902efe288acdb3dc05d15558324e6d6eea4ab656134e3ddee8",
       "name": "confluence",
       "recommended": false
     },
@@ -61,7 +61,7 @@
       "recommended": false
     },
     {
-      "digest": "23ee0c22ae983f0473be59ebb4b98c5e01facfad4efcf5e9ba1e92e1958eada5",
+      "digest": "d7e2a787fd989d1bde5feaf5bc019026a24328322d79865b4c69614ae945348f",
       "name": "email-presence",
       "recommended": false
     },
@@ -71,7 +71,7 @@
       "recommended": false
     },
     {
-      "digest": "f7332f5fc9bb2d84e98a71bd594de62f8fc3ee215cba7e72a9a8988be73e20b3",
+      "digest": "223d686abb3b4897a2019f7751d6de98cae5d11d8aad103504ce0499d82ab5dd",
       "name": "google-workspace",
       "recommended": false
     },
@@ -86,7 +86,7 @@
       "recommended": true
     },
     {
-      "digest": "6f794bfd8aee4c179d756863e5a6893746281ab5348328fb075b64bbe172f07c",
+      "digest": "89b8e0cf2fc25feac16a16f7e31e955c0d6b25644413c86065b3e13946e2fe32",
       "name": "office_reader",
       "recommended": true
     },
@@ -106,7 +106,7 @@
       "recommended": false
     },
     {
-      "digest": "9d3b3e7f12370414dc996cfa03a05a78a7a5ab4dcbe6e18d24a924b86e23b8d5",
+      "digest": "280a9831abd08e3b7bd2270f2c1784dd6bfce132a8022da68227c8aea2e51f16",
       "name": "slack-bridge",
       "recommended": false
     },
@@ -116,7 +116,7 @@
       "recommended": true
     },
     {
-      "digest": "d97ebb2d50f21dee4e4ddf9f3b3d841fb37c0babdbf6e72bd57640dff731b4c9",
+      "digest": "1a1475aa8eadb296cfb12f3c1488f4e7e6f955746cedc3f18325b844553227c3",
       "name": "telegram-bot",
       "recommended": false
     },

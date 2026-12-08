@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.13.1
+
+- A file upload that Slack refuses with `missing_scope` now says which scope in its receipt:
+  `slack_receipt` keeps the `needed` and `provided` lists Slack sent with that slot or completion
+  answer, inside that attempt's `failure`, with a short `hint`. Before, only the error code was
+  kept. A list Slack did not send, or one holding anything but scope names, is omitted; nothing
+  is taken from the app manifest. `needed`, `provided` and `hint` are the only new fields in
+  `failure`. What receipts kept before is unchanged: a failed attempt can still carry `file_id`
+  and `acknowledged_length` outside `failure`, and a successful completion's whole Slack JSON
+  answer stays under `provider_result`. No scope, permission, outcome or retry rule changes, and
+  receipts recorded earlier read as before.
+
 ## 1.13.0
 
 - The Widgets card is redrawn as one surface (a module `widget.js`). Its first line says whether

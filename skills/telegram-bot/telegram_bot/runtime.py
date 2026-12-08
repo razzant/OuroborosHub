@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import pathlib
 import re
 import sqlite3
@@ -13,17 +14,68 @@ from dataclasses import replace
 from time import monotonic
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Protocol, Sequence, Tuple
 
-from . import outbox_files
-from .api import (MEDIA_METHODS, TelegramClient, TelegramApiError, TelegramFileTooLarge, TelegramFileUnavailable,
-                  TelegramRequestNotSent, TelegramTokenMalformed, _split_text)
-from .delivery import (REACTION_HISTORY_UNAVAILABLE, REACTION_REPORT_UNREADABLE, delivery_report,
-                       is_reaction_report, names_message, reaction_receipt, typed_reaction_report)
-from .formatting import prepare_text, prepare_caption
-from .custody import (CALL_STARTED, REACTION_WITHHELD, CustodyStore, InboxLease, OutboxLease, _chat_forum,
-                      recorded_calls)
-from .discovery import group_sightings
+from . import forwarding, outbox_files
+from .api import (
+    MEDIA_METHODS,
+    TelegramApiError,
+    TelegramClient,
+    TelegramFileTooLarge,
+    TelegramFileUnavailable,
+    TelegramRequestNotSent,
+    TelegramTokenMalformed,
+    _split_text,
+)
+from .custody import (
+    CALL_STARTED,
+    OWNER_BOT_CHANGED,
+    REACTION_WITHHELD,
+    CustodyStore,
+    InboxLease,
+    OutboxLease,
+    _chat_forum,
+    caption_recorded_end,
+    private_text_edit,
+    recorded_calls,
+    recorded_caption_edit,
+    recorded_owner_mutation,
+)
+from .delivery import (
+    REACTION_HISTORY_UNAVAILABLE,
+    REACTION_REPORT_UNREADABLE,
+    delivery_report,
+    is_reaction_report,
+    names_message,
+    reaction_receipt,
+    typed_reaction_report,
+)
+from .discovery import feed_sighting, group_sightings
 from .events import parse_telegram_update, too_large_marks, too_large_note
-from .host import PresenceHostHTTPError, PresenceSubmission, PresenceWorkResult
+from .formatting import prepare_caption, prepare_text
+from .host import (
+    HOLD_PLACE_NOT_CONNECTED,
+    HoldNote,
+    PLACE_POLICY_UNREAD,
+    PresenceHostHTTPError,
+    PresenceSubmission,
+    PresenceWorkResult,
+)
+from .owner_feed import (
+    HOLD_ACCOUNT_MISMATCH,
+    HOLD_AUTH_UNAVAILABLE,
+    HOLD_BINDING_CHANGED,
+    HOLD_RELAY_BUSY,
+    OwnerFeedClient,
+    OwnerFeedError,
+    RELAY_API_SERVER,
+    RelayDownloadTimeout,
+    RelayRefusalError,
+    SOURCE_OWNER_BOT,
+    SOURCE_STANDALONE,
+    canonical_bot_id,
+    feed_item_place_binding,
+    normalize_place_binding,
+    token_bot_id_prefix,
+)
 from .settings import load_settings
 
 
@@ -57,19 +109,95 @@ _TYPING_CAP_SECONDS = 120.0
 # names no bot (401, 404), or a flood wait (429). With a request proved never to have left (api.TelegramRequestNotSent),
 # only these let the same call be made again; any other outcome of a send call ends its row uncertain.
 _NOT_PERFORMED = frozenset({400, 401, 403, 404, 429})
+# The relay's 403 refusals, made before any provider call (wire v2). A hold waits for something that can change (a
+# Silent place, groups Off, the bridge restarting, a busy relay) and uses no attempt; the rest end the row unsent.
+_RELAY_HOLD_REFUSALS = frozenset({
+    "place_not_active",
+    "not_connected",
+    "feed_off",
+    "account_mismatch",
+    "bridge_not_ready",
+    "busy",
+    "auth_unavailable",
+    "feed_unavailable",
+})
+# ``binding_changed``: the connection the row was bound to was disconnected or connected again, which never undoes
+# itself (a new connection has a new revision), so the row ends instead of waiting for ever.
+_RELAY_TERMINAL_REFUSALS = frozenset({
+    "method_not_allowed",
+    "argument_not_allowed",
+    "file_not_offered",
+    "file_missing",
+    "file_changed",
+    "auth_blocked",
+    "connector_mismatch",
+    "binding_changed",
+})
+# A download whose connection ended (binding_changed, or its place gone: not_connected on a read) settles its
+# attachment as not received, so the event reaches Ouroboros, which answers for that connection, and never loops.
+_RELAY_DOWNLOAD_TERMINAL_REFUSALS = frozenset({
+    "method_not_allowed",
+    "argument_not_allowed",
+    "file_not_offered",
+    "file_missing",
+    "file_changed",
+    "binding_changed",
+    "not_connected",
+})
+_MODERATION_METHODS = {
+    "delete_message": "deleteMessage",
+    "restrict_member": "restrictChatMember",
+    "ban_member": "banChatMember",
+    "unban_member": "unbanChatMember",
+}
 # A file request's observation (telegram_receipt's transfer) is stored at most this often while its bytes move, and at
 # once when its phase changes or it ends. Each store keeps the row's lease at least _UPLOAD_LEASE_SECONDS from then.
 _TRANSFER_RECORD_SECONDS = 1.0
 _UPLOAD_LEASE_SECONDS = 300.0
+# The condition telegram_send keeps in a conditional row (Ouroboros's whole owner direct-chat condition). It is read
+# only for a lease of the queue's conditional class (OutboxLease.conditional), never from a tool argument.
+OWNER_DM = "_owner_dm"
+# A conditional row without a usable current bot or private-chat check: unsent, held and rechecked.
+OWNER_DM_WAITS = "Held: This waits for the same bot and your confirmed direct chat."
 
 
 class PlaceHeld(RuntimeError):
     """Unsent custody waits for the current place policy, without a provider failure."""
 
 
+class RetiredTarget(RuntimeError):
+    """The retained bot, place connection or owner confirmation cannot be used again. The still-unsent remainder
+    ends failed, without rebinding the row or changing what earlier parts confirmed."""
+
+
 def _hold_kind(exc: PlaceHeld) -> str:
     """The Host answer's type a hold came from (host.HoldNote.kind), "" for an ordinary pause."""
     return str(getattr(exc.args[0], "kind", "") or "") if exc.args else ""
+
+
+def _relay_hold_kind(refusal: str) -> str:
+    if refusal == "account_mismatch":
+        return HOLD_ACCOUNT_MISMATCH
+    if refusal == "not_connected":
+        return HOLD_PLACE_NOT_CONNECTED
+    if refusal == "busy":
+        return HOLD_RELAY_BUSY
+    if refusal == "auth_unavailable":
+        return HOLD_AUTH_UNAVAILABLE
+    return ""
+
+
+def _relay_hold_retry_after(exc: RelayRefusalError) -> float:
+    if exc.retry_after is not None:
+        return max(1.0, float(exc.retry_after))
+    if exc.relay_refusal == "busy":
+        return 1.0
+    return 5.0
+
+
+def _record_outbox_calls(payload: Dict[str, Any], *, is_owner_bot: bool) -> bool:
+    """Whether an outbox row records CALL_STARTED before dispatch and settles from its durable record."""
+    return recorded_calls(payload) or recorded_caption_edit(payload) or (is_owner_bot and recorded_owner_mutation(payload))
 
 
 class AlbumIncomplete(TelegramApiError):
@@ -83,6 +211,16 @@ class UnconfirmedSend(RuntimeError):
 
     def __init__(self, method: str):
         super().__init__(f"Telegram {method} answered ok without the message it created (no message_id)")
+
+
+class ForwardEnded(RuntimeError):
+    """A repost that is settled without repeating every chosen message: refused before its call (its source changed
+    or is unusable now), refused by Telegram (400, 403), or answered with fewer messages than were chosen. The row ends
+    failed with these words; what Telegram confirmed stays delivered in its record, and nothing is tried again."""
+
+
+class EditAccountUncertain(RuntimeError):
+    """An unanswered private edit cannot be retried on a different or unestablished bot."""
 
 
 class LeaseLost(RuntimeError):
@@ -109,6 +247,13 @@ class PresenceSubmitter(Protocol):
 BOT_NOT_RUNNING = "Telegram bot not running"
 BOT_TOKEN_MISSING = "Bot token missing"
 BOT_UNCONFIRMED = "Bot identity is unconfirmed; check the transport status"
+BOT_CONFLICT_WITH_OWNER = "Same bot as your personal Telegram chat; polling paused"
+# A held row's words while the standalone bot waits to contact Telegram (TelegramTransportRuntime._wait).
+_WAIT_FOR_HOST = "Waiting for Ouroboros to answer before this bot contacts Telegram."
+_WAIT_FOR_CLAIM = "Waiting for Ouroboros to confirm this bot may be used here."
+_WAIT_CONFLICT = "This token is your own Telegram bot's, which Ouroboros reads itself; nothing is sent with it here."
+_WAIT_TOKEN_CHANGED = "The bot token changed; the new one is confirmed first."
+_WAIT_UNNAMED = "Telegram did not say which bot this token is; it is asked again."
 
 
 # Where a poll attempt stopped (``poll_stage``): confirming the bot (getMe, and recording the bot it names), asking
@@ -130,6 +275,8 @@ def _poll_failure(exc: Exception, stage: str) -> str:
         return "local"
     if isinstance(exc, TelegramTokenMalformed):
         return "token_format"
+    if isinstance(exc, OwnerFeedError):
+        return "local"
     if isinstance(exc, TelegramApiError):
         if exc.error_code in _TOKEN_REFUSED:
             return "token"
@@ -147,7 +294,7 @@ _ERROR_SOURCES = (
 
 
 def _error_source() -> str:
-    """``outbound``, ``inbound`` or ``polling`` (the getUpdates loop runs in run() itself); ``""`` off the loop."""
+    """``outbound``, ``inbound`` or ``polling`` (the getUpdates/feed loop runs in run() itself); ``""`` off the loop."""
     try:
         task = asyncio.current_task()
     except RuntimeError:
@@ -184,31 +331,54 @@ class TelegramTransportRuntime:
         submitter: PresenceSubmitter,
         client_factory: Callable[[str], TelegramClient] = TelegramClient,
         inbox_workers: int = 2,
+        source_mode: str = SOURCE_STANDALONE,
+        settings_dir: Optional[pathlib.Path] = None,
+        owner_feed: Optional[OwnerFeedClient] = None,
+        relay_transport_factory: Optional[Callable[[str, pathlib.Path], Any]] = None,
+        store_lazy: bool = False,
+        capability_source: Optional[Callable[[], Any]] = None,
     ):
         self.state_dir = pathlib.Path(state_dir)
-        self.store = CustodyStore.shared(self.state_dir / "custody.sqlite3")
+        self._settings_dir = pathlib.Path(settings_dir) if settings_dir is not None else self.state_dir
+        self.source_mode = str(source_mode or SOURCE_STANDALONE)
+        self._store_path = self.state_dir / "custody.sqlite3"
+        self._store: Optional[CustodyStore] = (
+            None if store_lazy else CustodyStore.shared(self._store_path, owner_bot=self.is_owner_bot))
         self.token_provider = token_provider
         self.logger = logger
         self.submitter = submitter
         self.client_factory = client_factory
+        self.owner_feed = owner_feed
+        self.relay_transport_factory = relay_transport_factory
+        self._capability_source = capability_source
         self.inbox_workers = max(1, min(8, int(inbox_workers)))
         self._stopping = False
         self._stop_event: Optional[asyncio.Event] = None
         self._client: Optional[TelegramClient] = None
         self._client_token = ""
+        self._conflict_token = ""
+        self._conflict_bot_id = ""
+        # Why _ready_client gave no client while the token is set (arbitration with the owner's own bot): a wait that
+        # holds a worker's row without using an attempt, never "token unavailable". "" when it gave one or no token.
+        self._ready_wait = ""
         self._client_lock: Optional[asyncio.Lock] = None
         self._run_task: Optional[asyncio.Task[Any]] = None
         self._bot_id = ""
         self._bot_username = ""
         self._bot_label = "not connected"
         self._runtime_state = "not_started"
+        self._feed_observed = False
+        self._feed_enabled = False
+        self._feed_reason = ""
+        self._off_account_id = ""
+        self._owner_identity: Optional[Dict[str, Any]] = None
+        self._invite_url = ""
         self._last_error = ""
         # Telegram's yes that the store could not take yet, by delivery id. See _keep_known_reaction.
         self._unrecorded_reactions: Dict[str, Dict[str, Any]] = {}
-        # When getUpdates last answered: evidence that a download failing meanwhile is that file's own trouble.
+        # When getUpdates/feed last answered: evidence that a download failing meanwhile is that file's own trouble.
         self._provider_ok_at = 0.0
-        # The last COMPLETED poll attempt and the token it ran with: "ok" only once its answer was recorded. The card
-        # is green only after such an answer for the token configured now; an attempt still waiting proves nothing.
+        # The last COMPLETED poll attempt and the token/account it ran with: "ok" only once its answer was recorded.
         self._poll_attempt: Dict[str, Any] = {}
         # Guards the link facts the status reads together (bot identity, its token, runtime state, poll attempt):
         # the status route reads them off the event loop thread, so one answer never mixes two bots.
@@ -217,31 +387,57 @@ class TelegramTransportRuntime:
         self._typing_sent_at: Dict[Tuple[str, str], float] = {}
         self._delivered_at: Dict[Tuple[str, str], float] = {}
 
+    @property
+    def is_owner_bot(self) -> bool:
+        return self.source_mode == SOURCE_OWNER_BOT
+
+    @property
+    def store_exists(self) -> bool:
+        return self._store is not None or self._store_path.is_file()
+
+    @property
+    def store(self) -> CustodyStore:
+        if self._store is None:
+            self._store = CustodyStore.shared(self._store_path, owner_bot=self.is_owner_bot)
+        return self._store
+
+    @store.setter
+    def store(self, value: CustodyStore) -> None:
+        self._store = value
+
+    def _start_workers(self, workers: List[asyncio.Task[Any]]) -> None:
+        if workers:
+            return
+        # Single owner per state dir and no worker of this runtime has started,
+        # so any leased row is stale (see CustodyStore.release_own_leases).
+        released = self.store.release_own_leases()
+        if any(released.values()):
+            self._log("info", f"telegram-bot: released stale leases {released}")
+        self.store.clear_typing()  # a "typing…" request never outlives the runtime that would show it
+        for index in range(self.inbox_workers):
+            workers.append(asyncio.create_task(
+                self._inbox_worker(), name=f"telegram-presence-inbox-{index}"
+            ))
+        workers.append(
+            asyncio.create_task(self._work_worker(), name="telegram-presence-work")
+        )
+        workers.append(
+            asyncio.create_task(self._outbox_worker(), name="telegram-presence-outbox")
+        )
+        workers.append(asyncio.create_task(self._typing_worker(), name="telegram-presence-typing"))
+
     async def run(self) -> None:
         self._stopping = False
         self._stop_event = asyncio.Event()
         self._client_lock = asyncio.Lock()
         self._run_task = asyncio.current_task()
-        workers = []
+        workers: List[asyncio.Task[Any]] = []
         try:
-            # Single owner per state dir and no worker of this runtime has started,
-            # so any leased row is stale (see CustodyStore.release_own_leases).
-            released = self.store.release_own_leases()
-            if any(released.values()):
-                self._log("info", f"telegram-bot: released stale leases {released}")
-            self.store.clear_typing()  # a "typing…" request never outlives the runtime that would show it
-            for index in range(self.inbox_workers):
-                workers.append(asyncio.create_task(
-                    self._inbox_worker(), name=f"telegram-presence-inbox-{index}"
-                ))
-            workers.append(
-                asyncio.create_task(self._work_worker(), name="telegram-presence-work")
-            )
-            workers.append(
-                asyncio.create_task(self._outbox_worker(), name="telegram-presence-outbox")
-            )
-            workers.append(asyncio.create_task(self._typing_worker(), name="telegram-presence-typing"))
-            await self._poll_loop()
+            if self.is_owner_bot:
+                await self._feed_loop(workers)
+            else:
+                self._start_workers(workers)
+                await self._poll_loop()
         finally:
             self._stopping = True
             if self._stop_event is not None:
@@ -249,10 +445,14 @@ class TelegramTransportRuntime:
             for task in workers:
                 task.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
-            self._runtime_state = "stopped"
-            self._run_task = None
+            with self._facts_lock:
+                self._runtime_state = "stopped"
+                self._run_task = None
+            if self.is_owner_bot and isinstance(self.owner_feed, OwnerFeedClient):
+                self.owner_feed.connection_identity = None
             # The workers' releases are committed; a later run or status read opens it again.
-            self.store.close()
+            if self._store is not None:
+                self._store.close()
 
     def stop(self) -> None:
         self._stopping = True
@@ -260,40 +460,112 @@ class TelegramTransportRuntime:
             self._stop_event.set()
         if self._run_task is not None and not self._run_task.done():
             self._run_task.cancel()
-        else:
+        elif self._store is not None:
             # Nothing runs to close it on its way out, as in a pooled worker, whose runtime never starts.
-            self.store.close()
+            self._store.close()
 
     def confirmed_bot(self) -> Tuple[str, str]:
-        """The bot id getMe confirmed for the token configured now, else ``""`` and why not.
+        """The bot id confirmed for this runtime now, else ``""`` and why not.
 
-        Local and without network. A token changed while getUpdates is held is
+        Local and without network. For standalone B, a token changed while getUpdates is held is
         another bot until getMe answers for it, so the earlier identity is not reused.
         """
+        if self.is_owner_bot:
+            with self._facts_lock:
+                if self._run_task is None:
+                    return "", BOT_NOT_RUNNING
+                if self._feed_enabled and _BOT_ID.fullmatch(self._bot_id):
+                    return self._bot_id, ""
+                return "", self._feed_reason or BOT_UNCONFIRMED
         token = str(self.token_provider() or "").strip()
         with self._facts_lock:
+            if self._run_task is not None and self._standalone_conflict(token):
+                return "", BOT_CONFLICT_WITH_OWNER
             return _confirmed(self._run_task is not None, token, self._client_token, self._bot_id)
 
+    def _standalone_conflict(self, token: str) -> bool:
+        if token:
+            return self._runtime_state == "conflict_with_owner_bot" and token == self._conflict_token
+        identity = getattr(self.owner_feed, "connection_identity", None)
+        return identity is not None and identity.connector_token_held is True
+
     def recorded_bot(self) -> str:
-        """The bot getMe last confirmed for the token configured now, whichever process's runtime asked.
+        """The bot last confirmed for this profile, whichever process's runtime asked.
 
         For tools, which also run in pooled workers whose runtime never starts. ``confirmed_bot``
         stays this runtime's own answer, which the status route reports as not running there.
         """
+        if self.is_owner_bot:
+            with self._facts_lock:
+                if self._feed_enabled and _BOT_ID.fullmatch(self._bot_id):
+                    return self._bot_id
+            if not self.store_exists:
+                return ""
+            try:
+                record = self.store.confirmed_owner_bot()
+            except (sqlite3.Error, OSError):
+                return ""
+            return canonical_bot_id(record.get("account_id") if isinstance(record, dict) else "")
         return self.store.confirmed_account(str(self.token_provider() or "").strip())
 
     def status_snapshot(self, custody: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """The runtime's status facts. The token is read once; the bot, its state, the poll attempt and the
+        """The runtime's status facts. The token/account is read once; the bot, its state, the poll attempt and the
         confirmed account (``confirmed_account``/``confirmed_reason``, as confirmed_bot() answers) come from one
         consistent read of the runtime, so the route never pairs one bot's name or result with another's chats."""
-        custody = self.store.status_snapshot() if custody is None else custody
+        if custody is None:
+            custody = self.store.status_snapshot() if (not self.is_owner_bot or self.store_exists) else {}
+        if self.is_owner_bot:
+            with self._facts_lock:
+                state, label, attempt = self._runtime_state, self._bot_label, self._poll_attempt
+                feed_enabled, feed_reason, invite_url = self._feed_enabled, self._feed_reason, self._invite_url
+                if self._run_task is None:
+                    account, reason = "", BOT_NOT_RUNNING
+                elif feed_enabled and _BOT_ID.fullmatch(self._bot_id):
+                    account, reason = self._bot_id, ""
+                else:
+                    account, reason = "", feed_reason or BOT_UNCONFIRMED
+                identity = getattr(self.submitter, "connector_identity", {})
+            error_text, error_at, error_source = self._last_error_record
+            host = self._effective_host_record()
+            return {
+                "runtime_state": state,
+                "bot_label": label,
+                "confirmed_account": account,
+                "confirmed_reason": reason,
+                "feed_enabled": feed_enabled,
+                "feed_reason": feed_reason,
+                "invite_url": invite_url,
+                **({"identity": identity} if account and identity else {}),
+                "last_error": error_text,
+                "delivery_reporting": host["status"] or "unsupported",
+                "presence_continuation_version": host["continuation_version"],
+                "reaction_context": "available" if host["reaction_context"] == 1 else "update_required",
+                "reaction_history": "available" if host["explicit_completion"] == 1 else "update_required",
+                "last_event_at": custody.get("last_event_at", ""),
+                "last_delivery_at": custody.get("last_delivery_at", ""),
+                "last_error_at": _iso(error_at),
+                "last_error_source": error_source,
+                "provider_ok_at": _iso(self._provider_ok_at),
+                "host_checked": host["status"] in {"supported", "unsupported"},
+                "host_checked_at": _iso(host["checked_at"] or 0.0),
+                "host_unasked": host["unasked"],
+                "places_version": host["places_version"],
+                **_poll_facts(attempt, account),
+            }
         try:
             token = str(self.token_provider() or "").strip()
         except Exception:
             token = ""
         with self._facts_lock:
             state, label, attempt = self._runtime_state, self._bot_label, self._poll_attempt
-            account, reason = _confirmed(self._run_task is not None, token, self._client_token, self._bot_id)
+            wait = self._ready_wait
+            if self._run_task is not None and self._standalone_conflict(token):
+                state = "conflict_with_owner_bot"
+                account, reason = "", BOT_CONFLICT_WITH_OWNER
+            else:
+                if state == "conflict_with_owner_bot":
+                    state = "not_started"
+                account, reason = _confirmed(self._run_task is not None, token, self._client_token, self._bot_id)
             identity = getattr(self.submitter, "connector_identity", {})
         error_text, error_at, error_source = self._last_error_record  # one record, read once
         host = _host_record(self.submitter)  # one completed /identity check, read once
@@ -302,6 +574,7 @@ class TelegramTransportRuntime:
             "bot_label": label,
             "confirmed_account": account,
             "confirmed_reason": reason,
+            "ready_wait": wait,
             **({"identity": identity} if host["identity"] == 1 and identity else {}),
             "last_error": error_text,
             "delivery_reporting": host["status"] or "unsupported",
@@ -325,12 +598,549 @@ class TelegramTransportRuntime:
             **_poll_facts(attempt, token),
         }
 
+    async def owner_status_snapshot(self, requested_account_id: str = "") -> Dict[str, Any]:
+        """Focused UI status for ``GET /api/extensions/telegram-bot/owner_bot_status[?account_id=<A>]``.
+
+        Schema: ``{v: 1, enabled: bool|null, reason: str, connect: []|rows|null,
+        account_id?, identity?: {sends_as: {id, label, kind: "bot"}}, invite_url?}``.
+        ``account_id``, ``identity`` and ``invite_url`` appear ONLY when verified current A is ready
+        and matches any supplied query. Never returns standalone B.
+        """
+        raw_req = str(requested_account_id or "").strip()
+        req_id = canonical_bot_id(raw_req) if raw_req else ""
+        if raw_req and not req_id:
+            return {"v": 1, "enabled": None, "reason": "account_mismatch", "connect": None}
+
+        with self._facts_lock:
+            running = self._run_task is not None
+            state = self._runtime_state
+            observed = self._feed_observed
+            feed_enabled = self._feed_enabled
+            feed_reason = self._feed_reason
+            bot_id = self._bot_id
+            identity_ready = isinstance(self._owner_identity, dict) and isinstance(self._owner_identity.get("sends_as"), dict)
+            off_account_id = self._off_account_id
+
+        if not running:
+            reason = "stopped" if state == "stopped" else "not_started"
+            return {"v": 1, "enabled": None, "reason": reason, "connect": None}
+        if state == "unsupported":
+            return {"v": 1, "enabled": None, "reason": "unsupported", "connect": None}
+        if not observed:
+            return {"v": 1, "enabled": None, "reason": feed_reason or "not_started", "connect": None}
+
+        if feed_enabled and not feed_reason and _BOT_ID.fullmatch(bot_id) and identity_ready:
+            if req_id and req_id != bot_id:
+                return {"v": 1, "enabled": None, "reason": "account_mismatch", "connect": None}
+            # The native bridge owns membership for the current consent period. Hub sightings are title hints,
+            # never permission to offer a group: Off/On can have happened entirely between our poll ticks.
+            try:
+                current = await self.owner_feed.identity(groups=True)
+            except OwnerFeedError:
+                return {"v": 1, "enabled": None, "reason": "host_unavailable", "connect": None}
+            if not current.confirmed:
+                reason = current.reason or "identity_unconfirmed"
+                if reason == "feed_off":
+                    if req_id and req_id != current.account_id:
+                        reason = "account_mismatch"
+                    else:
+                        return {"v": 1, "enabled": False, "reason": reason, "connect": None}
+                return {"v": 1, "enabled": None, "reason": reason, "connect": None}
+            if current.account_id != bot_id:
+                return {"v": 1, "enabled": None, "reason": "account_mismatch", "connect": None}
+            groups = None
+            if current.group_ids is not None:
+                groups = await asyncio.to_thread(self._label_owner_groups, bot_id, current.group_ids)
+            if self._stopping or self.confirmed_bot()[0] != bot_id:
+                return {"v": 1, "enabled": None, "reason": "identity_unconfirmed", "connect": None}
+            return {
+                "v": 1,
+                "enabled": True,
+                "reason": "",
+                "account_id": bot_id,
+                "identity": current.identity,
+                "connect": groups,
+                **({"invite_url": current.invite_url} if current.invite_url else {}),
+            }
+
+        if not feed_enabled and feed_reason == "feed_off":
+            if req_id and (not off_account_id or req_id != off_account_id):
+                return {"v": 1, "enabled": None, "reason": "account_mismatch", "connect": None}
+            return {"v": 1, "enabled": False, "reason": "feed_off", "connect": None}
+
+        return {"v": 1, "enabled": None, "reason": feed_reason or "unconfigured", "connect": None}
+
+    def _label_owner_groups(self, account: str, ids: Tuple[str, ...]) -> List[Dict[str, str]]:
+        labels = {}
+        if ids and self.store_exists:
+            try:
+                labels = {row["conversation_id"]: row["label"] for row in self.store.offered_groups(account, group_only=True)}
+            except (sqlite3.Error, OSError):
+                pass  # Membership is known independently; only the saved titles are unavailable.
+        return sorted(({"account_id": account, "conversation_id": group, "label": labels.get(group, f"Group ({group})")}
+                       for group in ids), key=lambda row: (row["label"].casefold(), row["conversation_id"]))
+
+    def _bound_owner_client(self, client: TelegramClient, binding: Dict[str, Any]) -> TelegramClient:
+        """Bind a relay ``TelegramClient`` to one immutable place sideband (no shared mutable state)."""
+        if not self.is_owner_bot:
+            return client
+        transport = getattr(client, "_transport", None)
+        with_binding = getattr(transport, "with_binding", None)
+        if not callable(with_binding):
+            raise RuntimeError("owner-bot relay transport does not support place binding")
+        return TelegramClient(
+            client._token,
+            transport=with_binding(binding),
+            api_server=client._api_server,
+        )
+
+    def _effective_host_record(self) -> Dict[str, Any]:
+        host = _host_record(self.submitter)
+        if host["status"] in {"supported", "unsupported"} or not callable(self._capability_source):
+            return host
+        source = self._capability_source()
+        return _host_record(source) if source is not None else host
+
     def _poll_done(self, token: str, result: str, error: str = "", failure: str = "", stage: str = "") -> None:
         with self._facts_lock:
             if result == "failed":
                 self._runtime_state = "provider_error"
             self._poll_attempt = {"token": token, "result": result, "at": time.time(), "error": error,
                                   "failure": failure, "stage": stage if result == "failed" else ""}
+
+    def _commit_raw_update(
+        self,
+        update: Dict[str, Any],
+        *,
+        account: str,
+        username: str,
+        download_limit: int,
+        group_only: bool,
+        advance_offset: bool = True,
+        feed_cursor: Optional[Tuple[str, int]] = None,
+        sighting_order: Optional[int] = None,
+        feed_place: Any = None,
+    ) -> None:
+        """One shared intake path for both standalone B and owner-bot group feed A."""
+        update_id = _update_id(update)
+        if update_id is None:
+            if feed_cursor is not None:
+                self.store.commit_update(
+                    sighting_order if sighting_order is not None else 0,
+                    None,
+                    (),
+                    advance_offset=False,
+                    feed_cursor=feed_cursor,
+                    sighting_order=sighting_order,
+                )
+            return
+        settings = load_settings(self._settings_dir)
+        parse = dict(
+            bot_account_id=account,
+            management_group_id="" if self.is_owner_bot else str(settings.get("management_group_id") or "").strip(),
+            places=bool(getattr(self.submitter, "places_version", 0)),
+            bot_username=username,
+            words=settings.get("words", []),
+            download_limit=download_limit,
+            group_only=group_only,
+        )
+        event = parse_telegram_update(update, **parse)
+        position = None
+        if event is None and not self.is_owner_bot and (
+                isinstance(update.get("edited_message"), dict) or isinstance(update.get("edited_channel_post"), dict)):
+            # A live location's move wakes nobody, but the description reposts check moves with it (forwarding.py).
+            position = parse_telegram_update(update, **parse, position_refresh=True)
+        place_binding: Optional[Dict[str, Any]] = None
+        if self.is_owner_bot and event is not None:
+            reaction = event.message.get("event_kind") in _REACTION_KINDS
+            place_binding = feed_item_place_binding(
+                feed_place,
+                account_id=account,
+                conversation_id=event.conversation_id,
+                thread_id=None if reaction else event.thread_id,
+            )
+            if place_binding is None:
+                # Wire v2: raw feed events without a valid exact place binding never enter inbox.
+                event = None
+            elif reaction and place_binding["thread_id"]:
+                event = event.in_thread(place_binding["thread_id"])
+        # A membership or service update notes its group and moves the offset only. The owner bot's store can hold
+        # several of the owner's bots, whose Telegram update numbers may coincide: its rows are ordered and kept apart
+        # by the feed's own number, while the event's identity stays its source (telegram:<bot>:<update>).
+        self.store.commit_update(
+            sighting_order if (self.is_owner_bot and sighting_order is not None) else update_id,
+            event,
+            group_sightings(update, account, group_only=group_only),
+            advance_offset=advance_offset,
+            feed_cursor=feed_cursor,
+            sighting_order=sighting_order,
+            place_binding=place_binding,
+            position=position,
+        )
+
+    async def _discover_feed_capability(self) -> Tuple[str, int, bool]:
+        """Query Host /identity capability for the owner-bot group feed (never calls /telegram/feed/*)."""
+        source = self._capability_source() if callable(self._capability_source) else None
+        target = source if source is not None else self.submitter
+        discover = getattr(target, "discover_delivery_support", None)
+        if discover:
+            await discover()
+        if source is not None and source is not self.submitter:
+            caps = getattr(source, "capabilities", None)
+            if caps is not None and dataclasses.is_dataclass(caps):
+                self.submitter.capabilities = caps
+            src_transport = getattr(source, "transport", None)
+            if src_transport is not None and hasattr(self.submitter, "transport"):
+                self.submitter.transport = src_transport
+        host = _host_record(target)
+        return host["status"], int(host.get("telegram_group_feed", 0) or 0), bool(discover)
+
+    def _clear_owner_identity(
+        self,
+        *,
+        state: str,
+        reason: str,
+        enabled: bool,
+        observed: bool = True,
+        off_account_id: str = "",
+        invite_url: str = "",
+        label: str = "not connected",
+        forget_recorded: bool = True,
+    ) -> None:
+        with self._facts_lock:
+            self._client = None
+            self._client_token = ""
+            self._bot_id = ""
+            self._bot_username = ""
+            self._bot_label = label or "not connected"
+            self._runtime_state = state
+            self._feed_observed = observed
+            self._feed_enabled = enabled
+            self._feed_reason = reason
+            self._off_account_id = canonical_bot_id(off_account_id)
+            self._owner_identity = None
+            self._invite_url = invite_url
+            self.submitter.connector_identity = {}
+        if forget_recorded and self.store_exists:
+            try:
+                self.store.forget_confirmed_owner_bot()
+            except (sqlite3.Error, OSError) as exc:
+                self._log("warning", f"telegram-bot: could not clear recorded owner bot: {_error(exc)}")
+
+    async def _feed_loop(self, workers: List[asyncio.Task[Any]]) -> None:
+        """Owner-bot group feed loop (wire v2): never calls getUpdates, deleteWebhook, or getMe."""
+        cap_backoff = 1.0
+        while not self._stopping:
+            status, feed_version, has_discover = await self._discover_feed_capability()
+            if feed_version == 1:
+                break
+            if status in {"supported", "unsupported"} or not has_discover:
+                with self._facts_lock:
+                    self._runtime_state = "unsupported"
+                    self._feed_observed = True
+                    self._feed_enabled = False
+                    self._feed_reason = "unsupported"
+                    self._owner_identity = None
+                    self._off_account_id = ""
+                if self._stop_event is not None:
+                    await self._stop_event.wait()
+                return
+            with self._facts_lock:
+                self._runtime_state = "not_started"
+                self._feed_observed = False
+                self._feed_enabled = False
+                self._feed_reason = "host_unavailable"
+            await self._pause(cap_backoff)
+            cap_backoff = min(10.0, cap_backoff * 1.5)
+
+        if self._stopping:
+            return
+        if self.store_exists:
+            self._start_workers(workers)
+
+        backoff = 2.0
+        while not self._stopping:
+            stage = "identity"
+            account = self._bot_id
+            try:
+                if self.owner_feed is None:
+                    self._clear_owner_identity(
+                        state="feed_off",
+                        reason="owner_feed_unconfigured",
+                        enabled=False,
+                        observed=False,
+                        forget_recorded=True,
+                    )
+                    await self._pause(5.0)
+                    continue
+                info = await self.owner_feed.identity()
+                if not info.confirmed:
+                    is_explicit_off = (not info.enabled) and info.reason == "feed_off"
+                    state = "feed_off" if is_explicit_off else "waiting_for_owner_bot"
+                    reason = info.reason or ("identity_unconfirmed" if info.enabled else "feed_off")
+                    self._clear_owner_identity(
+                        state=state,
+                        reason=reason,
+                        enabled=False,
+                        observed=True,
+                        off_account_id=info.account_id if is_explicit_off else "",
+                        label=info.label or "not connected",
+                        forget_recorded=is_explicit_off,
+                    )
+                    await self._pause(5.0)
+                    backoff = 2.0
+                    continue
+                account = info.account_id
+                client = self._activate_owner_client(info)
+                self._start_workers(workers)
+                stage = "updates"
+                with self._facts_lock:
+                    self._runtime_state = "polling"
+                items = await self.owner_feed.updates(
+                    account,
+                    offset=self.store.owner_feed_offset(account),
+                    timeout_sec=25,
+                )
+                self._provider_ok_at = time.time()
+                stage = "record"
+                for item in items:
+                    self._commit_feed_item(item, account=account, username=info.username,
+                                           download_limit=client.download_limit)
+                self._poll_done(account, "ok")
+                backoff = 2.0
+            except asyncio.CancelledError:
+                raise
+            except RelayRefusalError as exc:
+                self._last_error = _error(exc)
+                if exc.relay_refusal == "feed_off":
+                    self._clear_owner_identity(
+                        state="feed_off",
+                        reason="feed_off",
+                        enabled=False,
+                        observed=True,
+                        off_account_id=account,
+                        forget_recorded=True,
+                    )
+                elif exc.relay_refusal == "busy":
+                    await self._pause(_relay_hold_retry_after(exc))
+                    continue
+                elif exc.relay_refusal in {
+                    "account_mismatch",
+                    "bridge_not_ready",
+                    "auth_unavailable",
+                    "feed_unavailable",
+                    "auth_blocked",
+                    "connector_mismatch",
+                }:
+                    self._clear_owner_identity(
+                        state="waiting_for_owner_bot",
+                        reason=exc.relay_refusal,
+                        enabled=False,
+                        observed=True,
+                        forget_recorded=False,
+                    )
+                else:
+                    # The feed is read from Ouroboros on this computer, never from Telegram: its refusal is local.
+                    self._poll_done(account, "failed", self._last_error, "local", stage)
+                await self._pause(_relay_hold_retry_after(exc))
+            except Exception as exc:
+                self._last_error = _error(exc)
+                if stage == "identity":
+                    self._clear_owner_identity(
+                        state="provider_error",
+                        reason="host_unavailable",
+                        enabled=False,
+                        observed=False,
+                        forget_recorded=False,
+                    )
+                self._poll_done(account, "failed", self._last_error, "local", stage)
+                self._log("warning", f"telegram-bot: owner-bot group feed poll failed: {self._last_error}")
+                await self._pause(backoff)
+                backoff = min(60.0, backoff * 1.7)
+
+    def _activate_owner_client(self, info: Any) -> TelegramClient:
+        account = info.account_id
+        identity_block = (
+            {"sends_as": dict(info.identity["sends_as"])}
+            if isinstance(getattr(info, "identity", None), dict)
+            and isinstance(info.identity.get("sends_as"), dict)
+            else {"sends_as": {"id": account, "label": info.label or (f"@{info.username}" if info.username else account), "kind": "bot"}}
+        )
+        label = str(identity_block["sends_as"].get("label") or "").strip() or account
+        with self._facts_lock:
+            existing = self._client if self._bot_id == account else None
+        if existing is not None:
+            with self._facts_lock:
+                self._bot_username = info.username
+                self._bot_label = label
+                self._feed_observed = True
+                self._feed_enabled = True
+                self._feed_reason = ""
+                self._off_account_id = ""
+                self._owner_identity = identity_block
+                self._invite_url = info.invite_url
+                self.submitter.connector_identity = {"sends_as": dict(identity_block["sends_as"])}
+            return existing
+        if self.relay_transport_factory is not None:
+            transport = self.relay_transport_factory(account, self.state_dir)
+        else:
+            assert self.owner_feed is not None
+            transport = self.owner_feed.make_relay_transport(account, self.state_dir)
+        client = TelegramClient(
+            f"relay-account-{account}",
+            transport=transport,
+            api_server=RELAY_API_SERVER,
+        )
+        self.store.record_confirmed_owner_bot(account, username=info.username, label=label)
+        with self._facts_lock:
+            self._bot_id = account
+            self._bot_username = info.username
+            self._bot_label = label
+            self._feed_observed = True
+            self._feed_enabled = True
+            self._feed_reason = ""
+            self._off_account_id = ""
+            self._owner_identity = identity_block
+            self._invite_url = info.invite_url
+            self.submitter.connector_identity = {"sends_as": dict(identity_block["sends_as"])}
+            self._client = client
+            self._client_token = account
+        self._last_error = ""
+        return client
+
+    def _commit_feed_item(
+        self,
+        item: Dict[str, Any],
+        *,
+        account: str,
+        username: str,
+        download_limit: int,
+    ) -> None:
+        feed_id = _nonneg_int(item.get("feed_id"))
+        if feed_id is None:
+            return
+        raw_account = item.get("account_id")
+        if raw_account not in (None, "") and canonical_bot_id(raw_account) != account:
+            return
+        cursor = (account, feed_id + 1)
+        update = item.get("update")
+        if isinstance(update, dict):
+            self._commit_raw_update(
+                update,
+                account=account,
+                username=username,
+                download_limit=download_limit,
+                group_only=True,
+                advance_offset=False,
+                feed_cursor=cursor,
+                sighting_order=feed_id,
+                feed_place=item.get("place"),
+            )
+            return
+        sighting = item.get("sighting")
+        if isinstance(sighting, dict):
+            self.store.commit_update(
+                feed_id,
+                None,
+                feed_sighting(sighting, account),
+                advance_offset=False,
+                feed_cursor=cursor,
+                sighting_order=feed_id,
+            )
+            return
+        self.store.commit_update(
+            feed_id,
+            None,
+            (),
+            advance_offset=False,
+            feed_cursor=cursor,
+            sighting_order=feed_id,
+        )
+
+    def _record_owner_conflict(self, bot_id: str, *, token: str, label: str = "") -> None:
+        try:
+            self.store.forget_confirmed_bot(token)
+        except sqlite3.Error as cleanup:
+            self._log("warning", f"telegram-bot: could not forget conflicting standalone bot: {_error(cleanup)}")
+        with self._facts_lock:
+            self._runtime_state = "conflict_with_owner_bot"
+            self._conflict_token = token
+            self._conflict_bot_id = canonical_bot_id(bot_id)
+            self._bot_label = label or self._bot_label or bot_id
+            self._bot_id = ""
+            self._bot_username = ""
+            self._client = None
+            self._client_token = ""
+            self.submitter.connector_identity = {}
+        self._last_error = BOT_CONFLICT_WITH_OWNER
+
+    async def _claim_b_poll_ownership(self, bot_id: str, *, token: str, label: str = "") -> str:
+        """Claim exclusive standalone B poll ownership via ``POST /telegram/feed/poller``.
+
+        Used whenever the Host advertises ``telegram_group_poll_claim: 1``. Never falls back to
+        observational ``GET /telegram/feed/identity`` prechecks when the POST fails or returns an
+        unknown/mismatch answer.
+        """
+        if self.owner_feed is None or not bot_id:
+            return "wait"
+        claim = await self.owner_feed.claim_poller(bot_id)
+        if claim.status == "conflict":
+            self._record_owner_conflict(bot_id, token=token, label=label)
+            return "conflict"
+        if claim.status == "account_changed" or (
+            claim.status == "owned" and str(self.token_provider() or "").strip() != token
+        ):
+            with self._facts_lock:
+                if self._client_token == token:
+                    self._client = None
+                    self._client_token = ""
+                    self._bot_id = ""
+                    self._bot_username = ""
+                    self.submitter.connector_identity = {}
+                if self._conflict_token == token:
+                    self._conflict_token = ""
+                    self._conflict_bot_id = ""
+                if self._client is None and self._runtime_state != "waiting_for_token":
+                    self._runtime_state = "not_started"
+            self._last_error = "Standalone bot token changed or is unavailable; waiting to reconfirm"
+            return "wait"
+        if claim.status == "owned":
+            with self._facts_lock:
+                if self._conflict_token == token:
+                    self._conflict_token = ""
+                    self._conflict_bot_id = ""
+            return "clear"
+        with self._facts_lock:
+            if self._client is None and self._runtime_state != "waiting_for_token":
+                self._runtime_state = "not_started"
+        self._last_error = claim.error or f"Poller ownership claim unavailable ({claim.code or 'unknown'})"
+        return "wait"
+
+    async def _check_owner_collision(self, bot_id: str, *, token: str) -> str:
+        """Guard standalone B from polling or deleting the webhook of native owner bot A.
+
+        Used on cores advertising ``telegram_group_feed: 1`` without ``telegram_group_poll_claim: 1``.
+        Returns ``"clear"`` when confirmed distinct from native A (``same_as_owner_bridge is False``),
+        ``"conflict"`` when the same bot (``True``, even while A's group feed is off), or ``"wait"``
+        while unknown (``None``).
+        """
+        if self.owner_feed is None or not bot_id:
+            return "clear"
+        info = await self.owner_feed.identity(bot_id=bot_id)
+        if info.same_as_owner_bridge is True:
+            self._record_owner_conflict(bot_id, token=token, label=info.label or bot_id)
+            return "conflict"
+        if info.same_as_owner_bridge is False:
+            with self._facts_lock:
+                if self._conflict_token == token:
+                    self._conflict_token = ""
+                    self._conflict_bot_id = ""
+            return "clear"
+        # same_as_owner_bridge is None (unknown / startup race): wait and do not touch Telegram yet.
+        with self._facts_lock:
+            if self._client is None:
+                self._runtime_state = "not_started"
+        return "wait"
 
     async def _poll_loop(self) -> None:
         backoff = 2.0
@@ -339,38 +1149,55 @@ class TelegramTransportRuntime:
             # its result counts only while that token stays configured. ``stage`` says where a failure stopped.
             token, picked, stage = str(self.token_provider() or "").strip(), {}, "identity"
             try:
+                if token and self.owner_feed is not None:
+                    discover = getattr(self.submitter, "discover_delivery_support", None)
+                    if discover:
+                        await discover()
                 client = await self._ready_client(picked)
                 if client is None:
                     await self._pause(5.0)
                     continue
                 token, stage = picked.get("token", self._client_token), "updates"
                 # The bot this client answers for, even if another worker confirms a new token meanwhile.
-                account, username = self._bot_id, self._bot_username
-                self._runtime_state = "polling"
+                with self._facts_lock:
+                    account, username, client_token = self._bot_id, self._bot_username, self._client_token
+                if not token or token != client_token or str(self.token_provider() or "").strip() != token:
+                    await self._pause(0.05)
+                    continue
                 discover = getattr(self.submitter, "discover_delivery_support", None)
                 if discover:
                     await discover()
+                host = _host_record(self.submitter)
+                if self.owner_feed is not None and host.get("telegram_group_poll_claim", 0) == 1:
+                    if not _BOT_ID.fullmatch(account):
+                        await self._pause(5.0)
+                        continue
+                    if await self._claim_b_poll_ownership(account, token=token) != "clear":
+                        await self._pause(5.0)
+                        continue
+                elif (
+                    self.owner_feed is not None
+                    and host.get("telegram_group_feed", 0) == 1
+                    and _BOT_ID.fullmatch(account)
+                ):
+                    if await self._check_owner_collision(account, token=token) != "clear":
+                        await self._pause(5.0)
+                        continue
+                self._runtime_state = "polling"
                 updates = await client.get_updates(
                     offset=self.store.telegram_offset(), timeout_sec=25
                 )
                 self._provider_ok_at = time.time()
                 stage = "record"
                 for update in updates:
-                    update_id = _update_id(update)
-                    if update_id is None:
-                        continue
-                    settings = load_settings(self.state_dir)
-                    event = parse_telegram_update(
+                    self._commit_raw_update(
                         update,
-                        bot_account_id=account,
-                        management_group_id=str(settings.get("management_group_id") or "").strip(),
-                        places=bool(getattr(self.submitter, "places_version", 0)),
-                        bot_username=username,
-                        words=settings.get("words", []),
+                        account=account,
+                        username=username,
                         download_limit=client.download_limit,
+                        group_only=False,
+                        advance_offset=True,
                     )
-                    # A membership or service update notes its group and moves the offset only.
-                    self.store.commit_update(update_id, event, group_sightings(update, account))
                 self._poll_done(token, "ok")
                 backoff = 2.0
             except asyncio.CancelledError:
@@ -389,28 +1216,108 @@ class TelegramTransportRuntime:
     async def _ready_client(self, picked: Optional[Dict[str, Any]] = None) -> Optional[TelegramClient]:
         """The client for the token configured now, confirming it with getMe once per token.
 
-        ``picked`` (the poll loop's) receives the token read here, under the lock, before any request: a result or a
-        refusal of this call belongs to that token, whatever the caller read before it waited for the lock.
+        For the owner-bot group feed, returns the already-activated relay client (never reads a token
+        or calls deleteWebhook/getMe).
         """
+        if self.is_owner_bot:
+            with self._facts_lock:
+                return self._client
         if self._client_lock is None:
             self._client_lock = asyncio.Lock()
         async with self._client_lock:
             token = str(self.token_provider() or "").strip()
+            discover = getattr(self.submitter, "discover_delivery_support", None) if self.owner_feed else None
             if picked is not None and token:
                 picked["token"] = token
             if not token:
+                if discover:
+                    await discover()
+                    if str(self.token_provider() or "").strip():
+                        return self._wait(_WAIT_TOKEN_CHANGED)
+                host = _host_record(self.submitter)
+                identity = getattr(self.owner_feed, "connection_identity", None)
+                held = identity is not None and identity.connector_token_held is True
+                waiting = bool(discover and (host["status"] not in {"supported", "unsupported"}
+                               or (host.get("telegram_group_feed") == 1
+                                   and (identity is None or identity.reason == "auth_unavailable"))))
                 with self._facts_lock:
-                    self._runtime_state = "waiting_for_token"
+                    self._runtime_state = ("conflict_with_owner_bot" if held else
+                                           "not_started" if waiting else "waiting_for_token")
                     self._bot_label = "not configured"
                     self._client = None
                     self._client_token = ""
+                    self._conflict_token = ""
+                    self._conflict_bot_id = ""
+                    self._ready_wait = _WAIT_CONFLICT if held else _WAIT_FOR_HOST if waiting else ""
                 return None
             if self._client is not None and token == self._client_token:
+                self._ready_wait = ""
                 return self._client
+            if discover:
+                await discover()
+            host = _host_record(self.submitter)
+            if discover and host["status"] not in {"supported", "unsupported"}:
+                # No answer from Ouroboros is not an older Ouroboros: until it answers, this token's bot may be the one
+                # its own Telegram bridge reads (and the owner's Panic with it), so Telegram is not contacted with it.
+                self._ready_wait = _WAIT_FOR_HOST
+                with self._facts_lock:
+                    if self._client is None:
+                        self._runtime_state = "not_started"
+                return None
+            claim_supported = self.owner_feed is not None and host.get("telegram_group_poll_claim", 0) == 1
+            feed_supported = (
+                (not claim_supported)
+                and self.owner_feed is not None
+                and host.get("telegram_group_feed", 0) == 1
+            )
+            if claim_supported:
+                with self._facts_lock:
+                    steady_conflict = (
+                        self._runtime_state == "conflict_with_owner_bot"
+                        and token == self._conflict_token
+                        and bool(self._conflict_bot_id)
+                    )
+                    conflict_bot_id = self._conflict_bot_id
+                    conflict_label = self._bot_label
+                if steady_conflict:
+                    claimed = await self._claim_b_poll_ownership(conflict_bot_id, token=token, label=conflict_label)
+                    if claimed != "clear":
+                        return self._wait(claimed)
+            prefix = token_bot_id_prefix(token) if feed_supported else ""
+            if feed_supported and prefix:
+                checked = await self._check_owner_collision(prefix, token=token)
+                if checked != "clear":
+                    return self._wait(checked)
             client = self.client_factory(token)
             try:
-                await client.delete_webhook()
-                identity = await client.get_me()
+                if claim_supported:
+                    identity = await client.get_me()
+                    checked_id = canonical_bot_id(identity.get("id"))
+                    checked_user = str(identity.get("username") or "").strip()
+                    checked_label = f"@{checked_user}" if checked_user else checked_id
+                    if not checked_id:
+                        self.store.forget_confirmed_bot(token)
+                        self._last_error = "Telegram getMe did not return a canonical bot id"
+                        return self._wait(_WAIT_UNNAMED)
+                    if str(self.token_provider() or "").strip() != token:
+                        return self._wait(_WAIT_TOKEN_CHANGED)
+                    claimed = await self._claim_b_poll_ownership(checked_id, token=token, label=checked_label)
+                    if claimed != "clear":
+                        return self._wait(claimed)
+                    await client.delete_webhook()
+                elif feed_supported:
+                    # Confirm identity before deleteWebhook so a token matching native owner bot A
+                    # can never mutate A's webhook even if its prefix did not name its bot id.
+                    identity = await client.get_me()
+                    checked_id = canonical_bot_id(identity.get("id"))
+                    if checked_id and checked_id != prefix:
+                        checked = await self._check_owner_collision(checked_id, token=token)
+                        if checked != "clear":
+                            return self._wait(checked)
+                    await client.delete_webhook()
+                else:
+                    await client.delete_webhook()
+                    identity = await client.get_me()
             except TelegramApiError as exc:
                 if exc.error_code in _TOKEN_REFUSED:
                     # Telegram's refusal is this attempt's outcome. Failing to forget the bot recorded for the token
@@ -436,14 +1343,85 @@ class TelegramTransportRuntime:
                     "id": self._bot_id, "label": self._bot_label, "kind": "bot"}}
                 self._client = client
                 self._client_token = token
+                self._conflict_token = ""
+                self._conflict_bot_id = ""
+                self._ready_wait = ""
             self._last_error = ""
             return client
+
+    def _wait(self, reason: str) -> None:
+        """No client now, for a reason that ends by itself or by the owner's change (not a missing token): a worker
+        holds its row with these words and uses no attempt (``_unready``)."""
+        self._ready_wait = {"conflict": _WAIT_CONFLICT, "wait": _WAIT_FOR_CLAIM}.get(reason, reason)
+        return None
+
+    def _unready(self) -> Exception:
+        """What a worker raises when ``_ready_client`` gave no client: a hold for the owner bot's inactive feed or an
+        arbitration wait (no attempt used), else the missing token, which uses an attempt as 0.13.1 did."""
+        if self.is_owner_bot:
+            return PlaceHeld(HoldNote("Held: Owner bot group feed is not active.", ""))
+        if self._ready_wait:
+            return PlaceHeld(HoldNote(f"Held: {self._ready_wait}", ""))
+        return RuntimeError("telegram token is unavailable")
+
+    def _pinned_account(self, payload: Dict[str, Any]) -> str:
+        explicit = canonical_bot_id(payload.get("account_id"))
+        if explicit:
+            return explicit
+        reporting = payload.get("_reporting") if isinstance(payload.get("_reporting"), dict) else {}
+        origin = reporting.get("origin")
+        # 0.13.1 automatic replies kept the event's confirmed bot inside their reporting record. An unpinned
+        # proactive tool row could instead acquire a reporting account only when an attempt ran: not its target.
+        if self.is_owner_bot or (isinstance(origin, dict) and origin.get("kind") == "automatic"):
+            return canonical_bot_id(reporting.get("account_id"))
+        return ""
+
+    def _ensure_pinned_account(self, payload: Dict[str, Any]) -> str:
+        """The bot a row is sent as. Called once a client for the confirmed bot is ready, so a row pinned to another
+        bot was queued for one that is not this profile's now: it ends unsent, never retargeted to this one."""
+        pinned = self._pinned_account(payload)
+        active = canonical_bot_id(self._bot_id)
+        if pinned and active and pinned != active:
+            raise RetiredTarget(f"Not sent: it was queued for bot {pinned}, and this connection's bot is now {active}; "
+                                "it is never sent through another bot.")
+        if self.is_owner_bot and not active:
+            raise PlaceHeld(HoldNote("Held: Owner bot group feed is not active.", ""))
+        return pinned or active or self._bot_id
+
+    def _owner_place_binding(self, payload: Dict[str, Any], *, thread_id: str = "") -> Optional[Dict[str, Any]]:
+        """The retained place binding of an owner-bot row, for its own bot and topic (never rebound)."""
+        if not self.is_owner_bot:
+            return None
+        binding = normalize_place_binding(
+            payload.get("_place_binding"),
+            account_id=self._pinned_account(payload),
+            conversation_id=str(payload.get("chat_id") or "").strip(),
+            thread_id=str(thread_id or "").strip(),
+        )
+        if binding is None:
+            raise RetiredTarget("Not sent: its place connection is missing or does not match it; it is never bound "
+                                "to another connection.")
+        return binding
 
     async def _inbox_worker(self) -> None:
         while not self._stopping:
             worked = await self.process_one_inbox()
             if not worked:
                 await self._pause(0.5)
+
+    def _owner_inbox_ready(self, lease: InboxLease, account_id: str) -> bool:
+        """Keep the same event waiting for its own feed, or settle it once another bot is confirmed."""
+        with self._facts_lock:
+            active = canonical_bot_id(self._bot_id) if self._feed_enabled else ""
+        if not active:
+            self.store.defer_inbox(lease.event_id, reason=str(self._unready()), retry_after_sec=5.0)
+            return False
+        if active != account_id:
+            self.store.mark_inbox_failed(lease.event_id, reason=OWNER_BOT_CHANGED)
+            self._log("info", f"telegram-bot: an update of bot {account_id} was not passed on; "
+                              f"the bot connected for groups is now {active}")
+            return False
+        return True
 
     async def process_one_inbox(self) -> bool:
         # A Host turn can run for up to 30 minutes (version 2 answers once its
@@ -452,8 +1430,24 @@ class TelegramTransportRuntime:
         lease = self.store.claim_inbox(lease_sec=1860.0)
         if lease is None:
             return False
+        owner_binding: Optional[Dict[str, Any]] = None
+        if self.is_owner_bot:
+            owner_binding = normalize_place_binding(
+                lease.place_binding,
+                account_id=str(lease.payload.get("account_id") or ""),
+                conversation_id=str(lease.payload.get("conversation_id") or ""),
+                thread_id=str(lease.payload.get("thread_id") or ""),
+            )
+            if owner_binding is None:
+                self.store.mark_inbox_failed(lease.event_id, reason="missing_owner_place_binding")
+                return True
+            if not self._owner_inbox_ready(lease, owner_binding["account_id"]):
+                return True
         if str((lease.payload.get("message") or {}).get("event_kind") or "") in _REACTION_KINDS:
-            if not await self._reaction_deliverable(lease.payload):
+            deliverable = await self._reaction_deliverable(lease.payload)
+            if owner_binding is not None and not self._owner_inbox_ready(lease, owner_binding["account_id"]):
+                return True
+            if not deliverable:
                 # Retained here as a terminal row, whatever a later Host can do.
                 self.store.mark_inbox_failed(lease.event_id, reason=REACTION_WITHHELD)
                 return True
@@ -462,10 +1456,25 @@ class TelegramTransportRuntime:
         # what the update waits for, never a failed handoff when Telegram's download failed.
         stage = "download"
         try:
-            staged = await self._stage_attachments(lease)
+            staged = (
+                await self._stage_attachments(lease, place_binding=owner_binding)
+                if owner_binding is not None
+                else await self._stage_attachments(lease)
+            )
             stage = "submit"
             try:
-                result = await self.submitter.submit(lease.payload, staged)
+                if owner_binding is not None:
+                    # The feed might have changed while waiting for a file. An already staged file stays in custody.
+                    if not self._owner_inbox_ready(lease, owner_binding["account_id"]):
+                        return True
+                    result = await self.submitter.submit(
+                        lease.payload,
+                        staged,
+                        binding_id=owner_binding["place_id"],
+                        connected_revision=owner_binding["connected_revision"],
+                    )
+                else:
+                    result = await self.submitter.submit(lease.payload, staged)
             except PresenceHostHTTPError as refusal:
                 delay = refusal.busy_retry_after
                 if delay is not None:
@@ -547,7 +1556,12 @@ class TelegramTransportRuntime:
                     "warning", f"telegram-bot: could not remove staged file {path.name}"
                 )
 
-    async def _stage_attachments(self, lease: InboxLease) -> List[pathlib.Path]:
+    async def _stage_attachments(
+        self,
+        lease: InboxLease,
+        *,
+        place_binding: Optional[Dict[str, Any]] = None,
+    ) -> List[pathlib.Path]:
         """Download each attachment once, or settle why it is not a file; only staged files reach the Host.
 
         A settled record (too_large, failed, unsupported) keeps its file_id, and its note says why in one factual
@@ -566,7 +1580,29 @@ class TelegramTransportRuntime:
             return []
         client = await self._ready_client()
         if client is None:
-            raise RuntimeError("telegram token is unavailable")
+            raise self._unready()
+        if self.is_owner_bot:
+            event_account = canonical_bot_id(lease.payload.get("account_id"))
+            active_account = canonical_bot_id(self._bot_id)
+            if event_account and active_account and event_account != active_account:
+                raise RelayRefusalError(
+                    "getFile",
+                    f"Event belongs to account {event_account}, active owner bot is {active_account}",
+                    relay_refusal="account_mismatch",
+                )
+            binding = place_binding or normalize_place_binding(
+                lease.place_binding,
+                account_id=event_account,
+                conversation_id=str(lease.payload.get("conversation_id") or ""),
+                thread_id=str(lease.payload.get("thread_id") or ""),
+            )
+            if binding is None:
+                raise RelayRefusalError(
+                    "getFile",
+                    "Retained place binding is missing for attachment download",
+                    relay_refusal="binding_changed",
+                )
+            client = self._bound_owner_client(client, binding)
         limit = client.download_limit
         event_dir = self.state_dir / "staging" / _safe_component(lease.event_id)
         staged, settled, waiting = [], False, None
@@ -597,6 +1633,19 @@ class TelegramTransportRuntime:
                     attachment.update(status="failed", note=f'Telegram answered "{exc.description}"')
                     settled = True
                     continue
+                except RelayRefusalError as exc:
+                    if exc.relay_refusal in _RELAY_DOWNLOAD_TERMINAL_REFUSALS:
+                        attachment.update(status="failed", note=f'Relay refused download ({exc.relay_refusal})')
+                        settled = True
+                        continue
+                    note = self._bounded_failure(lease.event_id, index, exc)
+                    if note is None:
+                        if waiting is None or (exc.retry_after or 0) > (waiting.retry_after or 0):
+                            waiting = exc
+                        break
+                    attachment.update(status="failed", note=note)
+                    settled = True
+                    continue
                 except TelegramApiError as exc:
                     note = self._bounded_failure(lease.event_id, index, exc)
                     if note is None:
@@ -620,17 +1669,22 @@ class TelegramTransportRuntime:
     def _bounded_failure(self, event_id: str, ordinal: int, exc: TelegramApiError) -> Optional[str]:
         """The note of this attachment's terminal ``failed`` record, or ``None`` while it is still retried.
 
-        Only a failure that says something about this file counts: Telegram answered and did not serve it, or
-        no answer came while Telegram answered this bot's polls. A flood wait, a refused token and a network that
-        is down count nothing. It ends after ``_DOWNLOAD_FAILURES_BEFORE_FAILED`` such failures and at least
-        ``_DOWNLOAD_FAILING_SECONDS`` after the first of them.
+        Count a Telegram file refusal, a standalone transport failure alongside successful polls, or a relay read
+        timeout after getFile in the same attempt. A flood wait, a refused token, a relay pause and a
+        network that is down count nothing. It ends after ``_DOWNLOAD_FAILURES_BEFORE_FAILED`` such
+        failures and at least ``_DOWNLOAD_FAILING_SECONDS`` after the first of them.
         """
         now = time.time()
         code = exc.error_code
-        if code in (401, 429) or (code == 404 and exc.endpoint == "getFile"):
+        if isinstance(exc, (RelayRefusalError, TelegramRequestNotSent)):
+            counted = False
+        elif code in (401, 429) or (code == 404 and exc.endpoint == "getFile"):
             counted = False
         elif code:
             counted = True
+        elif self.is_owner_bot:
+            # Host feed polls do not prove Telegram is answering. Only the typed wait after getFile counts.
+            counted = isinstance(exc, RelayDownloadTimeout)
         else:
             previous = self.store.download_failure(event_id, ordinal)
             since = max(float(previous["last_failed_at"]) if previous else 0.0, now - _POLL_EVIDENCE_SECONDS)
@@ -639,7 +1693,9 @@ class TelegramTransportRuntime:
         failing = now - float(record["first_failed_at"] or now)
         if not counted or record["own_failures"] < _DOWNLOAD_FAILURES_BEFORE_FAILED or failing < _DOWNLOAD_FAILING_SECONDS:
             return None
-        last = f'Telegram answered "{exc.description}"' if code else f"no answer ({exc.description})"
+        last = exc.description if isinstance(exc, RelayDownloadTimeout) else (
+            f'Telegram answered "{exc.description}"' if code else f"no answer ({exc.description})"
+        )
         return f"not received after {record['own_failures']} attempts over {failing / 60:.0f} min; last: {last}"
 
     async def _work_worker(self) -> None:
@@ -718,6 +1774,8 @@ class TelegramTransportRuntime:
         if pending is None:
             return False
         delivery_id, index, payload = pending
+        if payload is None:
+            return True  # custody retired an obsolete report without calling the Host
         try:
             if is_reaction_report(payload):
                 # Whatever froze this report, it reaches only a Host that will not count it as speech.
@@ -740,36 +1798,84 @@ class TelegramTransportRuntime:
         return True
 
     async def process_one_outbox(self) -> bool:
-        lease = self.store.claim_outbox(lease_sec=120.0)
+        lease = self.store.claim_outbox(lease_sec=120.0, supports_conditional=True)
         if lease is None:
             return False
-        if _is_reaction(lease.payload):
+        # The queue's own class decides first, before the payload is classified: a conditional row is a guarded,
+        # recorded text send whatever its payload says, so it never takes another kind's unguarded path, and a
+        # finished or unclear record settles it before any check.
+        if not lease.conditional and _is_reaction(lease.payload):
             await self._process_reaction(lease)
             return True
-        if recorded_calls(lease.payload) and self._settled_by_record(lease):
+        calls = _ProviderCalls(
+            self.store, lease, recorded=_record_outbox_calls(lease.payload, is_owner_bot=self.is_owner_bot)
+        )
+        private_edit = not lease.conditional and private_text_edit(lease.payload)
+        if (calls.recorded or private_edit and "_operation_result" in lease.payload) and self._settled_by_record(lease):
             return True
-        calls = _ProviderCalls(self.store, lease)
+        repost = lease.payload.get("kind") == forwarding.FORWARD_KIND
+        if repost and self.is_owner_bot:
+            # telegram_forward refuses the owner's bot before queueing; a row here was never this profile's to send.
+            self._end_unsent(lease.delivery_id, "Not sent: reposts are not available through the owner's bot.",
+                             attempts=calls.fence)
+            return True
         # A send row's writes name this attempt (calls.fence), so after another claim of the row they change nothing.
         try:
-            client = await self._ready_client()
+            past = ""
+            if private_edit and (lease.payload.get(forwarding.EDIT_BEGUN) or lease.payload.get(forwarding.EDIT_UNKNOWN)):
+                past = canonical_bot_id(lease.payload.get(forwarding.EDIT_ACCOUNT) or lease.payload.get("account_id"))
+                if not past:
+                    raise EditAccountUncertain("An earlier edit may have reached Telegram, but its bot is unknown. "
+                                               "Nothing is sent again.")
+            # The stored condition verifies the already pinned route. It never chooses a bot or permits a plain send.
+            condition = _owner_dm_condition(lease.payload) if lease.conditional else None
+            if condition is None:
+                client = await self._ready_client()
+            else:
+                if self.is_owner_bot or lease.payload.get("account_id") != condition["account_id"]:
+                    raise PlaceHeld(OWNER_DM_WAITS)
+                client = await self._owner_dm_client()
             if client is None:
-                raise RuntimeError("telegram token is unavailable")
-            lease = replace(lease, payload={**lease.payload, "_reporting": await self._resolved_reporting(lease.payload)})
+                raise self._unready()
+            if past and past != canonical_bot_id(self._bot_id):
+                raise EditAccountUncertain("An earlier edit may have reached Telegram; the same bot cannot be "
+                                           "confirmed for a retry. Nothing is sent again.")
+            account = self._ensure_pinned_account(lease.payload)
+            thread_id = str(lease.payload.get("topic_id") or "")
+            owner_binding = self._owner_place_binding(lease.payload, thread_id=thread_id)
+            send_client = self._bound_owner_client(client, owner_binding) if owner_binding is not None else client
+            reporting = await self._resolved_reporting(lease.payload, account if condition is not None or private_edit else "")
+            lease = replace(lease, payload={**lease.payload, "_reporting": reporting})
             calls.checkpoint(lease.payload)
+
             async def before_send():
                 # The row's own forum topic, as on the reaction path: a topic's place may hold what its chat allows.
-                await self._check_place(lease.payload, thread_id=str(lease.payload.get("topic_id") or ""))
+                await self._check_place(lease.payload, thread_id=thread_id,
+                                        account_id=account, place_binding=owner_binding)
                 if outbox_files.records(lease.payload):
                     # Only the bytes queued are ever sent: a kept copy that changed fails before the call. Checked
                     # after the place, so a held row reads nothing.
                     await asyncio.to_thread(outbox_files.verify, lease.payload)
+                if repost:
+                    # Likewise only the messages as checked are repeated (also after the place).
+                    await self._recheck_repost(lease.payload, account, lease.delivery_id)
+                if repost:
+                    if not self._client_is_current(client, account):
+                        raise PlaceHeld(PLACE_POLICY_UNREAD)
 
-            receipt = await _deliver(client, lease, self.store, before_send=before_send, account_id=self._bot_id,
-                                     delivered=self._note_delivered, calls=calls)
+            receipt = await _deliver(
+                send_client, lease, self.store, before_send=before_send, account_id=account,
+                delivered=self._note_delivered, calls=calls,
+                check_owner_dm=(lambda: self._check_owner_dm(send_client, condition)) if condition is not None else None,
+                client_is_current=lambda: self._client_is_current(client, account),
+            )
             self.store.mark_delivered(lease.delivery_id, provider_receipt=receipt, attempts=calls.fence)
             return True
         except PlaceHeld as exc:
             self.store.hold_outbox(lease.delivery_id, str(exc), attempts=calls.fence, kind=_hold_kind(exc))
+            return True
+        except (RetiredTarget, ForwardEnded) as exc:
+            self._end_unsent(lease.delivery_id, str(exc), attempts=calls.fence)
             return True
         except asyncio.CancelledError:
             # A send call already stored as started keeps its marker, so the next claim ends the row uncertain. An
@@ -787,10 +1893,34 @@ class TelegramTransportRuntime:
                                      f"confirmed message_id {exc.message_ids} in chat {lease.payload.get('chat_id')} "
                                      "after another claim took the row; not recorded there")
             return True
+        except RelayRefusalError as exc:
+            self._last_error = _error(exc)
+            if exc.relay_refusal in _RELAY_HOLD_REFUSALS:
+                self.store.hold_outbox(
+                    lease.delivery_id,
+                    f"Held: {exc.description}",
+                    attempts=calls.fence,
+                    kind=_relay_hold_kind(exc.relay_refusal),
+                    retry_after_sec=_relay_hold_retry_after(exc),
+                )
+                return True
+            if exc.relay_refusal in _RELAY_TERMINAL_REFUSALS or lease.attempts >= _MAX_OUTBOX_ATTEMPTS:
+                self._end_unsent(lease.delivery_id, _error(exc), attempts=calls.fence)
+                return True
+            self.store.release_outbox(
+                lease.delivery_id,
+                reason=_error(exc),
+                retry_after_sec=max(_retry_delay(lease.attempts), float(exc.retry_after or 0.0)),
+                attempts=calls.fence,
+            )
+            return True
+        except EditAccountUncertain as exc:
+            self._end_uncertain(lease.delivery_id, _error(exc), attempts=lease.attempts)
+            return True
         except Exception as exc:
             if isinstance(exc, AlbumIncomplete) or calls.open is not None or (
                     lease.payload.get("kind") == "operation" and isinstance(exc, TelegramApiError)
-                    and exc.error_code == 0):
+                    and not isinstance(exc, TelegramRequestNotSent) and exc.error_code == 0):
                 # Telegram may have performed the open send call or this mutation before the answer was lost, and
                 # it did accept this album. Do not make a second physical call merely because this lease can be
                 # reclaimed.
@@ -800,18 +1930,26 @@ class TelegramTransportRuntime:
                 return True
             if lease.attempts >= _MAX_OUTBOX_ATTEMPTS:
                 payload = self.store.outbox_payload(lease.delivery_id)
-                # A send row gets here only through failures before a call and Telegram's answers that it did
-                # nothing; the other kinds keep their earlier rule.
-                state = ("failed" if recorded_calls(payload) or (isinstance(exc, TelegramApiError) and exc.error_code)
+                if (private_text_edit(payload)
+                        and (payload.get(forwarding.EDIT_BEGUN) or payload.get(forwarding.EDIT_UNKNOWN))):
+                    self._end_uncertain(lease.delivery_id, _error(exc), attempts=lease.attempts)
+                    return True
+                # A recorded-call row gets here only through failures before a call and answers that Telegram did
+                # nothing; standalone B edits and moderation keep their earlier rule.
+                state = ("failed" if lease.conditional or _record_outbox_calls(payload, is_owner_bot=self.is_owner_bot)
+                         or isinstance(exc, TelegramRequestNotSent)
+                         or (isinstance(exc, TelegramApiError) and exc.error_code)
                          else "uncertain")
-                report = delivery_report(lease.delivery_id, payload, part_id="status", state=state, error=_error(exc))
+                report = (None if payload.get("kind") == "moderation"
+                          else delivery_report(lease.delivery_id, payload, part_id="status", state=state, error=_error(exc)))
                 self.store.mark_outbox_failed(lease.delivery_id, reason=_error(exc), report=report,
                                               attempts=calls.fence)
             else:
+                wait = getattr(exc, "retry_after", None) or 0.0
                 self.store.release_outbox(
                     lease.delivery_id,
                     reason=_error(exc),
-                    retry_after_sec=_retry_delay(lease.attempts),
+                    retry_after_sec=max(_retry_delay(lease.attempts), float(wait)),
                     attempts=calls.fence,
                 )
             self._last_error = _error(exc)
@@ -848,7 +1986,8 @@ class TelegramTransportRuntime:
         end, value = _recorded_end(payload)
         # An open call outweighs a record that looks complete: an album answer with an extra entry without a
         # message_id keeps the call open beside the messages it named.
-        if (CALL_STARTED in payload and end != "uncertain") or (not end and lease.unrecorded_attempt):
+        if (CALL_STARTED in payload and end != "uncertain" and not recorded_caption_edit(payload)) or (
+                not end and lease.unrecorded_attempt):
             marker = payload.get(CALL_STARTED)
             method = str(marker.get("method") or "") if isinstance(marker, dict) else _send_method(payload)
             end, value = "uncertain", _error(TelegramApiError(method or "send", "send_result_unrecorded"))
@@ -857,6 +1996,8 @@ class TelegramTransportRuntime:
         try:
             if end == "delivered":
                 self.store.mark_delivered(lease.delivery_id, provider_receipt=value, attempts=lease.attempts)
+            elif end == "failed":
+                self._end_unsent(lease.delivery_id, value, attempts=lease.attempts)
             else:
                 self._end_uncertain(lease.delivery_id, value, attempts=lease.attempts)
         except Exception as exc:
@@ -864,11 +2005,26 @@ class TelegramTransportRuntime:
             self._last_error = _error(exc)
         return True
 
+    def _end_unsent(self, delivery_id: str, error: str, *, attempts: Optional[int] = None) -> None:
+        """End a row whose current part was not sent and never will be (a refusal before any provider call, or its bot
+        or connection ended): failed, with what earlier parts Telegram confirmed kept in the record."""
+        payload = self.store.outbox_payload(delivery_id)
+        report = (None if payload.get("kind") == "moderation"
+                  else delivery_report(delivery_id, payload, part_id="status", state="failed", error=error))
+        self.store.mark_outbox_failed(delivery_id, reason=error, report=report, attempts=attempts)
+        self._last_error = error
+
     def _end_uncertain(self, delivery_id: str, error: str, *, attempts: Optional[int] = None) -> None:
         """End a row whose call may have reached Telegram: confirmed parts and kept file copies stay, nothing is
-        sent again. ``attempts`` keeps a send attempt's end to the row it still holds."""
+        sent again. ``attempts`` keeps a recorded attempt's end to the row it still holds."""
         payload = self.store.outbox_payload(delivery_id)
-        report = delivery_report(delivery_id, payload, part_id="status", state="uncertain", error=error)
+        if private_text_edit(payload) and (payload.get(forwarding.EDIT_BEGUN) or payload.get(forwarding.EDIT_UNKNOWN)):
+            # Reporting metadata may name a different attempt; only report under an evidenced bot identity.
+            past = canonical_bot_id(payload.get(forwarding.EDIT_ACCOUNT) or payload.get("account_id"))
+            reporting = {**(payload.get("_reporting") or {}), "account_id": past} if past else {"version": 0}
+            payload = {**payload, "_reporting": reporting}
+        report = (None if payload.get("kind") == "moderation"
+                  else delivery_report(delivery_id, payload, part_id="status", state="uncertain", error=error))
         self.store.mark_outbox_failed(delivery_id, reason=error, report=report, state="uncertain", attempts=attempts)
         self._last_error = error
 
@@ -900,31 +2056,84 @@ class TelegramTransportRuntime:
             self._typing_sent_at.clear()
             return 0
 
+        active_account = canonical_bot_id(self._bot_id) if self.is_owner_bot else ""
+
+        def belongs_to_bot(row: Dict[str, Any], account: str) -> bool:
+            # Both current and historical requests identify their source as telegram:<bot>:<update>.
+            return bool(account and str(row.get("source_event_id") or "").startswith(f"telegram:{account}:"))
+
+        def row_binding(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            if not self.is_owner_bot:
+                return None
+            raw = row.get("place_binding_json")
+            if not raw or not isinstance(raw, str):
+                return None
+            try:
+                parsed = json.loads(raw)
+            except (TypeError, ValueError):
+                return None
+            return normalize_place_binding(
+                parsed,
+                account_id=active_account,
+                conversation_id=str(row["chat_id"]),
+                thread_id=str(row["topic_id"] or ""),
+            )
+
         def over(row: Dict[str, Any], key: Tuple[str, str], now: float) -> bool:
+            if self.is_owner_bot and (not belongs_to_bot(row, active_account) or row_binding(row) is None):
+                return True
             return (now - float(row["requested_at"]) > _TYPING_CAP_SECONDS
                     or self._delivered_at.get(key, 0.0) >= float(row["requested_at"])
                     or not self.store.turn_live(row["source_event_id"], row["turn_ref"]))
 
         now = time.time()
         ended: List[Dict[str, Any]] = []
-        live: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+        live: Dict[Tuple[str, str, str, int], Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]] = {}
         for row in requests:
-            key = (str(row["chat_id"]), str(row["topic_id"] or ""))
-            if over(row, key, now):
+            conv_key = (str(row["chat_id"]), str(row["topic_id"] or ""))
+            if over(row, conv_key, now):
                 ended.append(row)
             else:
-                live.setdefault(key, []).append(row)
+                binding = row_binding(row)
+                group_key = (
+                    conv_key[0],
+                    conv_key[1],
+                    binding["place_id"] if binding is not None else "",
+                    binding["connected_revision"] if binding is not None else -1,
+                )
+                if group_key not in live:
+                    live[group_key] = (binding, [row])
+                else:
+                    live[group_key][1].append(row)
         sent = 0
-        for key, rows in live.items():
+        for group_key, (owner_binding, rows) in live.items():
+            key = (group_key[0], group_key[1])
             last = self._typing_sent_at.get(key)
             if last is not None and now - last < _TYPING_RENEW_SECONDS:
                 continue
             try:
                 client = await self._ready_client()
                 if client is None:
-                    raise RuntimeError("telegram token is unavailable")
+                    raise self._unready()
+                # Standalone identity may have been confirmed for the first time, or changed, in _ready_client.
+                account = canonical_bot_id(self._bot_id)
+                unmatched = [row for row in rows if not belongs_to_bot(row, account)]
+                ended.extend(unmatched)
+                rows = [row for row in rows if row not in unmatched]
+                if not rows:
+                    continue
+                send_client = self._bound_owner_client(client, owner_binding) if owner_binding is not None else client
                 # Every showing: Silent, Paused or another current place policy stops it.
-                await self._check_place({"chat_id": key[0]}, thread_id=key[1])
+                await self._check_place(
+                    {"chat_id": key[0]},
+                    thread_id=key[1],
+                    account_id=account,
+                    place_binding=owner_binding,
+                )
+                # The client/identity can change while the place is read. Do not show with the old or new bot.
+                if not self._client_is_current(client, account):
+                    ended.extend(rows)
+                    continue
                 # A reply delivered, the turn's end or the cap met during those awaits ends a request unsent.
                 at = time.time()
                 stale = [row for row in rows if over(row, key, at)]
@@ -934,7 +2143,7 @@ class TelegramTransportRuntime:
                     if not rows:
                         continue
                 # Only a forum topic is a thread; a turn's topic_id is never a reply chain (events.py).
-                await client.send_chat_action(key[0], "typing", topic_id=int(key[1]) if key[1] else None)
+                await send_client.send_chat_action(key[0], "typing", topic_id=int(key[1]) if key[1] else None)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -945,31 +2154,131 @@ class TelegramTransportRuntime:
             sent += 1
         if ended:
             self.store.forget_typing(ended)
-            for key in {(str(row["chat_id"]), str(row["topic_id"] or "")) for row in ended} - set(live):
+            live_conv_keys = {(gk[0], gk[1]) for gk in live}
+            for key in {(str(row["chat_id"]), str(row["topic_id"] or "")) for row in ended} - live_conv_keys:
                 self._typing_sent_at.pop(key, None)
         return sent
 
-    async def _resolved_reporting(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+    def _client_is_current(self, client: TelegramClient, account: str) -> bool:
+        """This attempt still uses the locally authenticated client for the current configuration (no provider call)."""
+        if self._client is not client or not account or canonical_bot_id(self._bot_id) != account:
+            return False
+        if self.is_owner_bot:
+            return True
+        token = str(self.token_provider() or "").strip()
+        return bool(token) and token == self._client_token
+
+    async def _resolved_reporting(self, payload: Dict[str, Any], account_id: str = "") -> Dict[str, Any]:
         reporting = dict(payload.get("_reporting") or {"version": 0})
         discover = getattr(self.submitter, "discover_delivery_support", None)
         if reporting.get("version") == -1:
             reporting["version"] = await discover() if discover else 0
             reporting["status"] = getattr(self.submitter, "delivery_reporting_status", "unsupported")
-        if reporting.get("version") == 1 and not reporting.get("account_id"):
-            reporting["account_id"] = self._bot_id
+        if reporting.get("version") == 1 and (account_id or not reporting.get("account_id")):
+            reporting["account_id"] = account_id or self._pinned_account(payload) or self._bot_id
         if reporting.get("version") == 1:
             if _is_reaction(payload) and discover:
                 await discover()
             reporting["explicit_completion"] = getattr(self.submitter, "presence_explicit_completion", 0)
         return reporting
 
-    async def _check_place(self, payload: Dict[str, Any], *, thread_id: str = "") -> None:
+    async def _check_place(
+        self,
+        payload: Dict[str, Any],
+        *,
+        thread_id: str = "",
+        account_id: str = "",
+        place_binding: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        target_account = account_id or self._bot_id
+        chat_id = str(payload.get("chat_id") or "")
+        if self.is_owner_bot and place_binding is not None:
+            owner_check = getattr(self.submitter, "check_owner_place", None)
+            if callable(owner_check):
+                reason = await owner_check(
+                    place_binding,
+                    account_id=target_account,
+                    conversation_id=chat_id,
+                    thread_id=thread_id,
+                )
+                if reason and getattr(reason, "kind", "") == HOLD_BINDING_CHANGED:
+                    raise RetiredTarget(str(reason))  # that connection ended: it never comes back
+                if reason:
+                    raise PlaceHeld(reason)
+                return
         check = getattr(self.submitter, "place_hold", None)
         if check:
-            reason = await check(self._bot_id, str(payload.get("chat_id") or ""),
+            reason = await check(target_account, chat_id,
                                  **({"thread_id": thread_id} if thread_id else {}))
             if reason:
                 raise PlaceHeld(reason)
+
+    async def _recheck_repost(self, payload: Dict[str, Any], account_id: str, delivery_id: str) -> None:
+        """Right before a repost's one call: every chosen message is still described as the call showed it
+        (forwarding.same_parts), read again from this bot's records under the row's own bot, off the event loop. An
+        edit of this bot's still being sent fails this attempt, to be retried, unless it is queued after this repost in
+        its own destination and so waits for it; any other change or refusal ends the row unsent (ForwardEnded): what
+        Telegram holds now is not what was checked, and it is never repeated in its place."""
+        chat = str(payload.get("from_chat_id") or "")
+        ids = [int(message_id) for message_id in payload.get("message_ids") or ()]
+        request = payload.get(forwarding.REQUEST_KEY) if isinstance(payload.get(forwarding.REQUEST_KEY), dict) else {}
+        records = await asyncio.to_thread(self.store.forward_sources, account_id, chat, ids, queued=delivery_id)
+        try:
+            current = forwarding.assess(account_id, chat, str(payload.get("from_topic_id") or ""), ids, records,
+                                        mode=str(payload.get("mode") or "forward"), caption=request.get("caption"))
+        except forwarding.ForwardRefused as exc:
+            if exc.code == "source_changing":
+                raise
+            raise ForwardEnded(f"Not sent ({exc.code}): {exc}") from None
+        stored = payload.get(forwarding.SOURCE_KEY)
+        if not isinstance(stored, dict) or not forwarding.same_parts(stored, current):
+            raise ForwardEnded(
+                "Not sent (source_changed): this bot recorded a newer version of a chosen message after the repost was "
+                "queued, so what Telegram holds is no longer what was checked. Ask again to repost it as it is now.")
+
+    async def _owner_dm_client(self) -> TelegramClient:
+        """Require a confirmed client for the current configuration before the ordinary pinned-bot check."""
+        try:
+            client = await self._ready_client()
+            token = str(self.token_provider() or "").strip()
+        except Exception as exc:
+            self._last_error = _error(exc)
+            raise PlaceHeld(PLACE_POLICY_UNREAD) from None
+        if (client is None or client is not self._client or not token or token != self._client_token
+                or not canonical_bot_id(self._bot_id)):
+            raise PlaceHeld(PLACE_POLICY_UNREAD)
+        return client
+
+    async def _check_owner_dm(self, client: TelegramClient, condition: Dict[str, Any]) -> None:
+        """Right before each physical POST of a conditional row: this very client is still the configured one and is
+        the bot the condition names (known from its own getMe, so no new read), Telegram's getChat names the
+        condition's private chat, and Ouroboros confirms the whole condition. A typed confirmation change retires the
+        unsent remainder. Other nonconfirmations hold before the POST and never permit a plain send."""
+        def same_bot() -> bool:
+            return (client is self._client and self._bot_id == condition["account_id"]
+                    and str(self.token_provider() or "").strip() == self._client_token)
+
+        confirm = getattr(self.submitter, "owner_dm_hold", None)
+        if confirm is None or not same_bot():
+            raise PlaceHeld(OWNER_DM_WAITS)
+        try:
+            chat = await client.get_chat(condition["conversation_id"])
+        except Exception as exc:
+            self._last_error = _error(exc)
+            raise PlaceHeld(PLACE_POLICY_UNREAD) from None
+        if not (_telegram_id(chat) == condition["conversation_id"] and chat.get("type") == "private"):
+            raise PlaceHeld(OWNER_DM_WAITS)
+        try:
+            reason = await confirm(condition)
+        except Exception:
+            raise PlaceHeld(PLACE_POLICY_UNREAD) from None  # its text may quote the condition
+        if isinstance(reason, HoldNote) and reason.kind == HOLD_BINDING_CHANGED:
+            raise RetiredTarget(str(reason))
+        if reason != "":
+            raise PlaceHeld(reason if isinstance(reason, str) and reason else OWNER_DM_WAITS)
+        # A change during these reads invalidates this client; the next claim checks the newly configured bot.
+        if not same_bot():
+            raise PlaceHeld(OWNER_DM_WAITS)
 
     async def _process_reaction(self, lease: OutboxLease) -> None:
         """One setMessageReaction row, sent at most once.
@@ -991,22 +2300,29 @@ class TelegramTransportRuntime:
         try:
             client = await self._ready_client()
             if client is None:
-                raise RuntimeError("telegram token is unavailable")
+                raise self._unready()
+            account = self._ensure_pinned_account(known)
+            thread_id = str(known.get("topic_id") or "")
+            owner_binding = self._owner_place_binding(known, thread_id=thread_id)
+            send_client = self._bound_owner_client(client, owner_binding) if owner_binding is not None else client
             known["_reporting"] = await self._resolved_reporting(known)
             self.store.checkpoint_outbox(lease.delivery_id, known)
             parameters = known.get("parameters")
             if not str(known.get("chat_id") or "").strip() or not isinstance(parameters, dict):
                 raise ValueError("Telegram reaction chat_id and parameters are required")
             # The topic the tool's guard checked, so a topic paused after queueing holds this row too.
-            await self._check_place(known, thread_id=str(known.get("topic_id") or ""))
+            await self._check_place(known, thread_id=thread_id, account_id=account, place_binding=owner_binding)
             self.store.checkpoint_outbox(lease.delivery_id, {**known, _REACTION_MARKER: True})
             known[_REACTION_MARKER] = True
-            result = await client.operation(REACTION_METHOD, dict(parameters))
+            result = await send_client.operation(REACTION_METHOD, dict(parameters))
             if result.get("ok") is False:
                 raise TelegramApiError(REACTION_METHOD, "Telegram did not confirm the reaction")
             known["_operation_result"] = result
         except PlaceHeld as exc:
             self.store.hold_outbox(lease.delivery_id, str(exc), kind=_hold_kind(exc))
+        except RetiredTarget as exc:
+            # Raised before its marker: nothing was asked of Telegram.
+            self._settle_reaction(lease, known, state="failed", error=str(exc))
         except asyncio.CancelledError:
             self.store.release_outbox(lease.delivery_id, reason="worker_cancelled", retry_after_sec=0)
             raise
@@ -1021,6 +2337,28 @@ class TelegramTransportRuntime:
             self._finish_reaction(lease, known)
 
     def _after_reaction_error(self, lease: OutboxLease, known: Dict[str, Any], exc: Exception) -> None:
+        if isinstance(exc, TelegramRequestNotSent):
+            if known.get(_REACTION_MARKER):
+                del known[_REACTION_MARKER]
+                self.store.checkpoint_outbox(lease.delivery_id, known)
+            if isinstance(exc, RelayRefusalError):
+                if exc.relay_refusal in _RELAY_HOLD_REFUSALS:
+                    self.store.hold_outbox(
+                        lease.delivery_id,
+                        f"Held: {exc.description}",
+                        kind=_relay_hold_kind(exc.relay_refusal),
+                        retry_after_sec=_relay_hold_retry_after(exc),
+                    )
+                    return
+                if exc.relay_refusal in _RELAY_TERMINAL_REFUSALS:
+                    self._settle_reaction(lease, known, state="failed", error=_error(exc))
+                    return
+            if lease.attempts >= _MAX_OUTBOX_ATTEMPTS:
+                self._settle_reaction(lease, known, state="failed", error=_error(exc))
+            else:
+                wait = max(_retry_delay(lease.attempts), float(getattr(exc, "retry_after", None) or 0.0))
+                self.store.release_outbox(lease.delivery_id, reason=_error(exc), retry_after_sec=wait)
+            return
         code = exc.error_code if isinstance(exc, TelegramApiError) else None
         if known.get(_REACTION_MARKER):
             if code in _REACTION_REFUSALS:
@@ -1100,6 +2438,44 @@ def _is_reaction(payload: Dict[str, Any]) -> bool:
     return payload.get("kind") == "operation" and payload.get("method") == REACTION_METHOD
 
 
+def _owner_dm_condition(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """A conditional row's stored condition, only while it still names this very text message; else the row waits."""
+    condition = payload.get(OWNER_DM)
+    if not (isinstance(condition, dict) and str(payload.get("kind") or "message") == "message"
+            and not payload.get("topic_id")
+            and (condition.get("provider"), condition.get("conversation_id"), condition.get("thread_id"))
+            == ("telegram", payload.get("chat_id"), "")
+            and isinstance(condition.get("account_id"), str) and _BOT_ID.fullmatch(condition["account_id"])):
+        raise PlaceHeld(OWNER_DM_WAITS)
+    return condition
+
+
+def _telegram_id(value: Any) -> str:
+    """A Telegram Chat's positive integer ``id`` as text; empty for anything else."""
+    ident = value.get("id") if isinstance(value, dict) else None
+    return str(ident) if type(ident) is int and ident > 0 else ""
+
+
+def _owner_dm_post(before_send: Optional[Callable[[], Awaitable[None]]], check: Callable[[], Awaitable[None]],
+                   calls: "_ProviderCalls", record: Dict[str, Any], part: int):
+    """send_text_chunk's ``perform_post`` for a conditional row. Before each physical POST, the plain retry that the
+    strict API permits included, ``before_send`` (the row's own place check, which the chunk loop already ran for the
+    first POST) and ``check`` run, and only then is the call stored as started, so a held row carries no marker.
+    Telegram's own 400 to a first POST has cleared its marker (_not_performed), so a hold before the retry leaves
+    nothing open and nothing sent twice."""
+    first = True
+
+    async def post(request: Callable[[], Awaitable[Any]]) -> Any:
+        nonlocal first
+        if not first and before_send:
+            await before_send()
+        first = False
+        await check()
+        return await calls.make(record, part, "sendMessage", request)
+
+    return post
+
+
 def _not_performed(exc: BaseException) -> bool:
     """Telegram's own answer that the call did nothing, or a request proved never to have left this machine."""
     return isinstance(exc, TelegramRequestNotSent) or (
@@ -1121,9 +2497,10 @@ class _ProviderCalls:
     once another claim holds the row this attempt stores nothing there and ends with ``LeaseLost``.
     """
 
-    def __init__(self, store: CustodyStore, lease: OutboxLease):
+    def __init__(self, store: CustodyStore, lease: OutboxLease, *, recorded: Optional[bool] = None):
         self.store, self.lease = store, lease
-        self.recorded = recorded_calls(lease.payload)
+        # A conditional row always needs its attempt's fence, even when the caller passes recorded explicitly.
+        self.recorded = lease.conditional or (recorded_calls(lease.payload) if recorded is None else bool(recorded))
         self.fence: Optional[int] = lease.attempts if self.recorded else None
         self.open: Optional[Dict[str, Any]] = None
 
@@ -1131,18 +2508,23 @@ class _ProviderCalls:
         """The observer of the file request this attempt is about to make, stored in its row (send rows only)."""
         return _Upload(self.store, self.lease.delivery_id, self.fence) if self.fence is not None else None
 
-    def checkpoint(self, payload: Dict[str, Any], *, report=None, sent=None, confirmed: Sequence[int] = ()) -> None:
+    def checkpoint(self, payload: Dict[str, Any], *, report=None, sent=None, confirmed: Sequence[int] = (),
+                   refresh: Optional[Sequence[Any]] = None) -> None:
         """Store the row's record (with its reports and own messages) as this attempt has it; ``confirmed`` names the
-        messages Telegram just confirmed, carried by ``LeaseLost`` if the record cannot be stored."""
+        messages Telegram just confirmed, carried by ``LeaseLost`` if the record cannot be stored. ``refresh``: a
+        confirmed edit's new description of its message (CustodyStore.checkpoint_outbox)."""
         stored = self.store.checkpoint_outbox(self.lease.delivery_id, payload, report=report, sent=sent,
-                                              attempts=self.fence)
+                                              attempts=self.fence, refresh=refresh)
         if not stored and self.fence is not None:
             raise LeaseLost("this attempt no longer holds the outbox row; its record was not stored", confirmed)
 
     async def make(self, payload: Dict[str, Any], part: int, method: str, call: Callable[[], Awaitable[Any]],
-                   *, upload: Optional["_Upload"] = None) -> Any:
+                   *, upload: Optional["_Upload"] = None,
+                   final: Optional[Callable[[BaseException], Optional[Dict[str, Any]]]] = None) -> Any:
         """Make one call; ``payload`` is the row's record as it stands just before it. ``upload`` observes its file
-        request; however this call ends, a cancel included, a request still running in its thread stops writing."""
+        request; however this call ends, a cancel included, a request still running in its thread stops writing.
+        ``final`` names the facts of a refusal that ends the row: stored with the marker's removal, so a restart before
+        the row is marked failed decides the same from its record and never asks again."""
         if not self.recorded:
             return await call()
         marker = {"part": part, "method": method}
@@ -1154,7 +2536,9 @@ class _ProviderCalls:
             return await call()
         except Exception as exc:
             if _not_performed(exc):
-                self.checkpoint(payload)  # Telegram did nothing: the marker goes, while this attempt holds the row
+                ended = final(exc) if final is not None else None
+                # Telegram did nothing: the marker goes, while this attempt holds the row
+                self.checkpoint({**payload, **ended} if ended else payload)
                 self.open = None
             raise
         finally:
@@ -1241,6 +2625,13 @@ class _Upload:
 
 def _send_method(payload: Dict[str, Any]) -> str:
     kind = str(payload.get("kind") or "message")
+    if kind == "moderation":
+        action = str(payload.get("action") or "")
+        return _MODERATION_METHODS.get(action, action)
+    if kind == "operation":
+        return str(payload.get("method") or "")
+    if kind == forwarding.FORWARD_KIND:
+        return forwarding.provider_method(payload)
     return "sendMessage" if kind == "message" else "sendMediaGroup" if kind == "album" else MEDIA_METHODS.get(kind, "")
 
 
@@ -1251,13 +2642,27 @@ def _album_incomplete(returned: int, named: int, items: int) -> AlbumIncomplete:
 
 
 def _recorded_end(payload: Dict[str, Any]) -> Tuple[str, Any]:
-    """What a send row's stored answers already decide, with no call.
+    """What a recorded outbox row's stored answers already decide, with no call.
 
-    ``("delivered", provider receipt)`` when every part's accepted message is stored; ``("uncertain", error)`` when a
-    stored answer names no message, or an album's does not name one message per item (fewer, more, or entries without
-    a message_id); ``("", None)`` while a part is still to be sent.
+    ``("delivered", provider receipt)`` when every part's accepted message (or an owner-bot A edit/moderation
+    result) is stored; ``("uncertain", error)`` when a stored send answer names no message, or an album's does
+    not name one message per item (fewer, more, or entries without a message_id); ``("failed", error)`` when a
+    repost's stored answer names fewer messages than were chosen (forwarding.answer_end) or Telegram refused it
+    (forwarding.REFUSED_KEY); ``("", None)`` while a call is still to be made.
     """
     kind = str(payload.get("kind") or "message")
+    if kind == forwarding.FORWARD_KIND:
+        return forwarding.recorded_end(payload, call_open=CALL_STARTED in payload)
+    if kind == "moderation":
+        if "_moderation_result" not in payload:
+            return "", None
+        return "delivered", {"kind": kind, "action": payload.get("action"), "result": payload["_moderation_result"]}
+    if kind == "operation":
+        if recorded_caption_edit(payload):
+            return caption_recorded_end(payload)
+        if "_operation_result" not in payload:
+            return "", None
+        return "delivered", {"kind": kind, "method": str(payload.get("method") or ""), "result": payload["_operation_result"]}
     if kind == "message":
         messages = payload.get("_sent_messages")
         if messages is None:
@@ -1283,20 +2688,34 @@ def _recorded_end(payload: Dict[str, Any]) -> Tuple[str, Any]:
     return "uncertain", _error(UnconfirmedSend(_send_method(payload) or "send"))
 
 
-def _own_message(account_id: str, chat_id: str, topic_id: Any, result: Dict[str, Any], words: str) -> Optional[Tuple]:
-    """A confirmed send's retained row; without its exact provider id there is nothing to remember."""
+def _own_message(account_id: str, chat_id: str, topic_id: Any, result: Dict[str, Any], words: str, *,
+                 known_as: str = forwarding.SENT) -> Optional[Tuple]:
+    """A confirmed send's retained row; without its exact provider id there is nothing to remember.
+
+    From Telegram's whole Message it also records the message's description, so the bot can repost its own message
+    (forwarding.py). A repost's new message keeps no words in the row's ``text``, which a reaction shows as this bot's
+    own: they are their senders', as its description says. A bare MessageId (copyMessage(s), forwardMessages) tells
+    nothing of the content, so that row has no description and is never reposted from this record.
+    """
     message_id = result.get("message_id")
     if not account_id or type(message_id) is not int:
         return None
     chat = result.get("chat") if isinstance(result.get("chat"), dict) else {}
-    return (account_id, chat_id, message_id, str(topic_id or ""),
-            _chat_forum(chat.get("type"), chat.get("is_forum"), topic_id), account_id, "", 1, str(result.get("text") or result.get("caption") or words),
-            str(result.get("media_group_id") or ""))
+    words = "" if known_as == forwarding.FORWARDED else str(result.get("text") or result.get("caption") or words)
+    row = (account_id, chat_id, message_id, str(topic_id or ""),
+           _chat_forum(chat.get("type"), chat.get("is_forum"), topic_id), account_id, "", 1, words,
+           str(result.get("media_group_id") or ""))
+    if not chat or type(result.get("date")) is not int:
+        return row
+    return (*row, forwarding.snapshot_json(forwarding.snapshot_from_message(result, account_id, known_as)),
+            time.time())
 
 
 async def _deliver(
     client: TelegramClient, lease: OutboxLease, store: CustodyStore, *, before_send=None, account_id: str = "",
     delivered: Callable[[str, Any], None] = lambda _chat, _topic: None, calls: Optional[_ProviderCalls] = None,
+    check_owner_dm: Optional[Callable[[], Awaitable[None]]] = None,
+    client_is_current: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
     calls = calls or _ProviderCalls(store, lease)
     payload = lease.payload
@@ -1331,13 +2750,22 @@ async def _deliver(
                 await before_send()
             # The record with every chunk confirmed so far: the marker is stored with it, never in place of it.
             current = {**payload, "_sent_messages": messages} if messages or "_sent_messages" in payload else payload
-            result = await calls.make(current, index, "sendMessage", lambda: client.send_text_chunk(
-                chat_id,
-                chunk["text"],
-                parse_mode=chunk["parse_mode"],
-                topic_id=topic_id,
-                reply_to_message_id=reply_id if index == 0 else None,
-            ))
+            if check_owner_dm is None:
+                result = await calls.make(current, index, "sendMessage", lambda: client.send_text_chunk(
+                    chat_id,
+                    chunk["text"],
+                    parse_mode=chunk["parse_mode"],
+                    topic_id=topic_id,
+                    reply_to_message_id=reply_id if index == 0 else None,
+                ))
+            else:
+                # perform_post runs before_send (the first POST had it above) and the check before each physical POST,
+                # the plain retry included, and only then stores the started marker: a held row carries none, and a
+                # first POST with an unknown answer sends no second one.
+                result = await client.send_text_chunk(
+                    chat_id, chunk["text"], parse_mode=chunk["parse_mode"], topic_id=topic_id,
+                    reply_to_message_id=reply_id if index == 0 else None,
+                    perform_post=_owner_dm_post(before_send, check_owner_dm, calls, current, index))
             if not names_message(result):
                 raise UnconfirmedSend("sendMessage")  # its marker stays: the row ends uncertain
             report = delivery_report(lease.delivery_id, payload, part_id=index, state="delivered", receipt=result,
@@ -1354,9 +2782,19 @@ async def _deliver(
     if kind == "moderation":
         if before_send:
             await before_send()
-        result = await client.moderate(
-            str(payload["action"]), dict(payload["parameters"])
-        )
+        action = str(payload["action"])
+        if calls.recorded:
+            result = await calls.make(
+                payload,
+                0,
+                _MODERATION_METHODS.get(action, action),
+                lambda: client.moderate(action, dict(payload["parameters"])),
+            )
+            # Moderation has no speech delivery report; checkpoint clears CALL_STARTED with the stored result.
+            calls.checkpoint({**payload, "_moderation_result": result})
+            calls.answered()
+            return {"kind": kind, "action": payload["action"], "result": result}
+        result = await client.moderate(action, dict(payload["parameters"]))
         return {"kind": kind, "action": payload["action"], "result": result}
     if kind == "operation":
         method = str(payload.get("method") or "")
@@ -1367,17 +2805,67 @@ async def _deliver(
             return {"kind": kind, "method": method, "result": payload["_operation_result"]}
         if before_send:
             await before_send()
-        result = await client.operation(method, dict(parameters))
+        if calls.recorded:
+            caption_target, final = None, None
+            if method == "editMessageCaption":
+                caption_target = await asyncio.to_thread(_check_caption_edit, store, lease, account_id, chat_id, parameters)
+                final = lambda exc: _caption_refusal(exc, parameters, caption_target)
+                # The target lookup can wait on SQLite. Check the selected client after it, with no await before
+                # recording CALL_STARTED and making this call.
+                if client_is_current is not None and not client_is_current():
+                    raise PlaceHeld(PLACE_POLICY_UNREAD)
+            result = await calls.make(
+                payload, 0, method, lambda: client.operation(method, dict(parameters)), final=final,
+            )
+            answered, refresh = _edit_refresh(payload, method, parameters, result, account_id,
+                                              caption_target=caption_target)
+            if method == "editMessageCaption" and refresh is None:
+                raise RuntimeError("Telegram editMessageCaption returned success without confirming the requested "
+                                   "caption on this exact media message.")  # Keep CALL_STARTED.
+            report = delivery_report(
+                lease.delivery_id, payload, part_id="0", state="delivered",
+                receipt=result, text=str(payload.get("text") or ""), fmt="plain",
+            )
+            calls.checkpoint(
+                answered,
+                report=report,
+                confirmed=[result["message_id"]] if names_message(result) else (),
+                refresh=refresh,
+            )
+            calls.answered()
+            return {"kind": kind, "method": method, "result": result}
+        journal = method == "editMessageText" and not store.owner_bot
+        if journal:
+            # The separate bot's edit stays unrecorded (it may be sent again), but it is journaled first, so a repost
+            # never takes the message's recorded description for current while Telegram may hold this edit
+            # (custody._edit_state): EDIT_BEGUN while it may be out; EDIT_UNKNOWN once an earlier attempt began and
+            # left no answer. Telegram's answer that it did nothing removes EDIT_BEGUN only.
+            begun = {**payload, forwarding.EDIT_BEGUN: True, forwarding.EDIT_ACCOUNT: account_id,
+                     **({forwarding.EDIT_UNKNOWN: True} if forwarding.EDIT_BEGUN in payload else {})}
+            if not store.start_outbox_call(lease.delivery_id, lease.attempts, begun):
+                raise LeaseLost("this attempt no longer holds the outbox row; nothing was sent")
+            payload = begun
+        try:
+            result = await client.operation(method, dict(parameters))
+        except Exception as exc:
+            if journal and _not_performed(exc):
+                keys = (forwarding.EDIT_BEGUN,) if payload.get(forwarding.EDIT_UNKNOWN) else (
+                    forwarding.EDIT_BEGUN, forwarding.EDIT_ACCOUNT)
+                store.checkpoint_outbox(lease.delivery_id, _without(payload, *keys), attempts=lease.attempts)
+            raise
         report = delivery_report(
             lease.delivery_id, payload, part_id="0", state="delivered",
             receipt=result, text=str(payload.get("text") or ""), fmt="plain",
         )
-        store.checkpoint_outbox(
-            lease.delivery_id,
-            {**payload, "_operation_result": result},
-            report=report,
-        )
+        answered, refresh = _edit_refresh(_without(payload, forwarding.EDIT_BEGUN, forwarding.EDIT_UNKNOWN), method,
+                                          parameters, result, account_id)
+        if not store.checkpoint_outbox(lease.delivery_id, answered, report=report, refresh=refresh,
+                                      attempts=lease.attempts if journal else None) and journal:
+            raise LeaseLost("this attempt no longer holds the outbox row; its edit result was not stored")
         return {"kind": kind, "method": method, "result": result}
+    if kind == forwarding.FORWARD_KIND:
+        return await _deliver_forward(client, lease, store, before_send=before_send, account_id=account_id,
+                                      delivered=delivered, calls=calls)
     if kind == "album":
         return await _deliver_album(client, lease, store, before_send=before_send, account_id=account_id,
                                     delivered=delivered, calls=calls)
@@ -1470,11 +2958,166 @@ async def _deliver_album(
     return {"kind": "album", "messages": messages}
 
 
+def _without(payload: Dict[str, Any], *keys: str) -> Dict[str, Any]:
+    return {key: value for key, value in payload.items() if key not in keys}
+
+
+def _check_caption_edit(store: CustodyStore, lease: OutboxLease, account_id: str, chat_id: str,
+                        parameters: Dict[str, Any]) -> Dict[str, Any]:
+    if store.owner_bot:
+        raise RetiredTarget("Not sent: the owner's group-feed bot cannot edit captions")
+    requested, message_id = parameters["caption"], parameters["message_id"]
+    if requested or lease.payload.get("text"):
+        if not forwarding.caption_visible(requested, parameters.get("parse_mode", "")).replace("\x00", "").strip():
+            raise RetiredTarget("Not sent: the rendered caption is blank and no clear was requested")
+    original = str(lease.payload.get("original_delivery_id") or "")
+    target = store.caption_edit_target(account_id, chat_id, message_id, queued=lease.delivery_id,
+                                       original_delivery_id=original)
+    if forwarding.caption_target_refusal(target) or (original and not target.get("send_media")):
+        raise RetiredTarget("Not sent: the caption target's own, unprotected media is not confirmed")
+    media = target["snapshot"] or target["send_media"]
+    topic = str(lease.payload.get("topic_id") or "")
+    if (target["topic_id"] != topic or target["edits"] != lease.payload.get("_caption_edit_state")
+            or forwarding.revision(account_id, chat_id, message_id, topic, media) != lease.payload.get("_caption_revision")):
+        raise RetiredTarget("Not sent: the caption target changed after the edit was queued")
+    return target
+
+
+def _caption_refusal(exc: BaseException, parameters: Dict[str, Any], target: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    if not (isinstance(exc, TelegramApiError) and exc.error_code == 400
+            and "message is not modified" in exc.description.casefold()):
+        return None
+    snapshot = target["snapshot"] or {}
+    wire, mode = parameters["caption"], parameters.get("parse_mode", "")
+    # A 400 returns no Message. Preserve the snapshot only for provably plain equality, without guessing entities
+    # from rendered HTML. Literal angle brackets in Markdown text were escaped before it was queued.
+    unchanged = (target["edits"] == "settled" and not snapshot.get("entities")
+                 and (mode == "" or (mode == "HTML" and "<" not in wire))
+                 and forwarding.caption_visible(wire, mode) == snapshot.get("text"))
+    return {forwarding.CAPTION_REFUSED: str(exc), **({forwarding.EDIT_UNKNOWN: True} if not unchanged else {})}
+
+
+def _caption_edit_matches(payload: Dict[str, Any], parameters: Dict[str, Any], result: Dict[str, Any],
+                          topic: Any, snapshot: Dict[str, Any], target: Optional[Dict[str, Any]], account: str) -> bool:
+    if target is None:
+        return False
+    media = target["snapshot"] or target["send_media"]
+    identity = forwarding.media_identity(media)
+    sender = snapshot["sender"]
+    return (str(topic or "") == str(payload.get("topic_id") or "") and "text" not in result
+            and (not sender["id"] or sender.get("is_chat") or sender["id"] == account)
+            and forwarding.caption_matches(parameters, result.get("caption", ""))
+            and forwarding.caption_media_refusal(snapshot) is None and snapshot.get("album") == media.get("album")
+            and bool(identity) and all(uid for _, uid in identity) and forwarding.media_identity(snapshot) == identity)
+
+
+def _edit_refresh(
+    payload: Dict[str, Any], method: str, parameters: Dict[str, Any], result: Any,
+    account_id: str, *, caption_target: Optional[Dict[str, Any]] = None,
+) -> Tuple[Dict[str, Any], Optional[Tuple]]:
+    """An operation row's record with its answer, and for an edit Telegram confirmed with the whole edited Message, that
+    message's new description for reposts (custody stores both in one commit and marks the row
+    forwarding.EDIT_REFRESHED). Any other answer refreshes nothing, so a repost of that message is refused until a
+    description is current again (custody._edit_state)."""
+    answered = {**payload, "_operation_result": result}
+    if method not in forwarding.EDIT_METHODS or not account_id or not names_message(result):
+        return answered, None
+    chat = result.get("chat")
+    chat_id = chat.get("id") if isinstance(chat, dict) else None
+    if (type(chat_id) is not int or str(chat_id) != str(parameters.get("chat_id"))
+            or str(result["message_id"]) != str(parameters.get("message_id")) or type(result.get("date")) is not int
+            or result["date"] <= 0):
+        return answered, None
+    topic = result.get("message_thread_id") if result.get("is_topic_message") is True else None
+    if result.get("is_topic_message") is True and (type(topic) is not int or topic <= 0):
+        return answered, None
+    if method == "editMessageText" and not isinstance(result.get("text"), str):
+        return answered, None
+    description = forwarding.snapshot_from_message(result, account_id, forwarding.EDITED)
+    if method == "editMessageCaption":
+        if not _caption_edit_matches(payload, parameters, result, topic, description, caption_target, account_id):
+            return answered, None
+        description["confirmed_media_send"] = True
+    return answered, (account_id, str(chat_id), result["message_id"], str(topic or ""),
+                      _chat_forum(chat.get("type"), chat.get("is_forum"), topic),
+                      forwarding.snapshot_json(description))
+
+
+async def _deliver_forward(
+    client: TelegramClient, lease: OutboxLease, store: CustodyStore, *, before_send=None, account_id: str = "",
+    delivered: Callable[[str, Any], None] = lambda _chat, _topic: None, calls: Optional[_ProviderCalls] = None,
+) -> Dict[str, Any]:
+    """One forwardMessage(s) or copyMessage(s) call (forwarding.py). Telegram repeats messages it already holds: no
+    file is downloaded or uploaded, and the other mode, a plain send or a link is never tried instead.
+
+    Telegram's answer is kept as ``_sent_media`` in the commit that removes the call's marker, with one delivered report
+    per message it names, so it is never repeated (a stored one is decided before any call:
+    TelegramTransportRuntime._settled_by_record). Its 400 or 403 is final, stored with the marker's removal: the row
+    ends failed, nothing tried again, a restart included; a 429 leaves it to a later attempt.
+    An answer naming fewer messages than were chosen is final too: those named stay delivered, the row ends failed with
+    words saying so, and they are never matched to the chosen ones by position. An answer that does not say what it
+    created keeps the call open, and the row ends uncertain.
+    """
+    calls = calls or _ProviderCalls(store, lease)
+    payload = lease.payload
+    method = forwarding.provider_method(payload)
+    fields = forwarding.provider_fields(payload)
+    chat_id, topic_id = fields["chat_id"], fields.get("message_thread_id")
+    if before_send:
+        await before_send()
+
+    def refused(exc: BaseException) -> Optional[Dict[str, Any]]:
+        if isinstance(exc, TelegramRequestNotSent) or not isinstance(exc, TelegramApiError) or (
+                exc.error_code not in (400, 403)):
+            return None  # 429 and the like: nothing was done, and a later attempt may ask
+        return {forwarding.REFUSED_KEY: {"method": method, "error_code": exc.error_code,
+                                         "description": str(exc.description or "")}}
+
+    try:
+        answer = await calls.make(payload, 0, method, lambda: client.repost(method, fields), final=refused)
+    except TelegramApiError as exc:
+        ended = refused(exc)
+        if calls.open is None and ended:
+            raise ForwardEnded(forwarding.refused_words(ended)) from None
+        raise
+    end, messages = forwarding.answer_end(payload, answer)
+    if end == "uncertain":
+        calls.checkpoint({**payload, "_sent_media": answer, CALL_STARTED: calls.open})
+        raise UnconfirmedSend(method)
+    change = payload.get("caption") if isinstance(payload.get("caption"), dict) else {}
+    # Only a copy's new caption is this bot's own words; everything else repeated is its senders'.
+    words = str(change.get("text") or "") if change.get("action") == "replace" else ""
+    known_as = forwarding.FORWARDED if method == "forwardMessage" else forwarding.SENT
+    reports, rows = [], []
+    answered = {**payload, "_sent_media": answer}
+    for index, message in enumerate(messages):
+        reports.append(delivery_report(lease.delivery_id, answered, part_id=index, state="delivered", receipt=message,
+                                       text=words, fmt="plain"))
+        rows.append(_own_message(account_id, chat_id, topic_id, message, words, known_as=known_as))
+    calls.checkpoint(answered, report=reports, sent=rows, confirmed=[message["message_id"] for message in messages])
+    calls.answered()
+    if messages:
+        delivered(chat_id, topic_id)
+    if end != "delivered":
+        raise ForwardEnded(forwarding.outcome_words(payload, end, len(messages)))
+    return forwarding.forward_receipt(payload, messages)
+
+
 def _update_id(update: Dict[str, Any]) -> Optional[int]:
     try:
         return int(update.get("update_id"))
     except (AttributeError, TypeError, ValueError):
         return None
+
+
+def _nonneg_int(value: Any) -> Optional[int]:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed >= 0 else None
 
 
 def _optional_int(value: Any) -> Optional[int]:
@@ -1520,6 +3163,8 @@ def _host_record(submitter: Any) -> Dict[str, Any]:
             "explicit_completion": getattr(submitter, "presence_explicit_completion", 0),
             "identity": getattr(submitter, "presence_identity", 0),
             "places_version": getattr(submitter, "places_version", 0),
+            "telegram_group_feed": getattr(submitter, "telegram_group_feed", 0),
+            "telegram_group_poll_claim": getattr(submitter, "telegram_group_poll_claim", 0),
             "checked_at": getattr(submitter, "identity_checked_at", 0.0),
             "unasked": ""}
 
@@ -1536,7 +3181,7 @@ def _confirmed(running: bool, token: str, client_token: str, bot_id: str) -> Tup
 
 
 def _poll_facts(attempt: Dict[str, Any], token: str) -> Dict[str, Any]:
-    """The last completed poll attempt, only when it ran with the token configured now (local, no network).
+    """The last completed poll attempt, only when it ran with the token/account configured now (local, no network).
 
     ``poll_result`` is ``ok``, ``failed`` or ``""`` (none completed for this token yet); a failure keeps its own
     error and side (``_poll_failure``), never another loop's newest error.

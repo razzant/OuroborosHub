@@ -134,20 +134,25 @@ def _two_sources(store, second_ratio, second_reset=2 * 86400):
 
 
 @pytest.mark.parametrize("second_ratio, second_reset, kept", [
-    (0.6, 2 * 86400, False),          # same moment, values disagree: none
-    (0.2, 2 * 86400 + 3600, False),   # resets disagree: none
-    (0.2, 2 * 86400, True),           # agree: the value stands
+    (0.6, 2 * 86400, "date"),         # same moment, values disagree: no value; their agreed date alone (0.14.1)
+    (0.2, 2 * 86400 + 3600, None),    # resets disagree: none
+    (0.2, 2 * 86400, "value"),        # agree: the value stands
 ])
 def test_history_sources_that_disagree_give_no_last_known(tmp_path, second_ratio, second_reset, kept):
     store = quota_history.HistoryStore(tmp_path)
     _two_sources(store, second_ratio, second_reset)
     now_answer = codex([snap("codex", "b", [constraint("primary", 0.5, reset=86400)])], "ab")
     summary, _ = named_summary(now_answer, store)
-    accounts = [b["account"] for b in only_group(summary)["bars"]]
-    assert ("codex:a" in accounts) is kept
-    if kept:
-        bar = next(b for b in only_group(summary)["bars"] if b["account"] == "codex:a")
-        assert bar["state"] == "last_known" and bar["origin"] == "history"
+    bars = {b["account"]: b for b in only_group(summary)["bars"]}
+    assert ("codex:a" in bars) is bool(kept)
+    if kept == "value":
+        assert bars["codex:a"]["state"] == "last_known" and bars["codex:a"]["origin"] == "history"
+    elif kept == "date":
+        # A date shown, never a value: the account counts in no figure.
+        bar = bars["codex:a"]
+        assert bar["state"] == "unknown" and bar["left"] is None and bar["why"] == "sources_disagree", bar
+        assert qs.parse_instant(bar["reported_reset"]) == NOW + 2 * 86400, bar
+        assert only_group(summary)["last_known"]["accounts"] == 0
 
 
 def test_the_reader_keeps_the_newest_run_of_every_source(tmp_path):

@@ -2,7 +2,8 @@
 
 Slack traffic is MockTransport following the External Upload API. Byte transport,
 backpressure and lease competition belong to test_upload_recovery; this module owns
-known-unsent completion, explicit refusal, and lost-response invariants.
+known-unsent completion, explicit refusal, lost-response invariants and the
+``missing_scope`` facts a slot or completion refusal leaves in the receipt.
 """
 from __future__ import annotations
 
@@ -12,9 +13,12 @@ import sqlite3
 
 import httpx
 import pytest
+from test_workers_plugin import _Api, _load_plugin
 
-from lib.runtime import OutboundWorker
-from lib.slack_api import SlackClient
+from lib.runtime import (
+    _SCOPE_HINT_NAMED, _SCOPE_HINT_UNNAMED, OutboundWorker, _missing_scope_facts, _scope_list, _UploadAttempt,
+)
+from lib.slack_api import SlackApiError, SlackClient
 from lib.store import BridgeStore
 
 UPLOAD_URL = "https://files.slack.com/upload/v1"
@@ -22,10 +26,11 @@ COMPLETE = "files.completeUploadExternal"
 
 
 class _Slack:
-    """Fresh slot per upload; completion answers are consumed in order."""
+    """Fresh slot per upload; queued slot and completion answers are consumed in order."""
 
-    def __init__(self, *complete) -> None:
+    def __init__(self, *complete, slot=()) -> None:
         self.complete = list(complete)
+        self.slot = list(slot)  # once spent, allocation succeeds
         self.calls: list[str] = []
         self.completed_ids: list[str] = []
 
@@ -33,6 +38,8 @@ class _Slack:
         phase = request.url.path.rsplit("/", 1)[-1] if request.url.host == "slack.com" else "bytes"
         self.calls.append(phase)
         if phase == "files.getUploadURLExternal":
+            if self.slot:
+                return self.slot.pop(0)
             slot = f"F_UP_{self.uploads()}"
             return httpx.Response(200, json={"ok": True, "upload_url": f"{UPLOAD_URL}/{slot}", "file_id": slot})
         if phase == "bytes":
@@ -166,3 +173,116 @@ def test_explicit_completion_answers_keep_their_outcomes(tmp_path):
             assert first["state"] == "pending" and first["send_started"] == 0
             assert first["available_at"] - first["updated_at"] == pytest.approx(1.0, abs=0.5)
         assert not artifact.exists()
+
+
+# Other things a refusal body might carry; the scope diagnostic takes none of them.
+_BODY_EXTRAS = {
+    "warning": "body-warning-marker",
+    "response_metadata": {"messages": ["body-metadata-marker"]},
+    "token": "xoxb-0000-bodytokenmarker",
+    "upload_url": "https://files.slack.com/upload/body-url-marker?sig=abc",
+    "headers": {"Authorization": "Bearer body-header-marker"},
+}
+_PRIVATE_MARKERS = ("body-warning-marker", "body-metadata-marker", "bodytokenmarker", "body-url-marker",
+                    "body-header-marker", UPLOAD_URL, "xoxb-test")
+
+
+def _missing_scope(status: int = 200) -> httpx.Response:
+    return httpx.Response(status, json={"ok": False, "error": "missing_scope", **_BODY_EXTRAS,
+                                        "needed": "files:write", "provided": "chat:write, users:read.email"})
+
+
+def _registered_upload(root, tool_json):
+    """Queue through the registered ``slack_file_upload``; return the store and a ``slack_receipt`` reader."""
+    api = _Api(root)
+    _load_plugin().register(api)
+    source = root / "report.txt"
+    source.write_bytes(b"bytes")
+    queued = tool_json(api.tools["slack_file_upload"][0](
+        None, file_path=str(source), channel_id="C1", request_id="upload-scope"))
+    assert queued["state"] == "queued"
+
+    def receipt() -> dict:
+        [part] = tool_json(api.tools["slack_receipt"][0](request_id="upload-scope"))["parts"]
+        return part
+
+    return BridgeStore(root), receipt
+
+
+@pytest.mark.parametrize("phase,status,state,completion,failure_class", [
+    ("slot", 200, "failed", "not_sent", "refused"),
+    ("completion", 403, "failed", "refused", "refused"),
+    ("completion", 500, "uncertain", "unknown", "unknown"),  # Naming a scope does not settle the outcome.
+])
+def test_missing_scope_reaches_the_receipt(tmp_path, tool_json, phase, status, state, completion, failure_class):
+    store, receipt = _registered_upload(tmp_path, tool_json)
+    refusal = _missing_scope(status)
+    provider = _Slack(slot=[refusal]) if phase == "slot" else _Slack(refusal)
+    rows = []
+    asyncio.run(_drain(store, provider, observations=rows))
+
+    calls = ["files.getUploadURLExternal", "bytes", COMPLETE]
+    assert provider.calls == (calls[:1] if phase == "slot" else calls)  # never uploaded again
+    part = receipt()
+    assert (part["state"], part["error"], part["attempts"]) == (state, "missing_scope", 1)
+    assert part["provider_result"] == {"uncertain": state == "uncertain"}
+    [attempt] = part["upload_attempts"]
+    assert attempt["failure"] == {
+        "phase": phase, "class": failure_class, "error": "missing_scope",
+        "http_status": status, "needed": "files:write", "provided": "chat:write,users:read.email",
+        "hint": _SCOPE_HINT_NAMED}
+    assert (attempt["completion"], attempt["outcome"]) == (completion, state)
+    kept = json.dumps([rows, part])
+    assert not [marker for marker in _PRIVATE_MARKERS if marker in kept]
+    assert not list((tmp_path / "outbound" / "files").iterdir())
+
+
+def test_attempt_stored_before_scope_facts_reads_and_extends_unchanged(tmp_path, tool_json):
+    # An upload attempt as 1.13.0 stored it, on a row still waiting for its next claim.
+    old = {"attempt": 1, "phase": "slot", "declared_length": 5, "file_id": "", "bytes": "not_sent",
+           "bytes_sent": 0, "completion": "not_sent", "outcome": "retry",
+           "failure": {"phase": "slot", "class": "provider_unavailable", "error": "missing_scope",
+                       "http_status": 503},
+           "started_at": "2026-01-01T00:00:00+00:00", "recorded_at": "2026-01-01T00:00:00+00:00"}
+    store, receipt = _registered_upload(tmp_path, tool_json)
+    with sqlite3.connect(store.path) as db:
+        db.execute("UPDATE outbox SET attempts=1,last_error='missing_scope',upload_attempts_json=?",
+                   (json.dumps([old]),))
+    assert receipt()["upload_attempts"] == [old]
+
+    asyncio.run(_drain(store, _Slack(slot=[_missing_scope()])))
+    first, final = receipt()["upload_attempts"]
+    assert first == old
+    assert (final["attempt"], final["failure"]["needed"]) == (2, "files:write")
+
+
+@pytest.mark.parametrize("value,kept", [
+    ("files:write", "files:write"),
+    ("chat:write, commands,users:read.email", "chat:write,commands,users:read.email"),
+    (None, ""), ("", ""), (7, ""), (["files:write"], ""), ({"scope": "files:write"}, ""),
+    ("Ask an admin to approve files:write", ""),
+    ("https://files.slack.com/upload/v1/leak?sig=leak", ""),
+    ("xoxb-1111-leaktoken", ""), ("xapp-1-leaktoken", ""),
+    ("files:write,Bearer leaktoken", ""), ("files:write\nleak: header", ""),
+    ("a" * 81, ""), (",".join(["files:write"] * 1000), ""),
+])
+def test_scope_list_is_kept_whole_or_dropped(value, kept):
+    assert _scope_list(value) == kept
+
+
+@pytest.mark.parametrize("details,facts", [
+    ({}, {"hint": _SCOPE_HINT_UNNAMED}),
+    ({"provided": "chat:write"}, {"provided": "chat:write", "hint": _SCOPE_HINT_UNNAMED}),
+    ({"needed": "xoxb-1111-leaktoken", "provided": "chat:write"},
+     {"provided": "chat:write", "hint": _SCOPE_HINT_UNNAMED}),
+    ({"needed": "files:write"}, {"needed": "files:write", "hint": _SCOPE_HINT_NAMED}),
+])
+def test_scope_names_slack_did_not_give_are_not_inferred(details, facts):
+    assert _missing_scope_facts(SlackApiError("missing_scope", details=details)) == facts
+
+
+def test_another_refusal_gains_no_scope_facts():
+    attempt = _UploadAttempt(number=1, phase="completion")
+    attempt.fail(SlackApiError("invalid_auth", status_code=200,
+                               details={"needed": "files:write", "provided": "chat:write"}), "refused")
+    assert attempt.failure == {"phase": "completion", "class": "refused", "error": "invalid_auth", "http_status": 200}
