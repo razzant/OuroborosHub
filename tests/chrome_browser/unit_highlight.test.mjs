@@ -6,7 +6,7 @@ import path from 'node:path';
 import Module from 'node:module';
 import vm from 'node:vm';
 import { EventEmitter } from 'node:events';
-import { SKILL, NODE_MODULES, requirePinnedInstall } from './helpers/env.mjs';
+import { SKILL, NODE_MODULES, requirePinnedInstall, scratchDir } from './helpers/env.mjs';
 import { applyUnifiedDiff } from '../../skills/chrome_browser/lib/patch.mjs';
 import { PINS } from '../../skills/chrome_browser/lib/pinned.mjs';
 import {
@@ -16,8 +16,12 @@ import {
   HIGHLIGHT_TTL_MS,
   HIGHLIGHTED_ACTIONS,
   captureNote,
+  clickHighlightConfigPath,
   hideHighlightInPage,
+  parseHighlightEnv,
+  readClickHighlightPreference,
   showHighlightInPage,
+  writeClickHighlightPreference,
 } from '../../skills/chrome_browser/lib/highlight.mjs';
 
 requirePinnedInstall();
@@ -198,10 +202,12 @@ function createFakeDom({
     rafs.delete(id);
   };
 
+  let nowMs = 0;
   const win = {
     HTMLElement: FakeHTMLElement,
     innerWidth,
     innerHeight,
+    performance: { now: () => nowMs },
     getComputedStyle: (el) => el._computedStyle || {},
     matchMedia: (query) => ({ matches: query.includes('prefers-reduced-motion') ? reducedMotion : false }),
     addEventListener: (type, fn) => addListener(winListeners, type, fn),
@@ -274,11 +280,20 @@ function createFakeDom({
     },
     fireScroll: () => emit(winListeners, 'scroll'),
     fireResize: () => emit(winListeners, 'resize'),
+    firePagehide: () => emit(winListeners, 'pagehide'),
+    advanceNow: (ms) => { nowMs += ms; },
     stepRaf: () => {
       const batch = [...rafs.entries()];
       rafs.clear();
       for (const [, fn] of batch)
         fn();
+    },
+    fireTimersByMs: (ms) => {
+      const batch = [...timers.entries()].filter(([, entry]) => entry.ms === ms);
+      for (const [id] of batch)
+        timers.delete(id);
+      for (const [, entry] of batch)
+        entry.fn();
     },
     fireAllTimers: () => {
       const batch = [...timers.entries()];
@@ -358,7 +373,7 @@ test('geometry: retargets inner span to button, applies 2px gap + 3px border + c
   assert.equal(ring.styles.get('height')?.value, '100px');
   assert.equal(ring.styles.get('border-top-left-radius')?.value, '13px', '8 + 5');
   assert.equal(ring.styles.get('border-bottom-right-radius')?.value, '3px', '0px corner -> 3px outer radius');
-  assert.equal(ring.styles.get('border-bottom-left-radius')?.value, '50px', 'clamped to min(w,h)/2 = 45, plus 5 = 50');
+  assert.equal(ring.styles.get('border-bottom-left-radius')?.value, '65px', 'CSS 5.5: 8 + 60 <= 90 so 60px is unscaled, plus 5 = 65px');
   assert.match(ring.styles.get('box-shadow')?.value, /inset 0 0 0 1\.5px rgba\(255, 255, 255, 0\.92\)/);
   assert.match(ring.styles.get('box-shadow')?.value, /0 0 0 2\.5px rgba\(15, 17, 23, 0\.45\)/);
   for (const [prop, entry] of ring.styles.entries())
@@ -660,9 +675,10 @@ test('AgentHighlight filters actions, skips when closed or fenced, and ignores s
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(calls.length, 0);
 
-  for (const ok of ['click', 'dblclick', 'move and up'])
+  for (const ok of ['click', 'dblclick', 'move and up']) {
     hl.onDispatch(handle, {}, { name: ok }, { x: 10, y: 10 }, Promise.resolve());
-  await new Promise((r) => setTimeout(r, 15));
+    await new Promise((r) => setTimeout(r, 10));
+  }
   assert.equal(calls.filter((c) => c.kind === 'show').length, 3);
   assert.equal(hl.state(page.guid)?.shown, true);
   assert.equal(hl.state(page.guid)?.action, 'move and up');
@@ -695,6 +711,358 @@ test('AgentHighlight filters actions, skips when closed or fenced, and ignores s
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(calls.filter((c) => c.kind === 'show').length, 4);
   assert.equal(hl.state(page.guid)?.shown, true);
+});
+
+test('border-radius: handles 50% circles, 999px pills, elliptical corners, percentages under zoom, and CSS 5.5 uniform scaling', () => {
+  const cases = [
+    {
+      label: '50% circle 120x120',
+      rect: { left: 50, top: 50, width: 120, height: 120 },
+      radii: { borderTopLeftRadius: '50%', borderTopRightRadius: '50%', borderBottomRightRadius: '50%', borderBottomLeftRadius: '50%' },
+      expected: '65px',
+    },
+    {
+      label: '999px pill 200x40 keeps semicircular caps',
+      rect: { left: 50, top: 50, width: 200, height: 40 },
+      radii: { borderTopLeftRadius: '999px', borderTopRightRadius: '999px', borderBottomRightRadius: '999px', borderBottomLeftRadius: '999px' },
+      expected: '25px',
+    },
+    {
+      label: '50% ellipse 200x40',
+      rect: { left: 50, top: 50, width: 200, height: 40 },
+      radii: { borderTopLeftRadius: '50%', borderTopRightRadius: '50%', borderBottomRightRadius: '50%', borderBottomLeftRadius: '50%' },
+      expected: '105px 25px',
+    },
+    {
+      label: '10% rectangular 200x40',
+      rect: { left: 50, top: 50, width: 200, height: 40 },
+      radii: { borderTopLeftRadius: '10%', borderTopRightRadius: '10%', borderBottomRightRadius: '10%', borderBottomLeftRadius: '10%' },
+      expected: '25px 9px',
+    },
+    {
+      label: 'explicit elliptical 20px 10px',
+      rect: { left: 50, top: 50, width: 200, height: 80 },
+      radii: { borderTopLeftRadius: '20px 10px', borderTopRightRadius: '20px 10px', borderBottomRightRadius: '20px 10px', borderBottomLeftRadius: '20px 10px' },
+      expected: '25px 15px',
+    },
+    {
+      label: 'degenerate 0px 10px corner stays square (3px outer)',
+      rect: { left: 50, top: 50, width: 200, height: 80 },
+      radii: { borderTopLeftRadius: '0px 10px', borderTopRightRadius: '0px 10px', borderBottomRightRadius: '0px 10px', borderBottomLeftRadius: '0px 10px' },
+      expected: '3px',
+    },
+    {
+      label: 'uniform CSS 5.5 scaling when adjacent corners exceed side (60+60 > 90)',
+      rect: { left: 50, top: 50, width: 240, height: 90 },
+      radii: { borderTopLeftRadius: '60px', borderTopRightRadius: '60px', borderBottomRightRadius: '60px', borderBottomLeftRadius: '60px' },
+      expected: '50px',
+    },
+    {
+      label: '50% circle under html zoom: 2 is not double-multiplied by zoom',
+      htmlZoom: 2,
+      rect: { left: 40, top: 40, width: 200, height: 200 },
+      radii: { borderTopLeftRadius: '50%', borderTopRightRadius: '50%', borderBottomRightRadius: '50%', borderBottomLeftRadius: '50%' },
+      expected: '52.5px',
+    },
+  ];
+  for (const c of cases) {
+    const dom = createFakeDom({ htmlZoom: c.htmlZoom ?? 1 });
+    const btn = dom.makeButton(c.rect, { radii: c.radii, zoom: c.htmlZoom ?? 1 });
+    const show = compilePageRealm({ document: dom.doc }).compile(showHighlightInPage);
+    const res = show([dom.injected, btn, { runId: c.label, seq: 1, holdMs: 1450, fadeMs: 300 }]);
+    assert.equal(res.drawn, true, c.label);
+    const [ring] = dom.findHosts()[0]._closedShadow.children;
+    assert.equal(ring.styles.get('border-top-left-radius')?.value, c.expected, c.label);
+  }
+});
+
+test('pagehide removes highlight before bfcache snapshot, and rAF burst transitions to 100ms poll after 250ms', () => {
+  const dom = createFakeDom();
+  const btn = dom.makeButton({ left: 100, top: 200, width: 120, height: 40 });
+  const show = compilePageRealm({ document: dom.doc }).compile(showHighlightInPage);
+  show([dom.injected, btn, { runId: 'burst', seq: 1, holdMs: 1450, fadeMs: 300 }]);
+  const [ring] = dom.findHosts()[0]._closedShadow.children;
+
+  // During first 250ms: rAF re-arms itself and no 100ms poll timer exists yet
+  assert.equal(dom.rafs.size, 1);
+  assert.equal(dom.timers.size, 1, 'only TTL timer scheduled at mount');
+  dom.advanceNow(100);
+  dom.stepRaf();
+  assert.equal(dom.rafs.size, 1, 'still in rAF burst at 100ms');
+
+  // Past 250ms: rAF stops re-arming and hands off to 100ms poll timer
+  dom.advanceNow(200);
+  dom.stepRaf();
+  assert.equal(dom.rafs.size, 0, 'rAF loop stopped after 250ms');
+  assert.equal(dom.timers.size, 2, 'TTL timer + 100ms poll timer');
+
+  // Poll tracks layout shift while scroll listener stays instant
+  btn._rect = { left: 140, top: 210, right: 260, bottom: 250, width: 120, height: 40 };
+  dom.fireTimersByMs(100);
+  assert.equal(ring.styles.get('left')?.value, '135px');
+  assert.equal(ring.styles.get('top')?.value, '205px');
+
+  // pagehide clears host, animation, listeners, and both timers (bfcache-safe)
+  dom.firePagehide();
+  assert.equal(dom.findHosts().length, 0);
+  assert.equal(dom.timers.size, 0, 'TTL and poll timers cleared on pagehide');
+  assert.equal(dom.rafs.size, 0);
+  assert.equal(dom.winListeners.get('pagehide')?.length ?? 0, 0);
+  assert.equal(dom.winListeners.get('scroll')?.length ?? 0, 0);
+});
+
+test('hideHighlightInPage waitFrame awaits one rAF (or 34ms fallback) for OOPIF compositor flush and stays sync otherwise', async () => {
+  const dom = createFakeDom();
+  const btn = dom.makeButton({ left: 100, top: 200, width: 120, height: 40 });
+  const realm = compilePageRealm({ document: dom.doc });
+  const show = realm.compile(showHighlightInPage);
+  const hide = realm.compile(hideHighlightInPage);
+
+  // Sync path (waitFrame omitted/false)
+  show([dom.injected, btn, { runId: 'wf', seq: 1, holdMs: 1450, fadeMs: 300 }]);
+  const syncRes = hide({ runId: 'wf', seq: 2 });
+  assert.equal(typeof syncRes.then, 'undefined', 'default hide is synchronous');
+  assert.deepEqual(plain(syncRes), { hidden: true });
+
+  // waitFrame: true resolves on rAF
+  show([dom.injected, btn, { runId: 'wf', seq: 3, holdMs: 1450, fadeMs: 300 }]);
+  const pRaf = hide({ runId: 'wf', seq: 4, waitFrame: true });
+  assert.equal(typeof pRaf.then, 'function');
+  assert.equal(dom.findHosts().length, 0, 'host removed before rAF resolves');
+  let rafResolved = false;
+  pRaf.then(() => { rafResolved = true; });
+  await Promise.resolve();
+  assert.equal(rafResolved, false);
+  dom.stepRaf();
+  assert.deepEqual(plain(await pRaf), { hidden: true });
+  assert.equal(dom.timers.size, 0, 'fallback timer cleared after rAF wins');
+
+  // waitFrame: true resolves via 34ms fallback when rAF does not fire
+  show([dom.injected, btn, { runId: 'wf', seq: 5, holdMs: 1450, fadeMs: 300 }]);
+  const pFallback = hide({ runId: 'wf', seq: 6, waitFrame: true });
+  dom.fireTimersByMs(34);
+  assert.deepEqual(plain(await pFallback), { hidden: true });
+});
+
+test('AgentHighlight: clearForCapture closes both cross-frame races (slow prevFrame hide and slow earlier show)', async () => {
+  // Race 1: click on frameA draws, click on frameB returns drawn:false while frameA hide is slow.
+  // clearForCapture MUST wait for frameA to finish hiding (or report clean:false if it hangs).
+  {
+    let resolveHideA;
+    let hideACompleted = false;
+    const hl = new AgentHighlight({ holdMs: 500, fadeMs: 100, hideTimeoutMs: 300, commandTimeoutMs: 300 });
+    const page = new EventEmitter();
+    page.guid = 'page@race1';
+    const frameA = {
+      existingContext: () => ({
+        evaluate: () => new Promise((r) => {
+          resolveHideA = () => {
+            hideACompleted = true;
+            r({ hidden: true });
+          };
+        }),
+      }),
+    };
+    const frameB = {
+      existingContext: () => ({ evaluate: async () => ({ hidden: true }) }),
+    };
+    page.mainFrame = () => frameA;
+    const hA = { _page: page, _frame: frameA, evaluateInUtility: async () => ({ drawn: true, box: { left: 10, top: 10, width: 50, height: 20 } }) };
+    const hB = { _page: page, _frame: frameB, evaluateInUtility: async () => ({ drawn: false, reason: 'offscreen' }) };
+
+    hl.onDispatch(hA, {}, { name: 'click' }, { x: 15, y: 15 }, Promise.resolve());
+    await new Promise((r) => setTimeout(r, 15));
+    hl.onDispatch(hB, {}, { name: 'click' }, { x: 25, y: 25 }, Promise.resolve());
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(typeof resolveHideA, 'function', 'frameA hide is in flight');
+
+    let captureDone = false;
+    const clearing = hl.clearForCapture(page.guid).then((res) => { captureDone = true; return res; });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(captureDone, false, 'clearForCapture did not early-exit while frameA hide is in flight');
+    resolveHideA();
+    const cleared = await clearing;
+    assert.equal(hideACompleted, true);
+    assert.equal(cleared.clean, true);
+    cleared.release();
+  }
+
+  // Race 1b: if frameA hide hangs beyond hideTimeoutMs, clearForCapture reports clean:false + captureNote
+  {
+    const hl = new AgentHighlight({ holdMs: 500, fadeMs: 100, hideTimeoutMs: 50, commandTimeoutMs: 200 });
+    const page = new EventEmitter();
+    page.guid = 'page@race1-hang';
+    const frameA = { existingContext: () => ({ evaluate: () => new Promise(() => {}) }) };
+    const frameB = { existingContext: () => ({ evaluate: async () => ({ hidden: true }) }) };
+    page.mainFrame = () => frameA;
+    const hA = { _page: page, _frame: frameA, evaluateInUtility: async () => ({ drawn: true, box: { left: 10, top: 10, width: 50, height: 20 } }) };
+    const hB = { _page: page, _frame: frameB, evaluateInUtility: async () => ({ drawn: false, reason: 'offscreen' }) };
+
+    hl.onDispatch(hA, {}, { name: 'click' }, { x: 15, y: 15 }, Promise.resolve());
+    await new Promise((r) => setTimeout(r, 15));
+    hl.onDispatch(hB, {}, { name: 'click' }, { x: 25, y: 25 }, Promise.resolve());
+    await new Promise((r) => setTimeout(r, 15));
+    const cleared = await hl.clearForCapture(page.guid);
+    assert.equal(cleared.clean, false, 'hanging frameA hide is never misreported clean');
+    assert.match(captureNote(cleared), /Agent click highlight/);
+    cleared.release();
+  }
+
+  // Race 2: slow show1 on frameA + click2 on frameB (drawn:false) + immediate clearForCapture.
+  // clearForCapture MUST wait for show1 and hide frameA before returning clean:true.
+  {
+    let resolveShowA;
+    const events = [];
+    const hl = new AgentHighlight({ holdMs: 500, fadeMs: 100, hideTimeoutMs: 300, commandTimeoutMs: 300 });
+    const page = new EventEmitter();
+    page.guid = 'page@race2';
+    const frameA = {
+      existingContext: () => ({
+        evaluate: async (_fn, arg) => {
+          events.push({ kind: 'hideA', seq: arg.seq, waitFrame: arg.waitFrame });
+          return { hidden: true };
+        },
+      }),
+    };
+    const frameB = { existingContext: () => ({ evaluate: async () => ({ hidden: true }) }) };
+    page.mainFrame = () => frameA;
+    const hA = {
+      _page: page,
+      _frame: frameA,
+      evaluateInUtility: () => new Promise((r) => {
+        resolveShowA = () => {
+          events.push({ kind: 'showA-done' });
+          r({ drawn: true, box: { left: 10, top: 10, width: 50, height: 20 } });
+        };
+      }),
+    };
+    const hB = {
+      _page: page,
+      _frame: frameB,
+      evaluateInUtility: async () => {
+        events.push({ kind: 'showB' });
+        return { drawn: false, reason: 'offscreen' };
+      },
+    };
+
+    hl.onDispatch(hA, {}, { name: 'click' }, { x: 15, y: 15 }, Promise.resolve());
+    await new Promise((r) => setTimeout(r, 10));
+    hl.onDispatch(hB, {}, { name: 'click' }, { x: 25, y: 25 }, Promise.resolve());
+    const clearing = hl.clearForCapture(page.guid);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(events, [], 'clearForCapture waits for slow showA');
+    resolveShowA();
+    const cleared = await clearing;
+    assert.equal(cleared.clean, true);
+    assert.equal(events[0].kind, 'showA-done');
+    assert.equal(events[1].kind, 'hideA');
+    assert.equal(events[1].waitFrame, false, 'main frame hide does not wait an extra rAF');
+    assert.equal(events.some((e) => e.kind === 'showB'), false, 'superseded showB was skipped under fence');
+    cleared.release();
+  }
+});
+
+test('AgentHighlight: main-frame nav clears highlighted iframe immediately, framedetached clears, and subframe captureNote/waitFrame', async () => {
+  const hideCalls = [];
+  const hl = new AgentHighlight({ holdMs: 500, fadeMs: 100, hideTimeoutMs: 60, commandTimeoutMs: 200 });
+  const page = new EventEmitter();
+  page.guid = 'page@nav';
+  const mainFrame = { existingContext: () => ({ evaluate: async (_fn, arg) => { hideCalls.push({ who: 'main', arg }); return { hidden: true }; } }) };
+  const childFrame = { existingContext: () => ({ evaluate: async (_fn, arg) => { hideCalls.push({ who: 'child', arg }); return { hidden: true }; } }) };
+  const hangingChild = { existingContext: () => ({ evaluate: () => new Promise(() => {}) }) };
+  page.mainFrame = () => mainFrame;
+
+  // 1) Highlight child iframe -> main-frame navigation clears state immediately even if old child hangs
+  const hHangingChild = { _page: page, _frame: hangingChild, evaluateInUtility: async () => ({ drawn: true, box: { left: 12, top: 24, width: 80, height: 30 } }) };
+  hl.onDispatch(hHangingChild, {}, { name: 'click' }, { x: 20, y: 30 }, Promise.resolve());
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(hl.state(page.guid)?.shown, true);
+  assert.equal(hl.state(page.guid)?.isMainFrame, false);
+
+  page.emit('internalframenavigatedtonewdocument', mainFrame);
+  assert.equal(hl.state(page.guid)?.shown, false, 'main-frame nav clears highlighted iframe state immediately');
+  const t0 = Date.now();
+  const afterNav = await hl.clearForCapture(page.guid);
+  assert.equal(afterNav.clean, true, 'new main document capture is not blocked by old iframe');
+  assert.ok(Date.now() - t0 < 40);
+  afterNav.release();
+
+  // 2) Subframe capture passes waitFrame: true to hideHighlightInPage
+  const hChild = { _page: page, _frame: childFrame, evaluateInUtility: async () => ({ drawn: true, box: { left: 12, top: 24, width: 80, height: 30 } }) };
+  hl.onDispatch(hChild, {}, { name: 'click' }, { x: 20, y: 30 }, Promise.resolve());
+  await new Promise((r) => setTimeout(r, 15));
+  const clearedChild = await hl.clearForCapture(page.guid);
+  assert.equal(clearedChild.clean, true);
+  assert.equal(hideCalls.at(-1)?.who, 'child');
+  assert.equal(hideCalls.at(-1)?.arg?.waitFrame, true, 'subframe capture flush sets waitFrame: true');
+  clearedChild.release();
+
+  // 3) Hanging subframe hide produces captureNote scoped to "of an embedded frame"
+  hl.onDispatch(hHangingChild, {}, { name: 'click' }, { x: 20, y: 30 }, Promise.resolve());
+  await new Promise((r) => setTimeout(r, 15));
+  const stuckChild = await hl.clearForCapture(page.guid);
+  assert.equal(stuckChild.clean, false);
+  assert.equal(stuckChild.isMainFrame, false);
+  assert.match(captureNote(stuckChild), /12, 24, 80×30\) CSS pixels of an embedded frame/);
+  stuckChild.release();
+
+  // 4) framedetached cleans up highlighted subframe
+  page.emit('framedetached', hangingChild);
+  assert.equal(hl.state(page.guid)?.shown, false);
+});
+
+test('click highlight preference resolution: env precedence, persistent state config.json, atomic write preserving keys, and corrupt refusal', () => {
+  const dir = scratchDir('highlight-pref');
+  const envBase = { OUROBOROS_SKILL_STATE_DIR: dir };
+
+  // Default when neither env nor config exists
+  assert.equal(clickHighlightConfigPath(envBase), path.join(dir, 'config.json'));
+  assert.equal(parseHighlightEnv({}), null);
+  assert.deepEqual(readClickHighlightPreference(envBase), {
+    enabled: true,
+    source: 'default',
+    configPath: path.join(dir, 'config.json'),
+    configValue: null,
+    envOverride: null,
+    configError: '',
+  });
+
+  // All false/true env spellings
+  for (const v of ['0', 'false', 'FALSE', ' off ', 'no'])
+    assert.equal(parseHighlightEnv({ OUROBOROS_CHROME_CLICK_HIGHLIGHT: v }), false, v);
+  for (const v of ['1', 'true', 'ON', 'yes'])
+    assert.equal(parseHighlightEnv({ OUROBOROS_CHROME_CLICK_HIGHLIGHT: v }), true, v);
+  assert.equal(parseHighlightEnv({ OUROBOROS_CHROME_CLICK_HIGHLIGHT: 'maybe' }), null);
+
+  // Atomic write preserves unrelated keys in config.json
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ unrelated: 42 }) + '\n', 'utf8');
+  const off = writeClickHighlightPreference(false, envBase);
+  assert.equal(off.enabled, false);
+  assert.equal(off.source, 'config');
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8')), { unrelated: 42, clickHighlight: false });
+
+  // Env override beats config.json
+  const envOn = readClickHighlightPreference({ ...envBase, OUROBOROS_CHROME_CLICK_HIGHLIGHT: '1' });
+  assert.equal(envOn.enabled, true);
+  assert.equal(envOn.source, 'env');
+  assert.equal(envOn.configValue, false);
+
+  // Re-enable persists and preserves unrelated keys
+  const on = writeClickHighlightPreference(true, envBase);
+  assert.equal(on.enabled, true);
+  assert.equal(on.source, 'config');
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8')), { unrelated: 42, clickHighlight: true });
+
+  // Missing OUROBOROS_SKILL_STATE_DIR refuses write with clear message
+  assert.throws(() => writeClickHighlightPreference(false, {}), /OUROBOROS_SKILL_STATE_DIR is not set/);
+
+  // Corrupt config.json falls back to enabled on read (recording configError) and refuses overwrite on write
+  fs.writeFileSync(path.join(dir, 'config.json'), '{not-json', 'utf8');
+  const corrupt = readClickHighlightPreference(envBase);
+  assert.equal(corrupt.enabled, true);
+  assert.equal(corrupt.source, 'default');
+  assert.match(corrupt.configError, /invalid JSON/);
+  assert.throws(() => writeClickHighlightPreference(false, envBase), /invalid JSON/);
 });
 
 test('AgentHighlight: cross-frame click hides previous frame, navigation/close clean up, and slow hide produces captureNote', async () => {
@@ -768,7 +1136,22 @@ test('AgentHighlight: two overlapping clicks and clearForCapture waiting for inf
   assert.deepEqual(plain(runHide({ runId: 'race', seq: 3 })), { hidden: true });
   assert.equal(dom.findHosts().length, 0);
 
-  // clearForCapture waits for an in-flight show before hiding
+  // 1) clearForCapture called synchronously before show starts skips the queued show cleanly (no hide RPC needed)
+  {
+    const syncOrder = [];
+    const hlSync = new AgentHighlight({ holdMs: 1450, fadeMs: 300, hideTimeoutMs: 500 });
+    const { page: syncPage, makeHandle: makeSyncHandle } = makeFakeTab({
+      evalShow: async () => { syncOrder.push('show'); return { drawn: true, box: { left: 10, top: 10, width: 40, height: 20 } }; },
+      evalHide: async () => { syncOrder.push('hide'); return { hidden: true }; },
+    });
+    hlSync.onDispatch(makeSyncHandle(), {}, { name: 'click' }, { x: 20, y: 20 }, Promise.resolve());
+    const clearedSync = await hlSync.clearForCapture(syncPage.guid);
+    assert.equal(clearedSync.clean, true);
+    assert.deepEqual(syncOrder, [], 'fenced before microtask runs: neither show nor hide RPC sent');
+    clearedSync.release();
+  }
+
+  // 2) clearForCapture waits for an already in-flight show before hiding
   let resolveShow;
   const order = [];
   const hl = new AgentHighlight({ holdMs: 1450, fadeMs: 300, hideTimeoutMs: 500 });
@@ -785,6 +1168,8 @@ test('AgentHighlight: two overlapping clicks and clearForCapture waiting for inf
     },
   });
   hl.onDispatch(makeHandle(), {}, { name: 'click' }, { x: 20, y: 20 }, Promise.resolve());
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(typeof resolveShow, 'function', 'show is already in flight');
   const clearing = hl.clearForCapture(page.guid);
   await new Promise((r) => setTimeout(r, 15));
   assert.deepEqual(order, [], 'hide waits for inflightShow');

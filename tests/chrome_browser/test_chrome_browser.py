@@ -24,7 +24,7 @@ import pytest
 
 HERE = Path(__file__).resolve().parent
 # Tests each file must still run. Node counts a file that registers none as one passing test, so an emptied file would pass.
-MINIMUM_TESTS = {'unit_guard.test.mjs': 16, 'unit_input.test.mjs': 10, 'unit_highlight.test.mjs': 8, 'unit_click_once.test.mjs': 20, 'unit_patch_pinned.test.mjs': 9, 'unit_server.test.mjs': 61}
+MINIMUM_TESTS = {'unit_guard.test.mjs': 16, 'unit_input.test.mjs': 10, 'unit_highlight.test.mjs': 15, 'unit_click_once.test.mjs': 20, 'unit_patch_pinned.test.mjs': 9, 'unit_server.test.mjs': 61}
 FILES = tuple(MINIMUM_TESTS)
 ANSI = re.compile(r'\x1b\[[0-9;]*m')
 # Node's spec reporter ends with "ℹ tests 29", "ℹ pass 29", ... (the symbol is a letter to \w, so it is matched as a word).
@@ -145,3 +145,78 @@ def test_setup_reports_an_invalid_declaration_and_offers_no_import(tmp_path, cha
     assert problem in report['error']['problem'], report['error']
     assert report['dependencies']['ok'] is False, 'the dependency status is still reported'
     assert not {'mcp_import_document', 'mcp_server_entry', 'owner_steps'} & report.keys()
+
+
+def test_setup_highlight_toggle_and_passive_status(tmp_path):
+    """setup.mjs status stays read-only; setup.mjs highlight status|off|on persists to OUROBOROS_SKILL_STATE_DIR."""
+    skill = HERE.parents[1] / 'skills' / 'chrome_browser'
+    setup = skill / 'scripts' / 'setup.mjs'
+    node = shutil.which('node')
+    assert node, 'Node is required'
+
+    state_dir = tmp_path / 'skill_state'
+    base_env = {k: v for k, v in os.environ.items() if k != 'OUROBOROS_CHROME_CLICK_HIGHLIGHT'}
+    env = dict(base_env, OUROBOROS_SKILL_STATE_DIR=str(state_dir), OUROBOROS_CHROME_NODE_MODULES=str(tmp_path / 'missing'))
+
+    # 1) setup.mjs status is read-only and reports default highlight state without creating state_dir
+    status_run = subprocess.run([node, str(setup), 'status'], cwd=skill, env=env, capture_output=True, text=True, timeout=30)
+    assert status_run.returncode == 1, status_run.stderr
+    status_report = json.loads(status_run.stdout)
+    assert status_report['click_highlight']['enabled'] is True
+    assert status_report['click_highlight']['source'] == 'default'
+    assert not state_dir.exists(), 'setup.mjs status must write nothing'
+
+    # 2) highlight status is read-only and defaults to enabled
+    hl_status = subprocess.run([node, str(setup), 'highlight', 'status'], cwd=skill, env=env, capture_output=True, text=True, timeout=30)
+    assert hl_status.returncode == 0, hl_status.stderr
+    assert json.loads(hl_status.stdout)['click_highlight']['enabled'] is True
+    assert not state_dir.exists(), 'setup.mjs highlight status must write nothing'
+
+    # 3) highlight off creates config.json and preserves unrelated keys
+    state_dir.mkdir()
+    config_file = state_dir / 'config.json'
+    config_file.write_text(json.dumps({'other': 'kept'}) + '\n', encoding='utf-8')
+    hl_off = subprocess.run([node, str(setup), 'highlight', 'off'], cwd=skill, env=env, capture_output=True, text=True, timeout=30)
+    assert hl_off.returncode == 0, hl_off.stderr
+    off_report = json.loads(hl_off.stdout)
+    assert off_report['ok'] is True and off_report['updated'] is True
+    assert off_report['click_highlight']['enabled'] is False
+    assert off_report['click_highlight']['source'] == 'config'
+    assert json.loads(config_file.read_text(encoding='utf-8')) == {'other': 'kept', 'clickHighlight': False}
+
+    # 4) highlight on re-enables and preserves unrelated keys
+    hl_on = subprocess.run([node, str(setup), 'highlight', 'on'], cwd=skill, env=env, capture_output=True, text=True, timeout=30)
+    assert hl_on.returncode == 0, hl_on.stderr
+    on_report = json.loads(hl_on.stdout)
+    assert on_report['click_highlight']['enabled'] is True
+    assert on_report['click_highlight']['source'] == 'config'
+    assert json.loads(config_file.read_text(encoding='utf-8')) == {'other': 'kept', 'clickHighlight': True}
+
+    # 5) env override is reported and warns when disagreeing with saved toggle
+    env_off = dict(env, OUROBOROS_CHROME_CLICK_HIGHLIGHT='0')
+    hl_warn = subprocess.run([node, str(setup), 'highlight', 'on'], cwd=skill, env=env_off, capture_output=True, text=True, timeout=30)
+    assert hl_warn.returncode == 0, hl_warn.stderr
+    warn_report = json.loads(hl_warn.stdout)
+    assert warn_report['click_highlight']['enabled'] is False
+    assert warn_report['click_highlight']['source'] == 'env'
+    assert 'warning' in warn_report
+
+    # 6) missing OUROBOROS_SKILL_STATE_DIR fails cleanly on write
+    no_state_env = {k: v for k, v in env.items() if k != 'OUROBOROS_SKILL_STATE_DIR'}
+    no_state = subprocess.run([node, str(setup), 'highlight', 'off'], cwd=skill, env=no_state_env, capture_output=True, text=True, timeout=30)
+    assert no_state.returncode == 1
+    assert 'OUROBOROS_SKILL_STATE_DIR' in json.loads(no_state.stdout)['error']
+
+    # 7) corrupt config.json is reported on status and refused on write
+    config_file.write_text('{broken', encoding='utf-8')
+    corrupt_status = subprocess.run([node, str(setup), 'highlight', 'status'], cwd=skill, env=env, capture_output=True, text=True, timeout=30)
+    assert corrupt_status.returncode == 1
+    assert json.loads(corrupt_status.stdout)['ok'] is False
+    corrupt_write = subprocess.run([node, str(setup), 'highlight', 'off'], cwd=skill, env=env, capture_output=True, text=True, timeout=30)
+    assert corrupt_write.returncode == 1
+    assert config_file.read_text(encoding='utf-8') == '{broken'
+
+    # 8) invalid subcommand exits 2 with usage on stderr
+    bad_arg = subprocess.run([node, str(setup), 'highlight', 'maybe'], cwd=skill, env=env, capture_output=True, text=True, timeout=30)
+    assert bad_arg.returncode == 2
+    assert 'usage: setup.mjs' in bad_arg.stderr

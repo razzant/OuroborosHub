@@ -12,7 +12,13 @@ import { BrowserConnection, redact } from './connection.mjs';
 import { BrowserGuard, INTAKE_MAX_FILES, INTAKE_MAX_BYTES } from './guard.mjs';
 import { DOWNLOAD_MAX_BYTES, DOWNLOAD_SETTLE_MS, MAX_BEGINS, MAX_CHAINS, MAX_RESPONSES, targetIdOf } from './download.mjs';
 import { createPointerHooks, InputFramePreparer, DELIVERY, actionFailedInputMessage, noVerdictInputMessage, unconfirmedInputMessage, unverifiedInputMessage } from './input.mjs';
-import { AgentHighlight, captureNote } from './highlight.mjs';
+import {
+  AgentHighlight,
+  captureNote,
+  clickHighlightConfigPath,
+  parseHighlightEnv,
+  readClickHighlightPreference,
+} from './highlight.mjs';
 
 export const SERVER_NAME = 'chrome_browser';
 
@@ -563,12 +569,53 @@ function downloadState(progress) {
   return 'unknown; Chrome reported no progress for it.';
 }
 
-function defaultHighlight(env = process.env) {
-  return env?.OUROBOROS_CHROME_CLICK_HIGHLIGHT === '0' ? null : new AgentHighlight();
+function statConfig(filePath) {
+  if (!filePath)
+    return null;
+  try {
+    const st = fs.statSync(filePath);
+    return { exists: true, ino: st.ino, mtimeMs: st.mtimeMs, size: st.size };
+  } catch (error) {
+    if (error && error.code === 'ENOENT')
+      return { exists: false, ino: 0, mtimeMs: 0, size: 0 };
+    return null;
+  }
 }
 
 // runtime: { bundle, utils, playwright } from loadPinnedPlaywright (loaded on first use).
-export function createServerCore({ loadRuntime, guardEnvironment, clientName = 'Ouroboros', approvalTtlMs, framePreparer = new InputFramePreparer(), downloadSettleMs = DOWNLOAD_SETTLE_MS, transportMaxChars = TRANSPORT_MAX_CHARS, highlight = defaultHighlight() }) {
+export function createServerCore({ loadRuntime, guardEnvironment, clientName = 'Ouroboros', approvalTtlMs, env = process.env, framePreparer = new InputFramePreparer(), downloadSettleMs = DOWNLOAD_SETTLE_MS, transportMaxChars = TRANSPORT_MAX_CHARS, highlight }) {
+  const highlightProvided = highlight !== undefined;
+  const highlightEnvOverride = highlightProvided ? null : parseHighlightEnv(env);
+  const highlightConfigPath = highlightProvided || highlightEnvOverride !== null ? '' : clickHighlightConfigPath(env);
+  let highlightConfigStat = highlightConfigPath ? statConfig(highlightConfigPath) : null;
+  const initialHighlightEnabled = highlightProvided
+    ? Boolean(highlight)
+    : (highlightEnvOverride !== null ? highlightEnvOverride : readClickHighlightPreference(env).enabled);
+  const activeHighlight = highlightProvided
+    ? highlight
+    : (highlightEnvOverride === false ? null : new AgentHighlight({ enabled: initialHighlightEnabled }));
+
+  async function syncHighlightPreference() {
+    if (!activeHighlight || !highlightConfigPath)
+      return;
+    const current = statConfig(highlightConfigPath);
+    if (!current)
+      return;
+    const changed = !highlightConfigStat
+      || current.exists !== highlightConfigStat.exists
+      || current.ino !== highlightConfigStat.ino
+      || current.mtimeMs !== highlightConfigStat.mtimeMs
+      || current.size !== highlightConfigStat.size;
+    if (!changed)
+      return;
+    highlightConfigStat = current;
+    const nextEnabled = readClickHighlightPreference(env).enabled;
+    const wasEnabled = activeHighlight.enabled;
+    activeHighlight.setEnabled(nextEnabled);
+    if (wasEnabled && !nextEnabled)
+      await activeHighlight.clearAll({ close: false });
+  }
+
   let prepared = null;
   let connection = null;
   let guard = null;
@@ -581,7 +628,7 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
     const config = await upstreamConfig(tools);
     const toolList = upstreamToolList(tools, config).map(withRecordChecks).map((tool) => withFileIntake(tool, loaded.utils.z)).map((tool) => withDownloadCapture(tool, loaded.utils.z))
         .map((tool) => withTabTarget(tool, loaded.utils.z)).map(withTabHandles);
-    const pointerHooks = createPointerHooks({ currentCall: () => callToken.getStore(), highlight });
+    const pointerHooks = createPointerHooks({ currentCall: () => callToken.getStore(), highlight: activeHighlight });
     tools.setPointerActionHooks(pointerHooks);
     const listed = [CONNECT_TOOL, DISCONNECT_TOOL, ...toolList.map((tool) => toMcpTool(loaded.utils.z, tool))];
     prepared = { ...loaded, tools, config, toolList, listed, pointerHooks, byName: new Map(toolList.map((tool) => [tool.schema.name, tool])) };
@@ -1193,7 +1240,7 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
     if (name === DISCONNECT_TOOL.name) {
       if (!connection)
         return textResult('### Not connected\nThere was no connection to end.');
-      await highlight?.clearAll();
+      await activeHighlight?.clearAll();
       const outcome = await connection.disconnect();
       if (outcome.status === 'not_connected')
         return textResult('### Not connected\nThere was no connection to end.');
@@ -1279,7 +1326,8 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
       return errorResult('BROWSER_CONNECTION_LOST: The connection began closing while this call was being checked. Nothing was done. Call browser_connect for a new approval, then take a fresh browser_snapshot.');
     if (connection.state !== 'ready')
       return errorResult(connection.refusal());
-    highlight?.open();
+    await syncHighlightPreference();
+    activeHighlight?.open();
     const mark = guard.blockSeq;
     const deliveryMark = rt.pointerHooks.deliveryMark();
     const browserContext = connection.context();
@@ -1291,7 +1339,7 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
     const resources = Object.assign([], { mark: crypto.randomBytes(16).toString('hex') });
     const call = {};
     const capturePage = name === 'browser_take_screenshot' ? (target ? target.tab.page : tabForGuard?.page) : null;
-    const cleared = capturePage && highlight ? await highlight.clearForCapture(capturePage) : null;
+    const cleared = capturePage && activeHighlight ? await activeHighlight.clearForCapture(capturePage) : null;
     let result;
     try {
       result = await callDecisions.run(decide, () => callResources.run(resources, () => callTarget.run(target, () => callToken.run(call, () => backend.callTool(name, params, signal)))));
@@ -1361,7 +1409,7 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
 
   async function shutdown() {
     if (connection)
-      await highlight?.clearAll();
+      await activeHighlight?.clearAll();
     await connection?.shutdown();
   }
 

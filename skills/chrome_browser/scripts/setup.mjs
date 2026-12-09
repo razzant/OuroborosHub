@@ -1,13 +1,70 @@
 #!/usr/bin/env node
-// Passive dependency status and older-host import fallback. The manifest owns the server
-// declaration; modern hosts provide Connect tools without a manual import.
+// Passive dependency status, older-host import fallback, and persistent click-highlight toggle.
+// The manifest owns the server declaration; modern hosts provide Connect tools without a manual import.
 import path from 'node:path';
 import fs from 'node:fs';
 import { verifyDependencies, loadPinnedPlaywright, nodeModulesDir, describeProblems, PINS, SKILL_ROOT } from '../lib/pinned.mjs';
+import { readClickHighlightPreference, writeClickHighlightPreference } from '../lib/highlight.mjs';
 
+const USAGE = 'usage: setup.mjs [status | highlight [status|on|off]]\n';
 const command = process.argv[2] || 'status';
-if (command !== 'status') {
-  process.stderr.write('usage: setup.mjs status\n');
+
+function formatHighlightReport(pref) {
+  const out = {
+    enabled: pref.enabled,
+    source: pref.source,
+    config_path: pref.configPath,
+    config_value: pref.configValue,
+    env_override: pref.envOverride,
+  };
+  if (pref.configError)
+    out.config_error = pref.configError;
+  return out;
+}
+
+if (command === 'highlight') {
+  const sub = process.argv[3] || 'status';
+  if (process.argv.length > 4 || !['status', 'on', 'off'].includes(sub)) {
+    process.stderr.write(USAGE);
+    process.exit(2);
+  }
+  if (sub === 'status') {
+    const pref = readClickHighlightPreference(process.env);
+    const report = {
+      skill: 'chrome_browser',
+      ok: !pref.configError,
+      click_highlight: formatHighlightReport(pref),
+    };
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    process.exit(report.ok ? 0 : 1);
+  }
+  const desired = sub === 'on';
+  try {
+    const pref = writeClickHighlightPreference(desired, process.env);
+    const report = {
+      skill: 'chrome_browser',
+      ok: true,
+      updated: true,
+      click_highlight: formatHighlightReport(pref),
+    };
+    if (pref.source === 'env' && pref.enabled !== desired) {
+      report.warning = `Saved clickHighlight=${desired} to ${pref.configPath}, but OUROBOROS_CHROME_CLICK_HIGHLIGHT overrides it to ${pref.enabled} in this environment.`;
+    }
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    process.exit(0);
+  } catch (error) {
+    const report = {
+      skill: 'chrome_browser',
+      ok: false,
+      error: error?.message || String(error),
+    };
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    process.exit(1);
+  }
+}
+
+if (command !== 'status' || process.argv.length > 3) {
+  process.stderr.write(USAGE);
   process.exit(2);
 }
 
@@ -83,6 +140,7 @@ const status = {
     problems: dependencies.ok ? '' : describeProblems(dependencies.problems),
   },
   patch,
+  click_highlight: formatHighlightReport(readClickHighlightPreference(process.env)),
   node: { path: process.execPath, version: process.version },
 };
 const declaration = readDeclaration();

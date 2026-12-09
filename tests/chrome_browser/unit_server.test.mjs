@@ -18,6 +18,7 @@ import { argumentRefusal, createServerCore, describePrivateFiles, describeSavedB
 import { MAX_DOCUMENT_ADDRESSES } from '../../skills/chrome_browser/lib/connection.mjs';
 import { DOWNLOAD_MAX_BYTES, MAX_BEGINS, MAX_CHAINS, MAX_RESPONSES, RESPONSE_STAGE_PATTERN } from '../../skills/chrome_browser/lib/download.mjs';
 import { actionFailedInputMessage, noVerdictInputMessage, unconfirmedInputMessage, unverifiedInputMessage } from '../../skills/chrome_browser/lib/input.mjs';
+import { writeClickHighlightPreference } from '../../skills/chrome_browser/lib/highlight.mjs';
 
 requirePinnedInstall();
 const TOKEN = 'e'.repeat(64);
@@ -59,7 +60,7 @@ test.afterEach(async () => {
 });
 
 // A server with the host's guard (the mock's table) and an owner who approved in a stand-in Chrome.
-async function connected({ decide = refuseForbidden, tabs = [{ id: TAB, url: `${ALLOWED}/start`, title: 'Start', windowId: 1, index: 0, active: true }], refuseAttach, guardDelayMs = 0, prepare, onCommand, answer, downloadSettleMs, transportMaxChars, highlight } = {}) {
+async function connected({ decide = refuseForbidden, tabs = [{ id: TAB, url: `${ALLOWED}/start`, title: 'Start', windowId: 1, index: 0, active: true }], refuseAttach, guardDelayMs = 0, prepare, onCommand, answer, downloadSettleMs, transportMaxChars, highlight, env } = {}) {
   const world = {};
   const guard = await startMockGuard({ token: TOKEN, decide: (message) => decide(message, world), delayMs: guardDelayMs });
   cleanups.push(() => guard.close());
@@ -70,6 +71,7 @@ async function connected({ decide = refuseForbidden, tabs = [{ id: TAB, url: `${
     ...(downloadSettleMs ? { downloadSettleMs } : {}),
     ...(transportMaxChars ? { transportMaxChars } : {}),
     ...(highlight !== undefined ? { highlight } : {}),
+    ...(env !== undefined ? { env } : {}),
   });
   cleanups.push(() => core.shutdown());
   const link = textOf(await core.callTool('browser_connect')).split('\n').find((line) => line.startsWith('chrome-extension://'));
@@ -3609,19 +3611,96 @@ test('click highlight server wiring: clearForCapture on active tab and tabHandle
   await forbiddenShot.core.shutdown();
   assert.ok(events.includes('clearAll'));
 
-  // OUROBOROS_CHROME_CLICK_HIGHLIGHT=0 disables default highlight cleanly
-  const prevEnv = process.env.OUROBOROS_CHROME_CLICK_HIGHLIGHT;
-  process.env.OUROBOROS_CHROME_CLICK_HIGHLIGHT = '0';
-  try {
-    const disabled = await connected();
+  // Paired non-tautological toggle checks: prove the spy actually runs when enabled,
+  // stays at 0 when disabled via env or persistent OUROBOROS_SKILL_STATE_DIR/config.json,
+  // respects env precedence over config.json, and syncs live mid-session without reconnect.
+  const makeSpyHandle = (pageGuid) => {
+    let showCalls = 0;
+    let hideCalls = 0;
+    const frame = {
+      existingContext: () => ({
+        evaluate: async () => {
+          hideCalls += 1;
+          return { hidden: true };
+        },
+      }),
+    };
+    const page = { guid: pageGuid, mainFrame: () => frame, on: () => {} };
+    const handle = {
+      _page: page,
+      _frame: frame,
+      evaluateInUtility: async () => {
+        showCalls += 1;
+        return { drawn: true, box: { left: 10, top: 20, width: 100, height: 40 } };
+      },
+    };
+    return {
+      handle,
+      get showCalls() { return showCalls; },
+      get hideCalls() { return hideCalls; },
+    };
+  };
+
+  // 1) Default enabled (empty env): spy MUST be invoked
+  {
+    const enabled = await connected({ env: {} });
+    const rt = await enabled.core.runtime();
+    const spy = makeSpyHandle('page@toggle-default');
+    rt.pointerHooks.onDispatch(spy.handle, {}, { name: 'click' }, { x: 15, y: 25 }, Promise.resolve());
+    await waitFor(() => spy.showCalls === 1, 'default highlight draws on click');
+  }
+
+  // 2) Env toggle disables highlight for 0 / false / off / no
+  for (const val of ['0', 'false', 'off', 'no']) {
+    const disabled = await connected({ env: { OUROBOROS_CHROME_CLICK_HIGHLIGHT: val } });
     const rt = await disabled.core.runtime();
-    assert.equal(typeof rt.pointerHooks.onDispatch, 'function');
-    // Calling onDispatch with disabled highlight is a safe no-op
-    assert.doesNotThrow(() => rt.pointerHooks.onDispatch({}, {}, { name: 'click' }, { x: 1, y: 1 }, Promise.resolve()));
-  } finally {
-    if (prevEnv === undefined)
-      delete process.env.OUROBOROS_CHROME_CLICK_HIGHLIGHT;
-    else
-      process.env.OUROBOROS_CHROME_CLICK_HIGHLIGHT = prevEnv;
+    const spy = makeSpyHandle(`page@toggle-env-${val}`);
+    rt.pointerHooks.onDispatch(spy.handle, {}, { name: 'click' }, { x: 15, y: 25 }, Promise.resolve());
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(spy.showCalls, 0, `OUROBOROS_CHROME_CLICK_HIGHLIGHT=${val} must suppress highlight`);
+  }
+
+  // 3) Persistent OUROBOROS_SKILL_STATE_DIR/config.json disables highlight on the Connect tools launch path
+  const stateDir = scratchDir('server-highlight-state');
+  writeClickHighlightPreference(false, { OUROBOROS_SKILL_STATE_DIR: stateDir });
+  {
+    const configOff = await connected({ env: { OUROBOROS_SKILL_STATE_DIR: stateDir } });
+    const rt = await configOff.core.runtime();
+    const spy = makeSpyHandle('page@toggle-config-off');
+    rt.pointerHooks.onDispatch(spy.handle, {}, { name: 'click' }, { x: 15, y: 25 }, Promise.resolve());
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(spy.showCalls, 0, 'config.json clickHighlight=false suppresses highlight');
+  }
+
+  // 4) Explicit env=1 overrides config.json clickHighlight=false
+  {
+    const envOverrides = await connected({ env: { OUROBOROS_SKILL_STATE_DIR: stateDir, OUROBOROS_CHROME_CLICK_HIGHLIGHT: '1' } });
+    const rt = await envOverrides.core.runtime();
+    const spy = makeSpyHandle('page@toggle-env-override');
+    rt.pointerHooks.onDispatch(spy.handle, {}, { name: 'click' }, { x: 15, y: 25 }, Promise.resolve());
+    await waitFor(() => spy.showCalls === 1, 'OUROBOROS_CHROME_CLICK_HIGHLIGHT=1 overrides config.json false');
+  }
+
+  // 5) Live mid-session toggle via config.json (setup.mjs highlight off -> on) takes effect on next tool call
+  {
+    const liveDir = scratchDir('server-highlight-live');
+    const live = await connected({ env: { OUROBOROS_SKILL_STATE_DIR: liveDir } });
+    const rt = await live.core.runtime();
+    const spy = makeSpyHandle('page@toggle-live');
+
+    rt.pointerHooks.onDispatch(spy.handle, {}, { name: 'click' }, { x: 15, y: 25 }, Promise.resolve());
+    await waitFor(() => spy.showCalls === 1, 'live session starts enabled');
+
+    writeClickHighlightPreference(false, { OUROBOROS_SKILL_STATE_DIR: liveDir });
+    await live.call('browser_tabs', { action: 'list' });
+    assert.ok(spy.hideCalls >= 1, 'turning highlight off mid-session clears active ring');
+    rt.pointerHooks.onDispatch(spy.handle, {}, { name: 'click' }, { x: 15, y: 25 }, Promise.resolve());
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(spy.showCalls, 1, 'disabled mid-session skips subsequent clicks');
+
+    writeClickHighlightPreference(true, { OUROBOROS_SKILL_STATE_DIR: liveDir });
+    await live.call('browser_tabs', { action: 'list' });
+    rt.pointerHooks.onDispatch(spy.handle, {}, { name: 'click' }, { x: 15, y: 25 }, Promise.resolve());
+    await waitFor(() => spy.showCalls === 2, 're-enabled mid-session resumes highlighting');
   }
 });
