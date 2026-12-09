@@ -1297,3 +1297,50 @@ test('over Playwright\'s own channel: a withheld result keeps the BROWSER_INPUT_
     'the hooks kept the failure: the server left it out');
   assert.deepEqual(mouseEvents(), [...ONE_CLICK, ...ONE_CLICK], 'neither click was sent again');
 });
+
+test('click highlight onDispatch: throwing or hanging highlight never delays, repeats or alters delivery verdicts and callToken', async () => {
+  const seen = [];
+  const callA = {};
+  const callB = {};
+  let activeCall = callA;
+  const runWithHighlight = async (highlight, action = 'click', clickOptions = {}) => {
+    const hooks = createPointerHooks({ currentCall: () => activeCall, highlight });
+    patchedInternals().tools.setPointerActionHooks(hooks);
+    const mouse = realMouse();
+    const { Frame, frame } = clickFixture({ probe: [{ type: 'pointerdown', onTarget: true }], mouse: mouse.make });
+    const progress = fakeProgress(1500);
+    await Frame.prototype[action].call(frame, progress, { selector: '#target', strict: true }, { timeout: 1500, ...clickOptions });
+    return { sent: mouse.sent, deliveries: hooks.deliveriesSince(0, activeCall) };
+  };
+
+  // Normal click fires onDispatch synchronously with non-trial action; trial skips onDispatch
+  const ok = await runWithHighlight({
+    onDispatch: (handle, progress, action, point, performed) => {
+      seen.push({ action: action.name, point, hasThen: typeof performed?.then === 'function' });
+    },
+  });
+  assert.deepEqual(ok.sent, ONE_CLICK);
+  assert.deepEqual(ok.deliveries.map((e) => [e.verdict, e.call]), [['confirmed', callA]]);
+  assert.equal(seen.length, 1);
+  assert.deepEqual(seen[0], { action: 'click', point: { x: 10, y: 5 }, hasThen: true });
+
+  await runWithHighlight({ onDispatch: () => seen.push('trial') }, 'click', { trial: true });
+  assert.equal(seen.length, 1, 'trial does not trigger onDispatch');
+
+  // Throwing onDispatch does not fail, delay, or repeat the click
+  activeCall = callB;
+  const threw = await runWithHighlight({
+    onDispatch: () => { throw new Error('QA: highlight exploded'); },
+  });
+  assert.deepEqual(threw.sent, ONE_CLICK);
+  assert.deepEqual(threw.deliveries.map((e) => [e.verdict, e.call]), [['confirmed', callB]]);
+
+  // Never-settling onDispatch does not block action.perform
+  const t0 = Date.now();
+  const hung = await runWithHighlight({
+    onDispatch: () => new Promise(() => {}),
+  });
+  assert.ok(Date.now() - t0 < 500, 'hanging highlight return value is never awaited');
+  assert.deepEqual(hung.sent, ONE_CLICK);
+  assert.deepEqual(hung.deliveries.map((e) => [e.verdict, e.call]), [['confirmed', callB]]);
+});

@@ -59,7 +59,7 @@ test.afterEach(async () => {
 });
 
 // A server with the host's guard (the mock's table) and an owner who approved in a stand-in Chrome.
-async function connected({ decide = refuseForbidden, tabs = [{ id: TAB, url: `${ALLOWED}/start`, title: 'Start', windowId: 1, index: 0, active: true }], refuseAttach, guardDelayMs = 0, prepare, onCommand, answer, downloadSettleMs, transportMaxChars } = {}) {
+async function connected({ decide = refuseForbidden, tabs = [{ id: TAB, url: `${ALLOWED}/start`, title: 'Start', windowId: 1, index: 0, active: true }], refuseAttach, guardDelayMs = 0, prepare, onCommand, answer, downloadSettleMs, transportMaxChars, highlight } = {}) {
   const world = {};
   const guard = await startMockGuard({ token: TOKEN, decide: (message) => decide(message, world), delayMs: guardDelayMs });
   cleanups.push(() => guard.close());
@@ -69,6 +69,7 @@ async function connected({ decide = refuseForbidden, tabs = [{ id: TAB, url: `${
     framePreparer: { prepare: async (page) => { await prepare?.(page, world); return { prepared: false }; } },
     ...(downloadSettleMs ? { downloadSettleMs } : {}),
     ...(transportMaxChars ? { transportMaxChars } : {}),
+    ...(highlight !== undefined ? { highlight } : {}),
   });
   cleanups.push(() => core.shutdown());
   const link = textOf(await core.callTool('browser_connect')).split('\n').find((line) => line.startsWith('chrome-extension://'));
@@ -3521,4 +3522,106 @@ test('navigation is bounded under the host\'s default tool timeout, and upstream
   assert.equal(config.timeouts.action, 5000);
   const { core } = await connected();
   assert.equal(core.connection.backend()._context.currentTab().navigationTimeoutOptions.timeout, NAVIGATION_TIMEOUT_MS, 'the tab uses it');
+});
+
+test('click highlight server wiring: clearForCapture on active tab and tabHandle, withheld captureNote suppression, disconnect/shutdown clearAll, and env toggle', async () => {
+  const events = [];
+  let nextClean = true;
+  const fakeHighlight = {
+    open: () => events.push('open'),
+    onDispatch: () => events.push('dispatch'),
+    clearAll: async () => events.push('clearAll'),
+    clearForCapture: async (page) => {
+      events.push(`clearForCapture:${page._guid}`);
+      return {
+        clean: nextClean,
+        box: nextClean ? null : { left: 10, top: 20, width: 100, height: 40 },
+        release: () => events.push(`release:${page._guid}`),
+      };
+    },
+  };
+  const secondTab = 8;
+  const { core, call, chrome } = await connected({
+    highlight: fakeHighlight,
+    answer: screenshots,
+    tabs: [
+      { id: TAB, url: `${ALLOWED}/one`, title: 'One', windowId: 1, index: 0, active: true },
+      { id: secondTab, url: `${ALLOWED}/two`, title: 'Two', windowId: 1, index: 1, active: false },
+    ],
+  });
+  const tabs = core.connection.backend()._context.tabs();
+  assert.equal(tabs.length, 2);
+  const guid1 = tabs[0].page._guid;
+  const guid2 = tabs[1].page._guid;
+  const handle2 = `tab-${guid2.slice('page@'.length)}`;
+
+  // Tool count stays 25
+  assert.equal((await core.listTools()).tools.length, 25);
+
+  // Active-tab screenshot clears and releases tab 1; clean capture adds no highlight note
+  const shot1 = await call('browser_take_screenshot', {});
+  assert.equal(shot1.isError, undefined, textOf(shot1));
+  assert.ok(events.includes('open'));
+  assert.ok(events.includes(`clearForCapture:${guid1}`));
+  assert.ok(events.includes(`release:${guid1}`));
+  assert.doesNotMatch(textOf(shot1), /Agent click highlight/);
+
+  // Unclean tabHandle screenshot clears tab 2 (not tab 1) and attaches captureNote
+  events.length = 0;
+  nextClean = false;
+  const shot2 = await call('browser_take_screenshot', { tabHandle: handle2 });
+  assert.equal(shot2.isError, undefined, textOf(shot2));
+  assert.ok(events.includes(`clearForCapture:${guid2}`));
+  assert.ok(!events.includes(`clearForCapture:${guid1}`), 'tabHandle clears the named tab, not current');
+  assert.ok(events.includes(`release:${guid2}`));
+  assert.match(textOf(shot2), /### Agent click highlight/);
+
+  // Withheld screenshot output suppresses captureNote
+  const forbiddenShot = await connected({
+    highlight: fakeHighlight,
+    answer: screenshots,
+    decide: (message) => {
+      if ('armed' in message)
+        return CURRENT_HOST_ARMING;
+      if (message.url?.includes('forbidden.example'))
+        return { block: 'REFUSED_BY_HOST: forbidden' };
+      return { block: '' };
+    },
+    onCommand: (w, method, params) => {
+      if (method === 'chrome.debugger.sendCommand' && params[1] === 'Page.captureScreenshot')
+        w.chrome.navigation(TAB, [`${FORBIDDEN}/secret`]);
+    },
+  });
+  nextClean = false;
+  const withheld = await forbiddenShot.call('browser_take_screenshot', {});
+  assert.equal(withheld.isError, true);
+  assert.match(textOf(withheld), /REFUSED_BY_HOST: forbidden/);
+  assert.doesNotMatch(textOf(withheld), /Agent click highlight/, 'captureNote is suppressed when output is withheld');
+
+  // browser_disconnect calls clearAll before closing
+  events.length = 0;
+  const disc = await call('browser_disconnect');
+  assert.match(textOf(disc), /### Disconnected/);
+  assert.ok(events.includes('clearAll'));
+
+  // shutdown calls clearAll when connected
+  events.length = 0;
+  await forbiddenShot.core.shutdown();
+  assert.ok(events.includes('clearAll'));
+
+  // OUROBOROS_CHROME_CLICK_HIGHLIGHT=0 disables default highlight cleanly
+  const prevEnv = process.env.OUROBOROS_CHROME_CLICK_HIGHLIGHT;
+  process.env.OUROBOROS_CHROME_CLICK_HIGHLIGHT = '0';
+  try {
+    const disabled = await connected();
+    const rt = await disabled.core.runtime();
+    assert.equal(typeof rt.pointerHooks.onDispatch, 'function');
+    // Calling onDispatch with disabled highlight is a safe no-op
+    assert.doesNotThrow(() => rt.pointerHooks.onDispatch({}, {}, { name: 'click' }, { x: 1, y: 1 }, Promise.resolve()));
+  } finally {
+    if (prevEnv === undefined)
+      delete process.env.OUROBOROS_CHROME_CLICK_HIGHLIGHT;
+    else
+      process.env.OUROBOROS_CHROME_CLICK_HIGHLIGHT = prevEnv;
+  }
 });

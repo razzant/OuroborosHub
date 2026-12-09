@@ -47,7 +47,7 @@
     "package": "playwright-core",
     "target": "lib/coreBundle.js",
     "preimage_sha256": "3c1b6ff9aa60fdf720ab73f8cdcdd647841eb3a266cfc1263a300664dd9a3fae",
-    "postimage_sha256": "4dab35c115005cea2b7c7f38f1286271e64f9a40c32f51ecdaf47e7f2958489e",
+    "postimage_sha256": "0a945c9a41cac26637f2fce9edd3036e516d956cf925fd55e3bc41bcb5de3322",
     "applied": "in memory at server start; installed package files are never modified"
   },
   "extension": {

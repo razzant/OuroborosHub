@@ -57,6 +57,13 @@ Release 0.5.1's rule that a click counts as sent from just before it is dispatch
 attempt failing after that point is reported instead of retried, comes from his OuroborosHub
 pull request #391 to this skill, narrowed to that rule.
 
+The click-highlight prototype in `lib/highlight.mjs` also reuses the per-tab queue, monotonic
+sequencing, capture fence (`clearForCapture`), lifecycle cleanup (`clearAll`/`open`) and
+`captureNote` architecture from Andrei Kaznacheev's `lib/pointer.mjs` in OuroborosHub pull
+request #391 (commit `dede9a0be7b9822b50beb5af3c86621f2884bd45`), replacing the DevTools
+`Overlay.highlightQuad` arrow renderer with an ephemeral top-layer CSS ring in the clicked
+element's `ownerDocument`.
+
 Not carried over: the custom extension and its pairing, native-messaging host and
 credential, the executor and its lease/handoff/resume state machine, the
 `browser_execute` script realm, and the guard's per-tool tables. Original history and

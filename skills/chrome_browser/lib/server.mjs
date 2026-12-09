@@ -12,6 +12,7 @@ import { BrowserConnection, redact } from './connection.mjs';
 import { BrowserGuard, INTAKE_MAX_FILES, INTAKE_MAX_BYTES } from './guard.mjs';
 import { DOWNLOAD_MAX_BYTES, DOWNLOAD_SETTLE_MS, MAX_BEGINS, MAX_CHAINS, MAX_RESPONSES, targetIdOf } from './download.mjs';
 import { createPointerHooks, InputFramePreparer, DELIVERY, actionFailedInputMessage, noVerdictInputMessage, unconfirmedInputMessage, unverifiedInputMessage } from './input.mjs';
+import { AgentHighlight, captureNote } from './highlight.mjs';
 
 export const SERVER_NAME = 'chrome_browser';
 
@@ -562,8 +563,12 @@ function downloadState(progress) {
   return 'unknown; Chrome reported no progress for it.';
 }
 
+function defaultHighlight(env = process.env) {
+  return env?.OUROBOROS_CHROME_CLICK_HIGHLIGHT === '0' ? null : new AgentHighlight();
+}
+
 // runtime: { bundle, utils, playwright } from loadPinnedPlaywright (loaded on first use).
-export function createServerCore({ loadRuntime, guardEnvironment, clientName = 'Ouroboros', approvalTtlMs, framePreparer = new InputFramePreparer(), downloadSettleMs = DOWNLOAD_SETTLE_MS, transportMaxChars = TRANSPORT_MAX_CHARS }) {
+export function createServerCore({ loadRuntime, guardEnvironment, clientName = 'Ouroboros', approvalTtlMs, framePreparer = new InputFramePreparer(), downloadSettleMs = DOWNLOAD_SETTLE_MS, transportMaxChars = TRANSPORT_MAX_CHARS, highlight = defaultHighlight() }) {
   let prepared = null;
   let connection = null;
   let guard = null;
@@ -576,7 +581,7 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
     const config = await upstreamConfig(tools);
     const toolList = upstreamToolList(tools, config).map(withRecordChecks).map((tool) => withFileIntake(tool, loaded.utils.z)).map((tool) => withDownloadCapture(tool, loaded.utils.z))
         .map((tool) => withTabTarget(tool, loaded.utils.z)).map(withTabHandles);
-    const pointerHooks = createPointerHooks({ currentCall: () => callToken.getStore() });
+    const pointerHooks = createPointerHooks({ currentCall: () => callToken.getStore(), highlight });
     tools.setPointerActionHooks(pointerHooks);
     const listed = [CONNECT_TOOL, DISCONNECT_TOOL, ...toolList.map((tool) => toMcpTool(loaded.utils.z, tool))];
     prepared = { ...loaded, tools, config, toolList, listed, pointerHooks, byName: new Map(toolList.map((tool) => [tool.schema.name, tool])) };
@@ -1188,6 +1193,7 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
     if (name === DISCONNECT_TOOL.name) {
       if (!connection)
         return textResult('### Not connected\nThere was no connection to end.');
+      await highlight?.clearAll();
       const outcome = await connection.disconnect();
       if (outcome.status === 'not_connected')
         return textResult('### Not connected\nThere was no connection to end.');
@@ -1273,6 +1279,7 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
       return errorResult('BROWSER_CONNECTION_LOST: The connection began closing while this call was being checked. Nothing was done. Call browser_connect for a new approval, then take a fresh browser_snapshot.');
     if (connection.state !== 'ready')
       return errorResult(connection.refusal());
+    highlight?.open();
     const mark = guard.blockSeq;
     const deliveryMark = rt.pointerHooks.deliveryMark();
     const browserContext = connection.context();
@@ -1283,6 +1290,8 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
     // The resources a call keeps, with the random mark their lines carry until fitToTransport replaces it (attachMark).
     const resources = Object.assign([], { mark: crypto.randomBytes(16).toString('hex') });
     const call = {};
+    const capturePage = name === 'browser_take_screenshot' ? (target ? target.tab.page : tabForGuard?.page) : null;
+    const cleared = capturePage && highlight ? await highlight.clearForCapture(capturePage) : null;
     let result;
     try {
       result = await callDecisions.run(decide, () => callResources.run(resources, () => callTarget.run(target, () => callToken.run(call, () => backend.callTool(name, params, signal)))));
@@ -1290,6 +1299,7 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
       result = errorResult(String(error));
     } finally {
       browserContext.off('page', rememberPage);
+      cleared?.release();
     }
     // Upstream can return observed data even after loss during settling, including
     // a Result alongside an Error. Keep both through the ordinary output checks.
@@ -1326,6 +1336,9 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
     // ended (a click that ended has a verdict), whatever opened then and whether it is still open now.
     const noVerdict = name === 'browser_click' && !result.isError && !deliveries.length;
     result = withDeliveryNotes(name, result, after ? deliveries.map((entry) => ({ ...entry, detail: '', failure: '' })) : deliveries, noVerdict);
+    const highlightNote = captureNote(cleared);
+    if (highlightNote && !after && !(loss && target?.attempted))
+      result = { ...result, content: [...(result.content || []), { type: 'text', text: highlightNote }] };
     const blocked = guardBlocksSince(guard, mark);
     if (blocked.length) {
       const lines = blocked.map((entry) => `- ${entry.method} ${entry.where}: ${entry.block}`);
@@ -1347,6 +1360,8 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
   }
 
   async function shutdown() {
+    if (connection)
+      await highlight?.clearAll();
     await connection?.shutdown();
   }
 
