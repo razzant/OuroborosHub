@@ -21,7 +21,7 @@ test('the pinned patch turns the pinned preimage into the pinned postimage', () 
   assert.equal(sha256(stock), PINS.patch.preimage_sha256);
   const patched = applyUnifiedDiff(stock, PATCH);
   assert.equal(sha256(Buffer.from(patched, 'utf8')), PINS.patch.postimage_sha256);
-  assert.equal(parseUnifiedDiff(PATCH).hunks.length, 14);
+  assert.equal(parseUnifiedDiff(PATCH).hunks.length, 15);
 });
 
 test('one changed byte inside a hunk is refused', () => {

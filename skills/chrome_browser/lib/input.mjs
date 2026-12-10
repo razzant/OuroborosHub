@@ -192,7 +192,8 @@ function discardProbe(handle) {
 
 // currentCall: names the tool call a click attempt is made for (the server's, kept across Playwright's own channel), so
 // that its verdict is reported to that call and to no call running at the same time. Without it every attempt is unnamed.
-export function createPointerHooks({ gapMs = STABLE_GAP_MS, currentCall = () => undefined } = {}) {
+// cursor: optional BrowserCursor instance (cursor.mjs) for pre-dispatch visual glide/press before modifiers and beforePerform.
+export function createPointerHooks({ gapMs = STABLE_GAP_MS, currentCall = () => undefined, cursor = null } = {}) {
   // The last verdicts of every call, and each named call's own, which leave with the call (a call is named by an object).
   const deliveries = [];
   const byCall = new WeakMap();
@@ -240,7 +241,15 @@ export function createPointerHooks({ gapMs = STABLE_GAP_MS, currentCall = () => 
       return 'done';
     },
 
-    // The last step before the input (patch hunk 3): the patched code calls action.perform next, with nothing between.
+    // Runs after onBeforeInputAction and before arming the hit-target interceptor, modifier changes and beforePerform (patch hunk 2); never between beforePerform and action.perform.
+    // Visual failures/timeouts are isolated inside cursor.mjs and never alter delivery verdicts or retry behavior.
+    async beforeDispatchVisual(handle, progress, action, point) {
+      if (!cursor)
+        return undefined;
+      return await cursor.beforeDispatchVisual(handle, progress, action, point);
+    },
+
+    // The last step before the input (patch hunk 4): the patched code calls action.perform next, with nothing between.
     // So the click counts as sent in this call from this hook's return, before any of it goes out, and whatever follows
     // can fail, or be answered by the page, without it being sent again (see the header). Nothing removes it from `sent`.
     async beforePerform(handle, progress, action) {
@@ -265,7 +274,7 @@ export function createPointerHooks({ gapMs = STABLE_GAP_MS, currentCall = () => 
       // settled: this attempt's verdict is recorded (afterPerform). detail: why it threw at or after the dispatch
       // (attemptFailed). call: whose attempt this is, read here once, for the verdict it ends with. entry: that verdict
       // as recorded.
-      const attempt = { handle: null, released: false, action, progress, settled: false, detail: '', call: currentCall(), entry: null };
+      const attempt = { handle: null, elementHandle: handle, released: false, action, progress, settled: false, detail: '', call: currentCall(), entry: null };
       if (!probe || typeof probe !== 'object' || !probe._objectId) {
         // The click still goes out once, and its delivery stays unverified (afterPerform, or releaseProbe if it fails).
         progress.log('  delivery probe unavailable; the click proceeds without it');
@@ -295,7 +304,7 @@ export function createPointerHooks({ gapMs = STABLE_GAP_MS, currentCall = () => 
       const ended = progress.signal?.aborted === true;
       if (!Array.isArray(seen)) {
         // No verdict, and the call is over: its own error ends it. The attempt stays unsettled, so releaseProbe records
-        // it as interrupted with that error (patch hunk 5); upstream waits for nothing more after a double click, and a
+        // it as interrupted with that error (patch hunk 6); upstream waits for nothing more after a double click, and a
         // return from here would have ended that call as a success.
         if (ended)
           throw progress.signal.reason;
@@ -322,7 +331,7 @@ export function createPointerHooks({ gapMs = STABLE_GAP_MS, currentCall = () => 
         throw progress.signal.reason;
     },
 
-    // The attempt threw at or after the point where its click is dispatched (patch hunk 5): the click itself, restoring
+    // The attempt threw at or after the point where its click is dispatched (patch hunk 6): the click itself, restoring
     // the modifiers, the call's deadline. Keeps why, for the result's note. Called synchronously, before releaseProbe;
     // never throws. A verdict already recorded for the attempt is not changed: that the attempt then threw (upstream's
     // wait for what the click started ran into the call's end, say) is kept with it, as a second fact.
@@ -348,6 +357,8 @@ export function createPointerHooks({ gapMs = STABLE_GAP_MS, currentCall = () => 
         record(probe, DELIVERY.interrupted, [], probe.detail);
       }
       discardProbe(probe.handle);
+      if (cursor && probe.elementHandle)
+        cursor.releasePress(probe.elementHandle);
     },
   };
 }

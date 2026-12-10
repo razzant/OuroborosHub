@@ -2,7 +2,7 @@
 name: chrome_browser
 title: Chrome (shared tab)
 description: Work in the owner's own Chrome through Microsoft's official Playwright Extension - the tab they share plus background tabs for the same work, trusted input in background tabs, and handback by plain conversation.
-version: 0.5.1
+version: 0.5.2
 type: script
 runtime: node
 mcp_servers: [{"id":"chrome_browser","title":"Chrome (shared tab)","runtime":"node","entry":"scripts/server.mjs","task_session":true,"browser_policy":true}]
@@ -52,7 +52,10 @@ The skill uses Microsoft's unchanged **Playwright Extension** and the official
    protocol 2); earlier releases with 0.4.0 built from Microsoft's source. Release 0.5.1
    changed only how a click's dispatch is counted and what its result reports ([Input in a
    background tab](#input-in-a-background-tab); for a capturing click, [Downloads](#downloads))
-   and was checked without a browser. The server does not check
+   and was checked without a browser. Release 0.5.2 adds a visible pre-dispatch agent cursor
+   in visible tabs ([Visible agent cursor](#visible-agent-cursor)); its headless rehearsals
+   were run with Playwright Extension 0.6.0, Chrome for Testing 158, and `@playwright/mcp`
+   0.0.84 (renderer-frame checks only, not headed or stable Chrome). The server does not check
    the installed version; the extension's connect page refuses a protocol it does not support.
 2. Enable the skill and approve its requested permissions. Ouroboros installs the
    pinned dependency; hosts with automatic npm preparation also supply Node/npm if
@@ -316,6 +319,42 @@ said to have reached its target, and any other answer keeps its own report. The 
 only to a result that is not an error already: a call that itself ended with the failure has
 upstream's own error for it, unchanged and once, and a result whose output is withheld carries
 none. A failure that comes after the result was written is given in no result.
+
+## Visible agent cursor
+
+Before a pointer action (`click`, `dblclick`, `hover`, `drag`, `tap`) is dispatched in a
+visible tab (`document.visibilityState === 'visible'`), the server shows a visible agent
+cursor at Playwright's actual dispatch coordinates (`point.x`, `point.y` in main-frame
+viewport CSS pixels) after `onBeforeInputAction` and before arming upstream's hit-target
+check, modifier changes, and `beforePerform`. Nothing is inserted between `beforePerform`
+and `action.perform`, so click-once delivery semantics are unchanged.
+
+- **Shared glyph.** Solid `#d32d43` pointer arrow (`20×24` logical px, tip hotspot `(0, 0)`,
+  no outline, halo, glow or ripple) paired with a `12 px` weight-`600` white `"Ouroboros"`
+  capsule (`border-radius: 999px`) on the float shadow. Motion glides on
+  `cubic-bezier(0.32, 0.72, 0, 1)` (`<= 150 ms`), press deepens colour only (`#c32a3f`), and
+  inactivity fades the cursor out after `5 s` (`180 ms` fade).
+- **Hidden tabs.** When `document.visibilityState !== 'visible'`, the cursor skips DOM
+  animation with `0 ms` glide wait (the visibility check itself still runs).
+- **Separate visual status.** Visual failures or timeouts (`400 ms` bound) are caught,
+  invalidate any late paint so no stray cursor appears after timeout or disconnect, and are
+  reported in a separate `### Agent cursor` note without throwing, retrying, or changing
+  `DELIVERY` verdicts or `isError`. Real call cancellation still aborts before dispatch.
+- **Screenshot fence and cleanup.** `browser_take_screenshot` (current tab and `tabHandle`)
+  hides the cursor synchronously before capture and restores it in `finally`, disclosing an
+  unconfirmed hide if hiding fails. `browser_disconnect` and server shutdown remove the
+  cursor host from painted tabs only (unpainted attached tabs are not touched); painted
+  pages keep their `data-ouroboros-cursor-*` attributes on `<html>` until they navigate.
+- **DOM observability and limits.** The cursor is a closed Shadow DOM host (`aria-hidden="true"`,
+  `inert`, `pointer-events: none`) attached to `document.documentElement`. It never calls
+  `showModal()` or requests focus, produces no ARIA node in `browser_snapshot`, and does not
+  appear in `document.body.innerText`. It is still an observable DOM mutation in the page's
+  document; this skill makes no isolation or CSP guarantee. A `shown` status means DOM
+  placement and animation completed in the page, not that pixels were verified on screen:
+  `csp_blocked` detects only a broken `position: fixed` (CSP `style-src` does not block
+  styles set from script), and modal dialogs, popovers, fullscreen top-layer elements,
+  `transform`/`filter`/`zoom` on `<html>` (for example dark-mode extensions), or page
+  `!important` rules can still hide, shift, or recolour the cursor while it reports `shown`.
 
 ## Downloads
 

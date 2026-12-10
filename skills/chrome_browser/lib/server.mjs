@@ -11,6 +11,7 @@ import path from 'node:path';
 import { BrowserConnection, redact } from './connection.mjs';
 import { BrowserGuard, INTAKE_MAX_FILES, INTAKE_MAX_BYTES } from './guard.mjs';
 import { DOWNLOAD_MAX_BYTES, DOWNLOAD_SETTLE_MS, MAX_BEGINS, MAX_CHAINS, MAX_RESPONSES, targetIdOf } from './download.mjs';
+import { createBrowserCursor, VISUAL_STATUS } from './cursor.mjs';
 import { createPointerHooks, InputFramePreparer, DELIVERY, actionFailedInputMessage, noVerdictInputMessage, unconfirmedInputMessage, unverifiedInputMessage } from './input.mjs';
 
 export const SERVER_NAME = 'chrome_browser';
@@ -567,6 +568,9 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
   let prepared = null;
   let connection = null;
   let guard = null;
+  // One call's own mark for its click attempts and cursor visuals (currentCall).
+  const callToken = new AsyncLocalStorage();
+  const cursor = createBrowserCursor({ currentCall: () => callToken.getStore() });
 
   async function runtime() {
     if (prepared)
@@ -575,8 +579,8 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
     const { tools } = loaded.bundle;
     const config = await upstreamConfig(tools);
     const toolList = upstreamToolList(tools, config).map(withRecordChecks).map((tool) => withFileIntake(tool, loaded.utils.z)).map((tool) => withDownloadCapture(tool, loaded.utils.z))
-        .map((tool) => withTabTarget(tool, loaded.utils.z)).map(withTabHandles);
-    const pointerHooks = createPointerHooks({ currentCall: () => callToken.getStore() });
+        .map(withCaptureFence).map((tool) => withTabTarget(tool, loaded.utils.z)).map(withTabHandles);
+    const pointerHooks = createPointerHooks({ currentCall: () => callToken.getStore(), cursor });
     tools.setPointerActionHooks(pointerHooks);
     const listed = [CONNECT_TOOL, DISCONNECT_TOOL, ...toolList.map((tool) => toMcpTool(loaded.utils.z, tool))];
     prepared = { ...loaded, tools, config, toolList, listed, pointerHooks, byName: new Map(toolList.map((tool) => [tool.schema.name, tool])) };
@@ -590,9 +594,6 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
   const callResources = new AsyncLocalStorage();
   // The tab one call named by its handle, once callTool resolved it and the guard was asked about its page (withTabTarget).
   const callTarget = new AsyncLocalStorage();
-  // One call's own mark for its click attempts (pointerHooks, currentCall): calls are not serialized, and each result
-  // carries the delivery notes of its own clicks only.
-  const callToken = new AsyncLocalStorage();
   // Labels of the response copies captureDownload returns, unique for this server's life.
   let downloadCount = 0;
   const newDecisions = () => {
@@ -975,6 +976,47 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
     return '';
   }
 
+  // Hides the visible agent cursor before browser_take_screenshot (for both the current tab and a tab named by tabHandle)
+  // and restores it in finally. A tab that never had a cursor painted pays zero IPC. For a named tab, hides in
+  // target.tab directly and delegates to tool.handle(context, ...) unchanged so withTabTarget's last-moment ensureTab
+  // (tab existence, document version, and modal-state check) still runs after the hide wait. If hiding cannot be
+  // confirmed, the screenshot still proceeds and the result discloses the unconfirmed hide honestly.
+  function withCaptureFence(tool) {
+    if (tool.schema.name !== 'browser_take_screenshot')
+      return tool;
+    return {
+      ...tool,
+      handle: async (context, params, response, signal) => {
+        const target = callTarget.getStore();
+        if (target) {
+          if (target.tab.modalStates().length || !cursor.hasPainted(target.tab.page))
+            return await tool.handle(context, params, response, signal);
+          const fence = await cursor.clearForCapture(target.tab.page);
+          try {
+            await tool.handle(context, params, response, signal);
+          } finally {
+            await fence.restore();
+          }
+          if (target.attempted && fence.existed && !fence.hidden && fence.problem)
+            response.addTextResult(`- Agent cursor: ${fence.problem}; this screenshot may still show the cursor.`);
+          return;
+        }
+        const tab = await context.ensureTab();
+        const checked = Object.create(context, { ensureTab: { value: async () => tab } });
+        if (tab.modalStates().length || !cursor.hasPainted(tab.page))
+          return await tool.handle(checked, params, response, signal);
+        const fence = await cursor.clearForCapture(tab.page);
+        try {
+          await tool.handle(checked, params, response, signal);
+        } finally {
+          await fence.restore();
+        }
+        if (fence.existed && !fence.hidden && fence.problem)
+          response.addTextResult(`- Agent cursor: ${fence.problem}; this screenshot may still show the cursor.`);
+      },
+    };
+  }
+
   // browser_take_screenshot captures whichever tab is current when it starts, and closing a tab hands "current" to a
   // neighbour. With "tabHandle" (handleOf; browser_tabs lists them) the call names its tab instead. Upstream's own
   // handler runs unchanged and is handed that tab where it asks for the current one (defineTabTool calls
@@ -1188,6 +1230,7 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
     if (name === DISCONNECT_TOOL.name) {
       if (!connection)
         return textResult('### Not connected\nThere was no connection to end.');
+      await cursor.resetSession([], { permanent: false });
       const outcome = await connection.disconnect();
       if (outcome.status === 'not_connected')
         return textResult('### Not connected\nThere was no connection to end.');
@@ -1275,6 +1318,7 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
       return errorResult(connection.refusal());
     const mark = guard.blockSeq;
     const deliveryMark = rt.pointerHooks.deliveryMark();
+    const visualMark = cursor.visualMark();
     const browserContext = connection.context();
     const outputDir = connection.outputDir();
     const outputPages = new Set(browserContext.pages());
@@ -1326,6 +1370,14 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
     // ended (a click that ended has a verdict), whatever opened then and whether it is still open now.
     const noVerdict = name === 'browser_click' && !result.isError && !deliveries.length;
     result = withDeliveryNotes(name, result, after ? deliveries.map((entry) => ({ ...entry, detail: '', failure: '' })) : deliveries, noVerdict);
+    if (!after) {
+      const visualProblems = cursor.visualsSince(visualMark, call).filter((entry) =>
+        entry.status === VISUAL_STATUS.timeout || entry.status === VISUAL_STATUS.error || entry.status === VISUAL_STATUS.cspBlocked);
+      if (visualProblems.length) {
+        const lines = visualProblems.map((entry) => `- ${entry.action}: ${entry.status}${entry.detail ? ` (${entry.detail})` : ''}`);
+        result = { ...result, content: [...(result.content || []), { type: 'text', text: `### Agent cursor\nThe visible cursor could not be confirmed for this action (input delivery is reported separately above):\n${lines.join('\n')}` }] };
+      }
+    }
     const blocked = guardBlocksSince(guard, mark);
     if (blocked.length) {
       const lines = blocked.map((entry) => `- ${entry.method} ${entry.where}: ${entry.block}`);
@@ -1347,8 +1399,9 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
   }
 
   async function shutdown() {
+    await cursor.resetSession([], { permanent: true });
     await connection?.shutdown();
   }
 
-  return { listTools, callTool, shutdown, get connection() { return connection; }, get guard() { return guard; }, runtime };
+  return { listTools, callTool, shutdown, get connection() { return connection; }, get guard() { return guard; }, get cursor() { return cursor; }, runtime };
 }

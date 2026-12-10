@@ -3,7 +3,7 @@
     "computer"
   ],
   "description": "Work in the owner's own Chrome through Microsoft's official Playwright Extension - the tab they share plus background tabs for the same work, trusted input in background tabs, and handback by plain conversation.",
-  "digest": "94d550202f59e4731a8d7a1555a50a9f59f7f297a85b4ac4c6324b8f7b847705",
+  "digest": "8896e4ae91791d57e5d24194b82cb519a90d4163ef15b3f4a6ab3cdb374db02b",
   "install_specs": [
     {
       "kind": "npm",
@@ -22,7 +22,7 @@
   },
   "title": "Chrome",
   "type": "script",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "when_to_use": "The owner wants work done in their own signed-in Chrome - in a tab they share and in background tabs for the same work - while they keep using the browser, and takes the page over by saying so when a login, a code or a decision is theirs.",
   "withdrawn": null
 }

@@ -18,6 +18,7 @@ import { argumentRefusal, createServerCore, describePrivateFiles, describeSavedB
 import { MAX_DOCUMENT_ADDRESSES } from '../../skills/chrome_browser/lib/connection.mjs';
 import { DOWNLOAD_MAX_BYTES, MAX_BEGINS, MAX_CHAINS, MAX_RESPONSES, RESPONSE_STAGE_PATTERN } from '../../skills/chrome_browser/lib/download.mjs';
 import { actionFailedInputMessage, noVerdictInputMessage, unconfirmedInputMessage, unverifiedInputMessage } from '../../skills/chrome_browser/lib/input.mjs';
+import { resolveAttachedPageCdpSession, startAttachedPageScreencast } from './demo_d3_headed.mjs';
 
 requirePinnedInstall();
 const TOKEN = 'e'.repeat(64);
@@ -3521,4 +3522,209 @@ test('navigation is bounded under the host\'s default tool timeout, and upstream
   assert.equal(config.timeouts.action, 5000);
   const { core } = await connected();
   assert.equal(core.connection.backend()._context.currentTab().navigationTimeoutOptions.timeout, NAVIGATION_TIMEOUT_MS, 'the tab uses it');
+});
+
+test('demo_d3_headed observation uses existing attached tab CRSession over the real relay without Target.attachToBrowserTarget', async () => {
+  const world = await connected({
+    answer: (method) => {
+      if (method === 'Target.attachToBrowserTarget')
+        return new Error('{"code":-32000,"message":"Not allowed"}');
+      if (method === 'Page.captureScreenshot')
+        return { data: PNG.toString('base64') };
+      if (method === 'Page.startScreencast' || method === 'Page.stopScreencast' || method === 'Page.screencastFrameAck' || method === 'Emulation.setPageScaleFactor')
+        return {};
+      return undefined;
+    },
+  });
+  const page = world.page();
+  const cdp = resolveAttachedPageCdpSession(page);
+
+  await cdp.send('Emulation.setPageScaleFactor', { pageScaleFactor: 1.25 });
+  const baseline = await cdp.send('Page.captureScreenshot', { format: 'png' });
+  assert.deepEqual(Buffer.from(baseline.data, 'base64'), PNG);
+
+  const initialListeners = cdp.listenerCount('Page.screencastFrame');
+  assert.equal(initialListeners, 1, 'Playwright FrameSession already listens for Page.screencastFrame');
+
+  const screencast = await startAttachedPageScreencast(cdp, null);
+  world.chrome.emit(TAB, 'Page.screencastFrame', {
+    data: PNG.toString('base64'),
+    metadata: { offsetTop: 0, pageScaleFactor: 1, deviceWidth: 820, deviceHeight: 680, scrollOffsetX: 0, scrollOffsetY: 0, timestamp: Date.now() / 1000 },
+    sessionId: 11,
+  });
+  await waitFor(() => screencast.frames.length === 1 && world.chrome.cdp('Page.screencastFrameAck').length === 1, 'screencast frame and single ack');
+  await screencast.stop();
+
+  assert.equal(cdp.listenerCount('Page.screencastFrame'), initialListeners, 'demo listener cleaned up');
+  assert.deepEqual(screencast.frames[0].buf, PNG);
+  assert.equal(world.chrome.cdp('Target.attachToBrowserTarget').length, 0, 'must never request browser-level target attachment');
+  assert.equal(world.chrome.cdp('Emulation.setPageScaleFactor').length, 1);
+  assert.equal(world.chrome.cdp('Page.captureScreenshot').length, 1);
+  assert.equal(world.chrome.cdp('Page.startScreencast').length, 1);
+  assert.equal(world.chrome.cdp('Page.screencastFrameAck').length, 1, 'FrameSession acks once without duplicate');
+  assert.equal(world.chrome.cdp('Page.stopScreencast').length, 1);
+
+  // Confirm that browserContext.newCDPSession(page) is indeed what triggers Target.attachToBrowserTarget and fails.
+  await assert.rejects(() => page.context().newCDPSession(page), /Target\.attachToBrowserTarget.*Not allowed/);
+  assert.equal(world.chrome.cdp('Target.attachToBrowserTarget').length, 1);
+});
+
+test('cursor capture fence hides before screenshot, restores after, and discloses an unconfirmed hide', async () => {
+  const world = await connected({ answer: screenshots });
+  const { core, call } = world;
+  const page = world.page();
+  const events = [];
+  let failHide = false;
+  const paintedHandle = {
+    _page: {
+      guid: page._guid,
+      mainFrame: () => ({
+        utilityContext: async () => ({
+          evaluate: async (fn) => {
+            const name = fn.name;
+            events.push(name);
+            if (name === 'animateCursorInPage')
+              return { status: 'shown', glideMs: 0, pressed: false };
+            if (name === 'fenceHideInPage') {
+              if (failHide)
+                throw new Error('fence eval failed');
+              return { existed: true, hidden: true };
+            }
+            if (name === 'fenceRestoreInPage')
+              return true;
+            return true;
+          },
+        }),
+      }),
+    },
+  };
+  await core.cursor.beforeDispatchVisual(paintedHandle, {}, { name: 'hover' }, { x: 20, y: 20 });
+  assert.equal(core.cursor.hasPainted(page), true);
+
+  events.length = 0;
+  const okShot = await call('browser_take_screenshot');
+  assert.equal(okShot.isError, undefined, textOf(okShot));
+  assert.deepEqual(imagesOf(okShot), [shotOf(TAB)]);
+  assert.deepEqual(events, ['fenceHideInPage', 'fenceRestoreInPage']);
+  assert.doesNotMatch(textOf(okShot), /Agent cursor:/);
+
+  events.length = 0;
+  failHide = true;
+  const unconfirmedShot = await call('browser_take_screenshot');
+  assert.equal(unconfirmedShot.isError, undefined, textOf(unconfirmedShot));
+  assert.deepEqual(imagesOf(unconfirmedShot), [shotOf(TAB)]);
+  assert.deepEqual(events, ['fenceHideInPage', 'fenceRestoreInPage']);
+  assert.match(textOf(unconfirmedShot), /- Agent cursor: hiding the agent cursor failed \(fence eval failed\); this screenshot may still show the cursor\./);
+});
+
+test('named-tab screenshot (tabHandle) preserves last-moment ensureTab/modal check after capture fence hide wait', async () => {
+  const world = await withHandles();
+  const { core, chrome } = world;
+  const tabs = core.connection.backend()._context.tabs();
+  const neighbourTab = tabs[1];
+  assert.ok(neighbourTab);
+
+  let restoreCalled = false;
+  let openDialogDuringHide = false;
+  const paintedHandle = {
+    _page: {
+      guid: neighbourTab.page._guid,
+      mainFrame: () => ({
+        utilityContext: async () => ({
+          evaluate: async (fn) => {
+            if (fn.name === 'animateCursorInPage')
+              return { status: 'shown', glideMs: 0, pressed: false };
+            if (fn.name === 'fenceHideInPage') {
+              if (openDialogDuringHide)
+                neighbourTab.setModalState({ type: 'dialog', description: 'alert dialog', dialog: {} });
+              return { existed: true, hidden: false };
+            }
+            if (fn.name === 'fenceRestoreInPage') {
+              restoreCalled = true;
+              return true;
+            }
+            return true;
+          },
+        }),
+      }),
+    },
+  };
+  await core.cursor.beforeDispatchVisual(paintedHandle, {}, { name: 'hover' }, { x: 30, y: 30 });
+  assert.equal(core.cursor.hasPainted(neighbourTab.page), true);
+
+  openDialogDuringHide = true;
+  const mark = chrome.commands.length;
+  const result = await world.shoot();
+  assert.equal(result.isError, true, textOf(result));
+  assert.deepEqual(imagesOf(result), [], 'no image captured when dialog opened during fence hide');
+  assert.deepEqual(reachedSince(world, mark, CAPTURE), [], 'Page.captureScreenshot must not be called');
+  assert.equal(restoreCalled, true, 'cursor restore still runs in finally');
+  assert.match(textOf(result), /No capture was attempted: the tab this "tabHandle" names has an open dialog or file chooser\./);
+  assert.doesNotMatch(textOf(result), /Tab captured:/, 'must not emit contradictory Tab captured line');
+  assert.doesNotMatch(textOf(result), /Agent cursor:/, 'must not emit Agent cursor note when no capture was attempted');
+});
+
+test('cursor visual failure appends Agent cursor note in callTool without changing isError or delivery', async () => {
+  const world = await connected();
+  const { core, call } = world;
+  const page = world.page();
+  const originalEvaluate = page.evaluate.bind(page);
+  page.evaluate = async (fn, arg) => {
+    await core.cursor.beforeDispatchVisual(
+      { _page: { guid: page._guid, mainFrame: () => ({ utilityContext: async () => ({ evaluate: async () => { throw new Error('visual boom'); } }) }) } },
+      {},
+      { name: 'click' },
+      { x: 10, y: 10 },
+    );
+    return await originalEvaluate(fn, arg);
+  };
+  const result = await call('browser_evaluate', { function: '() => "ok"' });
+  assert.equal(result.isError, undefined, textOf(result));
+  assert.match(sectionOf(result, 'Agent cursor'), /click: error \(visual boom\)/);
+});
+
+test('browser_disconnect and shutdown clean up only painted tabs and leave unpainted attached tabs untouched', async () => {
+  const world = await withHandles();
+  const { core, call } = world;
+  const tabs = core.connection.backend()._context.tabs();
+  const [paintedTab, unpaintedTab] = tabs;
+
+  let paintedInvalidates = 0;
+  let unpaintedEvals = 0;
+  const paintedHandle = {
+    _page: {
+      guid: paintedTab.page._guid,
+      mainFrame: () => ({
+        utilityContext: async () => ({
+          evaluate: async (fn) => {
+            if (fn.name === 'animateCursorInPage')
+              return { status: 'shown', glideMs: 0, pressed: false };
+            if (fn.name === 'invalidateInPage') {
+              paintedInvalidates += 1;
+              return true;
+            }
+            return true;
+          },
+        }),
+      }),
+    },
+  };
+  const origUnpaintedEval = unpaintedTab.page.evaluate.bind(unpaintedTab.page);
+  unpaintedTab.page.evaluate = async (...args) => {
+    unpaintedEvals += 1;
+    return await origUnpaintedEval(...args);
+  };
+
+  await core.cursor.beforeDispatchVisual(paintedHandle, {}, { name: 'click' }, { x: 15, y: 15 });
+  assert.equal(core.cursor.hasPainted(paintedTab.page), true);
+  assert.equal(core.cursor.hasPainted(unpaintedTab.page), false);
+
+  const disc = await call('browser_disconnect');
+  assert.equal(disc.isError, undefined, textOf(disc));
+  assert.equal(paintedInvalidates, 1, 'painted tab is cleaned up on browser_disconnect');
+  assert.equal(unpaintedEvals, 0, 'unpainted tab must not be touched on browser_disconnect');
+
+  // Verify shutdown also touches only painted tabs (none left after disconnect).
+  await core.shutdown();
+  assert.equal(unpaintedEvals, 0, 'unpainted tab must not be touched on shutdown');
 });

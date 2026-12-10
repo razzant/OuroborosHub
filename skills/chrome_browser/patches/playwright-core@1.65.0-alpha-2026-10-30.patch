@@ -1,6 +1,6 @@
 Patch to playwright-core 1.65.0-alpha-2026-10-30, file lib/coreBundle.js
   sha256 before: 3c1b6ff9aa60fdf720ab73f8cdcdd647841eb3a266cfc1263a300664dd9a3fae
-  sha256 after:  4dab35c115005cea2b7c7f38f1286271e64f9a40c32f51ecdaf47e7f2958489e
+  sha256 after:  4e16965388e56e930abfc622411464602fced8e484966f63fe055d209244bad5
 
 Playwright is Copyright (c) Microsoft Corporation and licensed under the Apache
 License, Version 2.0: see LICENSE-Apache-2.0.txt and NOTICE-playwright.txt next
@@ -9,28 +9,31 @@ chrome_browser skill (Ouroboros contributors, 2026). The skill applies them in
 memory when its server starts; the installed package files are not modified.
 
 What changes, by hunk:
-  1-5  Pointer actions: an optional hook (off unless the skill installs it)
+  1-6  Pointer actions: an optional hook (off unless the skill installs it)
        replaces the page's requestAnimationFrame "stable" wait with host-timed
-       sampling, and records whether a trusted event reached the target. A
-       click counts as sent from just before action.perform (hunk 3), and
-       nothing after that point gives it back to a retry: the hook is told
-       why an attempt threw there and that the attempt ended (hunk 5), and it
+       sampling, runs a bounded pre-dispatch visual cursor hook after
+       onBeforeInputAction and before arming upstream's hit-target interceptor,
+       modifier changes and beforePerform (hunk 2; never between beforePerform
+       and action.perform), and records whether a trusted event reached the
+       target. A click counts as sent from just before action.perform (hunk 4),
+       and nothing after that point gives it back to a retry: the hook is told
+       why an attempt threw there and that the attempt ended (hunk 6), and it
        is told nothing of upstream's hit-target interceptor. That
        interceptor, its answer, the input and upstream's retry are unchanged.
        Visible, enabled, non-inert and hit-target checks are unchanged, and
        the states are still read after the target has settled.
-  6    Request interception: the real CORS preflight is continued instead of
+  7    Request interception: the real CORS preflight is continued instead of
        being answered with a permissive 204.
-  7-8  MCP tabs: tabs the agent opens are marked; selecting a tab does not bring
+  8-9  MCP tabs: tabs the agent opens are marked; selecting a tab does not bring
        it to front; a lost or crashed tab is never replaced by a new one; only
        tabs the agent opened can be closed.
-  9    Extension relay: new tabs are created with active:false.
-  10-11 Extension relay: no token or protocol override from the environment;
+  10   Extension relay: new tabs are created with active:false.
+  11-12 Extension relay: no token or protocol override from the environment;
        the connect-page URL is returned to the caller instead of a browser being
        located and spawned with it.
-  12-13 Browser factories: profile discovery, launching and attaching are
+  13-14 Browser factories: profile discovery, launching and attaching are
        disabled; the skill connects only through its own browser_connect.
-  14   Exports: the relay class and the hook setter for the skill adapter.
+  15   Exports: the relay class and the hook setter for the skill adapter.
 
 --- a/lib/coreBundle.js
 +++ b/lib/coreBundle.js
@@ -56,7 +59,17 @@ What changes, by hunk:
            progress2.log(`  element is ${action.waitForEnabled ? "visible, enabled and stable" : "visible and stable"}`);
          }
          if (options.__testHookAfterStable)
-@@ -21711,6 +21718,7 @@
+@@ -21689,6 +21696,9 @@
+           return maybeResult;
+         const point = roundPoint(maybeResult.point);
+         await this.instrumentation.onBeforeInputAction(progress2, this, point, maybeResult.box);
++        // ouroboros chrome_browser: show the visible agent cursor at the actual dispatch point before arming the hit-target check, modifiers and beforePerform. Nothing may come between beforePerform and action.perform.
++        if (!options.trial && pointerActionHooks?.beforeDispatchVisual)
++          await pointerActionHooks.beforeDispatchVisual(this, progress2, action, point);
+         let hitTargetInterceptionHandle;
+         if (force) {
+           progress2.log(`  forcing action`);
+@@ -21711,6 +21721,7 @@
            }
            hitTargetInterceptionHandle = handle;
          }
@@ -64,7 +77,7 @@ What changes, by hunk:
          const actionResult = await this._page.frameManager.waitForSignalsCreatedBy(progress2, action.waitAfter === true, async (progress3) => {
            if (options.__testHookBeforePointerAction)
              await progress3.race(options.__testHookBeforePointerAction());
-@@ -21718,6 +21726,9 @@
+@@ -21718,6 +21729,9 @@
            if (options && options.modifiers)
              restoreModifiers = await this._page.keyboard.ensureModifiers(progress3, options.modifiers);
            progress3.log(`  performing ${action.name} action`);
@@ -74,7 +87,7 @@ What changes, by hunk:
            await action.perform(progress3, point);
            if (restoreModifiers)
              await this._page.keyboard.ensureModifiers(progress3, restoreModifiers);
-@@ -21733,6 +21744,8 @@
+@@ -21733,6 +21747,8 @@
                  return hitTargetResult;
              }
            }
@@ -83,7 +96,7 @@ What changes, by hunk:
            progress3.log(`  ${options.trial ? "trial " : ""}${action.name} action done`);
            progress3.log("  waiting for scheduled navigations to finish");
            if (options.__testHookAfterPointerAction)
-@@ -21739,9 +21752,16 @@
+@@ -21739,9 +21755,16 @@
              await progress3.race(options.__testHookAfterPointerAction());
            return "done";
 -        }).finally(() => {
@@ -101,7 +114,7 @@ What changes, by hunk:
          });
          if (actionResult !== "done")
            return actionResult;
-@@ -37940,21 +37960,8 @@
+@@ -37940,21 +37963,8 @@
          }
          const isInterceptedOptionsPreflight = !!requestPausedEvent && requestPausedEvent.request.method === "OPTIONS" && requestWillBeSentEvent.initiator.type === "preflight";
          if (isInterceptedOptionsPreflight && (this._page || this._serviceWorker).needsRequestInterception()) {
@@ -125,7 +138,7 @@ What changes, by hunk:
            return;
          }
          if (!frame && !this._serviceWorker) {
-@@ -67567,29 +67574,24 @@
+@@ -67567,29 +67577,24 @@
          const browserContext = await this.ensureBrowserContext(isolatedContext);
          const page = await browserContext.newPage();
          this._setCurrentTab(this._tabs.find((t) => t.page === page));
@@ -160,7 +173,7 @@ What changes, by hunk:
          await this._currentTab.waitForInitialized();
          return this._currentTab;
        }
-@@ -67597,6 +67599,8 @@
+@@ -67597,6 +67602,8 @@
          const tab2 = index === void 0 ? this._currentTab : this._tabs[index];
          if (!tab2)
            throw new Error(`Tab ${index} not found`);
@@ -169,7 +182,7 @@ What changes, by hunk:
          const url3 = tab2.page.url();
          await tab2.page.close();
          return url3;
-@@ -75614,7 +75618,7 @@
+@@ -75614,7 +75621,7 @@
          await Promise.all(tabIds.map((tabId) => this._attachTab(tabId).catch(logUnhandledError)));
        }
        async createTarget(url3) {
@@ -178,7 +191,7 @@ What changes, by hunk:
          if (tab2?.id === void 0)
            throw new Error("Failed to create tab");
          this._knownTabs.set(tab2.id, tab2);
-@@ -75836,8 +75840,8 @@
+@@ -75836,8 +75843,8 @@
          this._executablePath = executablePath;
          this._customUserDataDir = customUserDataDir;
          this._profileDirectory = profileDirectory;
@@ -189,7 +202,7 @@ What changes, by hunk:
          const sendCommand = (method2, params2) => {
            if (!this._extensionConnection)
              throw new Error("Extension not connected");
-@@ -75877,59 +75881,20 @@
+@@ -75877,59 +75884,20 @@
          return `${this._wsHost}${this._extensionPath}`;
        }
        async establishExtensionConnection(clientName) {
@@ -260,7 +273,7 @@ What changes, by hunk:
        stop() {
          this._closeConnections("Server stopped");
          void this._wsServer.close().catch(logUnhandledError);
-@@ -76109,23 +76074,7 @@
+@@ -76109,23 +76077,7 @@
  
  // packages/playwright-core/src/tools/mcp/extensionContextFactory.ts
  async function createExtensionBrowser(channel, executablePath, customUserDataDir, profileDirName, clientName) {
@@ -285,7 +298,7 @@ What changes, by hunk:
  }
  var import_path59, debug16, debugLogger3;
  var init_extensionContextFactory = __esm({
-@@ -76169,6 +76118,7 @@
+@@ -76169,6 +76121,7 @@
    return idleTimeout ? new IdleTimer(idleTimeout, onIdle) : void 0;
  }
  async function createBrowser(config, clientInfo, cliOptions, bindOptions) {
@@ -293,7 +306,7 @@ What changes, by hunk:
    if (config.browser.remoteEndpoint)
      return await createRemoteBrowser(config);
    let browser;
-@@ -78581,9 +78531,15 @@
+@@ -78581,9 +78534,15 @@
  });
  
  // packages/playwright-core/src/tools/index.ts
