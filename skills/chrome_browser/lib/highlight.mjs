@@ -5,14 +5,20 @@
 // or altering the click. Only committed pointer actions in HIGHLIGHTED_ACTIONS (click, dblclick, and
 // the release phase "move and up" of browser_drag) are highlighted; browser_hover,
 // browser_select_option, browser_type, text fields in browser_fill_form, and synthetic browser_drop
-// are not.
+// are not. A click's ring is requested at once, while Playwright still holds the element handle; a
+// drag's ring only once its release was sent (its perform settled: pinned Frame.dragAndDrop moves,
+// then releases), so a drag whose move fails draws nothing.
 //
 // The ring is drawn inside the clicked element's ownerDocument through Playwright's already-warmed
-// utility world (ElementHandle.evaluateInUtility), using a single ephemeral top-layer host
-// (<x-ob-highlight popover="manual" role="none" aria-hidden="true" inert>) appended to
-// document.documentElement with a closed Shadow DOM, pure CSSOM style.setProperty(..., 'important')
-// declarations (no <style> tags or style="..." attributes, compatible with strict CSP style-src 'none'),
-// and Web Animations API. Drawing in ownerDocument handles DPR 1/2, browser zoom, CSS zoom (via
+// utility world (ElementHandle.evaluateInUtility): an ephemeral fixed host
+// (<x-ob-highlight role="none" aria-hidden="true" inert>) appended to document.documentElement,
+// with a closed Shadow DOM whose single ring element is the top-layer popover="manual". Page
+// selectors (::backdrop, :popover-open, [popover], :has()) and the non-composed toggle events do not
+// cross that closed shadow boundary. Styles are CSSOM style.setProperty() calls (no <style> element,
+// so strict CSP style-src 'none' does not block them; the host's style attribute reflects them and
+// is readable while the host is mounted). The host's declarations are !important against page
+// rules; the ring's are not, because no page rule reaches it and the Web Animations fade and pulse
+// must win over them. Drawing in ownerDocument handles DPR 1/2, browser zoom, CSS zoom (via
 // currentCSSZoom), scroll, transform, same-process iframes and cross-origin OOPIFs uniformly.
 //
 // Architecture note: the per-tab state map keyed by Playwright page guid, monotonic sequencing against
@@ -258,10 +264,10 @@ export function showHighlightInPage([injected, node, opts]) {
   clearPrevious();
 
   const host = doc.createElement('x-ob-highlight');
-  if (typeof host.showPopover !== 'function' || typeof host.attachShadow !== 'function')
+  const ring = doc.createElement('div');
+  if (typeof ring.showPopover !== 'function' || typeof host.attachShadow !== 'function')
     return { drawn: false, reason: 'no-popover' };
 
-  host.setAttribute('popover', 'manual');
   host.setAttribute('role', 'none');
   host.setAttribute('aria-hidden', 'true');
   host.setAttribute('inert', '');
@@ -300,7 +306,7 @@ export function showHighlightInPage([injected, node, opts]) {
     return { drawn: false, reason: 'no-shadow' };
   }
 
-  const ring = doc.createElement('div');
+  ring.setAttribute('popover', 'manual');
   ring.setAttribute('role', 'none');
   ring.setAttribute('aria-hidden', 'true');
   ring.setAttribute('inert', '');
@@ -308,7 +314,7 @@ export function showHighlightInPage([injected, node, opts]) {
   root.appendChild(host);
 
   try {
-    host.showPopover();
+    ring.showPopover();
   } catch {
     try { host.remove(); } catch {}
     return { drawn: false, reason: 'popover-failed' };
@@ -318,7 +324,7 @@ export function showHighlightInPage([injected, node, opts]) {
     ? ring.currentCSSZoom
     : (typeof host.currentCSSZoom === 'number' ? host.currentCSSZoom : 1);
   if (!Number.isFinite(rawZoom) || rawZoom <= 0) {
-    try { host.hidePopover?.(); } catch {}
+    try { ring.hidePopover?.(); } catch {}
     try { host.remove(); } catch {}
     return { drawn: false, reason: 'invalid-zoom' };
   }
@@ -336,7 +342,13 @@ export function showHighlightInPage([injected, node, opts]) {
     `0 ${px(2)} ${px(10)} rgba(211, 45, 67, 0.28)`,
   ].join(', ');
 
-  setImp(ring, [
+  // Not !important: only these inline declarations reach an element inside the closed shadow root,
+  // and an !important one would override the Web Animations opacity and transform below.
+  const setPlain = (el, pairs) => {
+    for (let i = 0; i < pairs.length; i += 1)
+      el.style.setProperty(pairs[i][0], pairs[i][1]);
+  };
+  setPlain(ring, [
     ['all', 'initial'],
     ['display', 'block'],
     ['position', 'fixed'],
@@ -348,10 +360,10 @@ export function showHighlightInPage([injected, node, opts]) {
     ['border-width', px(BORDER)],
     ['box-shadow', shadowCss],
     ['transform-origin', 'center center'],
-    ['opacity', '1'],
     ['visibility', 'visible'],
     ['margin', '0px'],
     ['padding', '0px'],
+    ['overflow', 'visible'],
   ]);
 
   const computeBox = (r, vwNow, vhNow) => {
@@ -376,17 +388,27 @@ export function showHighlightInPage([injected, node, opts]) {
   };
 
   let lastBox = null;
+  let offscreen = false;
   const applyBox = (r) => {
     const vwNow = win.innerWidth || root.clientWidth || 0;
     const vhNow = win.innerHeight || root.clientHeight || 0;
+    // A target scrolled wholly out of the viewport gets no ring: clamping it would draw a strip over
+    // other content at the edge. A partly visible target keeps its clamped ring.
+    const out = vwNow <= 0 || vhNow <= 0 || r.right <= 0 || r.bottom <= 0 || r.left >= vwNow || r.top >= vhNow;
+    if (out !== offscreen) {
+      offscreen = out;
+      ring.style.setProperty('visibility', out ? 'hidden' : 'visible');
+    }
+    if (out)
+      return lastBox;
     const box = computeBox(r, vwNow, vhNow);
     if (lastBox && lastBox.left === box.left && lastBox.top === box.top && lastBox.width === box.width && lastBox.height === box.height)
       return box;
     lastBox = box;
-    ring.style.setProperty('left', px(box.left), 'important');
-    ring.style.setProperty('top', px(box.top), 'important');
-    ring.style.setProperty('width', px(box.width), 'important');
-    ring.style.setProperty('height', px(box.height), 'important');
+    ring.style.setProperty('left', px(box.left));
+    ring.style.setProperty('top', px(box.top));
+    ring.style.setProperty('width', px(box.width));
+    ring.style.setProperty('height', px(box.height));
     return box;
   };
 
@@ -436,10 +458,10 @@ export function showHighlightInPage([injected, node, opts]) {
       const oy = ry + OUTSET;
       return Math.abs(ox - oy) < 0.01 ? px(ox) : `${px(ox)} ${px(oy)}`;
     };
-    ring.style.setProperty('border-top-left-radius', formatCorner(tl), 'important');
-    ring.style.setProperty('border-top-right-radius', formatCorner(tr), 'important');
-    ring.style.setProperty('border-bottom-right-radius', formatCorner(br), 'important');
-    ring.style.setProperty('border-bottom-left-radius', formatCorner(bl), 'important');
+    ring.style.setProperty('border-top-left-radius', formatCorner(tl));
+    ring.style.setProperty('border-top-right-radius', formatCorner(tr));
+    ring.style.setProperty('border-bottom-right-radius', formatCorner(br));
+    ring.style.setProperty('border-bottom-left-radius', formatCorner(bl));
   };
 
   const initialBox = applyBox(rect);
@@ -450,16 +472,24 @@ export function showHighlightInPage([injected, node, opts]) {
   try {
     reducedMotion = typeof win.matchMedia === 'function' && !!win.matchMedia('(prefers-reduced-motion: reduce)')?.matches;
   } catch {}
-  if (!reducedMotion && typeof ring.animate === 'function' && totalMs > 0) {
+  // Reduced motion drops the scale pulse and keeps the opacity fade.
+  if (typeof ring.animate === 'function' && totalMs > 0) {
     const holdOffset = Math.min(1, Math.max(0, holdMs / totalMs));
     const pulseOffset = Math.min(holdOffset, 120 / totalMs);
+    const frames = reducedMotion
+      ? [
+          { opacity: 1, offset: 0 },
+          { opacity: 1, offset: holdOffset, easing: 'ease-in' },
+          { opacity: 0, offset: 1 },
+        ]
+      : [
+          { opacity: 1, transform: 'scale(1.03)', offset: 0, easing: 'ease-out' },
+          { opacity: 1, transform: 'scale(1)', offset: pulseOffset },
+          { opacity: 1, transform: 'scale(1)', offset: holdOffset, easing: 'ease-in' },
+          { opacity: 0, transform: 'scale(1)', offset: 1 },
+        ];
     try {
-      anim = ring.animate([
-        { opacity: 1, transform: 'scale(1.03)', offset: 0, easing: 'ease-out' },
-        { opacity: 1, transform: 'scale(1)', offset: pulseOffset },
-        { opacity: 1, transform: 'scale(1)', offset: holdOffset, easing: 'ease-in' },
-        { opacity: 0, transform: 'scale(1)', offset: 1 },
-      ], { duration: totalMs, fill: 'forwards' });
+      anim = ring.animate(frames, { duration: totalMs, fill: 'forwards' });
     } catch {
       anim = null;
     }
@@ -525,7 +555,7 @@ export function showHighlightInPage([injected, node, opts]) {
     try { win.removeEventListener('resize', sync); } catch {}
     try { win.removeEventListener('pagehide', cleanup); } catch {}
     try { anim?.cancel(); } catch {}
-    try { host.hidePopover?.(); } catch {}
+    try { ring.hidePopover?.(); } catch {}
     try { host.remove(); } catch {}
   };
 
@@ -660,7 +690,6 @@ export class AgentHighlight {
   } = {}) {
     this._holdMs = holdMs;
     this._fadeMs = fadeMs;
-    this._ttlMs = holdMs + fadeMs;
     this._hideTimeoutMs = hideTimeoutMs;
     this._commandTimeoutMs = commandTimeoutMs;
     this._enabled = Boolean(enabled);
@@ -689,7 +718,10 @@ export class AgentHighlight {
         page: null,
         frame: null,
         isMainFrame: true,
-        dirtyFrames: new Set(),
+        // Frames that may hold a ring, each with the sequence number of the last show asked there. A
+        // frame leaves only when an answer covers that show (_clearUpTo), its document changes or it
+        // detaches. No timer forgets it: a ring can mount late, and the page's 1.75 s runs from then.
+        dirtyFrames: new Map(),
         chain: Promise.resolve(),
         pending: 0,
         seq: 0,
@@ -699,7 +731,6 @@ export class AgentHighlight {
         point: null,
         action: '',
         fence: 0,
-        timer: null,
         problem: '',
         listening: false,
       };
@@ -712,6 +743,24 @@ export class AgentHighlight {
     return Boolean(frame && entry.page && typeof entry.page.mainFrame === 'function' && frame !== entry.page.mainFrame());
   }
 
+  // An answer about sequence number seq (a show's own answer, or a hide the page applied) clears a
+  // frame only if no later show was asked there: in the page a later show outranks it, so that show
+  // may still draw (or already has) whatever order the answers come back in.
+  _clearUpTo(entry, frame, seq) {
+    const last = entry.dirtyFrames.get(frame);
+    if (last !== undefined && last <= seq)
+      entry.dirtyFrames.delete(frame);
+  }
+
+  _settleIfClean(entry) {
+    if (entry.frame && !entry.dirtyFrames.has(entry.frame)) {
+      entry.frame = null;
+      entry.box = null;
+    }
+    if (entry.dirtyFrames.size === 0 && !entry.frame)
+      entry.drawn = false;
+  }
+
   _clearFrameLocally(entry, frame) {
     entry.dirtyFrames.delete(frame);
     if (entry.frame === frame) {
@@ -719,8 +768,6 @@ export class AgentHighlight {
       entry.box = null;
     }
     if (entry.dirtyFrames.size === 0 && !entry.frame) {
-      clearTimeout(entry.timer);
-      entry.timer = null;
       entry.seq = ++this._seq;
       entry.drawn = false;
     }
@@ -738,14 +785,12 @@ export class AgentHighlight {
         if (!isMain && frame !== entry.frame && !entry.dirtyFrames.has(frame))
           return;
         if (isMain) {
-          clearTimeout(entry.timer);
-          entry.timer = null;
           const navSeq = ++this._seq;
           entry.seq = navSeq;
           entry.drawn = false;
           entry.box = null;
           entry.frame = null;
-          const oldFrames = [...entry.dirtyFrames].filter((f) => f !== frame);
+          const oldFrames = [...entry.dirtyFrames.keys()].filter((f) => f !== frame);
           entry.dirtyFrames.clear();
           // Best-effort cleanup of old child frames outside the new document's capture barrier.
           for (const oldFrame of oldFrames)
@@ -777,15 +822,18 @@ export class AgentHighlight {
     return entry.chain;
   }
 
-  async _hideFrame(entry, frame, seq, timeoutMs, { waitFrame = false, recordProblem = true, updateDirty = true } = {}) {
+  // A subframe's hide also waits for one of its frames (34 ms fallback), so that an out-of-process
+  // iframe's compositor has dropped the ring before a capture that may follow.
+  async _hideFrame(entry, frame, seq, timeoutMs, { recordProblem = true, updateDirty = true } = {}) {
     if (!frame)
       return true;
     const ctx = typeof frame.existingContext === 'function' ? frame.existingContext('utility') : null;
     if (!ctx || typeof ctx.evaluate !== 'function') {
       if (updateDirty)
-        entry.dirtyFrames.delete(frame);
+        this._clearUpTo(entry, frame, seq);
       return true;
     }
+    const waitFrame = this._isSubframe(entry, frame);
     try {
       const answer = await bounded(
         ctx.evaluate(hideHighlightInPage, { runId: this._runId, seq, waitFrame }),
@@ -796,13 +844,17 @@ export class AgentHighlight {
           entry.problem = `hideHighlightInPage: no answer from Chrome within ${timeoutMs} ms`;
         return false;
       }
+      // A stale hide was not applied: the page had already seen a later sequence number, whose own
+      // answer settles the frame. It confirms nothing.
+      if (answer && answer.hidden === false)
+        return true;
       if (updateDirty)
-        entry.dirtyFrames.delete(frame);
+        this._clearUpTo(entry, frame, seq);
       return true;
     } catch (error) {
       if (isContextGoneError(error)) {
         if (updateDirty)
-          entry.dirtyFrames.delete(frame);
+          this._clearUpTo(entry, frame, seq);
         return true;
       }
       if (recordProblem)
@@ -811,11 +863,11 @@ export class AgentHighlight {
     }
   }
 
-  async _hideDirty(entry, seq, timeoutMs, { forCapture = false } = {}) {
+  async _hideDirty(entry, seq, timeoutMs) {
     if (entry.seq !== seq)
       return false;
-    const targets = new Set(entry.dirtyFrames);
-    if (targets.size === 0) {
+    const targets = [...entry.dirtyFrames.keys()];
+    if (targets.length === 0) {
       entry.drawn = false;
       entry.box = null;
       entry.frame = null;
@@ -827,33 +879,28 @@ export class AgentHighlight {
     for (const frame of targets) {
       if (entry.seq !== seq)
         return false;
-      const waitFrame = forCapture && this._isSubframe(entry, frame);
-      const ok = await this._hideFrame(entry, frame, seq, remaining(), { waitFrame });
+      const ok = await this._hideFrame(entry, frame, seq, remaining());
       if (!ok)
         allOk = false;
     }
-    if (entry.seq === seq) {
-      if (allOk && entry.dirtyFrames.size === 0) {
-        entry.drawn = false;
-        entry.box = null;
-        entry.frame = null;
-      } else if (entry.frame && !entry.dirtyFrames.has(entry.frame)) {
-        entry.box = null;
-        entry.frame = null;
-      }
-    }
+    if (entry.seq === seq)
+      this._settleIfClean(entry);
     return allOk && entry.dirtyFrames.size === 0;
   }
 
   _forget(entry) {
-    clearTimeout(entry.timer);
-    entry.timer = null;
     entry.seq = ++this._seq;
     entry.drawn = false;
     entry.box = null;
     entry.frame = null;
+    entry.page = null;
     entry.dirtyFrames.clear();
-    this._tabs.delete(entry.guid);
+    if (this._tabs.get(entry.guid) === entry)
+      this._tabs.delete(entry.guid);
+  }
+
+  _admits(entry) {
+    return this._open && this._enabled && entry.fence === 0;
   }
 
   // Called synchronously from the patched pointer path right after action.perform starts.
@@ -873,111 +920,103 @@ export class AgentHighlight {
       const entry = this._entry(page);
       if (entry.fence > 0)
         return;
-
-      const seq = ++this._seq;
-      entry.seq = seq;
-      entry.frame = frame;
-      entry.isMainFrame = !this._isSubframe(entry, frame);
-      entry.action = actionName;
-      entry.point = point && Number.isFinite(point.x) && Number.isFinite(point.y) ? { x: point.x, y: point.y } : null;
-      entry.problem = '';
-      entry.drawn = true;
-      entry.drawnSeq = seq;
-      entry.box = null;
-
-      clearTimeout(entry.timer);
-      entry.timer = setTimeout(() => {
-        if (entry.drawnSeq === seq) {
-          entry.dirtyFrames.delete(frame);
-          if (entry.frame === frame) {
-            entry.frame = null;
-            entry.box = null;
-          }
-          if (entry.dirtyFrames.size === 0)
-            entry.drawn = false;
+      const at = point && Number.isFinite(point.x) && Number.isFinite(point.y) ? { x: point.x, y: point.y } : null;
+      if (actionName === 'move and up') {
+        // The drag's release goes out after its move (pinned Frame.dragAndDrop): show its target only
+        // once perform settled. This reaction was registered before upstream's own await of the same
+        // promise, so it runs first, while the handle is still valid. A rejection draws nothing.
+        if (performed && typeof performed.then === 'function') {
+          performed.then(() => {
+            try {
+              if (this._tabs.get(guid) === entry && this._admits(entry))
+                this._show(entry, handle, frame, actionName, at);
+            } catch {}
+          }, () => {});
         }
-      }, this._ttlMs + 250);
-      entry.timer.unref?.();
-
-      // Serialize show and previous-frame hides on the single per-tab chain so clearForCapture
-      // never observes a half-settled cross-frame transition.
-      this._enqueue(entry, async () => {
-        if (!this._open || !this._enabled || entry.fence > 0 || entry.seq !== seq)
-          return;
-        entry.dirtyFrames.add(frame);
-        try {
-          const result = await bounded(
-            handle.evaluateInUtility(showHighlightInPage, {
-              runId: this._runId,
-              seq,
-              holdMs: this._holdMs,
-              fadeMs: this._fadeMs,
-            }),
-            this._commandTimeoutMs,
-          );
-          if (result === 'timeout') {
-            entry.problem = `showHighlightInPage: no answer from Chrome within ${this._commandTimeoutMs} ms`;
-            return;
-          }
-          if (!result || typeof result !== 'object' || !result.drawn) {
-            if (result?.reason !== 'stale')
-              entry.dirtyFrames.delete(frame);
-            if (entry.drawnSeq === seq) {
-              if (entry.frame === frame) {
-                entry.frame = null;
-                entry.box = null;
-              }
-              if (entry.dirtyFrames.size === 0) {
-                clearTimeout(entry.timer);
-                entry.timer = null;
-                entry.drawn = false;
-              }
-            }
-            return;
-          }
-          if (entry.drawn && entry.drawnSeq === seq && entry.frame === frame && result.box)
-            entry.box = result.box;
-        } catch (error) {
-          if (isContextGoneError(error)) {
-            entry.dirtyFrames.delete(frame);
-            if (entry.drawnSeq === seq) {
-              if (entry.frame === frame) {
-                entry.frame = null;
-                entry.box = null;
-              }
-              if (entry.dirtyFrames.size === 0) {
-                clearTimeout(entry.timer);
-                entry.timer = null;
-                entry.drawn = false;
-              }
-            }
-            return;
-          }
-          entry.problem = String(error?.message || error).slice(0, 200);
-        }
-      });
-
-      this._enqueue(entry, async () => {
-        if (entry.seq !== seq)
-          return;
-        const staleFrames = [...entry.dirtyFrames].filter((f) => f !== frame);
-        for (const oldFrame of staleFrames) {
-          if (entry.seq !== seq)
-            return;
-          await this._hideFrame(entry, oldFrame, seq, this._hideTimeoutMs);
-        }
-        if (entry.seq === seq && entry.drawnSeq === seq && entry.dirtyFrames.size === 0 && !entry.frame) {
-          clearTimeout(entry.timer);
-          entry.timer = null;
-          entry.drawn = false;
-        }
-      });
-
-      // Avoid touching performed directly; ignore any rejection on our own side.
-      void performed;
+        return;
+      }
+      this._show(entry, handle, frame, actionName, at);
     } catch {
       // A highlight failure must never delay, repeat or alter the input.
     }
+  }
+
+  _show(entry, handle, frame, actionName, point) {
+    const seq = ++this._seq;
+    entry.seq = seq;
+    entry.frame = frame;
+    entry.isMainFrame = !this._isSubframe(entry, frame);
+    entry.action = actionName;
+    entry.point = point;
+    entry.problem = '';
+    entry.drawn = true;
+    entry.drawnSeq = seq;
+    entry.box = null;
+    // Dirty from the moment the page is asked: the ring may mount at any time until a hide is confirmed.
+    entry.dirtyFrames.set(frame, seq);
+
+    // Ask the page now, while Playwright still holds the handle (it disposes it once the action
+    // returns), even if earlier steps of this tab are still queued. The in-page sequence keeps a
+    // later hide or show authoritative whatever order Chrome runs them in.
+    let showPromise;
+    try {
+      showPromise = Promise.resolve(handle.evaluateInUtility(showHighlightInPage, {
+        runId: this._runId,
+        seq,
+        holdMs: this._holdMs,
+        fadeMs: this._fadeMs,
+      }));
+    } catch (error) {
+      showPromise = Promise.reject(error);
+    }
+    const settled = showPromise.then((value) => ({ value }), (error) => ({ error }));
+
+    // The queue waits for that answer, so clearForCapture and clearAll hide only after it (or report
+    // the ring as unconfirmed when their own bound runs out first).
+    this._enqueue(entry, async () => {
+      const outcome = await bounded(settled, this._commandTimeoutMs);
+      if (outcome === 'timeout') {
+        // The page may still draw it: the frame stays dirty until a hide is confirmed there.
+        entry.problem = `showHighlightInPage: no answer from Chrome within ${this._commandTimeoutMs} ms`;
+        return;
+      }
+      if (outcome.error) {
+        if (isContextGoneError(outcome.error)) {
+          this._clearUpTo(entry, frame, seq);
+          if (entry.drawnSeq === seq)
+            this._settleIfClean(entry);
+          return;
+        }
+        entry.problem = String(outcome.error?.message || outcome.error).slice(0, 200);
+        return;
+      }
+      const result = outcome.value;
+      if (!result || typeof result !== 'object' || !result.drawn) {
+        // Not drawn: the page cleared this frame's earlier rings too. A stale answer means a later
+        // show or hide owns the frame, so it stays dirty for that one; so does a later show asked
+        // while this answer was on its way.
+        if (result?.reason !== 'stale')
+          this._clearUpTo(entry, frame, seq);
+        if (entry.drawnSeq === seq)
+          this._settleIfClean(entry);
+        return;
+      }
+      if (entry.drawn && entry.drawnSeq === seq && entry.frame === frame && result.box)
+        entry.box = result.box;
+    });
+
+    this._enqueue(entry, async () => {
+      if (entry.seq !== seq)
+        return;
+      const staleFrames = [...entry.dirtyFrames.keys()].filter((f) => f !== frame);
+      for (const oldFrame of staleFrames) {
+        if (entry.seq !== seq)
+          return;
+        await this._hideFrame(entry, oldFrame, seq, this._hideTimeoutMs);
+      }
+      if (entry.seq === seq && entry.drawnSeq === seq)
+        this._settleIfClean(entry);
+    });
   }
 
   // Before an agent screenshot of this tab. Waits for all queued show/hide steps and hides every
@@ -1003,15 +1042,11 @@ export class AgentHighlight {
     if (!entry.drawn && entry.pending === 0 && entry.dirtyFrames.size === 0 && !entry.frame)
       return { clean: true, box: null, isMainFrame: true, release };
 
-    clearTimeout(entry.timer);
-    entry.timer = null;
     const hideSeq = ++this._seq;
     entry.seq = hideSeq;
 
-    const deadline = Date.now() + this._hideTimeoutMs;
-    const remaining = () => Math.max(1, deadline - Date.now());
-    const hidePromise = this._enqueue(entry, () => this._hideDirty(entry, hideSeq, this._hideTimeoutMs, { forCapture: true }));
-    await bounded(hidePromise, remaining());
+    const hidePromise = this._enqueue(entry, () => this._hideDirty(entry, hideSeq, this._hideTimeoutMs));
+    await bounded(hidePromise, this._hideTimeoutMs);
 
     const clean = !entry.drawn && entry.dirtyFrames.size === 0;
     const stillHasCurrent = Boolean(entry.frame && entry.dirtyFrames.has(entry.frame));
@@ -1023,17 +1058,16 @@ export class AgentHighlight {
     };
   }
 
-  // On disconnect, shutdown, or mid-session disable while the relay still carries commands.
+  // Stops new highlights at once (synchronously, before its first await), then hides what may be
+  // drawn, bounded by hideTimeoutMs. close: on disconnect or shutdown, the tab records go too;
+  // without it (highlight switched off mid-session) a tab whose hide is unconfirmed stays dirty.
   async clearAll({ close = true } = {}) {
     if (close)
       this._open = false;
     const entries = [...this._tabs.values()];
     const hideSeq = ++this._seq;
-    for (const entry of entries) {
-      clearTimeout(entry.timer);
-      entry.timer = null;
+    for (const entry of entries)
       entry.seq = hideSeq;
-    }
     if (close)
       this._tabs.clear();
     await bounded(

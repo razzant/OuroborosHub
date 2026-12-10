@@ -52,7 +52,10 @@ The skill uses Microsoft's unchanged **Playwright Extension** and the official
    protocol 2); earlier releases with 0.4.0 built from Microsoft's source. Release 0.5.1
    changed only how a click's dispatch is counted and what its result reports ([Input in a
    background tab](#input-in-a-background-tab); for a capturing click, [Downloads](#downloads))
-   and was checked without a browser. The server does not check
+   and was checked without a browser. A prototype of release 0.6.0's click highlight was checked
+   in test VMs with the Web Store build 0.7.0, whose connect page accepts relay protocols 2 and 3
+   (not the final 0.6.0 code, not on a Retina display); the connection diagnostics below were
+   not established again on it, so 0.5.0 stays the tested version. The server does not check
    the installed version; the extension's connect page refuses a protocol it does not support.
 2. Enable the skill and approve its requested permissions. Ouroboros installs the
    pinned dependency; hosts with automatic npm preparation also supply Node/npm if
@@ -330,25 +333,32 @@ control so the owner can see where the agent acted without stealing window focus
 typing in another window.
 
 - **What is highlighted:** `browser_click` (single and double clicks), checkbox and radio clicks
-  performed by `browser_fill_form`, and the release target (`move and up`) of `browser_drag`.
+  performed by `browser_fill_form`, and the release target (`move and up`) of `browser_drag`,
+  drawn only once the release has been sent (a drag whose move fails draws nothing).
   Not highlighted: `browser_hover`, `browser_select_option`, `browser_type`, text fields in
   `browser_fill_form`, synthetic `browser_drop`, hidden tabs (`document.visibilityState !==
   'visible'`), root `<html>`/`<body>` targets, tiny (`< 2 px`) or offscreen targets, and
   controls removed synchronously inside their own `click` handler before the highlight call
   reaches the page.
-- **Timing and motion:** holds for 1.45 s and fades over 0.30 s (1.75 s total); skips the
-  initial scale pulse when `prefers-reduced-motion: reduce` is active. Tracks scroll and resize
-  events immediately, with a 250 ms animation-frame burst followed by a 100 ms position poll
-  for layout shifts. If a control detaches asynchronously after the ring mounts, the ring stays
-  at its last valid box for the remainder of its lifetime.
-- **Dispatch, not confirmed effect:** the highlight starts when the server dispatches the
-  pointer input to Chrome (without awaiting or delaying the click). Seeing the ring means input
+- **Timing and motion:** holds for 1.45 s and fades over 0.30 s (1.75 s total). With
+  `prefers-reduced-motion: reduce` it skips the initial scale pulse and keeps the fade. Tracks
+  scroll and resize events immediately, with a 250 ms animation-frame burst followed by a 100 ms
+  position poll for layout shifts. While the target is scrolled entirely out of the viewport the
+  ring is hidden rather than left as a strip over other content, and it returns if the target
+  scrolls back during its lifetime. If a control detaches asynchronously after the ring mounts,
+  the ring stays at its last valid box for the remainder of its lifetime.
+- **Dispatch, not confirmed effect:** the highlight is requested when the server dispatches the
+  pointer input to Chrome (without awaiting or delaying the click), while Playwright still holds
+  the clicked element. Seeing the ring means input
   was dispatched, **not** that the page delivered or acted on it; see
   [Input in a background tab](#input-in-a-background-tab) for delivery verdicts.
-- **Ephemeral DOM footprint:** the ring mounts one `<x-ob-highlight popover="manual" role="none"
-  aria-hidden="true" inert>` host element as a child of `document.documentElement` with a closed
-  Shadow DOM and pure CSSOM properties (no `<style>` tag or inline `style` attribute, so it
-  works under strict `style-src 'none'` CSP) for up to 1.75 s. It is removed earlier on tab
+- **Ephemeral DOM footprint:** the ring mounts one `<x-ob-highlight role="none" aria-hidden="true"
+  inert>` host element as a child of `document.documentElement`, with a closed Shadow DOM whose
+  only element, the ring, is the top-layer `popover="manual"`; the page's `::backdrop`,
+  `:popover-open`, `[popover]` and `:has()` rules and its `toggle` listeners do not reach it.
+  Styles are set through CSSOM (`style.setProperty`), with no `<style>` element, so strict
+  `style-src 'none'` CSP does not block them; the host's `style` attribute reflects its
+  declarations and can be read by the page while the host is mounted. It stays up to 1.75 s. It is removed earlier on tab
   hide, `pagehide` (including back/forward cache transitions), navigation, screenshot capture,
   `browser_disconnect`, or server shutdown. It does not appear in `browser_snapshot` and its
   closed shadow root cannot be read by page scripts, **but the `<x-ob-highlight>` host node
@@ -356,9 +366,11 @@ typing in another window.
   `document.documentElement.children`, `browser_evaluate`, or anti-bot scripts.
 - **Agent screenshots and iframes:** before every `browser_take_screenshot` (active tab or
   `tabHandle`), the server fences new highlights and hides any active ring (waiting up to 1 s,
-  plus one animation frame on subframes) without redrawing it afterwards. If Chrome does not
-  confirm removal in time, the screenshot still returns with a `### Agent click highlight`
-  section giving the approximate box (`CSS pixels of the viewport` for main-frame targets, or
+  plus one animation frame on subframes) without redrawing it afterwards. A ring whose drawing
+  or removal Chrome did not confirm (it mounted late, or its show timed out) is hidden again
+  before each later screenshot until a removal is confirmed, the document changes or the tab
+  closes. If Chrome does not confirm removal in time, a screenshot that returned an image
+  carries a `### Agent click highlight` section giving the approximate box (`CSS pixels of the viewport` for main-frame targets, or
   `CSS pixels of an embedded frame` for iframe targets); that note is suppressed if the host's
   request guard withholds the result. Inside a tight `<iframe>`, the ring is clamped to
   `[1, vw - 1] × [1, vh - 1]` of the iframe viewport rather than crossing outside the frame.
@@ -376,7 +388,9 @@ typing in another window.
 2. **Older hosts (`Import mcp.json`, unbound MCP row) or direct MCP launchers:** set
    `OUROBOROS_CHROME_CLICK_HIGHLIGHT` to `"0"` in the server's **Environment (JSON)** under
    **Settings → Advanced → MCP Servers** (`0`, `false`, `off`, or `no` disables; `1`, `true`,
-   `on`, or `yes` forces enabled and takes precedence over `config.json`).
+   `on`, or `yes` forces enabled and takes precedence over `config.json`). Such a server does
+   not read `config.json` when it has no `OUROBOROS_SKILL_STATE_DIR`, so `setup.mjs highlight off`
+   does not reach it; `setup.mjs` says so in its `applies_to` line and owner steps.
 3. **Shell environment variables do not reach Connect tools:** exporting
    `OUROBOROS_CHROME_CLICK_HIGHLIGHT=0` in your shell or `~/.zshrc` does **not** disable the
    highlight when Ouroboros starts this server through **Connect tools**, because Ouroboros
@@ -618,7 +632,11 @@ the route are not judged; the agent cannot act in that moment.
   'none'`, browser/CSS zoom, scroll, transforms, same-origin and cross-origin OOPIFs, `50%`
   circle and `999px` pill geometry, clean `browser_take_screenshot` (active tab and `tabHandle`)
   and `browser_snapshot`, `browser_navigate_back` with real bfcache restoration (`persisted:
-  true`, 0 leftover hosts), and live `setup.mjs highlight off`/`on` toggling. Physical macOS
+  true`, 0 leftover hosts), and live `setup.mjs highlight off`/`on` toggling. Those VM runs used
+  the code before the last review round; its changes (the popover moved onto the ring inside the
+  shadow root, the reduced-motion fade, hiding a ring scrolled out of view, drawing a drag after
+  its release, hiding unconfirmed rings before later captures) were checked with stand-in pages
+  and sessions and in one isolated headless browser, not in those VMs. Physical macOS
   Retina (`backingScaleFactor === 2`), real signed-in and anti-bot websites, and Windows/Linux
   desktops were not tested.
 - **Popups can bring Chrome forward.** In both headless and headed CfT 153, trusted clicks

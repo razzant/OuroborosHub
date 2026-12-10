@@ -24,7 +24,7 @@ import pytest
 
 HERE = Path(__file__).resolve().parent
 # Tests each file must still run. Node counts a file that registers none as one passing test, so an emptied file would pass.
-MINIMUM_TESTS = {'unit_guard.test.mjs': 16, 'unit_input.test.mjs': 10, 'unit_highlight.test.mjs': 15, 'unit_click_once.test.mjs': 20, 'unit_patch_pinned.test.mjs': 9, 'unit_server.test.mjs': 61}
+MINIMUM_TESTS = {'unit_guard.test.mjs': 16, 'unit_input.test.mjs': 10, 'unit_highlight.test.mjs': 20, 'unit_click_once.test.mjs': 20, 'unit_patch_pinned.test.mjs': 9, 'unit_server.test.mjs': 62}
 FILES = tuple(MINIMUM_TESTS)
 ANSI = re.compile(r'\x1b\[[0-9;]*m')
 # Node's spec reporter ends with "ℹ tests 29", "ℹ pass 29", ... (the symbol is a letter to \w, so it is matched as a word).
@@ -99,6 +99,15 @@ def test_setup_fallback_projects_manifest(tmp_path, alternate):
     assert report['mcp_server_entry']['name'] == declaration['title']
     assert 'Connect tools' in report['connection']['preferred']
     assert report['owner_steps'], 'Keep the older-host consumer field'
+    # An imported row reads no skill state: its own Environment (JSON) is the way to switch the highlight off.
+    assert any('OUROBOROS_CHROME_CLICK_HIGHLIGHT' in step for step in report['owner_steps'])
+    assert 'Import mcp.json' in report['click_highlight']['applies_to']
+    # The connection's tested extension and the click-highlight prototype's are named apart, neither replacing the other.
+    pins = json.loads((skill / 'pins.json').read_text())['extension']
+    assert report['extension']['tested_version'] == pins['tested_version']
+    assert report['extension']['click_highlight_prototype_checked_with'] == pins['release_0_6_0_build']['version']
+    assert f"connection was tested with version {pins['tested_version']}" in report['owner_steps'][0]
+    assert f"prototype of its click highlight was checked in test VMs with version {pins['release_0_6_0_build']['version']}" in report['owner_steps'][0]
 
 
 @pytest.mark.parametrize('change, problem', [
@@ -182,6 +191,7 @@ def test_setup_highlight_toggle_and_passive_status(tmp_path):
     assert off_report['ok'] is True and off_report['updated'] is True
     assert off_report['click_highlight']['enabled'] is False
     assert off_report['click_highlight']['source'] == 'config'
+    assert 'OUROBOROS_CHROME_CLICK_HIGHLIGHT' in off_report['click_highlight']['applies_to']
     assert json.loads(config_file.read_text(encoding='utf-8')) == {'other': 'kept', 'clickHighlight': False}
 
     # 4) highlight on re-enables and preserves unrelated keys

@@ -3600,6 +3600,23 @@ test('click highlight server wiring: clearForCapture on active tab and tabHandle
   assert.match(textOf(withheld), /REFUSED_BY_HOST: forbidden/);
   assert.doesNotMatch(textOf(withheld), /Agent click highlight/, 'captureNote is suppressed when output is withheld');
 
+  // A result with no image gets no highlight note, even when the ring could not be confirmed hidden: here Chrome
+  // answers the capture with an error after the fence ran.
+  {
+    const failing = await connected({
+      highlight: fakeHighlight,
+      answer: (method, params, tabId) => (method === CAPTURE ? new Error('capture failed') : screenshots(method, params, tabId)),
+    });
+    events.length = 0;
+    nextClean = false;
+    const noImageShot = await failing.call('browser_take_screenshot', {});
+    assert.ok(events.some((event) => event.startsWith('clearForCapture:')), 'the fence ran');
+    assert.equal(noImageShot.isError, true, textOf(noImageShot));
+    assert.deepEqual(imagesOf(noImageShot), []);
+    assert.doesNotMatch(textOf(noImageShot), /Agent click highlight/);
+    nextClean = true;
+  }
+
   // browser_disconnect calls clearAll before closing
   events.length = 0;
   const disc = await call('browser_disconnect');
@@ -3650,14 +3667,14 @@ test('click highlight server wiring: clearForCapture on active tab and tabHandle
     await waitFor(() => spy.showCalls === 1, 'default highlight draws on click');
   }
 
-  // 2) Env toggle disables highlight for 0 / false / off / no
-  for (const val of ['0', 'false', 'off', 'no']) {
-    const disabled = await connected({ env: { OUROBOROS_CHROME_CLICK_HIGHLIGHT: val } });
+  // 2) The env toggle switches it off (every spelling is parseHighlightEnv's, checked in unit_highlight)
+  {
+    const disabled = await connected({ env: { OUROBOROS_CHROME_CLICK_HIGHLIGHT: '0' } });
     const rt = await disabled.core.runtime();
-    const spy = makeSpyHandle(`page@toggle-env-${val}`);
+    const spy = makeSpyHandle('page@toggle-env-0');
     rt.pointerHooks.onDispatch(spy.handle, {}, { name: 'click' }, { x: 15, y: 25 }, Promise.resolve());
     await new Promise((r) => setTimeout(r, 25));
-    assert.equal(spy.showCalls, 0, `OUROBOROS_CHROME_CLICK_HIGHLIGHT=${val} must suppress highlight`);
+    assert.equal(spy.showCalls, 0, 'OUROBOROS_CHROME_CLICK_HIGHLIGHT=0 must suppress highlight');
   }
 
   // 3) Persistent OUROBOROS_SKILL_STATE_DIR/config.json disables highlight on the Connect tools launch path
@@ -3702,5 +3719,130 @@ test('click highlight server wiring: clearForCapture on active tab and tabHandle
     await live.call('browser_tabs', { action: 'list' });
     rt.pointerHooks.onDispatch(spy.handle, {}, { name: 'click' }, { x: 15, y: 25 }, Promise.resolve());
     await waitFor(() => spy.showCalls === 2, 're-enabled mid-session resumes highlighting');
+  }
+});
+
+test('click highlight waits come before the last tab and connection checks, and disconnect closes admission before its cleanup', async () => {
+  const KEY_EVENT = 'Input.dispatchKeyEvent';
+  const reached = ({ chrome }, mark, method) => chrome.commands.slice(mark).filter((command) => command.params?.[1] === method).map((command) => command.params[0].tabId);
+
+  // A capture fence that takes long enough for the owner to close the checked tab: the screenshot is refused with
+  // nothing captured (not the neighbour's image), and the fence is released.
+  {
+    let world;
+    const released = [];
+    const fence = {
+      open: () => {},
+      onDispatch: () => {},
+      clearAll: async () => {},
+      clearForCapture: async (page) => {
+        await closeTab(world, TAB);
+        return { clean: true, box: null, release: () => released.push(page._guid) };
+      },
+    };
+    world = await withNeighbour(`${ALLOWED}/neighbour`, { highlight: fence, answer: screenshots });
+    const mark = world.chrome.commands.length;
+    const shot = await world.call('browser_take_screenshot', {});
+    assert.equal(shot.isError, true, textOf(shot));
+    assert.match(textOf(shot), /^### Error\nBROWSER_TAB_CHANGED: .*Nothing was done/);
+    assert.deepEqual(reached(world, mark, 'Page.captureScreenshot'), [], 'no tab was captured');
+    assert.equal(released.length, 1, 'the fence is released on the early return');
+  }
+
+  // Switching the highlight off hides the drawn ring first; the owner closes the checked tab during that hide. The key
+  // is not sent, to the closed tab or to the neighbour that became current.
+  {
+    const stateDir = scratchDir('server-highlight-off-race');
+    let world;
+    let hides = 0;
+    const frame = {
+      existingContext: () => ({
+        evaluate: async () => {
+          hides += 1;
+          await closeTab(world, TAB);
+          return { hidden: true };
+        },
+      }),
+    };
+    const page = { guid: 'page@off-race', mainFrame: () => frame, on: () => {} };
+    world = await withNeighbour(`${ALLOWED}/neighbour`, { env: { OUROBOROS_SKILL_STATE_DIR: stateDir } });
+    const rt = await world.core.runtime();
+    rt.pointerHooks.onDispatch({ _page: page, _frame: frame, evaluateInUtility: async () => ({ drawn: true, box: { left: 1, top: 1, width: 10, height: 10 } }) }, {}, { name: 'click' }, { x: 5, y: 5 }, Promise.resolve());
+    await new Promise((r) => setTimeout(r, 10));
+    writeClickHighlightPreference(false, { OUROBOROS_SKILL_STATE_DIR: stateDir });
+    const mark = world.chrome.commands.length;
+    const pressed = await world.call('browser_press_key', { key: 'a' });
+    assert.equal(hides, 1, 'the drawn ring was hidden as the setting changed');
+    assert.match(textOf(pressed), /^### Error\nBROWSER_TAB_CHANGED: .*Nothing was done/);
+    assert.deepEqual(reached(world, mark, KEY_EVENT), [], 'the key reached no tab');
+  }
+
+  // browser_disconnect: while its cleanup still waits on a page, the connection already refuses every call, and the
+  // cleanup runs before the relay is torn down.
+  {
+    let finishCleanup;
+    const seen = [];
+    let world;
+    const slow = {
+      open: () => {},
+      onDispatch: () => {},
+      clearForCapture: async () => ({ clean: true, box: null, release: () => {} }),
+      clearAll: () => {
+        if (seen.length)
+          return Promise.resolve();
+        seen.push({ state: world.core.connection.state, contextAlive: Boolean(world.core.connection._context) });
+        return new Promise((resolve) => { finishCleanup = resolve; });
+      },
+    };
+    world = await connected({ highlight: slow });
+    const mark = world.chrome.commands.length;
+    const disconnecting = world.call('browser_disconnect');
+    await waitFor(() => seen.length === 1, 'the cleanup to start');
+    assert.equal(seen[0].state, 'closed', 'admission is closed before the cleanup is called (no await between)');
+    assert.equal(seen[0].contextAlive, true, 'the pages are still reachable for the cleanup');
+    const meanwhile = await world.call('browser_press_key', { key: 'a' });
+    assert.equal(meanwhile.isError, true);
+    assert.match(textOf(meanwhile), /BROWSER_DISCONNECTED/);
+    assert.deepEqual(reached(world, mark, KEY_EVENT), []);
+    // A browser_connect made during the cleanup waits for the whole closing, then gets a new link whose relay the old
+    // closing does not stop: the owner's approval of it connects.
+    let reconnected = false;
+    const reconnecting = world.call('browser_connect').then((result) => { reconnected = true; return result; });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(reconnected, false, 'browser_connect waits for the cleanup and the teardown');
+    assert.equal(world.core.connection.state, 'closed');
+    finishCleanup();
+    assert.match(textOf(await disconnecting), /### Disconnected/);
+    const next = textOf(await reconnecting);
+    assert.match(next, /^### Approval needed\nThe previous connection ended: BROWSER_DISCONNECTED/);
+    const link = next.split('\n').find((line) => line.startsWith('chrome-extension://'));
+    assert.ok(link && link !== world.link, 'a new link');
+    assert.equal(world.core.connection.state, 'pending');
+    const chrome = await connectFakeChrome(runtime.utils.ws, new URL(link).searchParams.get('mcpRelayUrl'), { tabs: [{ id: TAB, url: `${ALLOWED}/start`, title: 'Start', windowId: 1, index: 0, active: true }] });
+    cleanups.push(async () => chrome.close());
+    await waitFor(() => ['ready', 'closed'].includes(world.core.connection.state), 'the new approval');
+    assert.equal(world.core.connection.state, 'ready', world.core.connection.reason);
+  }
+
+  // A shutdown beside a disconnect whose cleanup still waits ends only after that cleanup and teardown.
+  {
+    let finishCleanup;
+    let calls = 0;
+    const slow = {
+      open: () => {},
+      onDispatch: () => {},
+      clearForCapture: async () => ({ clean: true, box: null, release: () => {} }),
+      clearAll: () => (calls++ ? Promise.resolve() : new Promise((resolve) => { finishCleanup = resolve; })),
+    };
+    const world = await connected({ highlight: slow });
+    const disconnecting = world.call('browser_disconnect');
+    await waitFor(() => calls === 1, 'the cleanup to start');
+    let shutDown = false;
+    const shutting = world.core.shutdown().then(() => { shutDown = true; });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(shutDown, false, 'shutdown waits for the disconnect it overlaps');
+    finishCleanup();
+    await shutting;
+    assert.match(textOf(await disconnecting), /### Disconnected/);
   }
 });

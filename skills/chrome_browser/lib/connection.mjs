@@ -119,6 +119,17 @@ function frameOf(request) {
 
 const withoutFragment = (url) => String(url).split('#')[0];
 
+// Calls fn in the caller's synchronous turn (so whatever it closes is closed at once), then waits for it; it never throws.
+function settleBeforeTeardown(fn) {
+  if (typeof fn !== 'function')
+    return Promise.resolve();
+  try {
+    return Promise.resolve(fn()).catch(() => {});
+  } catch {
+    return Promise.resolve();
+  }
+}
+
 export class BrowserConnection {
   constructor({ tools, playwright, guard, config, toolList, clientName, approvalTtlMs = APPROVAL_TTL_MS, extension = null }) {
     this._tools = tools;
@@ -230,7 +241,12 @@ export class BrowserConnection {
       return { status: 'needs_approval', url: this._url, reused: true };
     if (this._state === 'attaching')
       return { status: 'attaching' };
-    await this._closing;
+    // Wait for every closing, including one that starts while this call waits (a neighbour's disconnect or shutdown).
+    let closing;
+    do {
+      closing = this._closing;
+      await closing;
+    } while (closing !== this._closing);
     const generation = ++this._generation;
     this._diagnostic = { generation, terminal: null, lastDetach: null };
     const relay = new this._tools.CDPRelayServer('chrome', undefined, undefined, undefined);
@@ -493,7 +509,13 @@ export class BrowserConnection {
     return this._teardown();
   }
 
-  _teardown() {
+  // Takes this attempt's relay, browser and backend out of the connection at once and publishes the whole closing
+  // (beforeTeardown first, then their disposal, after any earlier closing) as this._closing before anything is
+  // awaited: a browser_connect made meanwhile waits for all of it and can never be given parts that are being
+  // torn down. beforeTeardown is called first, synchronously, while those parts are still in place; it keeps
+  // reaching the old pages through its own records and must bound its own wait.
+  _teardown(beforeTeardown) {
+    const before = settleBeforeTeardown(beforeTeardown);
     clearTimeout(this._approvalTimer);
     const backend = this._backend;
     const browser = this._browser;
@@ -505,17 +527,21 @@ export class BrowserConnection {
     this._relay = null;
     this._context = null;
     this._url = '';
+    const earlier = this._closing;
     this._closing = (async () => {
+      await before;
       if (backend)
         await backend.dispose().catch(() => {});
       if (browser)
         await browser.close().catch(() => {});
       relay?.stop();
+      await earlier.catch(() => {});
     })();
     return this._closing;
   }
 
-  async disconnect() {
+  // beforeTeardown: see _teardown. The connection is closed to new calls and its closing published before the first await.
+  async disconnect({ beforeTeardown } = {}) {
     if (this._state === 'idle' || this._state === 'closed')
       return { status: 'not_connected' };
     const generation = this._generation;
@@ -524,16 +550,16 @@ export class BrowserConnection {
     this._state = 'closed';
     this._reason = 'BROWSER_DISCONNECTED: the connection was ended with browser_disconnect.';
     this._event('closed', { code: 'BROWSER_DISCONNECTED', generation });
-    await this._teardown();
+    await this._teardown(beforeTeardown);
     return { status: 'disconnected' };
   }
 
-  async shutdown() {
+  async shutdown({ beforeTeardown } = {}) {
     this._observeTerminal(this._generation, 'shutdown');
     this._generation += 1;
     if (this._state !== 'idle')
       this._state = 'closed';
-    await this._teardown().catch(() => {});
+    await this._teardown(beforeTeardown).catch(() => {});
     if (this._sessionDir) {
       fs.rmSync(this._sessionDir, { recursive: true, force: true });
       this._sessionDir = '';

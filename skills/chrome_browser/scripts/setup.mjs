@@ -9,6 +9,11 @@ import { readClickHighlightPreference, writeClickHighlightPreference } from '../
 const USAGE = 'usage: setup.mjs [status | highlight [status|on|off]]\n';
 const command = process.argv[2] || 'status';
 
+// config.json reaches only a server the host starts with the same skill state directory (Connect tools). A row added
+// with Import mcp.json on an older host gets no OUROBOROS_SKILL_STATE_DIR, so it keeps the default until its own
+// Environment (JSON) sets the variable.
+const IMPORTED_ROW_NOTE = 'Applies to the server Ouroboros starts with Connect tools. A server added with "Import mcp.json" (older hosts) does not read this file: set OUROBOROS_CHROME_CLICK_HIGHLIGHT to "0" (off) or "1" (on) in that server\'s Environment (JSON) under Settings → Advanced → MCP Servers.';
+
 function formatHighlightReport(pref) {
   const out = {
     enabled: pref.enabled,
@@ -16,6 +21,7 @@ function formatHighlightReport(pref) {
     config_path: pref.configPath,
     config_value: pref.configValue,
     env_override: pref.envOverride,
+    applies_to: IMPORTED_ROW_NOTE,
   };
   if (pref.configError)
     out.config_error = pref.configError;
@@ -183,8 +189,11 @@ const report = {
     name: PINS.extension.name,
     id: PINS.extension.id,
     install_from: PINS.extension.store_url,
+    // The build the connection diagnostics were established on.
     tested_version: PINS.extension.tested_version,
     relay_protocol_version: PINS.extension.relay_protocol_version,
+    // A separate, narrower fact: the build a prototype of the click highlight was checked with in test VMs.
+    click_highlight_prototype_checked_with: PINS.extension.release_0_6_0_build.version,
   },
   connection: {
     preferred: 'Choose Connect tools on the skill card, or ask Ouroboros to connect it; confirm the displayed changes. No JSON import is needed on hosts supporting mcp_servers.',
@@ -192,9 +201,10 @@ const report = {
   },
   // Kept for older consumers; use connection.preferred on a host supporting Connect tools.
   owner_steps: [
-    `In the Chrome profile to share, install "${PINS.extension.name}" by Microsoft from the Chrome Web Store (${PINS.extension.store_url}). This skill was tested with version ${PINS.extension.tested_version}.`,
+    `In the Chrome profile to share, install "${PINS.extension.name}" by Microsoft from the Chrome Web Store (${PINS.extension.store_url}). This skill's connection was tested with version ${PINS.extension.tested_version}; a prototype of its click highlight was checked in test VMs with version ${PINS.extension.release_0_6_0_build.version} (not this final build, and not on a Retina display).`,
     'Only on an older Ouroboros that does not offer Connect tools: open Settings → Advanced → MCP Servers and choose "Import mcp.json". Paste mcp_import_document (the whole object, its outer braces included), choose "Preview", then "Apply 1 to draft". If the preview says "Not imported: browser_policy, task_session", this Ouroboros cannot run the server yet: stop here and tell Ouroboros what it says.',
     'The server arrives switched off. Turn on its "Enabled" box and "Enable MCP client", then choose "Save Settings". Ouroboros lists its tools by itself; that opens no browser.',
+    'Its click highlight (a short red ring around each element the agent clicks) is on. For this imported server, "setup.mjs highlight off" does not apply: to turn the ring off, put {"OUROBOROS_CHROME_CLICK_HIGHLIGHT": "0"} in its Environment (JSON) and save.',
     'When a task needs your browser, Ouroboros gives you a one-time link. Open your Chrome, paste it into a new tab, pick the tab to share and choose "Allow & select".',
   ],
 };

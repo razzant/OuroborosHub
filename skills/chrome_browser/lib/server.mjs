@@ -1240,8 +1240,9 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
     if (name === DISCONNECT_TOOL.name) {
       if (!connection)
         return textResult('### Not connected\nThere was no connection to end.');
-      await activeHighlight?.clearAll();
-      const outcome = await connection.disconnect();
+      // Admission closes before the first await (the connection's state and the highlight's gate);
+      // the still-open pages then get a bounded hide before the relay is torn down.
+      const outcome = await connection.disconnect({ beforeTeardown: activeHighlight ? () => activeHighlight.clearAll() : undefined });
       if (outcome.status === 'not_connected')
         return textResult('### Not connected\nThere was no connection to end.');
       return textResult('### Disconnected\nThe connection is closed and the relay stopped. Chrome\'s extension detaches when it sees that; this server cannot confirm the detach itself. All tabs stay open. A new browser_connect needs a new approval.');
@@ -1310,6 +1311,15 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
         }
       }
     }
+    // The highlight's own waits come before the last checks below, never between them and the call: switching it off
+    // hides what may be drawn, and a capture first hides any ring in its tab, holding new ones off until it returns.
+    await syncHighlightPreference();
+    const capturePage = name === 'browser_take_screenshot' ? (target ? target.tab.page : tabForGuard?.page) : null;
+    const cleared = capturePage && activeHighlight ? await activeHighlight.clearForCapture(capturePage) : null;
+    const refused = (result) => {
+      cleared?.release();
+      return result;
+    };
     // All of that was asked about tabForGuard, and asking takes time. If the owner or the page closes that tab
     // meanwhile, upstream makes a neighbour current (pinned coreBundle.js, Context._onPageClosed), and a page tool
     // takes whichever tab is current when it starts (Context.ensureTab, which waits for no event once the tab has
@@ -1317,16 +1327,16 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
     // Only explicit tab management may change this selection. Check before a failed frame's advice to retry,
     // which would otherwise act in the neighbour.
     if (name !== 'browser_tabs' && (await currentTab(backend)) !== tabForGuard)
-      return errorResult('BROWSER_TAB_CHANGED: the tab this call was checked for closed or stopped being current while the host was being asked. Nothing was done, in it or in the tab current now. Take a fresh browser_snapshot before acting again.');
+      return refused(errorResult('BROWSER_TAB_CHANGED: the tab this call was checked for closed or stopped being current while the host was being asked. Nothing was done, in it or in the tab current now. Take a fresh browser_snapshot before acting again.'));
     if (frameError)
-      return errorResult(frameError.message);
+      return refused(errorResult(frameError.message));
     if (connection.diagnostic !== attempt)
-      return errorResult('BROWSER_CONNECTION_CHANGED: The earlier connection ended while this call was being checked. Nothing was done. Take a fresh browser_snapshot after approval before acting.');
+      return refused(errorResult('BROWSER_CONNECTION_CHANGED: The earlier connection ended while this call was being checked. Nothing was done. Take a fresh browser_snapshot after approval before acting.'));
     if (attempt?.terminal)
-      return errorResult('BROWSER_CONNECTION_LOST: The connection began closing while this call was being checked. Nothing was done. Call browser_connect for a new approval, then take a fresh browser_snapshot.');
+      return refused(errorResult('BROWSER_CONNECTION_LOST: The connection began closing while this call was being checked. Nothing was done. Call browser_connect for a new approval, then take a fresh browser_snapshot.'));
     if (connection.state !== 'ready')
-      return errorResult(connection.refusal());
-    await syncHighlightPreference();
+      return refused(errorResult(connection.refusal()));
+    // Nothing is awaited from the checks above to backend.callTool.
     activeHighlight?.open();
     const mark = guard.blockSeq;
     const deliveryMark = rt.pointerHooks.deliveryMark();
@@ -1338,8 +1348,6 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
     // The resources a call keeps, with the random mark their lines carry until fitToTransport replaces it (attachMark).
     const resources = Object.assign([], { mark: crypto.randomBytes(16).toString('hex') });
     const call = {};
-    const capturePage = name === 'browser_take_screenshot' ? (target ? target.tab.page : tabForGuard?.page) : null;
-    const cleared = capturePage && activeHighlight ? await activeHighlight.clearForCapture(capturePage) : null;
     let result;
     try {
       result = await callDecisions.run(decide, () => callResources.run(resources, () => callTarget.run(target, () => callToken.run(call, () => backend.callTool(name, params, signal)))));
@@ -1384,7 +1392,8 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
     // ended (a click that ended has a verdict), whatever opened then and whether it is still open now.
     const noVerdict = name === 'browser_click' && !result.isError && !deliveries.length;
     result = withDeliveryNotes(name, result, after ? deliveries.map((entry) => ({ ...entry, detail: '', failure: '' })) : deliveries, noVerdict);
-    const highlightNote = captureNote(cleared);
+    // Only an image the call returns can show a ring.
+    const highlightNote = (result.content || []).some((part) => part.type === 'image') ? captureNote(cleared) : '';
     if (highlightNote && !after && !(loss && target?.attempted))
       result = { ...result, content: [...(result.content || []), { type: 'text', text: highlightNote }] };
     const blocked = guardBlocksSince(guard, mark);
@@ -1408,9 +1417,7 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
   }
 
   async function shutdown() {
-    if (connection)
-      await activeHighlight?.clearAll();
-    await connection?.shutdown();
+    await connection?.shutdown({ beforeTeardown: activeHighlight ? () => activeHighlight.clearAll() : undefined });
   }
 
   return { listTools, callTool, shutdown, get connection() { return connection; }, get guard() { return guard; }, runtime };

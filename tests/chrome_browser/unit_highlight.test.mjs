@@ -36,6 +36,15 @@ function compilePageRealm(sandboxExtras = {}) {
 }
 const plain = (v) => (v && typeof v === 'object' ? JSON.parse(JSON.stringify(v)) : v);
 
+// CSS cascade (css-cascade-5 6.1): an !important declaration beats a Web Animation, a normal one does not. Every property
+// the ring's animation drives must therefore have no !important inline declaration, itself or through `all`.
+function assertAnimationWins(ring) {
+  const animated = new Set(ring.animations.flatMap((anim) => anim.keyframes.flatMap((frame) => Object.keys(frame).filter((key) => key !== 'offset' && key !== 'easing'))));
+  assert.ok(animated.has('opacity'), 'the fade is animated');
+  for (const prop of [...animated, 'all'])
+    assert.notEqual(ring.styles.get(prop)?.priority, 'important', `${prop} must not be !important on the ring, or the animation is overridden`);
+}
+
 // Minimal synthetic DOM that implements the exact CSSOM/popover/ShadowRoot/Web Animations/rAF/timer
 // surfaces showHighlightInPage and hideHighlightInPage use.
 function createFakeDom({
@@ -353,17 +362,20 @@ test('geometry: retargets inner span to button, applies 2px gap + 3px border + c
   assert.deepEqual(plain(res.box), { left: 145, top: 195, width: 250, height: 100 });
 
   const [host] = dom.findHosts();
-  assert.equal(host.getAttribute('popover'), 'manual');
+  assert.equal(host.getAttribute('popover'), null, 'the light-DOM host is no popover: page ::backdrop/:popover-open rules cannot match it');
+  assert.equal(host.popoverOpen, false);
   assert.equal(host.getAttribute('role'), 'none');
   assert.equal(host.getAttribute('aria-hidden'), 'true');
   assert.equal(host.getAttribute('inert'), '');
-  assert.equal(host.popoverOpen, true);
   assert.equal(host.shadowRoot, null, 'Shadow DOM is closed');
   assert.equal(host.styles.get('width')?.value, '0px');
   assert.equal(host.styles.get('height')?.value, '0px');
-  assert.equal(host.styles.get('width')?.priority, 'important');
+  for (const [prop, entry] of host.styles.entries())
+    assert.equal(entry.priority, 'important', `host ${prop} must be important against page rules`);
 
   const [ring] = host._closedShadow.children;
+  assert.equal(ring.getAttribute('popover'), 'manual', 'the top-layer popover is inside the closed shadow root');
+  assert.equal(ring.popoverOpen, true);
   assert.equal(ring.styles.get('background')?.value, 'transparent');
   assert.equal(ring.styles.get('border-color')?.value, '#D32D43');
   assert.equal(ring.styles.get('border-width')?.value, '3px');
@@ -376,14 +388,12 @@ test('geometry: retargets inner span to button, applies 2px gap + 3px border + c
   assert.equal(ring.styles.get('border-bottom-left-radius')?.value, '65px', 'CSS 5.5: 8 + 60 <= 90 so 60px is unscaled, plus 5 = 65px');
   assert.match(ring.styles.get('box-shadow')?.value, /inset 0 0 0 1\.5px rgba\(255, 255, 255, 0\.92\)/);
   assert.match(ring.styles.get('box-shadow')?.value, /0 0 0 2\.5px rgba\(15, 17, 23, 0\.45\)/);
-  for (const [prop, entry] of ring.styles.entries())
-    assert.equal(entry.priority, 'important', `${prop} must be important`);
-
   assert.equal(ring.animations.length, 1);
   assert.equal(ring.animations[0].options.duration, 1750);
   assert.equal(ring.animations[0].keyframes[0].transform, 'scale(1.03)');
   assert.equal(ring.animations[0].keyframes[1].transform, 'scale(1)');
   assert.equal(ring.animations[0].keyframes[3].opacity, 0);
+  assertAnimationWins(ring);
 
   // Builtin timer cleans up even though window.setTimeout was tampered with.
   assert.equal(dom.timers.size, 1);
@@ -410,7 +420,11 @@ test('CSS zoom compensation on <html> and on container, plus viewport clamping a
   assert.equal(ring1.styles.get('width')?.value, '105px', '(200 + 10) / 2');
   assert.equal(ring1.styles.get('border-width')?.value, '1.5px', '3 / 2');
   assert.equal(ring1.styles.get('border-top-left-radius')?.value, '12.5px', '(10*2 + 5) / 2');
-  assert.equal(ring1.animations.length, 0, 'prefers-reduced-motion skips Web Animations pulse');
+  assert.equal(ring1.animations.length, 1, 'prefers-reduced-motion keeps the fade');
+  assert.deepEqual(plain(ring1.animations[0].keyframes.map((frame) => frame.opacity)), [1, 1, 0]);
+  assert.ok(ring1.animations[0].keyframes.every((frame) => !('transform' in frame)), 'and drops the scale pulse');
+  assert.equal(ring1.animations[0].options.duration, 1750);
+  assertAnimationWins(ring1);
 
   // 2) container zoom (htmlZoom = 1, button zoom = 1.5)
   const domContainerZoom = createFakeDom({ htmlZoom: 1 });
@@ -473,6 +487,20 @@ test('tracks scroll/rAF movement, freezes at last valid rect on detach, and clea
   btn._rect = { left: 130, top: 160, right: 250, bottom: 200, width: 120, height: 40 };
   dom.stepRaf();
   assert.equal(ring.styles.get('left')?.value, '125px');
+  assert.equal(ring.styles.get('top')?.value, '155px');
+
+  // Scrolled wholly out of the viewport -> the ring is hidden, not clamped into a strip over other content
+  btn._rect = { left: 130, top: -300, right: 250, bottom: -170, width: 120, height: 130 };
+  dom.fireScroll();
+  assert.equal(ring.styles.get('visibility')?.value, 'hidden');
+  assert.equal(ring.styles.get('top')?.value, '155px', 'no clamped strip position was written');
+  // Partly back in view -> visible again, clamped to the viewport edge
+  btn._rect = { left: 130, top: -20, right: 250, bottom: 20, width: 120, height: 40 };
+  dom.fireScroll();
+  assert.equal(ring.styles.get('visibility')?.value, 'visible');
+  assert.equal(ring.styles.get('top')?.value, '1px');
+  btn._rect = { left: 130, top: 160, right: 250, bottom: 200, width: 120, height: 40 };
+  dom.fireScroll();
   assert.equal(ring.styles.get('top')?.value, '155px');
 
   // Button removes itself from DOM -> ring stays frozen at last rect (125, 155)
@@ -950,14 +978,13 @@ test('AgentHighlight: clearForCapture closes both cross-frame races (slow prevFr
     hl.onDispatch(hB, {}, { name: 'click' }, { x: 25, y: 25 }, Promise.resolve());
     const clearing = hl.clearForCapture(page.guid);
     await new Promise((r) => setTimeout(r, 15));
-    assert.deepEqual(events, [], 'clearForCapture waits for slow showA');
+    assert.deepEqual(plain(events), [{ kind: 'showB' }], 'showB is asked at dispatch, while its handle is valid; the capture waits for slow showA');
     resolveShowA();
     const cleared = await clearing;
     assert.equal(cleared.clean, true);
-    assert.equal(events[0].kind, 'showA-done');
-    assert.equal(events[1].kind, 'hideA');
-    assert.equal(events[1].waitFrame, false, 'main frame hide does not wait an extra rAF');
-    assert.equal(events.some((e) => e.kind === 'showB'), false, 'superseded showB was skipped under fence');
+    assert.equal(events[1].kind, 'showA-done');
+    assert.equal(events[2].kind, 'hideA');
+    assert.equal(events[2].waitFrame, false, 'main frame hide does not wait an extra rAF');
     cleared.release();
   }
 });
@@ -1136,7 +1163,8 @@ test('AgentHighlight: two overlapping clicks and clearForCapture waiting for inf
   assert.deepEqual(plain(runHide({ runId: 'race', seq: 3 })), { hidden: true });
   assert.equal(dom.findHosts().length, 0);
 
-  // 1) clearForCapture called synchronously before show starts skips the queued show cleanly (no hide RPC needed)
+  // 1) clearForCapture right after dispatch: the show was already asked (while the handle is valid), so the capture
+  // hides after its answer instead of assuming nothing was drawn
   {
     const syncOrder = [];
     const hlSync = new AgentHighlight({ holdMs: 1450, fadeMs: 300, hideTimeoutMs: 500 });
@@ -1147,7 +1175,7 @@ test('AgentHighlight: two overlapping clicks and clearForCapture waiting for inf
     hlSync.onDispatch(makeSyncHandle(), {}, { name: 'click' }, { x: 20, y: 20 }, Promise.resolve());
     const clearedSync = await hlSync.clearForCapture(syncPage.guid);
     assert.equal(clearedSync.clean, true);
-    assert.deepEqual(syncOrder, [], 'fenced before microtask runs: neither show nor hide RPC sent');
+    assert.deepEqual(syncOrder, ['show', 'hide']);
     clearedSync.release();
   }
 
@@ -1178,4 +1206,265 @@ test('AgentHighlight: two overlapping clicks and clearForCapture waiting for inf
   assert.deepEqual(order, ['show-done', 'hide']);
   assert.equal(cleared.clean, true);
   cleared.release();
+});
+
+test('AgentHighlight: a ring that mounts late, or whose show times out, stays dirty until a hide is confirmed', async () => {
+  // holdMs + fadeMs = 50 ms: a forget timer counted from dispatch would have dropped the frame long before the ring mounts.
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  {
+    const hides = [];
+    let resolveShow;
+    const hl = new AgentHighlight({ holdMs: 40, fadeMs: 10, hideTimeoutMs: 200, commandTimeoutMs: 1000 });
+    const { page, makeHandle } = makeFakeTab({
+      guid: 'page@late',
+      evalShow: () => new Promise((r) => { resolveShow = r; }),
+      evalHide: async (_fn, arg) => { hides.push(arg.seq); return { hidden: true }; },
+    });
+    hl.onDispatch(makeHandle(), {}, { name: 'click' }, { x: 5, y: 5 }, Promise.resolve());
+    await sleep(350);
+    resolveShow({ drawn: true, box: { left: 1, top: 2, width: 30, height: 20 } });
+    await sleep(60);
+    assert.equal(hl.state(page.guid)?.shown, true, 'still counted as possibly drawn');
+    const cleared = await hl.clearForCapture(page.guid);
+    assert.equal(hides.length, 1, 'the capture sent a hide for the late ring');
+    assert.equal(cleared.clean, true);
+    cleared.release();
+    // Once a hide is confirmed, the next capture has nothing to do.
+    const again = await hl.clearForCapture(page.guid);
+    assert.equal(hides.length, 1);
+    assert.equal(again.clean, true);
+    again.release();
+  }
+  {
+    // The server gives up on the show; the page may still draw it later. The frame stays dirty: the capture hides it, and
+    // reports the ring when that hide cannot be confirmed either.
+    let hideAnswers = true;
+    let hides = 0;
+    const hl = new AgentHighlight({ holdMs: 40, fadeMs: 10, hideTimeoutMs: 60, commandTimeoutMs: 30 });
+    const { page, makeHandle } = makeFakeTab({
+      guid: 'page@show-timeout',
+      evalShow: () => new Promise(() => {}),
+      evalHide: () => { hides += 1; return hideAnswers ? Promise.resolve({ hidden: true }) : new Promise(() => {}); },
+    });
+    hl.onDispatch(makeHandle(), {}, { name: 'click' }, { x: 5, y: 5 }, Promise.resolve());
+    await sleep(350);
+    assert.match(hl.state(page.guid)?.problem, /showHighlightInPage: no answer/);
+    hideAnswers = false;
+    const stuck = await hl.clearForCapture(page.guid);
+    assert.equal(hides, 1);
+    assert.equal(stuck.clean, false);
+    assert.match(captureNote(stuck), /Agent click highlight/);
+    stuck.release();
+    hideAnswers = true;
+    await sleep(10);
+    const confirmed = await hl.clearForCapture(page.guid);
+    assert.equal(hides, 2);
+    assert.equal(confirmed.clean, true);
+    confirmed.release();
+  }
+});
+
+test('AgentHighlight: a show is asked while the handle is valid, a drag only after its release, and an old subframe ring is hidden with a frame wait', async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  // Playwright disposes the element handle once its action returns; a disposed handle fails the way the pinned
+  // evaluateExpression does, after the evaluation's own awaits.
+  const handleFor = (page, frame, calls, label) => {
+    const handle = {
+      _page: page,
+      _frame: frame,
+      disposed: false,
+      evaluateInUtility: async () => {
+        await null;
+        await null;
+        if (handle.disposed)
+          throw new Error('JSHandle is disposed!');
+        calls.push(label);
+        return { drawn: true, box: { left: 1, top: 1, width: 10, height: 10 } };
+      },
+    };
+    return handle;
+  };
+  {
+    const calls = [];
+    const hides = [];
+    let releaseHideA;
+    const hl = new AgentHighlight({ holdMs: 500, fadeMs: 100, hideTimeoutMs: 500, commandTimeoutMs: 500 });
+    const page = new EventEmitter();
+    page.guid = 'page@handle';
+    const frameA = { existingContext: () => ({ evaluate: (_fn, arg) => { hides.push({ who: 'A', waitFrame: arg.waitFrame }); return new Promise((r) => { releaseHideA = () => r({ hidden: true }); }); } }) };
+    const frameB = { existingContext: () => ({ evaluate: async (_fn, arg) => { hides.push({ who: 'B', waitFrame: arg.waitFrame }); return { hidden: true }; } }) };
+    page.mainFrame = () => frameA;
+
+    hl.onDispatch(handleFor(page, frameA, calls, 'A'), {}, { name: 'click' }, { x: 1, y: 1 }, Promise.resolve());
+    await sleep(10);
+    hl.onDispatch(handleFor(page, frameB, calls, 'B1'), {}, { name: 'click' }, { x: 1, y: 1 }, Promise.resolve());
+    await sleep(10);
+    assert.equal(typeof releaseHideA, 'function', 'the old frame A hide is still in the queue');
+    // Another click while that hide waits; its handle is disposed as soon as the action returns.
+    const handleB2 = handleFor(page, frameB, calls, 'B2');
+    hl.onDispatch(handleB2, {}, { name: 'click' }, { x: 1, y: 1 }, Promise.resolve());
+    setTimeout(() => { handleB2.disposed = true; }, 0);
+    await sleep(20);
+    assert.deepEqual(calls, ['A', 'B1', 'B2'], 'the last target was asked before its handle went');
+    assert.equal(hl.state(page.guid)?.problem, '');
+    releaseHideA();
+    await sleep(10);
+    assert.equal(hides[0].waitFrame, false, 'the main frame hide needs no frame wait');
+
+    // Back to the main frame: the old subframe ring is hidden with a frame wait, so a capture right after it cannot
+    // catch the subframe's compositor still showing it.
+    hl.onDispatch(handleFor(page, frameA, calls, 'A2'), {}, { name: 'click' }, { x: 1, y: 1 }, Promise.resolve());
+    await sleep(15);
+    assert.deepEqual(plain(hides.at(-1)), { who: 'B', waitFrame: true });
+  }
+  {
+    // browser_drag: Frame.dragAndDrop's "move and up" moves first and releases after; the target is shown only once
+    // that perform settled, and not at all when it failed.
+    const calls = [];
+    const hl = new AgentHighlight({ holdMs: 500, fadeMs: 100, hideTimeoutMs: 100, commandTimeoutMs: 100 });
+    const { page, mainFrame } = makeFakeTab({ guid: 'page@drag' });
+    let release;
+    const performed = new Promise((r) => { release = r; });
+    hl.onDispatch(handleFor(page, mainFrame, calls, 'drop'), {}, { name: 'move and up' }, { x: 1, y: 1 }, performed);
+    await sleep(20);
+    assert.deepEqual(calls, [], 'nothing shown while the move is still going out');
+    release();
+    await sleep(10);
+    assert.deepEqual(calls, ['drop']);
+
+    const failed = Promise.reject(new Error('mouse.move failed'));
+    hl.onDispatch(handleFor(page, mainFrame, calls, 'failed-drop'), {}, { name: 'move and up' }, { x: 1, y: 1 }, failed);
+    await failed.catch(() => {});
+    await sleep(10);
+    assert.deepEqual(calls, ['drop'], 'a drag whose move failed shows nothing');
+  }
+});
+
+test('AgentHighlight: an older show answer (not drawn, or its context gone) never clears a later show asked in that frame', async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
+  // A handle whose show answers only when the test says so.
+  const handleOf = (page, frame, d) => ({ _page: page, _frame: frame, evaluateInUtility: () => d.promise });
+  const drawn = { drawn: true, box: { left: 1, top: 1, width: 10, height: 10 } };
+  const tab = (guid) => {
+    const page = new EventEmitter();
+    page.guid = guid;
+    const hides = [];
+    const frame = { existingContext: () => ({ evaluate: async (_fn, arg) => { hides.push(arg.seq); return { hidden: true }; } }) };
+    page.mainFrame = () => frame;
+    return { page, frame, hides };
+  };
+  for (const [label, older] of [
+    ['a not-drawn answer', (d) => d.resolve({ drawn: false, reason: 'detached' })],
+    ['a context-gone failure', (d) => d.reject(new Error('Execution context was destroyed, most likely because of a navigation'))],
+  ]) {
+    // Two clicks in the same frame: the first one's answer arrives after the second was asked, then the second draws.
+    const hl = new AgentHighlight({ holdMs: 500, fadeMs: 100, hideTimeoutMs: 200, commandTimeoutMs: 500 });
+    const { page, frame, hides } = tab(`page@${label}`);
+    const first = deferred();
+    const second = deferred();
+    hl.onDispatch(handleOf(page, frame, first), {}, { name: 'click' }, { x: 1, y: 1 }, Promise.resolve());
+    hl.onDispatch(handleOf(page, frame, second), {}, { name: 'click' }, { x: 1, y: 1 }, Promise.resolve());
+    older(first);
+    await sleep(10);
+    second.resolve(drawn);
+    await sleep(10);
+    assert.equal(hl.state(page.guid)?.shown, true, `${label}: the later ring is still counted`);
+    const cleared = await hl.clearForCapture(page.guid);
+    assert.equal(hides.length, 1, `${label}: the capture hid the later ring`);
+    assert.equal(cleared.clean, true);
+    cleared.release();
+  }
+});
+
+test('AgentHighlight: a hide the page answers as stale confirms nothing', async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
+  // A handle whose show answers only when the test says so.
+  const handleOf = (page, frame, d) => ({ _page: page, _frame: frame, evaluateInUtility: () => d.promise });
+  const drawn = { drawn: true, box: { left: 1, top: 1, width: 10, height: 10 } };
+  const tab = (guid) => {
+    const page = new EventEmitter();
+    page.guid = guid;
+    const hides = [];
+    const frame = { existingContext: () => ({ evaluate: async (_fn, arg) => { hides.push(arg.seq); return { hidden: true }; } }) };
+    page.mainFrame = () => frame;
+    return { page, frame, hides };
+  };
+  {
+    // A hide that the page answers as stale was not applied there (the page had seen a later sequence number): it
+    // confirms nothing, so the capture reports the ring, and a later applied hide clears it.
+    const hl = new AgentHighlight({ holdMs: 500, fadeMs: 100, hideTimeoutMs: 200, commandTimeoutMs: 500 });
+    const page = new EventEmitter();
+    page.guid = 'page@stale-hide';
+    const answers = [{ hidden: false, reason: 'stale' }, { hidden: true }];
+    const frame = { existingContext: () => ({ evaluate: async () => answers.shift() }) };
+    page.mainFrame = () => frame;
+    const shown = deferred();
+    hl.onDispatch(handleOf(page, frame, shown), {}, { name: 'click' }, { x: 1, y: 1 }, Promise.resolve());
+    shown.resolve(drawn);
+    await sleep(10);
+    const stale = await hl.clearForCapture(page.guid);
+    assert.equal(stale.clean, false, 'a stale hide is no confirmation');
+    assert.match(captureNote(stale), /Agent click highlight/);
+    stale.release();
+    const applied = await hl.clearForCapture(page.guid);
+    assert.equal(applied.clean, true);
+    assert.equal(answers.length, 0);
+    applied.release();
+  }
+});
+
+test('AgentHighlight: an older hide confirmation leaves a frame counted for a show asked there after it', async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
+  // A handle whose show answers only when the test says so.
+  const handleOf = (page, frame, d) => ({ _page: page, _frame: frame, evaluateInUtility: () => d.promise });
+  const drawn = { drawn: true, box: { left: 1, top: 1, width: 10, height: 10 } };
+  const tab = (guid) => {
+    const page = new EventEmitter();
+    page.guid = guid;
+    const hides = [];
+    const frame = { existingContext: () => ({ evaluate: async (_fn, arg) => { hides.push(arg.seq); return { hidden: true }; } }) };
+    page.mainFrame = () => frame;
+    return { page, frame, hides };
+  };
+  {
+    // Click in frame B, then in frame A: A's show hides B's old ring with A's sequence number. Before that hide
+    // answers, the agent clicks in B again. The old hide's confirmation must leave B counted for the new show.
+    const hl = new AgentHighlight({ holdMs: 500, fadeMs: 100, hideTimeoutMs: 300, commandTimeoutMs: 500 });
+    const page = new EventEmitter();
+    page.guid = 'page@old-hide';
+    const hidesA = [];
+    const hidesB = [];
+    let answerOldHide;
+    const frameA = { existingContext: () => ({ evaluate: async (_fn, arg) => { hidesA.push(arg.seq); return { hidden: true }; } }) };
+    const frameB = { existingContext: () => ({ evaluate: (_fn, arg) => {
+      hidesB.push(arg.seq);
+      if (hidesB.length === 1)
+        return new Promise((r) => { answerOldHide = () => r({ hidden: true }); });
+      return Promise.resolve({ hidden: true });
+    } }) };
+    page.mainFrame = () => frameA;
+    const b1 = deferred();
+    const a1 = deferred();
+    const b2 = deferred();
+    hl.onDispatch(handleOf(page, frameB, b1), {}, { name: 'click' }, { x: 1, y: 1 }, Promise.resolve());
+    b1.resolve(drawn);
+    await sleep(5);
+    hl.onDispatch(handleOf(page, frameA, a1), {}, { name: 'click' }, { x: 1, y: 1 }, Promise.resolve());
+    a1.resolve(drawn);
+    await sleep(5);
+    assert.equal(typeof answerOldHide, 'function', 'the hide of B for A\'s show is on its way');
+    hl.onDispatch(handleOf(page, frameB, b2), {}, { name: 'click' }, { x: 1, y: 1 }, Promise.resolve());
+    answerOldHide();
+    await sleep(5);
+    b2.resolve(drawn);
+    await sleep(10);
+    const cleared = await hl.clearForCapture(page.guid);
+    assert.equal(hidesB.length, 2, 'the capture hid B again, for the show asked after the old hide');
+    assert.ok(hidesB[1] > hidesB[0]);
+    assert.equal(cleared.clean, true);
+    cleared.release();
+  }
 });
