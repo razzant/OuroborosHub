@@ -509,13 +509,11 @@ export class BrowserConnection {
     return this._teardown();
   }
 
-  // Takes this attempt's relay, browser and backend out of the connection at once and publishes the whole closing
-  // (beforeTeardown first, then their disposal, after any earlier closing) as this._closing before anything is
-  // awaited: a browser_connect made meanwhile waits for all of it and can never be given parts that are being
-  // torn down. beforeTeardown is called first, synchronously, while those parts are still in place; it keeps
-  // reaching the old pages through its own records and must bound its own wait.
+  // Remove this attempt's parts at once. A new connect waits for this disposal and any earlier one.
+  // Start beforeTeardown while the old pages are still reachable. Its requests may not reach Chrome
+  // before disconnect; a pending or failed visual cleanup must not delay closing the transport.
   _teardown(beforeTeardown) {
-    const before = settleBeforeTeardown(beforeTeardown);
+    settleBeforeTeardown(beforeTeardown);
     clearTimeout(this._approvalTimer);
     const backend = this._backend;
     const browser = this._browser;
@@ -529,7 +527,6 @@ export class BrowserConnection {
     this._url = '';
     const earlier = this._closing;
     this._closing = (async () => {
-      await before;
       if (backend)
         await backend.dispose().catch(() => {});
       if (browser)

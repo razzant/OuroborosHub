@@ -196,8 +196,9 @@ owner's shared tab and tabs a page opened stay open.
   seconds of idle.
 - By default, agent clicks in visible tabs draw a short-lived crimson ring around the target
   for up to 1.75 s by mounting an ephemeral `<x-ob-highlight>` element on `<html>` (closed
-  Shadow DOM; hidden from `browser_snapshot` and agent screenshots, but observable by page
-  scripts while mounted). Ask Ouroboros to turn off Chrome click highlight (`setup.mjs
+  Shadow DOM; hidden from `browser_snapshot`, hidden before agent screenshots (a screenshot
+  taken when that hiding was not confirmed comes with a note), and observable by page scripts
+  while mounted). Ask Ouroboros to turn off Chrome click highlight (`setup.mjs
   highlight off`) to disable it; see [Click highlight](#click-highlight).
 
 ## Errors and what they mean
@@ -336,22 +337,26 @@ typing in another window.
   performed by `browser_fill_form`, and the release target (`move and up`) of `browser_drag`,
   drawn only once the release has been sent (a drag whose move fails draws nothing).
   Not highlighted: `browser_hover`, `browser_select_option`, `browser_type`, text fields in
-  `browser_fill_form`, synthetic `browser_drop`, hidden tabs (`document.visibilityState !==
-  'visible'`), root `<html>`/`<body>` targets, tiny (`< 2 px`) or offscreen targets, and
+  `browser_fill_form`, synthetic `browser_drop`, non-HTML documents (SVG, XML), hidden tabs
+  (`document.visibilityState !== 'visible'`), root `<html>`/`<body>` targets, tiny (`< 2 px`) or offscreen targets, and
   controls removed synchronously inside their own `click` handler before the highlight call
   reaches the page.
 - **Timing and motion:** holds for 1.45 s and fades over 0.30 s (1.75 s total). With
   `prefers-reduced-motion: reduce` it skips the initial scale pulse and keeps the fade. Tracks
   scroll and resize events immediately, with a 250 ms animation-frame burst followed by a 100 ms
-  position poll for layout shifts. While the target is scrolled entirely out of the viewport the
-  ring is hidden rather than left as a strip over other content, and it returns if the target
-  scrolls back during its lifetime. If a control detaches asynchronously after the ring mounts,
+  position poll for layout shifts. While the target is scrolled entirely out of its frame's
+  viewport the ring is hidden rather than left as a strip over other content, and it returns if
+  the target scrolls back during its lifetime. Only the frame's viewport is checked: a target
+  scrolled out of view inside a nested scrolling or `overflow` container keeps its ring, which
+  may then cover other content of the page for the rest of its lifetime. If a control detaches asynchronously after the ring mounts,
   the ring stays at its last valid box for the remainder of its lifetime.
-- **Dispatch, not confirmed effect:** the highlight is requested when the server dispatches the
-  pointer input to Chrome (without awaiting or delaying the click), while Playwright still holds
-  the clicked element. Seeing the ring means input
-  was dispatched, **not** that the page delivered or acted on it; see
-  [Input in a background tab](#input-in-a-background-tab) for delivery verdicts.
+- **An attempt, not a confirmed effect:** for a click the highlight is requested as soon as
+  Playwright starts performing the pointer input (`action.perform` has been called and its result
+  is not yet known), without awaiting or delaying the click, while Playwright still holds the
+  clicked element. Seeing the ring means a click was attempted there, **not** that the input
+  reached the page, or even that all of it was sent, nor that the page acted on it; see
+  [Input in a background tab](#input-in-a-background-tab) for delivery verdicts. For
+  `browser_drag` the ring appears only after the release was sent.
 - **Ephemeral DOM footprint:** the ring mounts one `<x-ob-highlight role="none" aria-hidden="true"
   inert>` host element as a child of `document.documentElement`, with a closed Shadow DOM whose
   only element, the ring, is the top-layer `popover="manual"`; the page's `::backdrop`,
@@ -359,19 +364,23 @@ typing in another window.
   Styles are set through CSSOM (`style.setProperty`), with no `<style>` element, so strict
   `style-src 'none'` CSP does not block them; the host's `style` attribute reflects its
   declarations and can be read by the page while the host is mounted. It stays up to 1.75 s. It is removed earlier on tab
-  hide, `pagehide` (including back/forward cache transitions), navigation, screenshot capture,
-  `browser_disconnect`, or server shutdown. It does not appear in `browser_snapshot` and its
+  hide, `pagehide` (including back/forward cache transitions), navigation or screenshot capture.
+  On `browser_disconnect` or server shutdown the server asks each page to remove it just before
+  the connection closes, without delaying that closing; if Chrome does not get the request in
+  time, the ring's own 1.75 s timer in the page removes it. It does not appear in `browser_snapshot` and its
   closed shadow root cannot be read by page scripts, **but the `<x-ob-highlight>` host node
   itself is present in `<html>` while visible** and can be observed by `MutationObserver`,
   `document.documentElement.children`, `browser_evaluate`, or anti-bot scripts.
 - **Agent screenshots and iframes:** before every `browser_take_screenshot` (active tab or
-  `tabHandle`), the server fences new highlights and hides any active ring (waiting up to 1 s,
-  plus one animation frame on subframes) without redrawing it afterwards. A ring whose drawing
+  `tabHandle`), the server fences new highlights and hides any active ring without redrawing it
+  afterwards. It waits up to 1 s in total for that tab, including, inside the same budget, one
+  animation frame (or 34 ms if none comes) in each embedded frame. A ring whose drawing
   or removal Chrome did not confirm (it mounted late, or its show timed out) is hidden again
   before each later screenshot until a removal is confirmed, the document changes or the tab
   closes. If Chrome does not confirm removal in time, a screenshot that returned an image
-  carries a `### Agent click highlight` section giving the approximate box (`CSS pixels of the viewport` for main-frame targets, or
-  `CSS pixels of an embedded frame` for iframe targets); that note is suppressed if the host's
+  carries a `### Agent click highlight` section; if Chrome returned the ring's box, the section
+  gives it as it was when the ring appeared (`CSS pixels of the viewport` for main-frame targets,
+  or `CSS pixels of an embedded frame` for iframe targets); that note is suppressed if the host's
   request guard withholds the result. Inside a tight `<iframe>`, the ring is clamped to
   `[1, vw - 1] × [1, vh - 1]` of the iframe viewport rather than crossing outside the frame.
 

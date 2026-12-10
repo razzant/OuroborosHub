@@ -3722,7 +3722,7 @@ test('click highlight server wiring: clearForCapture on active tab and tabHandle
   }
 });
 
-test('click highlight waits come before the last tab and connection checks, and disconnect closes admission before its cleanup', async () => {
+test('click highlight waits come before the last tab and connection checks, and disconnect closes admission and starts closing the transport without waiting for its cleanup', async () => {
   const KEY_EVENT = 'Input.dispatchKeyEvent';
   const reached = ({ chrome }, mark, method) => chrome.commands.slice(mark).filter((command) => command.params?.[1] === method).map((command) => command.params[0].tabId);
 
@@ -3777,72 +3777,115 @@ test('click highlight waits come before the last tab and connection checks, and 
     assert.deepEqual(reached(world, mark, KEY_EVENT), [], 'the key reached no tab');
   }
 
-  // browser_disconnect: while its cleanup still waits on a page, the connection already refuses every call, and the
-  // cleanup runs before the relay is torn down.
+  // browser_disconnect: the highlight's cleanup is called once, synchronously, with admission already closed and the
+  // pages still reachable; the transport's closing starts at once and does not wait for that cleanup, even one that
+  // never settles. A call that was in flight on this connection ends with the transport, not after a hide budget.
   {
-    let finishCleanup;
+    const order = [];
     const seen = [];
     let world;
-    const slow = {
+    const stuck = {
       open: () => {},
       onDispatch: () => {},
       clearForCapture: async () => ({ clean: true, box: null, release: () => {} }),
       clearAll: () => {
-        if (seen.length)
-          return Promise.resolve();
-        seen.push({ state: world.core.connection.state, contextAlive: Boolean(world.core.connection._context) });
-        return new Promise((resolve) => { finishCleanup = resolve; });
+        order.push('clearAll');
+        seen.push({ state: world.core.connection.state, contextAlive: Boolean(world.core.connection._context), backendAlive: Boolean(world.core.connection._backend) });
+        return new Promise(() => {});
       },
     };
-    world = await connected({ highlight: slow });
+    world = await connected({ highlight: stuck });
+    const backend = world.core.connection.backend();
+    const dispose = backend.dispose.bind(backend);
+    backend.dispose = () => { order.push('dispose'); return dispose(); };
+    // A navigation Chrome accepts and never commits: browser_navigate stays in flight on this connection.
+    world.chrome.onNextNavigate(TAB, () => {});
+    const inFlight = world.call('browser_navigate', { url: `${ALLOWED}/never` });
+    await waitFor(() => world.chrome.cdp('Page.navigate').length === 1, 'the navigation to reach Chrome');
     const mark = world.chrome.commands.length;
+    const started = Date.now();
     const disconnecting = world.call('browser_disconnect');
-    await waitFor(() => seen.length === 1, 'the cleanup to start');
-    assert.equal(seen[0].state, 'closed', 'admission is closed before the cleanup is called (no await between)');
-    assert.equal(seen[0].contextAlive, true, 'the pages are still reachable for the cleanup');
+    await waitFor(() => order.length >= 2, 'the cleanup and the transport closing');
+    assert.deepEqual(order.slice(0, 2), ['clearAll', 'dispose'], 'the cleanup is called first; the transport closing starts while it is still pending (it never settles)');
+    assert.deepEqual(seen[0], { state: 'closed', contextAlive: true, backendAlive: true }, 'admission closed, pages still reachable when the cleanup is called');
     const meanwhile = await world.call('browser_press_key', { key: 'a' });
-    assert.equal(meanwhile.isError, true);
     assert.match(textOf(meanwhile), /BROWSER_DISCONNECTED/);
     assert.deepEqual(reached(world, mark, KEY_EVENT), []);
-    // A browser_connect made during the cleanup waits for the whole closing, then gets a new link whose relay the old
-    // closing does not stop: the owner's approval of it connects.
-    let reconnected = false;
-    const reconnecting = world.call('browser_connect').then((result) => { reconnected = true; return result; });
-    await new Promise((r) => setTimeout(r, 30));
-    assert.equal(reconnected, false, 'browser_connect waits for the cleanup and the teardown');
-    assert.equal(world.core.connection.state, 'closed');
-    finishCleanup();
-    assert.match(textOf(await disconnecting), /### Disconnected/);
-    const next = textOf(await reconnecting);
+    const within = (promise, what) => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error(`${what} waited for the cleanup`)), 2_000).unref())]);
+    assert.match(textOf(await within(disconnecting, 'browser_disconnect')), /### Disconnected/);
+    const ended = await within(inFlight, 'the in-flight call');
+    assert.equal(ended.isError, true, textOf(ended));
+    assert.ok(Date.now() - started < 900, `the in-flight call ended with the transport, within the hide budget (${Date.now() - started} ms)`);
+    // A browser_connect after it is given a new link at once, whose approval connects.
+    const next = textOf(await within(world.call('browser_connect'), 'browser_connect'));
     assert.match(next, /^### Approval needed\nThe previous connection ended: BROWSER_DISCONNECTED/);
     const link = next.split('\n').find((line) => line.startsWith('chrome-extension://'));
     assert.ok(link && link !== world.link, 'a new link');
-    assert.equal(world.core.connection.state, 'pending');
     const chrome = await connectFakeChrome(runtime.utils.ws, new URL(link).searchParams.get('mcpRelayUrl'), { tabs: [{ id: TAB, url: `${ALLOWED}/start`, title: 'Start', windowId: 1, index: 0, active: true }] });
     cleanups.push(async () => chrome.close());
     await waitFor(() => ['ready', 'closed'].includes(world.core.connection.state), 'the new approval');
     assert.equal(world.core.connection.state, 'ready', world.core.connection.reason);
   }
 
-  // A shutdown beside a disconnect whose cleanup still waits ends only after that cleanup and teardown.
+  // A cleanup that throws or rejects breaks neither browser_disconnect nor shutdown, and leaves no unhandled rejection.
   {
-    let finishCleanup;
-    let calls = 0;
-    const slow = {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(String(reason?.message || reason));
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      for (const [how, clearAll] of [
+        ['throws', () => { throw new Error('cleanup threw'); }],
+        ['rejects', () => Promise.reject(new Error('cleanup rejected'))],
+      ]) {
+        let calls = 0;
+        const failing = {
+          open: () => {},
+          onDispatch: () => {},
+          clearForCapture: async () => ({ clean: true, box: null, release: () => {} }),
+          clearAll: () => { calls += 1; return clearAll(); },
+        };
+        const viaDisconnect = await connected({ highlight: failing });
+        assert.match(textOf(await viaDisconnect.call('browser_disconnect')), /### Disconnected/, `disconnect when the cleanup ${how}`);
+        assert.equal(viaDisconnect.core.connection.state, 'closed');
+        const viaShutdown = await connected({ highlight: failing });
+        await viaShutdown.core.shutdown();
+        assert.equal(viaShutdown.core.connection.state, 'closed', `shutdown when the cleanup ${how}`);
+        assert.equal(calls, 2);
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      assert.deepEqual(unhandled, []);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  }
+
+  // The transport's own closing is still waited for: a browser_connect and a shutdown made while backend.dispose has
+  // not finished both end only after it.
+  {
+    let finishDispose;
+    const quick = {
       open: () => {},
       onDispatch: () => {},
       clearForCapture: async () => ({ clean: true, box: null, release: () => {} }),
-      clearAll: () => (calls++ ? Promise.resolve() : new Promise((resolve) => { finishCleanup = resolve; })),
+      clearAll: async () => {},
     };
-    const world = await connected({ highlight: slow });
+    const world = await connected({ highlight: quick });
+    const backend = world.core.connection.backend();
+    const dispose = backend.dispose.bind(backend);
+    backend.dispose = () => new Promise((resolve) => { finishDispose = () => resolve(dispose()); });
     const disconnecting = world.call('browser_disconnect');
-    await waitFor(() => calls === 1, 'the cleanup to start');
+    await waitFor(() => finishDispose, 'the transport closing to start');
+    let reconnected = false;
+    const reconnecting = world.call('browser_connect').then((result) => { reconnected = true; return result; });
     let shutDown = false;
     const shutting = world.core.shutdown().then(() => { shutDown = true; });
     await new Promise((r) => setTimeout(r, 30));
-    assert.equal(shutDown, false, 'shutdown waits for the disconnect it overlaps');
-    finishCleanup();
+    assert.equal(reconnected, false, 'browser_connect waits for the transport closing');
+    assert.equal(shutDown, false, 'shutdown waits for the transport closing it overlaps');
+    finishDispose();
     await shutting;
     assert.match(textOf(await disconnecting), /### Disconnected/);
+    await reconnecting;
+    assert.equal(reconnected, true);
   }
 });

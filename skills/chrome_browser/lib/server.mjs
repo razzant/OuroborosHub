@@ -1240,8 +1240,8 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
     if (name === DISCONNECT_TOOL.name) {
       if (!connection)
         return textResult('### Not connected\nThere was no connection to end.');
-      // Admission closes before the first await (the connection's state and the highlight's gate);
-      // the still-open pages then get a bounded hide before the relay is torn down.
+      // Admission closes before the first await (the connection's state and the highlight's gate), and
+      // the still-open pages are asked to hide just before the transport closes, which does not wait for it.
       const outcome = await connection.disconnect({ beforeTeardown: activeHighlight ? () => activeHighlight.clearAll() : undefined });
       if (outcome.status === 'not_connected')
         return textResult('### Not connected\nThere was no connection to end.');

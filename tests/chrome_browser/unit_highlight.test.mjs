@@ -660,7 +660,7 @@ test('pinned Playwright generateAriaTree produces 0 nodes from <x-ob-highlight> 
   const inst = new InjectedScriptCtor(fakeWin, { isUnderTest: false, sdkLanguage: 'javascript', testIdAttributeName: 'data-testid', stableRafCount: 1, browserName: 'chromium', customEngines: [] });
   const before = inst.ariaSnapshot(html, { mode: 'ai' });
 
-  const host = makeNode('x-ob-highlight', { popover: 'manual', role: 'none', 'aria-hidden': 'true', inert: '' });
+  const host = makeNode('x-ob-highlight', { role: 'none', 'aria-hidden': 'true', inert: '' });
   host.ownerDocument = fakeDoc;
   attach(html, host);
   const withHighlight = inst.ariaSnapshot(html, { mode: 'ai' });
@@ -1206,6 +1206,63 @@ test('AgentHighlight: two overlapping clicks and clearForCapture waiting for inf
   assert.deepEqual(order, ['show-done', 'hide']);
   assert.equal(cleared.clean, true);
   cleared.release();
+});
+
+test('AgentHighlight: clearAll on close asks every dirty frame to hide before it returns, past a stuck queue; without close it waits its turn', async () => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  {
+    // A show Chrome never answers holds the tab's queue for commandTimeoutMs. Closing does not wait for it: the hide
+    // (a later sequence number, so it wins in the page) is asked synchronously, in the main frame and in the iframe
+    // that holds a ring, with no frame wait; the returned promise settles within hideTimeoutMs although no hide answers.
+    const hides = [];
+    const hl = new AgentHighlight({ holdMs: 40, fadeMs: 10, hideTimeoutMs: 80, commandTimeoutMs: 5_000 });
+    const { page, mainFrame, makeHandle } = makeFakeTab({
+      guid: 'page@closing',
+      evalShow: () => new Promise(() => {}),
+      evalHide: (_fn, arg) => { hides.push({ frame: 'main', ...arg }); return new Promise(() => {}); },
+    });
+    const child = { existingContext: () => ({ evaluate: (_fn, arg) => { hides.push({ frame: 'child', ...arg }); return new Promise(() => {}); } }) };
+    hl.onDispatch(makeHandle(), {}, { name: 'click' }, { x: 5, y: 5 }, Promise.resolve());
+    hl.onDispatch(makeHandle(child), {}, { name: 'click' }, { x: 6, y: 6 }, Promise.resolve());
+    await sleep(10);
+    assert.ok(mainFrame);
+    const started = Date.now();
+    const closing = hl.clearAll();
+    assert.deepEqual(hides.map((h) => h.frame).sort(), ['child', 'main'], 'both dirty frames were asked before clearAll returned');
+    assert.ok(hides.every((h) => h.waitFrame === false), 'no frame wait while closing');
+    assert.ok(hides.every((h) => h.seq > 2), 'the hide outranks both shows');
+    assert.equal(hl.state(page.guid), null, 'the tab records are gone at once');
+    hl.onDispatch(makeHandle(), {}, { name: 'click' }, { x: 7, y: 7 }, Promise.resolve());
+    assert.equal(await closing, undefined);
+    assert.ok(Date.now() - started < 1_000, 'bounded by hideTimeoutMs, not by the stuck show');
+    assert.equal(hides.length, 2, 'nothing new after close');
+  }
+  {
+    // A frame whose context lookup throws makes no rejection come out of clearAll.
+    const hl = new AgentHighlight({ holdMs: 40, fadeMs: 10, hideTimeoutMs: 50, commandTimeoutMs: 50 });
+    const { makeHandle } = makeFakeTab({ guid: 'page@throws', evalShow: async () => ({ drawn: true, box: { left: 1, top: 1, width: 10, height: 10 } }) });
+    const broken = { existingContext: () => { throw new Error('frame gone'); } };
+    hl.onDispatch(makeHandle(broken), {}, { name: 'click' }, { x: 5, y: 5 }, Promise.resolve());
+    await sleep(5);
+    assert.equal(await hl.clearAll(), undefined);
+  }
+  {
+    // Switched off mid-session (close: false): the hide waits behind the stuck show in that tab's queue.
+    const hides = [];
+    const hl = new AgentHighlight({ holdMs: 40, fadeMs: 10, hideTimeoutMs: 1_000, commandTimeoutMs: 120 });
+    const { page, makeHandle } = makeFakeTab({
+      guid: 'page@switch-off',
+      evalShow: () => new Promise(() => {}),
+      evalHide: async (_fn, arg) => { hides.push(arg.seq); return { hidden: true }; },
+    });
+    hl.onDispatch(makeHandle(), {}, { name: 'click' }, { x: 5, y: 5 }, Promise.resolve());
+    await sleep(5);
+    const switching = hl.clearAll({ close: false });
+    assert.equal(hides.length, 0, 'not asked past the queue');
+    await switching;
+    assert.equal(hides.length, 1, 'asked after the show gave up');
+    assert.notEqual(hl.state(page.guid), null, 'the tab record stays');
+  }
 });
 
 test('AgentHighlight: a ring that mounts late, or whose show times out, stays dirty until a hide is confirmed', async () => {

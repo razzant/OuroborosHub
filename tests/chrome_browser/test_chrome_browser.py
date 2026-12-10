@@ -106,8 +106,9 @@ def test_setup_fallback_projects_manifest(tmp_path, alternate):
     pins = json.loads((skill / 'pins.json').read_text())['extension']
     assert report['extension']['tested_version'] == pins['tested_version']
     assert report['extension']['click_highlight_prototype_checked_with'] == pins['release_0_6_0_build']['version']
-    assert f"connection was tested with version {pins['tested_version']}" in report['owner_steps'][0]
-    assert f"prototype of its click highlight was checked in test VMs with version {pins['release_0_6_0_build']['version']}" in report['owner_steps'][0]
+    # The first owner step names both versions; its wording is free.
+    assert pins['tested_version'] in report['owner_steps'][0]
+    assert pins['release_0_6_0_build']['version'] in report['owner_steps'][0]
 
 
 @pytest.mark.parametrize('change, problem', [

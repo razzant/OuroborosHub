@@ -824,7 +824,8 @@ export class AgentHighlight {
 
   // A subframe's hide also waits for one of its frames (34 ms fallback), so that an out-of-process
   // iframe's compositor has dropped the ring before a capture that may follow.
-  async _hideFrame(entry, frame, seq, timeoutMs, { recordProblem = true, updateDirty = true } = {}) {
+  // waitFrame: false skips that wait (closing, where no capture follows).
+  async _hideFrame(entry, frame, seq, timeoutMs, { recordProblem = true, updateDirty = true, waitFrame = undefined } = {}) {
     if (!frame)
       return true;
     const ctx = typeof frame.existingContext === 'function' ? frame.existingContext('utility') : null;
@@ -833,7 +834,8 @@ export class AgentHighlight {
         this._clearUpTo(entry, frame, seq);
       return true;
     }
-    const waitFrame = this._isSubframe(entry, frame);
+    if (waitFrame === undefined)
+      waitFrame = this._isSubframe(entry, frame);
     try {
       const answer = await bounded(
         ctx.evaluate(hideHighlightInPage, { runId: this._runId, seq, waitFrame }),
@@ -1058,18 +1060,33 @@ export class AgentHighlight {
     };
   }
 
-  // Stops new highlights at once (synchronously, before its first await), then hides what may be
-  // drawn, bounded by hideTimeoutMs. close: on disconnect or shutdown, the tab records go too;
-  // without it (highlight switched off mid-session) a tab whose hide is unconfirmed stays dirty.
-  async clearAll({ close = true } = {}) {
-    if (close)
-      this._open = false;
+  // Hides what may be drawn in every tab, bounded by hideTimeoutMs.
+  // close (disconnect or shutdown): synchronously, before returning, stops new highlights, drops the
+  // tab records and asks every dirty frame to hide, past each tab's queue: the in-page sequence makes
+  // this later hide win over any show still on its way, and the requests start before the caller
+  // disposes the transport, which does not wait for them. If Chrome does not get one in time, the
+  // ring's own 1.75 s timer in the page removes it. The returned promise is bounded and never rejects.
+  // Without close (highlight switched off mid-session) the hides wait their turn in each tab's queue,
+  // and a tab whose hide is unconfirmed stays dirty.
+  clearAll({ close = true } = {}) {
     const entries = [...this._tabs.values()];
     const hideSeq = ++this._seq;
     for (const entry of entries)
       entry.seq = hideSeq;
-    if (close)
+    if (close) {
+      this._open = false;
       this._tabs.clear();
+      const hides = [];
+      for (const entry of entries) {
+        for (const frame of [...entry.dirtyFrames.keys()])
+          hides.push(this._hideFrame(entry, frame, hideSeq, this._hideTimeoutMs, { recordProblem: false, waitFrame: false }));
+      }
+      return bounded(Promise.all(hides), this._hideTimeoutMs).then(() => {}, () => {});
+    }
+    return this._clearAllQueued(entries, hideSeq);
+  }
+
+  async _clearAllQueued(entries, hideSeq) {
     await bounded(
       Promise.all(entries.map((entry) => this._enqueue(entry, () => this._hideDirty(entry, hideSeq, this._hideTimeoutMs)))),
       this._hideTimeoutMs,
@@ -1102,7 +1119,7 @@ export function captureNote(cleared) {
     return '';
   const frameLabel = cleared.isMainFrame === false ? 'of an embedded frame' : 'of the viewport';
   const where = cleared.box
-    ? ` around (${Math.round(cleared.box.left)}, ${Math.round(cleared.box.top)}, ${Math.round(cleared.box.width)}×${Math.round(cleared.box.height)}) CSS pixels ${frameLabel}`
+    ? ` around (${Math.round(cleared.box.left)}, ${Math.round(cleared.box.top)}, ${Math.round(cleared.box.width)}×${Math.round(cleared.box.height)}) CSS pixels ${frameLabel} when it appeared`
     : '';
   return `### Agent click highlight\nThe agent's click highlight could not be confirmed hidden before this capture, so the image may show a crimson ring${where}. It is drawn by the agent overlay and is not page content.`;
 }
