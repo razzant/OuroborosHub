@@ -1,7 +1,7 @@
 {
   "description": "Official Ouroboros skills catalog.",
   "name": "OuroborosHub",
-  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/8eea3b7137a74e102c63910d2a2607b290cdcb82",
+  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/97757e35714c4c2fb9ef633bd4ac1d2c1dc575c0",
   "schema_version": 1,
   "skills": [
     {
@@ -1021,18 +1021,18 @@
       "files": [
         {
           "path": "ATTRIBUTION.md",
-          "sha256": "30fa4750051b06447526cd0b14a84310c91c2ccef73e3b064e42166168cbf563",
-          "size": 5295
+          "sha256": "86820132a5c6aefd05de2fe6c0313d0443a73d9df0b217d4927c45db427392aa",
+          "size": 5779
         },
         {
           "path": "SKILL.md",
-          "sha256": "53e8c8aa552e4e8adcd440a44bbf57c5830c2bfa699347c45c6a129cecdc9cc0",
-          "size": 52433
+          "sha256": "09ea80eed870e7344219b9bc5713a0fcef626b0ffb9fd2741fd90cb80648b08b",
+          "size": 61306
         },
         {
           "path": "lib/connection.mjs",
-          "sha256": "26b5f383804ad714ed3dd21c876f115a974df87d6e17b937c5d1fedefeff6235",
-          "size": 26506
+          "sha256": "e79310d3b88ed809ea56890468eecb4341764305f87d9bef771c50e65435a73d",
+          "size": 27673
         },
         {
           "path": "lib/download.mjs",
@@ -1045,14 +1045,19 @@
           "size": 20179
         },
         {
+          "path": "lib/highlight.mjs",
+          "sha256": "fcbf8260d3ee6f735afe64402f55094b5a32708da1ddabd9c772109130508f66",
+          "size": 41461
+        },
+        {
           "path": "lib/input.mjs",
-          "sha256": "34a16f537e3fa38ce11ebaf8f68dd1c7627c4b028dab8b17465682b5f48a1f06",
-          "size": 23213
+          "sha256": "1277d7fb19ca3084d4cfe27792e0a6e9bdcd6b768eaba0b96938d97a8b0bb03f",
+          "size": 23729
         },
         {
           "path": "lib/main.mjs",
-          "sha256": "b0d3775d3d687521d592afa283870c77a830d5e0b5f5f0c7a4959f80ef72a668",
-          "size": 4243
+          "sha256": "9b388f0718afd005a1886e24ab1b3a037ab48c59e81c0abf70a92c6d3bca14b8",
+          "size": 4248
         },
         {
           "path": "lib/patch.mjs",
@@ -1066,8 +1071,8 @@
         },
         {
           "path": "lib/server.mjs",
-          "sha256": "a78f81fd0823130ee4697e7b8d6d326998dfbacd480df8d6d533e840b0cb7799",
-          "size": 87860
+          "sha256": "79c94ee80df95da434e467ffe2fdbe0c19116d2f8867a011bc77b637594e6733",
+          "size": 91349
         },
         {
           "path": "patches/LICENSE-Apache-2.0.txt",
@@ -1081,13 +1086,13 @@
         },
         {
           "path": "patches/playwright-core@1.65.0-alpha-2026-10-30.patch",
-          "sha256": "8f01415bdb46dde026e0e245c59a1e768e010f6042e5ed1650bf744511e2a562",
-          "size": 17383
+          "sha256": "53cc2d7f3d0efb99d090bf150f8f34feda7fd2e46109c2e36923acea94b259ac",
+          "size": 17787
         },
         {
           "path": "pins.json",
-          "sha256": "9645d56899abf8fe5f76b37f3135c5200cc662c9033ea79ade8869156b351a64",
-          "size": 5163
+          "sha256": "0b7b33a2e7314d14007b983956478509dd7b65cdb5971e09354ccbbedae1b9c9",
+          "size": 6378
         },
         {
           "path": "scripts/server.mjs",
@@ -1096,8 +1101,8 @@
         },
         {
           "path": "scripts/setup.mjs",
-          "sha256": "1abcf405479a31569e795c3b6836e02d9b3a87ef3a5adb6156750747e88b282e",
-          "size": 7591
+          "sha256": "585d09904c46e774abf22efa5355e0da64a626915ec0dac99bd5b01310649a87",
+          "size": 10876
         }
       ],
       "install_specs": [
@@ -1110,7 +1115,7 @@
       "slug": "chrome_browser",
       "title": "Chrome (shared tab)",
       "type": "script",
-      "version": "0.5.1",
+      "version": "0.6.0",
       "when_to_use": "The owner wants work done in their own signed-in Chrome - in a tab they share and in background tabs for the same work - while they keep using the browser, and takes the page over by saying so when a login, a code or a decision is theirs."
     },
     {
