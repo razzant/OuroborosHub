@@ -192,7 +192,8 @@ function discardProbe(handle) {
 
 // currentCall: names the tool call a click attempt is made for (the server's, kept across Playwright's own channel), so
 // that its verdict is reported to that call and to no call running at the same time. Without it every attempt is unnamed.
-export function createPointerHooks({ gapMs = STABLE_GAP_MS, currentCall = () => undefined } = {}) {
+// highlight: optional AgentHighlight notified synchronously when a non-trial pointer action starts dispatching.
+export function createPointerHooks({ gapMs = STABLE_GAP_MS, currentCall = () => undefined, highlight = null } = {}) {
   // The last verdicts of every call, and each named call's own, which leave with the call (a call is named by an object).
   const deliveries = [];
   const byCall = new WeakMap();
@@ -274,6 +275,15 @@ export function createPointerHooks({ gapMs = STABLE_GAP_MS, currentCall = () => 
       }
       sent.add(progress);
       return attempt;
+    },
+
+    // Called synchronously right after action.perform starts dispatching (patch hunk 3). Never throws, never returns a promise.
+    onDispatch(handle, progress, action, point, performed) {
+      try {
+        highlight?.onDispatch?.(handle, progress, action, point, performed);
+      } catch {
+        // A highlight error must never delay, repeat or alter the input.
+      }
     },
 
     // Never throws for a verdict: Playwright would retry a thrown click (see the header). Reached

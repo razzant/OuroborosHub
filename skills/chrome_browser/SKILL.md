@@ -2,7 +2,7 @@
 name: chrome_browser
 title: Chrome (shared tab)
 description: Work in the owner's own Chrome through Microsoft's official Playwright Extension - the tab they share plus background tabs for the same work, trusted input in background tabs, and handback by plain conversation.
-version: 0.5.1
+version: 0.6.0
 type: script
 runtime: node
 mcp_servers: [{"id":"chrome_browser","title":"Chrome (shared tab)","runtime":"node","entry":"scripts/server.mjs","task_session":true,"browser_policy":true}]
@@ -16,7 +16,7 @@ model_experience:
 timeout_sec: 60
 scripts:
   - name: setup.mjs
-    description: "status - checks the pinned dependency and patch and describes Connect tools. Also prints the manual MCP import fallback for older hosts. Writes nothing, starts nothing."
+    description: "status - checks the pinned dependency, patch and click-highlight setting, describes Connect tools, and prints the older-host manual MCP import fallback (writes nothing, starts nothing). highlight [status|on|off] - reads or persists the click-highlight toggle in OUROBOROS_SKILL_STATE_DIR/config.json."
   - name: server.mjs
     description: The MCP stdio server. The host's task MCP holder starts it from the connected Settings entry; it is not run with skill_exec.
 install_specs:
@@ -52,7 +52,10 @@ The skill uses Microsoft's unchanged **Playwright Extension** and the official
    protocol 2); earlier releases with 0.4.0 built from Microsoft's source. Release 0.5.1
    changed only how a click's dispatch is counted and what its result reports ([Input in a
    background tab](#input-in-a-background-tab); for a capturing click, [Downloads](#downloads))
-   and was checked without a browser. The server does not check
+   and was checked without a browser. A prototype of release 0.6.0's click highlight was checked
+   in test VMs with the Web Store build 0.7.0, whose connect page accepts relay protocols 2 and 3
+   (not the final 0.6.0 code, not on a Retina display); the connection diagnostics below were
+   not established again on it, so 0.5.0 stays the tested version. The server does not check
    the installed version; the extension's connect page refuses a protocol it does not support.
 2. Enable the skill and approve its requested permissions. Ouroboros installs the
    pinned dependency; hosts with automatic npm preparation also supply Node/npm if
@@ -191,6 +194,12 @@ owner's shared tab and tabs a page opened stay open.
   fails. Another tab can be shared. No way to share that same tab again was tested. This
   was seen in headless tests after a forced stop; the worker was not stopped by 150
   seconds of idle.
+- By default, agent clicks in visible tabs draw a short-lived crimson ring around the target
+  for up to 1.75 s by mounting an ephemeral `<x-ob-highlight>` element on `<html>` (closed
+  Shadow DOM; hidden from `browser_snapshot`, hidden before agent screenshots (a screenshot
+  taken when that hiding was not confirmed comes with a note), and observable by page scripts
+  while mounted). Ask Ouroboros to turn off Chrome click highlight (`setup.mjs
+  highlight off`) to disable it; see [Click highlight](#click-highlight).
 
 ## Errors and what they mean
 
@@ -316,6 +325,86 @@ said to have reached its target, and any other answer keeps its own report. The 
 only to a result that is not an error already: a call that itself ended with the failure has
 upstream's own error for it, unchanged and once, and a result whose output is withheld carries
 none. A failure that comes after the result was written is given in no result.
+
+## Click highlight
+
+Enabled by default for all installs. Whenever the agent dispatches a committed pointer action
+in a visible tab, the server draws a short-lived crimson ring (`#D32D43`) around the clicked
+control so the owner can see where the agent acted without stealing window focus or interrupting
+typing in another window.
+
+- **What is highlighted:** `browser_click` (single and double clicks), checkbox and radio clicks
+  performed by `browser_fill_form`, and the release target (`move and up`) of `browser_drag`,
+  drawn only once the release has been sent (a drag whose move fails draws nothing).
+  Not highlighted: `browser_hover`, `browser_select_option`, `browser_type`, text fields in
+  `browser_fill_form`, synthetic `browser_drop`, non-HTML documents (SVG, XML), hidden tabs
+  (`document.visibilityState !== 'visible'`), root `<html>`/`<body>` targets, tiny (`< 2 px`) or offscreen targets, and
+  controls removed synchronously inside their own `click` handler before the highlight call
+  reaches the page.
+- **Timing and motion:** holds for 1.45 s and fades over 0.30 s (1.75 s total). With
+  `prefers-reduced-motion: reduce` it skips the initial scale pulse and keeps the fade. Tracks
+  scroll and resize events immediately, with a 250 ms animation-frame burst followed by a 100 ms
+  position poll for layout shifts. While the target is scrolled entirely out of its frame's
+  viewport the ring is hidden rather than left as a strip over other content, and it returns if
+  the target scrolls back during its lifetime. Only the frame's viewport is checked: a target
+  scrolled out of view inside a nested scrolling or `overflow` container keeps its ring, which
+  may then cover other content of the page for the rest of its lifetime. If a control detaches asynchronously after the ring mounts,
+  the ring stays at its last valid box for the remainder of its lifetime.
+- **An attempt, not a confirmed effect:** for a click the highlight is requested as soon as
+  Playwright starts performing the pointer input (`action.perform` has been called and its result
+  is not yet known), without awaiting or delaying the click, while Playwright still holds the
+  clicked element. Seeing the ring means a click was attempted there, **not** that the input
+  reached the page, or even that all of it was sent, nor that the page acted on it; see
+  [Input in a background tab](#input-in-a-background-tab) for delivery verdicts. For
+  `browser_drag` the ring appears only after the release was sent.
+- **Ephemeral DOM footprint:** the ring mounts one `<x-ob-highlight role="none" aria-hidden="true"
+  inert>` host element as a child of `document.documentElement`, with a closed Shadow DOM whose
+  only element, the ring, is the top-layer `popover="manual"`; the page's `::backdrop`,
+  `:popover-open`, `[popover]` and `:has()` rules and its `toggle` listeners do not reach it.
+  Styles are set through CSSOM (`style.setProperty`), with no `<style>` element, so strict
+  `style-src 'none'` CSP does not block them; the host's `style` attribute reflects its
+  declarations and can be read by the page while the host is mounted. It stays up to 1.75 s. It is removed earlier on tab
+  hide, `pagehide` (including back/forward cache transitions), navigation or screenshot capture.
+  On `browser_disconnect` or server shutdown the server asks each page to remove it just before
+  the connection closes, without delaying that closing; if Chrome does not get the request in
+  time, the ring's own 1.75 s timer in the page removes it. It does not appear in `browser_snapshot` and its
+  closed shadow root cannot be read by page scripts, **but the `<x-ob-highlight>` host node
+  itself is present in `<html>` while visible** and can be observed by `MutationObserver`,
+  `document.documentElement.children`, `browser_evaluate`, or anti-bot scripts.
+- **Agent screenshots and iframes:** before every `browser_take_screenshot` (active tab or
+  `tabHandle`), the server fences new highlights and hides any active ring without redrawing it
+  afterwards. It waits up to 1 s in total for that tab, including, inside the same budget, one
+  animation frame (or 34 ms if none comes) in each embedded frame. A ring whose drawing
+  or removal Chrome did not confirm (it mounted late, or its show timed out) is hidden again
+  before each later screenshot until a removal is confirmed, the document changes or the tab
+  closes. If Chrome does not confirm removal in time, a screenshot that returned an image
+  carries a `### Agent click highlight` section; if Chrome returned the ring's box, the section
+  gives it as it was when the ring appeared (`CSS pixels of the viewport` for main-frame targets,
+  or `CSS pixels of an embedded frame` for iframe targets); that note is suppressed if the host's
+  request guard withholds the result. Inside a tight `<iframe>`, the ring is clamped to
+  `[1, vw - 1] × [1, vh - 1]` of the iframe viewport rather than crossing outside the frame.
+
+### Turning click highlight off or back on
+
+1. **Standard Ouroboros (`Connect tools`, local and Docker):** ask Ouroboros **“Turn off Chrome
+   click highlight”** (or **“Turn on Chrome click highlight”**). Ouroboros runs
+   `setup.mjs highlight off` / `setup.mjs highlight on` via `skill_exec` (`setup.mjs highlight
+   status` reports the active setting without writing anything). This persists
+   `{"clickHighlight": false}` (or `true`) in `<OUROBOROS_SKILL_STATE_DIR>/config.json` (on a
+   local install, `<data_dir>/state/skills/chrome_browser/config.json`), survives skill updates,
+   and takes effect on the next browser tool call without reconnecting. You can also edit that
+   `config.json` file directly.
+2. **Older hosts (`Import mcp.json`, unbound MCP row) or direct MCP launchers:** set
+   `OUROBOROS_CHROME_CLICK_HIGHLIGHT` to `"0"` in the server's **Environment (JSON)** under
+   **Settings → Advanced → MCP Servers** (`0`, `false`, `off`, or `no` disables; `1`, `true`,
+   `on`, or `yes` forces enabled and takes precedence over `config.json`). Such a server does
+   not read `config.json` when it has no `OUROBOROS_SKILL_STATE_DIR`, so `setup.mjs highlight off`
+   does not reach it; `setup.mjs` says so in its `applies_to` line and owner steps.
+3. **Shell environment variables do not reach Connect tools:** exporting
+   `OUROBOROS_CHROME_CLICK_HIGHLIGHT=0` in your shell or `~/.zshrc` does **not** disable the
+   highlight when Ouroboros starts this server through **Connect tools**, because Ouroboros
+   scrubs unforwarded shell environment variables before spawning skill MCP servers. Use
+   `setup.mjs highlight off` (or `config.json`) instead.
 
 ## Downloads
 
@@ -544,7 +633,21 @@ the route are not judged; the agent cannot act in that moment.
   is read from the pinned code and was not observed in a browser. Windows/Linux desktops,
   hardware input and real signed-in sites were not tested. The
   headed evidence includes corrected interpretation of saved focus records, not a clean pass
-  of every original test assertion or proof of all possible focus changes.
+  of every original test assertion or proof of all possible focus changes. Release 0.6.0's click
+  highlight was additionally checked in isolated macOS 26.4 Anka VM clones with Chrome for
+  Testing `158.0.8127.107`, Playwright Extension `0.7.0` (unpacked Web Store CRX3), local
+  loopback fixtures, DPR 1 and emulated DPR 2 (`--force-device-scale-factor=2` on Anka's 1×
+  virtual display): concurrent two-window HID typing, light/dark contrast, CSP `style-src
+  'none'`, browser/CSS zoom, scroll, transforms, same-origin and cross-origin OOPIFs, `50%`
+  circle and `999px` pill geometry, clean `browser_take_screenshot` (active tab and `tabHandle`)
+  and `browser_snapshot`, `browser_navigate_back` with real bfcache restoration (`persisted:
+  true`, 0 leftover hosts), and live `setup.mjs highlight off`/`on` toggling. Those VM runs used
+  the code before the last review round; its changes (the popover moved onto the ring inside the
+  shadow root, the reduced-motion fade, hiding a ring scrolled out of view, drawing a drag after
+  its release, hiding unconfirmed rings before later captures) were checked with stand-in pages
+  and sessions and in one isolated headless browser, not in those VMs. Physical macOS
+  Retina (`backingScaleFactor === 2`), real signed-in and anti-bot websites, and Windows/Linux
+  desktops were not tested.
 - **Popups can bring Chrome forward.** In both headless and headed CfT 153, trusted clicks
   in a hidden tab on `target=_blank` and `window.open` opened active tabs and switched the
   simulated owner's tab. In the headed session they also brought the Chrome application

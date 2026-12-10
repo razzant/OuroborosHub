@@ -12,6 +12,13 @@ import { BrowserConnection, redact } from './connection.mjs';
 import { BrowserGuard, INTAKE_MAX_FILES, INTAKE_MAX_BYTES } from './guard.mjs';
 import { DOWNLOAD_MAX_BYTES, DOWNLOAD_SETTLE_MS, MAX_BEGINS, MAX_CHAINS, MAX_RESPONSES, targetIdOf } from './download.mjs';
 import { createPointerHooks, InputFramePreparer, DELIVERY, actionFailedInputMessage, noVerdictInputMessage, unconfirmedInputMessage, unverifiedInputMessage } from './input.mjs';
+import {
+  AgentHighlight,
+  captureNote,
+  clickHighlightConfigPath,
+  parseHighlightEnv,
+  readClickHighlightPreference,
+} from './highlight.mjs';
 
 export const SERVER_NAME = 'chrome_browser';
 
@@ -562,8 +569,53 @@ function downloadState(progress) {
   return 'unknown; Chrome reported no progress for it.';
 }
 
+function statConfig(filePath) {
+  if (!filePath)
+    return null;
+  try {
+    const st = fs.statSync(filePath);
+    return { exists: true, ino: st.ino, mtimeMs: st.mtimeMs, size: st.size };
+  } catch (error) {
+    if (error && error.code === 'ENOENT')
+      return { exists: false, ino: 0, mtimeMs: 0, size: 0 };
+    return null;
+  }
+}
+
 // runtime: { bundle, utils, playwright } from loadPinnedPlaywright (loaded on first use).
-export function createServerCore({ loadRuntime, guardEnvironment, clientName = 'Ouroboros', approvalTtlMs, framePreparer = new InputFramePreparer(), downloadSettleMs = DOWNLOAD_SETTLE_MS, transportMaxChars = TRANSPORT_MAX_CHARS }) {
+export function createServerCore({ loadRuntime, guardEnvironment, clientName = 'Ouroboros', approvalTtlMs, env = process.env, framePreparer = new InputFramePreparer(), downloadSettleMs = DOWNLOAD_SETTLE_MS, transportMaxChars = TRANSPORT_MAX_CHARS, highlight }) {
+  const highlightProvided = highlight !== undefined;
+  const highlightEnvOverride = highlightProvided ? null : parseHighlightEnv(env);
+  const highlightConfigPath = highlightProvided || highlightEnvOverride !== null ? '' : clickHighlightConfigPath(env);
+  let highlightConfigStat = highlightConfigPath ? statConfig(highlightConfigPath) : null;
+  const initialHighlightEnabled = highlightProvided
+    ? Boolean(highlight)
+    : (highlightEnvOverride !== null ? highlightEnvOverride : readClickHighlightPreference(env).enabled);
+  const activeHighlight = highlightProvided
+    ? highlight
+    : (highlightEnvOverride === false ? null : new AgentHighlight({ enabled: initialHighlightEnabled }));
+
+  async function syncHighlightPreference() {
+    if (!activeHighlight || !highlightConfigPath)
+      return;
+    const current = statConfig(highlightConfigPath);
+    if (!current)
+      return;
+    const changed = !highlightConfigStat
+      || current.exists !== highlightConfigStat.exists
+      || current.ino !== highlightConfigStat.ino
+      || current.mtimeMs !== highlightConfigStat.mtimeMs
+      || current.size !== highlightConfigStat.size;
+    if (!changed)
+      return;
+    highlightConfigStat = current;
+    const nextEnabled = readClickHighlightPreference(env).enabled;
+    const wasEnabled = activeHighlight.enabled;
+    activeHighlight.setEnabled(nextEnabled);
+    if (wasEnabled && !nextEnabled)
+      await activeHighlight.clearAll({ close: false });
+  }
+
   let prepared = null;
   let connection = null;
   let guard = null;
@@ -576,7 +628,7 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
     const config = await upstreamConfig(tools);
     const toolList = upstreamToolList(tools, config).map(withRecordChecks).map((tool) => withFileIntake(tool, loaded.utils.z)).map((tool) => withDownloadCapture(tool, loaded.utils.z))
         .map((tool) => withTabTarget(tool, loaded.utils.z)).map(withTabHandles);
-    const pointerHooks = createPointerHooks({ currentCall: () => callToken.getStore() });
+    const pointerHooks = createPointerHooks({ currentCall: () => callToken.getStore(), highlight: activeHighlight });
     tools.setPointerActionHooks(pointerHooks);
     const listed = [CONNECT_TOOL, DISCONNECT_TOOL, ...toolList.map((tool) => toMcpTool(loaded.utils.z, tool))];
     prepared = { ...loaded, tools, config, toolList, listed, pointerHooks, byName: new Map(toolList.map((tool) => [tool.schema.name, tool])) };
@@ -1188,7 +1240,9 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
     if (name === DISCONNECT_TOOL.name) {
       if (!connection)
         return textResult('### Not connected\nThere was no connection to end.');
-      const outcome = await connection.disconnect();
+      // Admission closes before the first await (the connection's state and the highlight's gate), and
+      // the still-open pages are asked to hide just before the transport closes, which does not wait for it.
+      const outcome = await connection.disconnect({ beforeTeardown: activeHighlight ? () => activeHighlight.clearAll() : undefined });
       if (outcome.status === 'not_connected')
         return textResult('### Not connected\nThere was no connection to end.');
       return textResult('### Disconnected\nThe connection is closed and the relay stopped. Chrome\'s extension detaches when it sees that; this server cannot confirm the detach itself. All tabs stay open. A new browser_connect needs a new approval.');
@@ -1257,6 +1311,15 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
         }
       }
     }
+    // The highlight's own waits come before the last checks below, never between them and the call: switching it off
+    // hides what may be drawn, and a capture first hides any ring in its tab, holding new ones off until it returns.
+    await syncHighlightPreference();
+    const capturePage = name === 'browser_take_screenshot' ? (target ? target.tab.page : tabForGuard?.page) : null;
+    const cleared = capturePage && activeHighlight ? await activeHighlight.clearForCapture(capturePage) : null;
+    const refused = (result) => {
+      cleared?.release();
+      return result;
+    };
     // All of that was asked about tabForGuard, and asking takes time. If the owner or the page closes that tab
     // meanwhile, upstream makes a neighbour current (pinned coreBundle.js, Context._onPageClosed), and a page tool
     // takes whichever tab is current when it starts (Context.ensureTab, which waits for no event once the tab has
@@ -1264,15 +1327,17 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
     // Only explicit tab management may change this selection. Check before a failed frame's advice to retry,
     // which would otherwise act in the neighbour.
     if (name !== 'browser_tabs' && (await currentTab(backend)) !== tabForGuard)
-      return errorResult('BROWSER_TAB_CHANGED: the tab this call was checked for closed or stopped being current while the host was being asked. Nothing was done, in it or in the tab current now. Take a fresh browser_snapshot before acting again.');
+      return refused(errorResult('BROWSER_TAB_CHANGED: the tab this call was checked for closed or stopped being current while the host was being asked. Nothing was done, in it or in the tab current now. Take a fresh browser_snapshot before acting again.'));
     if (frameError)
-      return errorResult(frameError.message);
+      return refused(errorResult(frameError.message));
     if (connection.diagnostic !== attempt)
-      return errorResult('BROWSER_CONNECTION_CHANGED: The earlier connection ended while this call was being checked. Nothing was done. Take a fresh browser_snapshot after approval before acting.');
+      return refused(errorResult('BROWSER_CONNECTION_CHANGED: The earlier connection ended while this call was being checked. Nothing was done. Take a fresh browser_snapshot after approval before acting.'));
     if (attempt?.terminal)
-      return errorResult('BROWSER_CONNECTION_LOST: The connection began closing while this call was being checked. Nothing was done. Call browser_connect for a new approval, then take a fresh browser_snapshot.');
+      return refused(errorResult('BROWSER_CONNECTION_LOST: The connection began closing while this call was being checked. Nothing was done. Call browser_connect for a new approval, then take a fresh browser_snapshot.'));
     if (connection.state !== 'ready')
-      return errorResult(connection.refusal());
+      return refused(errorResult(connection.refusal()));
+    // Nothing is awaited from the checks above to backend.callTool.
+    activeHighlight?.open();
     const mark = guard.blockSeq;
     const deliveryMark = rt.pointerHooks.deliveryMark();
     const browserContext = connection.context();
@@ -1290,6 +1355,7 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
       result = errorResult(String(error));
     } finally {
       browserContext.off('page', rememberPage);
+      cleared?.release();
     }
     // Upstream can return observed data even after loss during settling, including
     // a Result alongside an Error. Keep both through the ordinary output checks.
@@ -1326,6 +1392,10 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
     // ended (a click that ended has a verdict), whatever opened then and whether it is still open now.
     const noVerdict = name === 'browser_click' && !result.isError && !deliveries.length;
     result = withDeliveryNotes(name, result, after ? deliveries.map((entry) => ({ ...entry, detail: '', failure: '' })) : deliveries, noVerdict);
+    // Only an image the call returns can show a ring.
+    const highlightNote = (result.content || []).some((part) => part.type === 'image') ? captureNote(cleared) : '';
+    if (highlightNote && !after && !(loss && target?.attempted))
+      result = { ...result, content: [...(result.content || []), { type: 'text', text: highlightNote }] };
     const blocked = guardBlocksSince(guard, mark);
     if (blocked.length) {
       const lines = blocked.map((entry) => `- ${entry.method} ${entry.where}: ${entry.block}`);
@@ -1347,7 +1417,7 @@ export function createServerCore({ loadRuntime, guardEnvironment, clientName = '
   }
 
   async function shutdown() {
-    await connection?.shutdown();
+    await connection?.shutdown({ beforeTeardown: activeHighlight ? () => activeHighlight.clearAll() : undefined });
   }
 
   return { listTools, callTool, shutdown, get connection() { return connection; }, get guard() { return guard; }, runtime };

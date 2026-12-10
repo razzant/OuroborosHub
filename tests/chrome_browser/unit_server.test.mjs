@@ -18,6 +18,7 @@ import { argumentRefusal, createServerCore, describePrivateFiles, describeSavedB
 import { MAX_DOCUMENT_ADDRESSES } from '../../skills/chrome_browser/lib/connection.mjs';
 import { DOWNLOAD_MAX_BYTES, MAX_BEGINS, MAX_CHAINS, MAX_RESPONSES, RESPONSE_STAGE_PATTERN } from '../../skills/chrome_browser/lib/download.mjs';
 import { actionFailedInputMessage, noVerdictInputMessage, unconfirmedInputMessage, unverifiedInputMessage } from '../../skills/chrome_browser/lib/input.mjs';
+import { writeClickHighlightPreference } from '../../skills/chrome_browser/lib/highlight.mjs';
 
 requirePinnedInstall();
 const TOKEN = 'e'.repeat(64);
@@ -59,7 +60,7 @@ test.afterEach(async () => {
 });
 
 // A server with the host's guard (the mock's table) and an owner who approved in a stand-in Chrome.
-async function connected({ decide = refuseForbidden, tabs = [{ id: TAB, url: `${ALLOWED}/start`, title: 'Start', windowId: 1, index: 0, active: true }], refuseAttach, guardDelayMs = 0, prepare, onCommand, answer, downloadSettleMs, transportMaxChars } = {}) {
+async function connected({ decide = refuseForbidden, tabs = [{ id: TAB, url: `${ALLOWED}/start`, title: 'Start', windowId: 1, index: 0, active: true }], refuseAttach, guardDelayMs = 0, prepare, onCommand, answer, downloadSettleMs, transportMaxChars, highlight, env } = {}) {
   const world = {};
   const guard = await startMockGuard({ token: TOKEN, decide: (message) => decide(message, world), delayMs: guardDelayMs });
   cleanups.push(() => guard.close());
@@ -69,6 +70,8 @@ async function connected({ decide = refuseForbidden, tabs = [{ id: TAB, url: `${
     framePreparer: { prepare: async (page) => { await prepare?.(page, world); return { prepared: false }; } },
     ...(downloadSettleMs ? { downloadSettleMs } : {}),
     ...(transportMaxChars ? { transportMaxChars } : {}),
+    ...(highlight !== undefined ? { highlight } : {}),
+    ...(env !== undefined ? { env } : {}),
   });
   cleanups.push(() => core.shutdown());
   const link = textOf(await core.callTool('browser_connect')).split('\n').find((line) => line.startsWith('chrome-extension://'));
@@ -3521,4 +3524,368 @@ test('navigation is bounded under the host\'s default tool timeout, and upstream
   assert.equal(config.timeouts.action, 5000);
   const { core } = await connected();
   assert.equal(core.connection.backend()._context.currentTab().navigationTimeoutOptions.timeout, NAVIGATION_TIMEOUT_MS, 'the tab uses it');
+});
+
+test('click highlight server wiring: clearForCapture on active tab and tabHandle, withheld captureNote suppression, disconnect/shutdown clearAll, and env toggle', async () => {
+  const events = [];
+  let nextClean = true;
+  const fakeHighlight = {
+    open: () => events.push('open'),
+    onDispatch: () => events.push('dispatch'),
+    clearAll: async () => events.push('clearAll'),
+    clearForCapture: async (page) => {
+      events.push(`clearForCapture:${page._guid}`);
+      return {
+        clean: nextClean,
+        box: nextClean ? null : { left: 10, top: 20, width: 100, height: 40 },
+        release: () => events.push(`release:${page._guid}`),
+      };
+    },
+  };
+  const secondTab = 8;
+  const { core, call, chrome } = await connected({
+    highlight: fakeHighlight,
+    answer: screenshots,
+    tabs: [
+      { id: TAB, url: `${ALLOWED}/one`, title: 'One', windowId: 1, index: 0, active: true },
+      { id: secondTab, url: `${ALLOWED}/two`, title: 'Two', windowId: 1, index: 1, active: false },
+    ],
+  });
+  const tabs = core.connection.backend()._context.tabs();
+  assert.equal(tabs.length, 2);
+  const guid1 = tabs[0].page._guid;
+  const guid2 = tabs[1].page._guid;
+  const handle2 = `tab-${guid2.slice('page@'.length)}`;
+
+  // Tool count stays 25
+  assert.equal((await core.listTools()).tools.length, 25);
+
+  // Active-tab screenshot clears and releases tab 1; clean capture adds no highlight note
+  const shot1 = await call('browser_take_screenshot', {});
+  assert.equal(shot1.isError, undefined, textOf(shot1));
+  assert.ok(events.includes('open'));
+  assert.ok(events.includes(`clearForCapture:${guid1}`));
+  assert.ok(events.includes(`release:${guid1}`));
+  assert.doesNotMatch(textOf(shot1), /Agent click highlight/);
+
+  // Unclean tabHandle screenshot clears tab 2 (not tab 1) and attaches captureNote
+  events.length = 0;
+  nextClean = false;
+  const shot2 = await call('browser_take_screenshot', { tabHandle: handle2 });
+  assert.equal(shot2.isError, undefined, textOf(shot2));
+  assert.ok(events.includes(`clearForCapture:${guid2}`));
+  assert.ok(!events.includes(`clearForCapture:${guid1}`), 'tabHandle clears the named tab, not current');
+  assert.ok(events.includes(`release:${guid2}`));
+  assert.match(textOf(shot2), /### Agent click highlight/);
+
+  // Withheld screenshot output suppresses captureNote
+  const forbiddenShot = await connected({
+    highlight: fakeHighlight,
+    answer: screenshots,
+    decide: (message) => {
+      if ('armed' in message)
+        return CURRENT_HOST_ARMING;
+      if (message.url?.includes('forbidden.example'))
+        return { block: 'REFUSED_BY_HOST: forbidden' };
+      return { block: '' };
+    },
+    onCommand: (w, method, params) => {
+      if (method === 'chrome.debugger.sendCommand' && params[1] === 'Page.captureScreenshot')
+        w.chrome.navigation(TAB, [`${FORBIDDEN}/secret`]);
+    },
+  });
+  nextClean = false;
+  const withheld = await forbiddenShot.call('browser_take_screenshot', {});
+  assert.equal(withheld.isError, true);
+  assert.match(textOf(withheld), /REFUSED_BY_HOST: forbidden/);
+  assert.doesNotMatch(textOf(withheld), /Agent click highlight/, 'captureNote is suppressed when output is withheld');
+
+  // A result with no image gets no highlight note, even when the ring could not be confirmed hidden: here Chrome
+  // answers the capture with an error after the fence ran.
+  {
+    const failing = await connected({
+      highlight: fakeHighlight,
+      answer: (method, params, tabId) => (method === CAPTURE ? new Error('capture failed') : screenshots(method, params, tabId)),
+    });
+    events.length = 0;
+    nextClean = false;
+    const noImageShot = await failing.call('browser_take_screenshot', {});
+    assert.ok(events.some((event) => event.startsWith('clearForCapture:')), 'the fence ran');
+    assert.equal(noImageShot.isError, true, textOf(noImageShot));
+    assert.deepEqual(imagesOf(noImageShot), []);
+    assert.doesNotMatch(textOf(noImageShot), /Agent click highlight/);
+    nextClean = true;
+  }
+
+  // browser_disconnect calls clearAll before closing
+  events.length = 0;
+  const disc = await call('browser_disconnect');
+  assert.match(textOf(disc), /### Disconnected/);
+  assert.ok(events.includes('clearAll'));
+
+  // shutdown calls clearAll when connected
+  events.length = 0;
+  await forbiddenShot.core.shutdown();
+  assert.ok(events.includes('clearAll'));
+
+  // Paired non-tautological toggle checks: prove the spy actually runs when enabled,
+  // stays at 0 when disabled via env or persistent OUROBOROS_SKILL_STATE_DIR/config.json,
+  // respects env precedence over config.json, and syncs live mid-session without reconnect.
+  const makeSpyHandle = (pageGuid) => {
+    let showCalls = 0;
+    let hideCalls = 0;
+    const frame = {
+      existingContext: () => ({
+        evaluate: async () => {
+          hideCalls += 1;
+          return { hidden: true };
+        },
+      }),
+    };
+    const page = { guid: pageGuid, mainFrame: () => frame, on: () => {} };
+    const handle = {
+      _page: page,
+      _frame: frame,
+      evaluateInUtility: async () => {
+        showCalls += 1;
+        return { drawn: true, box: { left: 10, top: 20, width: 100, height: 40 } };
+      },
+    };
+    return {
+      handle,
+      get showCalls() { return showCalls; },
+      get hideCalls() { return hideCalls; },
+    };
+  };
+
+  // 1) Default enabled (empty env): spy MUST be invoked
+  {
+    const enabled = await connected({ env: {} });
+    const rt = await enabled.core.runtime();
+    const spy = makeSpyHandle('page@toggle-default');
+    rt.pointerHooks.onDispatch(spy.handle, {}, { name: 'click' }, { x: 15, y: 25 }, Promise.resolve());
+    await waitFor(() => spy.showCalls === 1, 'default highlight draws on click');
+  }
+
+  // 2) The env toggle switches it off (every spelling is parseHighlightEnv's, checked in unit_highlight)
+  {
+    const disabled = await connected({ env: { OUROBOROS_CHROME_CLICK_HIGHLIGHT: '0' } });
+    const rt = await disabled.core.runtime();
+    const spy = makeSpyHandle('page@toggle-env-0');
+    rt.pointerHooks.onDispatch(spy.handle, {}, { name: 'click' }, { x: 15, y: 25 }, Promise.resolve());
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(spy.showCalls, 0, 'OUROBOROS_CHROME_CLICK_HIGHLIGHT=0 must suppress highlight');
+  }
+
+  // 3) Persistent OUROBOROS_SKILL_STATE_DIR/config.json disables highlight on the Connect tools launch path
+  const stateDir = scratchDir('server-highlight-state');
+  writeClickHighlightPreference(false, { OUROBOROS_SKILL_STATE_DIR: stateDir });
+  {
+    const configOff = await connected({ env: { OUROBOROS_SKILL_STATE_DIR: stateDir } });
+    const rt = await configOff.core.runtime();
+    const spy = makeSpyHandle('page@toggle-config-off');
+    rt.pointerHooks.onDispatch(spy.handle, {}, { name: 'click' }, { x: 15, y: 25 }, Promise.resolve());
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(spy.showCalls, 0, 'config.json clickHighlight=false suppresses highlight');
+  }
+
+  // 4) Explicit env=1 overrides config.json clickHighlight=false
+  {
+    const envOverrides = await connected({ env: { OUROBOROS_SKILL_STATE_DIR: stateDir, OUROBOROS_CHROME_CLICK_HIGHLIGHT: '1' } });
+    const rt = await envOverrides.core.runtime();
+    const spy = makeSpyHandle('page@toggle-env-override');
+    rt.pointerHooks.onDispatch(spy.handle, {}, { name: 'click' }, { x: 15, y: 25 }, Promise.resolve());
+    await waitFor(() => spy.showCalls === 1, 'OUROBOROS_CHROME_CLICK_HIGHLIGHT=1 overrides config.json false');
+  }
+
+  // 5) Live mid-session toggle via config.json (setup.mjs highlight off -> on) takes effect on next tool call
+  {
+    const liveDir = scratchDir('server-highlight-live');
+    const live = await connected({ env: { OUROBOROS_SKILL_STATE_DIR: liveDir } });
+    const rt = await live.core.runtime();
+    const spy = makeSpyHandle('page@toggle-live');
+
+    rt.pointerHooks.onDispatch(spy.handle, {}, { name: 'click' }, { x: 15, y: 25 }, Promise.resolve());
+    await waitFor(() => spy.showCalls === 1, 'live session starts enabled');
+
+    writeClickHighlightPreference(false, { OUROBOROS_SKILL_STATE_DIR: liveDir });
+    await live.call('browser_tabs', { action: 'list' });
+    assert.ok(spy.hideCalls >= 1, 'turning highlight off mid-session clears active ring');
+    rt.pointerHooks.onDispatch(spy.handle, {}, { name: 'click' }, { x: 15, y: 25 }, Promise.resolve());
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(spy.showCalls, 1, 'disabled mid-session skips subsequent clicks');
+
+    writeClickHighlightPreference(true, { OUROBOROS_SKILL_STATE_DIR: liveDir });
+    await live.call('browser_tabs', { action: 'list' });
+    rt.pointerHooks.onDispatch(spy.handle, {}, { name: 'click' }, { x: 15, y: 25 }, Promise.resolve());
+    await waitFor(() => spy.showCalls === 2, 're-enabled mid-session resumes highlighting');
+  }
+});
+
+test('click highlight waits come before the last tab and connection checks, and disconnect closes admission and starts closing the transport without waiting for its cleanup', async () => {
+  const KEY_EVENT = 'Input.dispatchKeyEvent';
+  const reached = ({ chrome }, mark, method) => chrome.commands.slice(mark).filter((command) => command.params?.[1] === method).map((command) => command.params[0].tabId);
+
+  // A capture fence that takes long enough for the owner to close the checked tab: the screenshot is refused with
+  // nothing captured (not the neighbour's image), and the fence is released.
+  {
+    let world;
+    const released = [];
+    const fence = {
+      open: () => {},
+      onDispatch: () => {},
+      clearAll: async () => {},
+      clearForCapture: async (page) => {
+        await closeTab(world, TAB);
+        return { clean: true, box: null, release: () => released.push(page._guid) };
+      },
+    };
+    world = await withNeighbour(`${ALLOWED}/neighbour`, { highlight: fence, answer: screenshots });
+    const mark = world.chrome.commands.length;
+    const shot = await world.call('browser_take_screenshot', {});
+    assert.equal(shot.isError, true, textOf(shot));
+    assert.match(textOf(shot), /^### Error\nBROWSER_TAB_CHANGED: .*Nothing was done/);
+    assert.deepEqual(reached(world, mark, 'Page.captureScreenshot'), [], 'no tab was captured');
+    assert.equal(released.length, 1, 'the fence is released on the early return');
+  }
+
+  // Switching the highlight off hides the drawn ring first; the owner closes the checked tab during that hide. The key
+  // is not sent, to the closed tab or to the neighbour that became current.
+  {
+    const stateDir = scratchDir('server-highlight-off-race');
+    let world;
+    let hides = 0;
+    const frame = {
+      existingContext: () => ({
+        evaluate: async () => {
+          hides += 1;
+          await closeTab(world, TAB);
+          return { hidden: true };
+        },
+      }),
+    };
+    const page = { guid: 'page@off-race', mainFrame: () => frame, on: () => {} };
+    world = await withNeighbour(`${ALLOWED}/neighbour`, { env: { OUROBOROS_SKILL_STATE_DIR: stateDir } });
+    const rt = await world.core.runtime();
+    rt.pointerHooks.onDispatch({ _page: page, _frame: frame, evaluateInUtility: async () => ({ drawn: true, box: { left: 1, top: 1, width: 10, height: 10 } }) }, {}, { name: 'click' }, { x: 5, y: 5 }, Promise.resolve());
+    await new Promise((r) => setTimeout(r, 10));
+    writeClickHighlightPreference(false, { OUROBOROS_SKILL_STATE_DIR: stateDir });
+    const mark = world.chrome.commands.length;
+    const pressed = await world.call('browser_press_key', { key: 'a' });
+    assert.equal(hides, 1, 'the drawn ring was hidden as the setting changed');
+    assert.match(textOf(pressed), /^### Error\nBROWSER_TAB_CHANGED: .*Nothing was done/);
+    assert.deepEqual(reached(world, mark, KEY_EVENT), [], 'the key reached no tab');
+  }
+
+  // browser_disconnect: the highlight's cleanup is called once, synchronously, with admission already closed and the
+  // pages still reachable; the transport's closing starts at once and does not wait for that cleanup, even one that
+  // never settles. A call that was in flight on this connection ends with the transport, not after a hide budget.
+  {
+    const order = [];
+    const seen = [];
+    let world;
+    const stuck = {
+      open: () => {},
+      onDispatch: () => {},
+      clearForCapture: async () => ({ clean: true, box: null, release: () => {} }),
+      clearAll: () => {
+        order.push('clearAll');
+        seen.push({ state: world.core.connection.state, contextAlive: Boolean(world.core.connection._context), backendAlive: Boolean(world.core.connection._backend) });
+        return new Promise(() => {});
+      },
+    };
+    world = await connected({ highlight: stuck });
+    const backend = world.core.connection.backend();
+    const dispose = backend.dispose.bind(backend);
+    backend.dispose = () => { order.push('dispose'); return dispose(); };
+    // A navigation Chrome accepts and never commits: browser_navigate stays in flight on this connection.
+    world.chrome.onNextNavigate(TAB, () => {});
+    const inFlight = world.call('browser_navigate', { url: `${ALLOWED}/never` });
+    await waitFor(() => world.chrome.cdp('Page.navigate').length === 1, 'the navigation to reach Chrome');
+    const mark = world.chrome.commands.length;
+    const started = Date.now();
+    const disconnecting = world.call('browser_disconnect');
+    await waitFor(() => order.length >= 2, 'the cleanup and the transport closing');
+    assert.deepEqual(order.slice(0, 2), ['clearAll', 'dispose'], 'the cleanup is called first; the transport closing starts while it is still pending (it never settles)');
+    assert.deepEqual(seen[0], { state: 'closed', contextAlive: true, backendAlive: true }, 'admission closed, pages still reachable when the cleanup is called');
+    const meanwhile = await world.call('browser_press_key', { key: 'a' });
+    assert.match(textOf(meanwhile), /BROWSER_DISCONNECTED/);
+    assert.deepEqual(reached(world, mark, KEY_EVENT), []);
+    const within = (promise, what) => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error(`${what} waited for the cleanup`)), 2_000).unref())]);
+    assert.match(textOf(await within(disconnecting, 'browser_disconnect')), /### Disconnected/);
+    const ended = await within(inFlight, 'the in-flight call');
+    assert.equal(ended.isError, true, textOf(ended));
+    assert.ok(Date.now() - started < 900, `the in-flight call ended with the transport, within the hide budget (${Date.now() - started} ms)`);
+    // A browser_connect after it is given a new link at once, whose approval connects.
+    const next = textOf(await within(world.call('browser_connect'), 'browser_connect'));
+    assert.match(next, /^### Approval needed\nThe previous connection ended: BROWSER_DISCONNECTED/);
+    const link = next.split('\n').find((line) => line.startsWith('chrome-extension://'));
+    assert.ok(link && link !== world.link, 'a new link');
+    const chrome = await connectFakeChrome(runtime.utils.ws, new URL(link).searchParams.get('mcpRelayUrl'), { tabs: [{ id: TAB, url: `${ALLOWED}/start`, title: 'Start', windowId: 1, index: 0, active: true }] });
+    cleanups.push(async () => chrome.close());
+    await waitFor(() => ['ready', 'closed'].includes(world.core.connection.state), 'the new approval');
+    assert.equal(world.core.connection.state, 'ready', world.core.connection.reason);
+  }
+
+  // A cleanup that throws or rejects breaks neither browser_disconnect nor shutdown, and leaves no unhandled rejection.
+  {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(String(reason?.message || reason));
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      for (const [how, clearAll] of [
+        ['throws', () => { throw new Error('cleanup threw'); }],
+        ['rejects', () => Promise.reject(new Error('cleanup rejected'))],
+      ]) {
+        let calls = 0;
+        const failing = {
+          open: () => {},
+          onDispatch: () => {},
+          clearForCapture: async () => ({ clean: true, box: null, release: () => {} }),
+          clearAll: () => { calls += 1; return clearAll(); },
+        };
+        const viaDisconnect = await connected({ highlight: failing });
+        assert.match(textOf(await viaDisconnect.call('browser_disconnect')), /### Disconnected/, `disconnect when the cleanup ${how}`);
+        assert.equal(viaDisconnect.core.connection.state, 'closed');
+        const viaShutdown = await connected({ highlight: failing });
+        await viaShutdown.core.shutdown();
+        assert.equal(viaShutdown.core.connection.state, 'closed', `shutdown when the cleanup ${how}`);
+        assert.equal(calls, 2);
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      assert.deepEqual(unhandled, []);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  }
+
+  // The transport's own closing is still waited for: a browser_connect and a shutdown made while backend.dispose has
+  // not finished both end only after it.
+  {
+    let finishDispose;
+    const quick = {
+      open: () => {},
+      onDispatch: () => {},
+      clearForCapture: async () => ({ clean: true, box: null, release: () => {} }),
+      clearAll: async () => {},
+    };
+    const world = await connected({ highlight: quick });
+    const backend = world.core.connection.backend();
+    const dispose = backend.dispose.bind(backend);
+    backend.dispose = () => new Promise((resolve) => { finishDispose = () => resolve(dispose()); });
+    const disconnecting = world.call('browser_disconnect');
+    await waitFor(() => finishDispose, 'the transport closing to start');
+    let reconnected = false;
+    const reconnecting = world.call('browser_connect').then((result) => { reconnected = true; return result; });
+    let shutDown = false;
+    const shutting = world.core.shutdown().then(() => { shutDown = true; });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(reconnected, false, 'browser_connect waits for the transport closing');
+    assert.equal(shutDown, false, 'shutdown waits for the transport closing it overlaps');
+    finishDispose();
+    await shutting;
+    assert.match(textOf(await disconnecting), /### Disconnected/);
+    await reconnecting;
+    assert.equal(reconnected, true);
+  }
 });
