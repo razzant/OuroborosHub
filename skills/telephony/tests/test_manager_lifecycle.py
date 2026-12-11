@@ -332,7 +332,8 @@ def test_a_limit_on_a_call_with_a_peer_writes_exactly_one_history_row(tmp_path, 
     reason, _, direction = limit.partition(":")
     monkeypatch.setattr(mgr, "MEDIA_TIMEOUT_SECONDS", 0.4 if reason == "media_timeout" else 60)
     notices = {"time_limit": "[Phone line notice] The line hung up at its time limit.",
-               "media_timeout": "[Phone line notice] No sound from the line for a minute: it hung up."}
+               # the current notice: the line names the cause it saw, not "the line" generally
+               "media_timeout": "[Phone line notice] The line hung up after a minute with no expected incoming audio packets."}
 
     async def scenario():
         hub = await LoopbackHubServer().start()
@@ -369,7 +370,8 @@ def test_a_limit_on_a_call_with_a_peer_writes_exactly_one_history_row(tmp_path, 
             assert m.active is None and call.peer.closed and hub.active_peers == set()
             assert leg.hangups == [reason]
             if reason in notices:
-                assert any(c.get("text") == notices[reason] for c in hub.contexts), hub.contexts
+                assert [c.get("text") for c in hub.contexts if c.get("text") == notices[reason]] == [notices[reason]], \
+                    hub.contexts
         finally:
             gate[1].set()
             if incoming is not None:

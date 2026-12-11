@@ -260,19 +260,38 @@ def test_only_an_unbroken_run_of_one_allowed_source_is_followed():
 
 
 def test_the_call_allows_its_own_sip_addresses_and_trusted_hosts_only():
+    """A call the line placed follows media from the addresses its own completed negotiation named (where its INVITE
+    went and its answers come from) and from the provider's trusted hosts, and from nowhere else. The registrar's
+    address is allowed by that call's negotiation, not by being the registrar or a local address: before the answer
+    no media source is followed but a trusted host."""
+
     async def scenario():
         node = await FakeNode.start()
         ua = await make_line(node, trusted_sources=("203.0.113.0/28",))
         try:
             facts = {}
-            for name, source in (("stranger", ("198.51.100.77", 5004)), ("trusted", ("203.0.113.9", 7000)),
-                                 ("dialog_peer", ("198.18.0.7", 7002)), ("registrar", ("127.0.0.1", 7004))):
-                call, _ = await answered_call(node, ua, *LABEL)
-                if name == "dialog_peer":
-                    call.peer_ips.add("198.18.0.7")  # where this call's SIP came from (no trusted host)
+            # (name, RTP source, whether the far end has answered yet)
+            for name, source, answered in (("stranger", ("198.51.100.77", 5004), True),
+                                           ("trusted", ("203.0.113.9", 7000), True),
+                                           ("registrar_before_answer", ("127.0.0.1", 7004), False),
+                                           ("registrar", ("127.0.0.1", 7004), True)):
+                call = await ua.dial("+15550001001", on_event=lambda *a: None)
+                invite, addr = await node.expect("INVITE")
+                if answered:
+                    node.reply(invite, addr, 200, extra=[("Contact", f"<sip:far@127.0.0.1:{node.port}>")],
+                               body=sdp(*LABEL).encode())
+                    await node.expect("ACK")
+                    await asyncio.sleep(0.03)
+                    assert call.state == "answered"
+                else:
+                    assert call.state != "answered"
                 for _ in range(LATCH_PACKETS * 2):
                     call.rtp.datagram_received(packet(), source)
                 facts[name] = call.rtp.remote == source
+                if not answered:
+                    node.reply(invite, addr, 200, extra=[("Contact", f"<sip:far@127.0.0.1:{node.port}>")],
+                               body=sdp(*LABEL).encode())
+                    await node.expect("ACK")
                 hangup = asyncio.ensure_future(call.hangup())
                 bye, addr = await node.expect("BYE")
                 node.reply(bye, addr, 200)
@@ -284,4 +303,4 @@ def test_the_call_allows_its_own_sip_addresses_and_trusted_hosts_only():
             node.close()
 
     facts = run(scenario())
-    assert facts == {"stranger": False, "trusted": True, "dialog_peer": True, "registrar": True}, facts
+    assert facts == {"stranger": False, "trusted": True, "registrar_before_answer": False, "registrar": True}, facts
