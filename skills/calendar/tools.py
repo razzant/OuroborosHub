@@ -11,6 +11,7 @@ import ops
 import links
 import conflicts as conflict_ops
 import reminders as rem
+import google_host
 from model import (
     AVAIL_BUSY, AVAIL_FREE, AVAIL_SOFT, MAX_EVENTS, MAX_WINDOW_DAYS, PROVIDER_GOOGLE,
     PROVIDER_LOCAL, REMINDERS_DEFAULT, SCOPES, SECRET_KEYS, SCOPE_FOLLOWING, SCOPE_THIS, VISIBILITY_HIDDEN, VISIBILITY_SHOWN,
@@ -19,7 +20,7 @@ from model import (
     parse_stored, parse_working_hours, tz_name, has_recurrence,
 )
 from providers import Providers
-from accounts import connect_google, reload_google, reload_yandex, _public_base
+from accounts import connect_google, reload_google, reload_yandex, withdraw_account, _public_base
 from store import Store
 
 CONFIRM_MESSAGE = "Это предварительный просмотр. Если действие входит в разовое или постоянное поручение, примени его с confirm=true; при неясности уточни у владельца."
@@ -46,8 +47,7 @@ class Context:
 
     def occurrences(self, start: datetime, end: datetime, calendar_ids: Optional[Sequence[str]] = None,
                     include_hidden: bool = True, strict: bool = False, failed=None) -> List[Dict[str, Any]]:
-        rows = self.store.window(start, end, calendar_ids, include_hidden=include_hidden, owner_tz=self.tz)
-        return ops.expand(rows, start, end, self.store.exceptions_for, owner_tz=self.tz, strict=strict, failed=failed)
+        return ops.expand_window(self.store, start, end, calendar_ids, include_hidden, self.tz, strict, failed)
 
     def resolve_calendars(self, spec: Any) -> Tuple[List[str], str]:
         """Names, aliases, ids, provider words, 'all', 'busy_set', 'default' → ordered calendar ids."""
@@ -182,18 +182,31 @@ def cal_status(ctx: Context, **kwargs) -> str:
     if ctx.providers.yandex_error:
         next_steps.append(ctx.providers.yandex_error)
     import providers_google as gp
+    sign_in = google_host.sign_in_kind(ctx.providers)   # ouroboros | skill | unreachable: who holds Google sign-ins
+    refused = (st.get_setting(google_host.REFUSED) or {}) if sign_in != 'skill' else {}
     for a in accounts:
         if a["provider"] == PROVIDER_LOCAL:
             account_details[a['id']] = {'capabilities': {'create': True, 'update': True, 'delete': True, 'sharing': False}}
             continue
         adapter = ctx.providers.adapter_for(a["id"])   # fills providers.errors with the concrete reason when there is none
+        not_moved = (refused.get(a['id'].split(':', 1)[-1]) or {}).get('reason') if a['provider'] == PROVIDER_GOOGLE else None
+        if not_moved in (google_host.UNCONFIRMED, 'account_disconnected') or isinstance(adapter, google_host.HostGoogleAdapter):
+            not_moved = None  # the adapter error describes the hold; it is not a working legacy sign-in
         account_details[a['id']] = {'capabilities': adapter.calendar_capabilities() if adapter and hasattr(adapter, 'calendar_capabilities') else None,
-                                    'server_url': getattr(adapter, 'server_url', '') if adapter else ''}
+                                    'server_url': getattr(adapter, 'server_url', '') if adapter else '',
+                                    **({'sign_in': 'ouroboros'} if google_host.held_by_host(ctx.providers, a['id']) else {}),
+                                    **({'handover_refused': not_moved} if not_moved else {})}
         reason = ctx.providers.errors.get(a["id"])
         if reason:
             next_steps.append(f"{a['alias'] or a['id']}: адаптер недоступен — {reason}")
         elif a["status"] != "ok":
             next_steps.append(f"{a['alias'] or a['id']}: {a['status']} — {a.get('last_error') or ''}".strip())
+        if a["provider"] == PROVIDER_GOOGLE and a["status"] == "auth_failed" and google_host.held_by_host(ctx.providers, a["id"]):
+            next_steps.append(f"{a['alias'] or a['id']}: записи, не ушедшие из-за входа, сохранены в очереди; "
+                              'после повторного входа на карточке они уходят сами')
+        if not_moved:
+            next_steps.append(f"{a['alias'] or a['id']}: Calendar could not move this Google account to Ouroboros's sign-in "
+                              f"({not_moved}); it keeps its own sign-in and is offered again at the next start")
     sync_warnings = {c['id']: st.get_sync_state(c['id']).get('last_error') or '' for c in cals}
     next_steps.extend(f"{c['name']}: {sync_warnings[c['id']]}" for c in cals if sync_warnings[c['id']])
     if counts.get("conflict"):
@@ -213,7 +226,7 @@ def cal_status(ctx: Context, **kwargs) -> str:
         "weekday": WEEKDAY_LABELS[now.weekday()],
         "accounts": [{"id": a["id"], "provider": a["provider"], "alias": a["alias"], "status": a["status"], "last_sync": a.get("last_sync"),
                       'login': a.get('login') or '', **account_details.get(a['id'], {}),
-                      "last_error": (a.get("last_error") or "")[:160],
+                      "last_error": (a.get("last_error") or "")[:1200],   # the host's sign-in sentence and Calendar's note fit whole
                       **({"adapter_error": ctx.providers.errors[a["id"]][:160], 'status': 'unavailable',
                           'last_error': ctx.providers.errors[a['id']][:160]} if ctx.providers.errors.get(a["id"]) else {})} for a in accounts],
         "calendars": [{"id": c["id"], "name": c["name"], "account_id": c["account_id"], "provider": c["provider"], "writable": bool(c["writable"]),
@@ -232,7 +245,8 @@ def cal_status(ctx: Context, **kwargs) -> str:
         "settings": {"working_hours": st.get_setting("working_hours") or "09:00-19:00", "preferences": st.get_setting("preferences") or "",
                      'public_base_url': st.get_setting('public_base_url') or '', 'full_preferences': 'cal_settings(action=get)',
                      "busy_publish_set": [c["id"] for c in cals if c["role_publish"]]},
-        'connection_options': {'google_client_configured': bool(gp.client_credentials(ctx.secrets)[0]), 'caldav_form': True},
+        'connection_options': {'google_client_configured': bool(gp.client_credentials(ctx.secrets)[0]), 'caldav_form': True,
+                               'google_sign_in': sign_in},
         "companion": ctx.companion_health(),
         "link_issues": st.link_issues(),
         "next_step": next_steps + _companion_secret_gap(ctx),
@@ -259,7 +273,9 @@ def cal_events(ctx: Context, start: str = "", end: str = "", calendars: Any = No
         if row is None or (row.get('deleted_at') and row.get('sync_state') != 'conflict' and row.get('link_state') != links.MISSING):
             return json_dumps({"status": "not_found", "message": f"событие {id} не найдено"})
         try:
-            master, occ = ops.resolve_occurrence(st, row, occ)
+            master, occ = ops.resolve_occurrence(st, row, occ, read_cancelled=True)
+            if not occ and master['id'] != row['id'] and not row.get('master_id'):
+                row, base = master, master['id']   # one date of a series that is still its own kept record: that record
         except ValueError:
             if not occ and row.get('master_id') and row.get('sync_state') in ('conflict', 'failed'):
                 # A failed structural command may leave an old occurrence key.
@@ -271,23 +287,28 @@ def cal_events(ctx: Context, start: str = "", end: str = "", calendars: Any = No
         if row.get('link_group_id'):
             out['link'] = links.inspect(st, master)
         if occ:
-            exception = next((e for e in st.exceptions_for(master["id"]) if e.get("recurrence_id") == occ), None)
+            overrides = ops.series_overrides(st, master['calendar_id'])
+            exception = next((e for e in overrides(master["id"]) if e.get("recurrence_id") == occ), None)
             effective_row = {**master, **exception} if exception else master
-            effective = ops.routine_time(effective_row, exception["start_utc"] if exception else occ, ctx.tz)
+            effective = ops.routine_time(effective_row, exception["start_utc"] if exception and exception.get("start_utc") else occ, ctx.tz)
             failed = {}
             live = [o for o in ops.expand([master], effective - timedelta(minutes=1), effective + timedelta(days=2),
-                                          st.exceptions_for, owner_tz=ctx.tz, strict=True, failed=failed)
+                                          overrides, owner_tz=ctx.tz, strict=True, failed=failed)
                     if o.get("occurrence_start_utc") == occ] if effective else []
             if failed:
                 return json_dumps({'status': 'error', 'events_complete': False, 'unexpanded_series': failed, 'event': out})
             if live:
                 out.update(event_public({**master, **live[0], "id": f"{master['id']}@{occ}"}, ctx.tz, compact=False))
-                out["series_id"] = master["id"]
-            out["occurrence_start"] = iso_local(live[0]["start_utc"], ctx.tz) if live else iso_local(occ, ctx.tz)
+            elif exception and exception.get('status') == 'cancelled':
+                out.update(event_public({**effective_row, 'id': f"{master['id']}@{occ}"}, ctx.tz, compact=False))
+            else:
+                return json_dumps({'status': 'not_found', 'message': 'вхождение отсутствует в расписании'})
+            out['series_id'] = master['id']
+            out['occurrence_start'] = out['start']
         out["assignments"] = [{"calendar_id": m["calendar_id"], "calendar_name": m.get("calendar_name"), "event_id": m["id"],
                                "sync_state": m.get("sync_state")} for m in st.group_masters(row.get("link_group_id") or "")] if row.get("link_group_id") else []
         out["intents"] = [{"kind": i["kind"], "state": i["state"], "attempts": i["attempts"], "result": i.get("result_json")} for i in st.intents_for_event(base)[-5:]]
-        inspection = conflict_ops.inspect(ctx, str(id))
+        inspection = conflict_ops.inspect(ctx, str(id) if occ else base)
         if inspection.get('status') != 'not_conflicted':
             out['conflict'] = inspection
         result = {'status': 'ok', 'event': out}
@@ -480,18 +501,20 @@ def cal_update(ctx: Context, id: str = "", start: str = "", end: str = "", durat
     row = ctx.store.get_event(base)
     if row is None or row.get("deleted_at"):
         return json_dumps({"status": "not_found", "message": f"событие {id} не найдено"})
-    try:
-        ops.resolve_occurrence(ctx.store, row, occ)
-    except ValueError as exc:
-        return json_dumps({"status": "error", "message": str(exc)})
     scope = str(scope or SCOPE_THIS).lower()
     if scope not in SCOPES:
         return json_dumps({"status": "error", "message": "scope: this | following | all"})
+    try:
+        row, occ = ops.addressed(ctx.store, row, occ, scope)   # times, checks and previews of the date that is addressed
+    except ValueError as exc:
+        return json_dumps({"status": "error", "message": str(exc)})
     if has_recurrence(row) and not occ and scope == SCOPE_THIS:
         return json_dumps({"status": "ambiguous", "message": "это повторяющееся событие: укажи id конкретного вхождения (…@дата) для одной даты, "
                                                                 "scope='all' для всей серии или scope='following' с id вхождения — «начиная с этой даты»"})
     if scope == SCOPE_FOLLOWING and not occ and not row.get("master_id"):
         return json_dumps({"status": "error", "message": "scope='following' требует id вхождения (…@дата): с какой даты менять"})
+    if ops.edit_refusal(ctx.store, row, occ, scope):
+        return json_dumps({"status": "error", "message": ops.edit_refusal(ctx.store, row, occ, scope)})
     changes: Dict[str, Any] = {}
     if start or end or duration_min is not None or all_day is not None:
         try:
@@ -538,12 +561,19 @@ def cal_update(ctx: Context, id: str = "", start: str = "", end: str = "", durat
         if result.get('status') == 'argument_required':
             return json_dumps({key: result[key] for key in ('status', 'argument', 'message')})
     if cal_ids is not None:
-        target_row = ctx.store.get_event(result.get("split_master_id") or base) or row
-        result["reassign"] = ops.reassign_event(ctx.store, ctx.providers, target_row, cal_ids)
+        try:
+            target_row = ops.reassign_target(ctx.store, str(id), scope, result.get("split_master_id") or '') or row
+        except ValueError as exc:
+            return json_dumps({"status": "error", "message": str(exc), "assignments": result["assignments"]})
+        result["reassign"] = ops.reassign_event(ctx.store, ctx.providers, target_row, cal_ids, scope=scope,
+                                                address='' if result.get('split_master_id') else str(id))
         result["assignments"] = list(result["assignments"]) + list(result["reassign"]["added"]) \
-            + [{**a, "action": "removed"} for r in result["reassign"]["removed"] for a in r["assignments"]]
+            + [{**a, "action": "removed"} for r in result["reassign"]["removed"] for a in r["assignments"]] \
+            + list(result["reassign"].get("assignments") or [])
     warning = _plan_reminders(ctx)
-    ev = result.get("event") or ctx.store.get_event(base)
+    # The date the command addressed (a received date, also once its calendars made it its own event), not the series.
+    shown = target_row if cal_ids is not None else row
+    ev = result.get("event") or ctx.store.get_event(shown["id"]) or ctx.store.get_event(base)
     statuses = {a["status"] for a in result["assignments"]}
     if (result.get('reassign') or {}).get('failed'):
         statuses.add('failed')
@@ -562,22 +592,20 @@ def cal_delete(ctx: Context, id: str = "", scope: str = SCOPE_THIS, send_updates
     row = ctx.store.get_event(base)
     if row is None or row.get("deleted_at"):
         return json_dumps({"status": "not_found", "message": f"событие {id} не найдено"})
-    try:
-        ops.resolve_occurrence(ctx.store, row, occ)
-    except ValueError as exc:
-        return json_dumps({"status": "error", "message": str(exc)})
     scope = str(scope or SCOPE_THIS).lower()
     if scope not in SCOPES:
         return json_dumps({"status": "error", "message": "scope: this | following | all"})
+    try:
+        row, occ = ops.addressed(ctx.store, row, occ, scope)   # times, checks and previews of the date that is addressed
+    except ValueError as exc:
+        return json_dumps({"status": "error", "message": str(exc)})
     if has_recurrence(row) and not occ and scope == SCOPE_THIS:
         return json_dumps({"status": "ambiguous", "message": "повторяющееся событие: уточни у владельца — удалить только эту дату (id вхождения), "
                                                                 "всё расписание (scope='all') или начиная с даты (scope='following')"})
     if scope == SCOPE_FOLLOWING and not occ and not row.get("master_id"):
         return json_dumps({"status": "error", "message": "scope='following' требует id вхождения (…@дата): с какой даты удалять"})
     if not _bool(confirm):
-        target = ctx.store.get_event(row["master_id"]) if row.get("master_id") else row
-        affected = [{"event_id": m["id"], "calendar_id": m["calendar_id"]}
-                    for m in ops.deletion_targets(ctx.store, target or row)]
+        affected = ops.deletion_preview(ctx.store, row, occ, scope)
         return bounded_result({"status": "needs_confirm", "message": CONFIRM_MESSAGE, "event": event_public(row, ctx.tz),
                                "scope": scope, "affected": affected})
     result = ops.delete_event(ctx.store, ctx.providers, str(id), scope=scope, send_updates=_bool(send_updates))
@@ -605,9 +633,7 @@ def cal_free(ctx: Context, start: str = "", end: str = "", duration_min: int = 6
         cal_ids = [c["id"] for c in ctx.store.list_calendars() if c["role_busy"]]
     failed = {}
     occs = ctx.occurrences(s, e, cal_ids, strict=True, failed=failed) if cal_ids else []
-    with ctx.store._conn() as c:
-        disputed = [r['id'] for r in c.execute("SELECT id,calendar_id FROM events WHERE sync_state='conflict'")
-                    if r['calendar_id'] in cal_ids]
+    disputed = ctx.store.disputed_events(cal_ids)   # conflicts and writes whose outcome is not yet known
     incomplete = bool(failed or disputed)
     hard, soft = ops.busy_intervals(occs)
     wh = parse_working_hours(working_hours or ctx.store.get_setting("working_hours") or "")
@@ -623,7 +649,7 @@ def cal_free(ctx: Context, start: str = "", end: str = "", duration_min: int = 6
         'availability_complete': not incomplete, 'conflict_event_ids': disputed, 'unexpanded_series': failed,
         "sources": cal_ids, "slots": [{"start": iso_local(a, ctx.tz), "end": iso_local(b, ctx.tz)} for a, b in slots],
         "soft_overlaps": soft_hits[:10],
-        'next_step': ('Окна предварительные: сначала проверь конфликтные события через cal_events(id) и ошибки повторений; '
+        'next_step': ('Окна предварительные: сначала проверь через cal_events(id) события с конфликтом или неизвестным исходом записи и ошибки повторений; '
                       'не считай эти окна подтверждённо свободными' if incomplete else
                       'Выбирай окно в рамках разового или постоянного поручения; предложи варианты, когда выбор нужен владельцу. Затем cal_create с confirm=true'),
     })
@@ -841,23 +867,13 @@ def cal_settings(ctx: Context, action: str = "get", calendar_id: str = "", visib
         acc = accounts[0]
         if acc['provider'] == PROVIDER_LOCAL:
             return json_dumps({'status': 'error', 'message': 'Локальный календарь не является внешним подключением; события и настройки сохранены'})
-        with st.transaction() as view:
-            cancelled = view.cancel_intents_for_account(acc["id"])
-            view.delete_account(acc["id"])
-            uncertain = sum(row['state'] == 'uncertain' for row in view.unsettled_account_intents(acc['id']))
-        forgot = False
-        if acc["provider"] == PROVIDER_GOOGLE:
-            import providers_google as gp
-            forgot = gp.forget_account(ctx.state_dir, str(ctx.secrets.get("CALENDAR_TOKEN_KEY") or ""), acc["id"].split(":", 1)[-1])
-        else:
-            from credentials import _mutate_tokens
-            def forget(vault):
-                return vault.pop(acc['id'], None) is not None
-            forgot = _mutate_tokens(ctx.state_dir, str(ctx.secrets.get('CALENDAR_TOKEN_KEY') or ''), forget)
-        ctx.providers = Providers(ctx.secrets, ctx.state_dir)
-        return json_dumps({"status": "updated", "cancelled_intents": cancelled, "uncertain_intents": uncertain, "tokens_dropped": forgot,
-                           "message": f"аккаунт {acc['id']} отключён; ожидавшие команды отозваны: {cancelled}; сохранены черновики и последние подтверждённые снимки; неизвестных результатов: {uncertain};"
-                                      + (" сохранённые токены Google удалены" if forgot else " секрет удаляет владелец")})
+        if google_host.held_by_host(ctx.providers, acc['id']):
+            return json_dumps(google_host.on_card(acc))   # «Disconnect here» on the card; Calendar follows it
+        done = withdraw_account(st, ctx.state_dir, str(ctx.secrets.get('CALENDAR_TOKEN_KEY') or ''), acc)
+        ctx.providers = Providers(ctx.secrets, ctx.state_dir, host=(getattr(ctx.providers, 'google_host', None) or {}).get('host'))
+        return json_dumps({"status": "updated", **done,
+                           "message": f"аккаунт {acc['id']} отключён; ожидавшие команды отозваны: {done['cancelled_intents']}; сохранены черновики и последние подтверждённые снимки; неизвестных результатов: {done['uncertain_intents']};"
+                                      + (" сохранённые токены Google удалены" if done['tokens_dropped'] else " секрет удаляет владелец")})
     if action == "sync_now":
         st.set_setting("sync_requested_at", iso_utc(now_utc()))
         return json_dumps({"status": "accepted", "message": "фоновая синхронизация запрошена; результат — в cal_status через минуту"})

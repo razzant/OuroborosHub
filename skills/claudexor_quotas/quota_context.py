@@ -279,9 +279,14 @@ def _limit_line(row: Dict[str, Any]) -> str:
         parts.append(f"{row['unknown_accounts']} unknown")
     if row.get("applicability_unknown_accounts"):
         parts.append(f"{row['applicability_unknown_accounts']} other accounts: applicability unknown")
-    reset = (row.get("next_reset") or {}).get("at")
-    if reset:
-        parts.append(f"next reported reset {_second(reset)} ({(row['next_reset'] or {}).get('accounts')} accounts)")
+    # The reported (resolved) date, and the forecast's first refill only where it is another time.
+    numeric = row.get("next_reset") or {}
+    factual = row.get("_next_reported") or {} if "_next_reported" in row else numeric
+    if factual.get("at"):
+        parts.append(f"next reported reset {_second(factual['at'])} ({factual.get('accounts')} accounts)")
+    if numeric.get("at") and numeric.get("at") != factual.get("at"):
+        parts.append(f"the forecast's first refill {_second(numeric['at'])} ({numeric.get('accounts')} accounts), "
+                     "its reading's own reset")
     restrictions = row.get("restrictions") or {}
     holds = [f"{k} {(v or {}).get('accounts')}" for k, v in sorted(restrictions.items())
              if k != "account_state_unknown"]
@@ -723,9 +728,10 @@ def snapshot_text(answer: Dict[str, Any], bound: int = MAX_CHARS, byte_bound: in
 
 
 def earliest_reset(answer: Dict[str, Any]) -> Optional[str]:
+    # The snapshot says both the forecast's first refill and the reported date: it is valid until either passes.
     resets = [
-        str((r.get("next_reset") or {}).get("at")) for r in answer.get("groups") or []
-        if (r.get("next_reset") or {}).get("at")
+        str((r.get(name) or {}).get("at")) for r in answer.get("groups") or []
+        for name in ("next_reset", "_next_reported") if (r.get(name) or {}).get("at")
     ]
     # Current monetary/resource facts have cycle boundaries too, and a reset
     # offer's usable grants their expiry (quota_resources.boundaries).

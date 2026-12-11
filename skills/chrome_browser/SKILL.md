@@ -2,7 +2,7 @@
 name: chrome_browser
 title: Chrome (shared tab)
 description: Work in the owner's own Chrome through Microsoft's official Playwright Extension - the tab they share plus background tabs for the same work, trusted input in background tabs, and handback by plain conversation.
-version: 0.5.0
+version: 0.6.0
 type: script
 runtime: node
 mcp_servers: [{"id":"chrome_browser","title":"Chrome (shared tab)","runtime":"node","entry":"scripts/server.mjs","task_session":true,"browser_policy":true}]
@@ -16,7 +16,7 @@ model_experience:
 timeout_sec: 60
 scripts:
   - name: setup.mjs
-    description: "status - checks the pinned dependency and patch and describes Connect tools. Also prints the manual MCP import fallback for older hosts. Writes nothing, starts nothing."
+    description: "status - checks the pinned dependency, patch and click-highlight setting, describes Connect tools, and prints the older-host manual MCP import fallback (writes nothing, starts nothing). highlight [status|on|off] - reads or persists the click-highlight toggle in OUROBOROS_SKILL_STATE_DIR/config.json."
   - name: server.mjs
     description: The MCP stdio server. The host's task MCP holder starts it from the connected Settings entry; it is not run with skill_exec.
 install_specs:
@@ -48,8 +48,14 @@ The skill uses Microsoft's unchanged **Playwright Extension** and the official
 1. In the Chrome profile to share, install **Playwright Extension** by Microsoft from
    the Chrome Web Store:
    <https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm>.
-   This release was tested with the Web Store build of version 0.5.0 (relay protocol 2);
-   earlier releases with 0.4.0 built from Microsoft's source. The server does not check
+   Release 0.5.0 of this skill was tested with the Web Store build of version 0.5.0 (relay
+   protocol 2); earlier releases with 0.4.0 built from Microsoft's source. Release 0.5.1
+   changed only how a click's dispatch is counted and what its result reports ([Input in a
+   background tab](#input-in-a-background-tab); for a capturing click, [Downloads](#downloads))
+   and was checked without a browser. A prototype of release 0.6.0's click highlight was checked
+   in test VMs with the Web Store build 0.7.0, whose connect page accepts relay protocols 2 and 3
+   (not the final 0.6.0 code, not on a Retina display); the connection diagnostics below were
+   not established again on it, so 0.5.0 stays the tested version. The server does not check
    the installed version; the extension's connect page refuses a protocol it does not support.
 2. Enable the skill and approve its requested permissions. Ouroboros installs the
    pinned dependency; hosts with automatic npm preparation also supply Node/npm if
@@ -188,6 +194,12 @@ owner's shared tab and tabs a page opened stay open.
   fails. Another tab can be shared. No way to share that same tab again was tested. This
   was seen in headless tests after a forced stop; the worker was not stopped by 150
   seconds of idle.
+- By default, agent clicks in visible tabs draw a short-lived crimson ring around the target
+  for up to 1.75 s by mounting an ephemeral `<x-ob-highlight>` element on `<html>` (closed
+  Shadow DOM; hidden from `browser_snapshot`, hidden before agent screenshots (a screenshot
+  taken when that hiding was not confirmed comes with a note), and observable by page scripts
+  while mounted). Ask Ouroboros to turn off Chrome click highlight (`setup.mjs
+  highlight off`) to disable it; see [Click highlight](#click-highlight).
 
 ## Errors and what they mean
 
@@ -204,7 +216,8 @@ owner's shared tab and tabs a page opened stay open.
 | `BROWSER_GUARD_REQUIRED` / `_INVALID` / `_NOT_ARMED` | The host's request guard is not configured (`_REQUIRED`); the host set it up without a usable address or token (`_INVALID`, reported by `browser_connect` before any link is made); or it did not confirm the route after approval (`_NOT_ARMED`). | Report it; it is a setup or host problem. |
 | `BROWSER_INPUT_NOT_READY` | Chrome produced no frame for the tab; no input was sent. | Retry once later or report. |
 | `BROWSER_INPUT_UNCONFIRMED` | Chrome accepted a click but the page saw no trusted event at the target. It was not sent again. | `browser_snapshot`, then decide. |
-| `BROWSER_INPUT_NOT_VERIFIED` | A click went out once, but its delivery could not be checked (the page refused the check, or the document changed, for example because the click navigated). It was not sent again. | `browser_snapshot` to see its effect. |
+| `BROWSER_INPUT_NOT_VERIFIED` | A click's effect is unknown, and it was not repeated. The click went out once and its delivery could not be checked (the page refused the check, or the document changed, for example because the click navigated); or its attempt ended at or after the point where the click is dispatched, and the click may have reached the page in full, in part or not at all (a `browser_click` is then an error); or a `browser_click` returned without an error and with no verdict recorded for its click, as when upstream returns the call because a dialog or a file chooser opened: that result does not say whether the click was dispatched. | Do not repeat the click before looking: handle a dialog or a file chooser if one is open, then `browser_snapshot`, and decide from what the page shows. |
+| `BROWSER_INPUT_ACTION_FAILED` | A click's delivery check was answered, and the click then failed, as when the navigation it started did not finish in time; upstream had already returned the call because a dialog or a file chooser opened, so that failure is in no error of the call. Said when the failure is known as the result is written: the answer stands (only a click the page confirmed is said to have reached its target), the failure's first line is quoted, and a `browser_click` is an error that keeps the rest of its result. The click was not repeated. | Handle a dialog or a file chooser if one is open, then `browser_snapshot`, and decide from what the page shows. |
 | `BROWSER_TAB_CHANGED` | The tab this call was checked for closed, or stopped being current, while the host was being asked. Nothing was done, in it or in the tab current now. For a screenshot with `tabHandle`: a navigation committed in the named tab while the host was being asked, and no capture was attempted. | `browser_snapshot` to see which tab is current, then decide. A screenshot with `tabHandle` can be called again. |
 | `BROWSER_TAB_HANDLE_UNKNOWN` | `browser_take_screenshot` got a `tabHandle` that names no open tab of this connection: its tab closed or was detached (also while the host was being asked), or the value is from before the last `browser_connect` or is not a handle. No capture was attempted, and no other tab was captured in its place. | `browser_tabs` `list` for the tabs and handles there are now. |
 | `BROWSER_TAB_CAPTURE_WITHHELD` | A screenshot with `tabHandle` was attempted, and nothing it returned is passed on: before the result could be returned, a navigation committed in that tab (even back to the same address), the tab closed or was detached, the connection ended or changed, or the server could not remove upstream's copy of the capture. No image, and no other tab was captured in its place. | `browser_tabs` `list`, then capture again if the tab is still there. |
@@ -245,10 +258,153 @@ reached the target; if none did, the click is reported as `BROWSER_INPUT_UNCONFI
 and never repeated. If that check could not be installed or read back (for example the
 click navigated), the result says `BROWSER_INPUT_NOT_VERIFIED`: the click went out once
 and its delivery is unknown. Checking and unchecking also verify the new state
-(upstream). A click goes out at most once per call: if Playwright would send it again in
-the same call (it does for a checkbox replaced right after the click that still shows the
-old state), the call ends with Playwright's timeout error instead, and the click is not
-repeated.
+(upstream).
+
+A click goes out at most once per call, and it counts as sent from just before it is
+dispatched. Playwright would send it again in the same call in three cases: for a checkbox
+replaced right after the click that still shows the old state; after an error at or
+after that point, such as Chrome failing to answer its mouse release or the modifier keys
+not being restored; and when upstream's hit-target check, read back after the input, answers
+anything but that the target was hit. In each the click is not repeated, and the call ends
+with Playwright's timeout error instead. An attempt that ended at or after that point, before
+the page's answer to the delivery check was read, is also reported as `BROWSER_INPUT_NOT_VERIFIED`,
+with the first line of its failure if it failed with one (omitted when the call's output is
+withheld), whichever error ends the call; a call whose time ran out while that answer was being
+read is one.
+That report does not say the click was sent: the click may have reached the page
+in full, in part or not at all. Once the answer was read, it stands: if the click fails
+later (the navigation it started does not finish in time, say), the call ends with that
+error, and a click the page confirmed gets no report beside it. Upstream may have returned
+the call before that, because a dialog or a file chooser opened; the failure is then in no
+error of the call, and a result written once it is known says `BROWSER_INPUT_ACTION_FAILED`
+(below). So after a call that ended in a timeout, take `browser_snapshot` before clicking
+again. A double click is one input in this sense: neither of its two presses is sent again.
+
+A click with `modifiers` can leave those keys held. Upstream presses them before the click and
+releases them only once the click's input has returned without an error, so an attempt that
+fails in between (Chrome did not answer a mouse event, say, or the call's time ran out while
+the delivery check was being installed) ends with them still pressed in that tab, and mouse
+and key input sent there afterwards carries them. The server sends no key by itself to release
+them, and no way to release them was tested.
+
+What comes before that point is retried as upstream retries it: the checks above, among them
+the hit-target test made when upstream sets its check up (a point covered then gets no input),
+and pressing modifier keys. The point itself is a one-way boundary: nothing the page says
+afterwards gives the click back to a retry. That holds for the hit-target check's answer after
+the input too, which does not show that the click stayed out of the page. A document holds one
+such check at a time, any other pointer action in it (another call's hover, say) puts its own in
+its place, and a replaced check stops nothing more yet still answers with what it saw first; a
+capture listener the page put on the window earlier may see the click's events before the check
+does. So when something covers the target only once the click is under way, the click is not
+tried again after the cover has gone: the call ends with its timeout and
+`BROWSER_INPUT_NOT_VERIFIED`, and the agent looks at the page before clicking again.
+
+A call whose time ran out while the delivery check was being installed ends without sending
+the click. Calls can overlap, and a delivery report appears only in the result of the call
+that made the click. It is read once, after every wait of that call (a download capture's
+included), and says what is known as the result is written. A `browser_click` is
+an error when by then the page is known to have recorded no trusted event at the target
+(`BROWSER_INPUT_UNCONFIRMED`), or the attempt is known to have ended at or after the dispatch
+before the check was read; the error keeps what the result otherwise holds, such as an open
+dialog or a capture's report and copies. Upstream returns a `browser_click` call as soon as a
+dialog or a file chooser opens in its tab, whether or not its click has ended; the click may
+not have been dispatched yet. A result that is not an error and holds no verdict for its click
+when it is written says `BROWSER_INPUT_NOT_VERIFIED`, whether or not anything is still open by
+then (the owner may have answered a dialog in Chrome meanwhile). It does not say whether the
+click was dispatched or reached its target, and a verdict recorded later is given in no result,
+`browser_handle_dialog`'s included. Do not repeat the click before looking: handle a dialog or
+a file chooser if one is open, then take `browser_snapshot`.
+
+A click can also fail after its check was answered, while the call it belongs to has already
+been returned for a dialog or a file chooser: upstream goes on waiting for what the click
+started, and that wait can end in the click's own timeout. A result written when that is known
+(a download capture's wait can outlast it) says `BROWSER_INPUT_ACTION_FAILED` with the first
+line of that failure, and a `browser_click` is then an error that keeps the dialog, a capture's
+report and its copies. The answer to the check is not changed: a click the page confirmed is
+said to have reached its target, and any other answer keeps its own report. The note is added
+only to a result that is not an error already: a call that itself ended with the failure has
+upstream's own error for it, unchanged and once, and a result whose output is withheld carries
+none. A failure that comes after the result was written is given in no result.
+
+## Click highlight
+
+Enabled by default for all installs. Whenever the agent dispatches a committed pointer action
+in a visible tab, the server draws a short-lived crimson ring (`#D32D43`) around the clicked
+control so the owner can see where the agent acted without stealing window focus or interrupting
+typing in another window.
+
+- **What is highlighted:** `browser_click` (single and double clicks), checkbox and radio clicks
+  performed by `browser_fill_form`, and the release target (`move and up`) of `browser_drag`,
+  drawn only once the release has been sent (a drag whose move fails draws nothing).
+  Not highlighted: `browser_hover`, `browser_select_option`, `browser_type`, text fields in
+  `browser_fill_form`, synthetic `browser_drop`, non-HTML documents (SVG, XML), hidden tabs
+  (`document.visibilityState !== 'visible'`), root `<html>`/`<body>` targets, tiny (`< 2 px`) or offscreen targets, and
+  controls removed synchronously inside their own `click` handler before the highlight call
+  reaches the page.
+- **Timing and motion:** holds for 1.45 s and fades over 0.30 s (1.75 s total). With
+  `prefers-reduced-motion: reduce` it skips the initial scale pulse and keeps the fade. Tracks
+  scroll and resize events immediately, with a 250 ms animation-frame burst followed by a 100 ms
+  position poll for layout shifts. While the target is scrolled entirely out of its frame's
+  viewport the ring is hidden rather than left as a strip over other content, and it returns if
+  the target scrolls back during its lifetime. Only the frame's viewport is checked: a target
+  scrolled out of view inside a nested scrolling or `overflow` container keeps its ring, which
+  may then cover other content of the page for the rest of its lifetime. If a control detaches asynchronously after the ring mounts,
+  the ring stays at its last valid box for the remainder of its lifetime.
+- **An attempt, not a confirmed effect:** for a click the highlight is requested as soon as
+  Playwright starts performing the pointer input (`action.perform` has been called and its result
+  is not yet known), without awaiting or delaying the click, while Playwright still holds the
+  clicked element. Seeing the ring means a click was attempted there, **not** that the input
+  reached the page, or even that all of it was sent, nor that the page acted on it; see
+  [Input in a background tab](#input-in-a-background-tab) for delivery verdicts. For
+  `browser_drag` the ring appears only after the release was sent.
+- **Ephemeral DOM footprint:** the ring mounts one `<x-ob-highlight role="none" aria-hidden="true"
+  inert>` host element as a child of `document.documentElement`, with a closed Shadow DOM whose
+  only element, the ring, is the top-layer `popover="manual"`; the page's `::backdrop`,
+  `:popover-open`, `[popover]` and `:has()` rules and its `toggle` listeners do not reach it.
+  Styles are set through CSSOM (`style.setProperty`), with no `<style>` element, so strict
+  `style-src 'none'` CSP does not block them; the host's `style` attribute reflects its
+  declarations and can be read by the page while the host is mounted. It stays up to 1.75 s. It is removed earlier on tab
+  hide, `pagehide` (including back/forward cache transitions), navigation or screenshot capture.
+  On `browser_disconnect` or server shutdown the server asks each page to remove it just before
+  the connection closes, without delaying that closing; if Chrome does not get the request in
+  time, the ring's own 1.75 s timer in the page removes it. It does not appear in `browser_snapshot` and its
+  closed shadow root cannot be read by page scripts, **but the `<x-ob-highlight>` host node
+  itself is present in `<html>` while visible** and can be observed by `MutationObserver`,
+  `document.documentElement.children`, `browser_evaluate`, or anti-bot scripts.
+- **Agent screenshots and iframes:** before every `browser_take_screenshot` (active tab or
+  `tabHandle`), the server fences new highlights and hides any active ring without redrawing it
+  afterwards. It waits up to 1 s in total for that tab, including, inside the same budget, one
+  animation frame (or 34 ms if none comes) in each embedded frame. A ring whose drawing
+  or removal Chrome did not confirm (it mounted late, or its show timed out) is hidden again
+  before each later screenshot until a removal is confirmed, the document changes or the tab
+  closes. If Chrome does not confirm removal in time, a screenshot that returned an image
+  carries a `### Agent click highlight` section; if Chrome returned the ring's box, the section
+  gives it as it was when the ring appeared (`CSS pixels of the viewport` for main-frame targets,
+  or `CSS pixels of an embedded frame` for iframe targets); that note is suppressed if the host's
+  request guard withholds the result. Inside a tight `<iframe>`, the ring is clamped to
+  `[1, vw - 1] × [1, vh - 1]` of the iframe viewport rather than crossing outside the frame.
+
+### Turning click highlight off or back on
+
+1. **Standard Ouroboros (`Connect tools`, local and Docker):** ask Ouroboros **“Turn off Chrome
+   click highlight”** (or **“Turn on Chrome click highlight”**). Ouroboros runs
+   `setup.mjs highlight off` / `setup.mjs highlight on` via `skill_exec` (`setup.mjs highlight
+   status` reports the active setting without writing anything). This persists
+   `{"clickHighlight": false}` (or `true`) in `<OUROBOROS_SKILL_STATE_DIR>/config.json` (on a
+   local install, `<data_dir>/state/skills/chrome_browser/config.json`), survives skill updates,
+   and takes effect on the next browser tool call without reconnecting. You can also edit that
+   `config.json` file directly.
+2. **Older hosts (`Import mcp.json`, unbound MCP row) or direct MCP launchers:** set
+   `OUROBOROS_CHROME_CLICK_HIGHLIGHT` to `"0"` in the server's **Environment (JSON)** under
+   **Settings → Advanced → MCP Servers** (`0`, `false`, `off`, or `no` disables; `1`, `true`,
+   `on`, or `yes` forces enabled and takes precedence over `config.json`). Such a server does
+   not read `config.json` when it has no `OUROBOROS_SKILL_STATE_DIR`, so `setup.mjs highlight off`
+   does not reach it; `setup.mjs` says so in its `applies_to` line and owner steps.
+3. **Shell environment variables do not reach Connect tools:** exporting
+   `OUROBOROS_CHROME_CLICK_HIGHLIGHT=0` in your shell or `~/.zshrc` does **not** disable the
+   highlight when Ouroboros starts this server through **Connect tools**, because Ouroboros
+   scrubs unforwarded shell environment variables before spawning skill MCP servers. Use
+   `setup.mjs highlight off` (or `config.json`) instead.
 
 ## Downloads
 
@@ -296,7 +452,9 @@ in the tab it acts in:
   page's are, before anything of a response is returned.
 - The server waits at most 15 s, less only once Chrome has ended each document request begun while
   the call ran, a response was passed on unshown or a download began, and as many downloads as such
-  responses have begun and ended: a click that only loads a page waits all 15 s.
+  responses have begun and ended: a click that only loads a page waits all 15 s. A dialog or a
+  file chooser that opens does not end the wait, since a copy can come while it stands open: a
+  click that only opens one waits all 15 s too.
 
 The result lists each response (method, status, address, media type) with its **copy**
 (`N bytes, sha256 ...`, attached as an embedded resource `chrome-browser://download/<n>/<sha256>`
@@ -307,9 +465,17 @@ returned, or `unknown` when Chrome reported nothing. Chrome does not report whic
 download comes from, so no download is tied to a copy, even with one of each, and where Chrome
 saved a file is not known here. A response still being read when the wait ends is said
 apart (Chrome gets it once read; whether the click made it is not known). After a click that did not
-fail, a result without a copy says it was sent, may still lead to a page or a download, and must not
-be repeated; after a failed click the result is the error, then what had already come if anything had,
-and it does not say whether the click went out.
+fail, a result without a copy says that a page or a download may still come and that the click must
+not be repeated. This report is about responses, downloads and the wait only: it does not say whether
+the click was delivered. That is said once for the whole result, as without a capture and after the
+report was written. A click the page confirmed adds nothing, unless it is known to have failed
+afterwards in a call upstream had already returned for a dialog or a file chooser
+(`BROWSER_INPUT_ACTION_FAILED`). That click, a click the page recorded no trusted event for, and one
+whose attempt is known to have ended at or after the dispatch before its delivery check was read
+each make the call an error, and the report and any copy stay in that error. A result that is
+otherwise not an error, with no verdict for its click when it is written, gets the
+`BROWSER_INPUT_NOT_VERIFIED` note. After a failed click the result is the error, then what had already
+come if anything had, and it does not say whether the click went out.
 
 The copies travel base64-encoded in one JSON-RPC line, about 4/3 of their size, and a line holds at
 most the runtime's longest string (536,870,888 characters with 64-bit Node 24, a little over 19 copies
@@ -450,9 +616,38 @@ the route are not judged; the agent cannot act in that moment.
   (whether Chrome hands over a frame of a tab that is not visible on that path was not shown: a
   capture it does not answer ends in Playwright's 5 s timeout, with no image). Those checks did not use stable Chrome, the pinned 157
   browser or the Web Store extension build; the download checks above used the Web Store build
-  0.5.0. Windows/Linux desktops, hardware input and real signed-in sites were not tested. The
+  0.5.0. That a click is not sent again once its dispatch was reached (whatever upstream's
+  hit-target check answers afterwards), that a call whose time ran out while the delivery
+  check was being installed sends none and one whose time ran out while it was read back ends with
+  its timeout, that a delivery report goes only to its own call, and what the result of a click
+  with no verdict says, its dialog still open or already gone (release 0.5.1), was checked only on
+  Playwright's pinned pointer path, mouse, page-side hit-target check, MCP tools and in-process
+  channel with a stand-in page and session: no browser was made to lose an answer, to cover a target
+  while it was clicked, to open a dialog or to run two pointer actions at once, and how often any of
+  these happens is not known. That a capture keeps its wait under a dialog and returns a copy that
+  comes meanwhile, that its report leaves the click's delivery to the result, and that a click which
+  failed after its delivery check was answered is reported in a result written later, with the
+  dialog and the copy kept, was checked with stand-ins for Chrome and for the click; that a click's
+  own call can fail there, in upstream's wait for the navigation it started, is read from the pinned
+  code. That modifier keys can stay held after a failed attempt
+  is read from the pinned code and was not observed in a browser. Windows/Linux desktops,
+  hardware input and real signed-in sites were not tested. The
   headed evidence includes corrected interpretation of saved focus records, not a clean pass
-  of every original test assertion or proof of all possible focus changes.
+  of every original test assertion or proof of all possible focus changes. Release 0.6.0's click
+  highlight was additionally checked in isolated macOS 26.4 Anka VM clones with Chrome for
+  Testing `158.0.8127.107`, Playwright Extension `0.7.0` (unpacked Web Store CRX3), local
+  loopback fixtures, DPR 1 and emulated DPR 2 (`--force-device-scale-factor=2` on Anka's 1×
+  virtual display): concurrent two-window HID typing, light/dark contrast, CSP `style-src
+  'none'`, browser/CSS zoom, scroll, transforms, same-origin and cross-origin OOPIFs, `50%`
+  circle and `999px` pill geometry, clean `browser_take_screenshot` (active tab and `tabHandle`)
+  and `browser_snapshot`, `browser_navigate_back` with real bfcache restoration (`persisted:
+  true`, 0 leftover hosts), and live `setup.mjs highlight off`/`on` toggling. Those VM runs used
+  the code before the last review round; its changes (the popover moved onto the ring inside the
+  shadow root, the reduced-motion fade, hiding a ring scrolled out of view, drawing a drag after
+  its release, hiding unconfirmed rings before later captures) were checked with stand-in pages
+  and sessions and in one isolated headless browser, not in those VMs. Physical macOS
+  Retina (`backingScaleFactor === 2`), real signed-in and anti-bot websites, and Windows/Linux
+  desktops were not tested.
 - **Popups can bring Chrome forward.** In both headless and headed CfT 153, trusted clicks
   in a hidden tab on `target=_blank` and `window.open` opened active tabs and switched the
   simulated owner's tab. In the headed session they also brought the Chrome application

@@ -1,13 +1,18 @@
 {
   "endorsements": [
     {
-      "digest": "aed146b7eda8d5e4e0686ae348ed750da4f4fd00879ed8dd398739fa29f2493b",
+      "digest": "ed621659fb3a67412046e9286aedd6505d7e7b391556fe877785328cb4162a67",
       "name": "a2a",
       "recommended": false
     },
     {
       "digest": "5ff5a1e88045929ef34981fdce4b6dadd086c1d1abb9a330168705c98b49a64d",
       "name": "adaptive-code-review",
+      "recommended": false
+    },
+    {
+      "digest": "ac11504e4d2ac71f615fb991aa9bd35f1f985a3d316a1bc6f033d0df4c8c9f94",
+      "name": "amberkeep",
       "recommended": false
     },
     {
@@ -21,22 +26,22 @@
       "recommended": false
     },
     {
-      "digest": "2379fdc2f8d454a6a278815a75d3789294051dd0c19e7b4bf7f1bd0059c0214f",
+      "digest": "e8ace0e176bb0766353e05a6dfc5180b5e587981bdd9dc5418217e32d2c02729",
       "name": "calendar",
       "recommended": false
     },
     {
-      "digest": "81f6b9aa2dc16c4e33ee54b832823202676efeff5fe14567019ed2880db5278c",
+      "digest": "05cc24fe35a38c1032a605dc2bdaab43b3a4e2110f0aefdc86cb77ecdf2a4bf8",
       "name": "chrome_browser",
       "recommended": true
     },
     {
-      "digest": "d37dbb1de24ed4efdab5703d1e7398dd865cac8047858fc582cba4995bf92185",
+      "digest": "ac7f80b2bd5669221b79a00d0be39b79a1b9ea3595a534c5426b99e6f6cb676c",
       "name": "claudexor_quotas",
       "recommended": false
     },
     {
-      "digest": "890d0acfb25d40d481684863ce8d1e75cacd4a54908c7aabe2d2f08ec2653a22",
+      "digest": "a3c3094c03b155902efe288acdb3dc05d15558324e6d6eea4ab656134e3ddee8",
       "name": "confluence",
       "recommended": false
     },
@@ -56,7 +61,7 @@
       "recommended": false
     },
     {
-      "digest": "23ee0c22ae983f0473be59ebb4b98c5e01facfad4efcf5e9ba1e92e1958eada5",
+      "digest": "d7e2a787fd989d1bde5feaf5bc019026a24328322d79865b4c69614ae945348f",
       "name": "email-presence",
       "recommended": false
     },
@@ -66,7 +71,7 @@
       "recommended": false
     },
     {
-      "digest": "f7332f5fc9bb2d84e98a71bd594de62f8fc3ee215cba7e72a9a8988be73e20b3",
+      "digest": "223d686abb3b4897a2019f7751d6de98cae5d11d8aad103504ce0499d82ab5dd",
       "name": "google-workspace",
       "recommended": false
     },
@@ -81,7 +86,7 @@
       "recommended": true
     },
     {
-      "digest": "6f794bfd8aee4c179d756863e5a6893746281ab5348328fb075b64bbe172f07c",
+      "digest": "89b8e0cf2fc25feac16a16f7e31e955c0d6b25644413c86065b3e13946e2fe32",
       "name": "office_reader",
       "recommended": true
     },
@@ -101,7 +106,7 @@
       "recommended": false
     },
     {
-      "digest": "88ae42a8980b3ed4b28b7dde9484e14c54d8cb4aa0a7c4b08916dad56dbfc938",
+      "digest": "280a9831abd08e3b7bd2270f2c1784dd6bfce132a8022da68227c8aea2e51f16",
       "name": "slack-bridge",
       "recommended": false
     },
@@ -111,7 +116,7 @@
       "recommended": true
     },
     {
-      "digest": "d97ebb2d50f21dee4e4ddf9f3b3d841fb37c0babdbf6e72bd57640dff731b4c9",
+      "digest": "1a1475aa8eadb296cfb12f3c1488f4e7e6f955746cedc3f18325b844553227c3",
       "name": "telegram-bot",
       "recommended": false
     },

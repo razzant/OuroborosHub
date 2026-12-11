@@ -294,26 +294,35 @@ dependencies live in `scripts/ci_checks.py`. Main pushes and manual runs select
 every suite. Require the single `checks` job in branch protection: it fails on any
 failed or cancelled dependency and accepts skipped suites. Slack and Telegram run
 in separate jobs so their `test_retained_custody.py` modules and sibling-test
-imports can coexist:
+imports can coexist. The slack-bridge job also runs `tests/test_slack_bridge_widget_browser.py`,
+which mounts the Slack Bridge card through the core's module bridge in Chromium and WebKit; the job
+installs Playwright 1.62.0 and both browsers first, and `scripts/ci_checks.py` sets `TRANSPORT_WIDGET_REQUIRE_BROWSERS=1`
+so a missing browser fails the test instead of skipping it:
 
 ```bash
 python -m pip install pytest httpx starlette websockets
 PYTHONDONTWRITEBYTECODE=1 python -m pytest -p no:cacheprovider -q -rs skills/slack-bridge/tests
+python -m pip install 'playwright==1.62.0' && python -m playwright install chromium webkit
+TRANSPORT_WIDGET_REQUIRE_BROWSERS=1 OUROBOROS_PRESENCE_CORE_ROOT=/path/to/ouroboros \
+  PYTHONDONTWRITEBYTECODE=1 python -m pytest -p no:cacheprovider -q -rs tests/test_slack_bridge_widget_browser.py
 PYTHONDONTWRITEBYTECODE=1 python -m pytest -p no:cacheprovider -q -rs skills/telegram-bot/tests
 ```
 
 Every suite whose tests use a real core (`core_env` in `scripts/ci_checks.py`: Memory Atlas,
-mail, Calendar, Smart Lists, the dashboard widgets, GitHub, the phone line and the Presence consumers of
-Freshdesk, Slack and Telegram) runs against one `razzant/ouroboros` commit, `OUROBOROS_CORE_SHA`
-at the top of `.github/workflows/catalog-check.yml`, checked out once per job; the catalog job
-checks every hosted release and connector against the same commit. With one pin every seam
-between a hosted skill and the core is tested on the same reproducible core, and no suite stays
-behind on an older one; `tests/test_workflows.py` fails on a second pin in any `.yml` or `.yaml`
-workflow, whether a checkout or a run step's git command takes it. That check is a lint against an
-accidental second pin, not a boundary: a step that moves the checked-out core with a git command run
-from `working-directory: core` or after a shell `cd` is not seen by it. To move the pin, open a PR that
-changes only that value. The workflow is shared, so that PR runs every suite on the new core, and it
-merges when all of them pass. A suite that fails there is fixed in the hub when the skill or its test
+mail, Google Workspace, Calendar, Smart Lists, the dashboard widgets, GitHub, the phone line and the Presence consumers of
+Freshdesk, Slack and Telegram) runs against `OUROBOROS_CORE_SHA` at the top of
+`.github/workflows/catalog-check.yml` in `core`, and the catalog job checks every hosted release
+and connector against that same commit. The one temporary exception is `calendar-skill`, which
+also checks out `OUROBOROS_SIGN_IN_CORE_SHA` into `sign-in-core` for its service sign-in check
+(`tests/calendar_sign_in/test_host_sign_in_core.py`, via `OUROBOROS_SIGN_IN_CORE_ROOT`) while
+`OUROBOROS_CORE_SHA` stays on the older core. With this rule every other seam is tested on one
+reproducible core; `tests/test_workflows.py` fails on any other second pin, extra core checkout,
+git command moving `core` or `sign-in-core`, or matching pins once `OUROBOROS_CORE_SHA` catches up.
+That check is a lint against an accidental second pin, not a boundary: a step that moves a checked-out
+core with a git command run from `working-directory` or after a shell `cd` is not seen by it. To move
+`OUROBOROS_CORE_SHA`, open a PR that changes only that value (removing `OUROBOROS_SIGN_IN_CORE_SHA`
+once it is no longer needed). The workflow is shared, so that PR runs every suite on the new core, and
+it merges when all of them pass. A suite that fails there is fixed in the hub when the skill or its test
 is wrong against the core's documented contract, and reported to the core when the core broke it.
 
 `scripts/ci_checks.py run <suite>` refuses a suite whose core is not named, and puts that core first
@@ -323,7 +332,11 @@ core functions those tests import (`core_imports`): a named core without one, or
 resolves outside the named checkout, stops the suite instead of letting the check skip. Locally each
 variable a suite names is checked on its own, so two of them (Telegram User Session's Presence and
 theme roots, or Memory Atlas's `ATLAS_CORE` beside `ATLAS_HOST_ROOT`) can name different checkouts;
-CI names one checkout per job.
+CI names one checkout per job except `calendar-skill`'s separate `sign-in-core` step.
+
+The A2A job runs on Linux and uses libseccomp before importing the skill or its
+test dependencies. It selects individual ordinary letter exchanges and the 1.5
+handoff receipt case by name; it never collects the A2A test directory.
 
 The `claudexor-quotas` suite needs Node 24, pytest, PyYAML, and Playwright with its
 Chromium and WebKit builds. `OUROBOROSHUB_NODE` selects an existing Node executable;
@@ -352,8 +365,8 @@ bridge; without them it fails (`TRANSPORT_WIDGET_REQUIRE_BROWSERS`). For local b
 calendar checks, which do not qualify its widget or sign-in return:
 
 ```bash
-python -m pip install icalendar python-dateutil cryptography pytest
-PYTHONDONTWRITEBYTECODE=1 python -m pytest -p no:cacheprovider -q skills/calendar/tests --ignore=skills/calendar/tests/test_widget_browser.py
+python -m pip install icalendar python-dateutil cryptography PyYAML pytest
+PYTHONDONTWRITEBYTECODE=1 python -m pytest -p no:cacheprovider -q skills/calendar/tests --ignore=skills/calendar/tests/test_widget_browser.py --ignore=skills/calendar/tests/test_widget_state_browser.py
 ```
 
 For each complete consumer suite, use Python 3.10 with the requirements and browsers
@@ -362,6 +375,10 @@ from the pinned core. Set `OUROBOROS_SOURCE_DIR` and
 `python -B scripts/ci_checks.py run email-presence` and
 `python -B scripts/ci_checks.py run calendar-skill` separately. The mail runner
 enables its browser cases and real child-tool/Place-binding checks.
+
+For Google Workspace, install the pinned core's Python requirements (no browsers),
+set `OUROBOROS_SOURCE_DIR` to that checkout, and run `python -B scripts/ci_checks.py run google-workspace`.
+This runs the payload tests, including real child dispatch and readback of saved results.
 
 Chrome (`chrome_browser`) keeps its tests outside the payload, in
 [`tests/chrome_browser`](tests/chrome_browser/README.md). They need no browser, but they need Node 24 and
@@ -418,11 +435,14 @@ Module widgets can declare `render.appearance: host` and feature-detect
 on disposal, and retain a usable palette on older hosts. The real-bridge
 browser suites require a local core checkout with git history, Playwright,
 Chromium and WebKit. CI gives the `widgets`, `calendar-skill`, `smart-lists` and
-`telegram-user-session` jobs the pinned core, its runtime and both browsers; only
-the dashboard suite (`widgets`) reads the core's history:
+`telegram-user-session` jobs the pinned core, its runtime and both browsers. The `slack-bridge` job
+checks out the same pinned core without installing its runtime: it installs the suite's own
+dependencies, Playwright 1.62.0, Chromium and WebKit. Only the dashboard suite (`widgets`) reads the
+core's history:
 
 ```bash
-OUROBOROS_THEME_CORE_ROOT=/path/to/ouroboros python -m pytest -p no:cacheprovider -q tests/test_dashboard_theme_browser.py tests/test_calendar_host_browser.py tests/test_smart_lists_browser.py tests/test_telegram_participant_widget_browser.py
+OUROBOROS_THEME_CORE_ROOT=/path/to/ouroboros python -m pytest -p no:cacheprovider -q tests/test_dashboard_theme_browser.py tests/test_calendar_host_browser.py tests/test_smart_lists_browser.py tests/test_telegram_participant_widget_browser.py \
+  tests/test_slack_bridge_widget_browser.py
 ```
 
 These standalone invocations are local opt-ins; the selected Calendar and Smart Lists

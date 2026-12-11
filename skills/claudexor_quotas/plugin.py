@@ -1520,33 +1520,44 @@ def reserve_view(
         return store.read(
             requests, now,
             latest=lambda salt: qs.latest_requests(norm, groups, salt),
+            date_pairs=lambda salt: qs.date_requests(norm, groups, salt),
             roster=lambda salt: qs.roster_requests(norm, salt),
-            chart_series=(chart_for.key, now - qs.HORIZONS.get(horizon, qs.HORIZONS["24h"]))
+            chart_series=(chart_for.key, qs.chart_history_since(now, horizon))
             if chart_for is not None else None,
         )
 
     norm, groups = qs.prepare(payload, now, cached)
-    chart_calc = qs.pick_chart_group(groups, group, harness) if chart else None
+    # A limit asked for that exists only after finish (restored from the
+    # history) still names its family: the first read is that family's.
+    family = harness or (group.split("|", 1)[0] if group else "")
+    chart_calc = qs.pick_chart_group(groups, group, family) if chart else None
     view = read(norm, groups, chart_calc)
-    state = qs.finish(norm, groups, view, now)
+    state = qs.finish(norm, groups, view, now, read_at=status_read_at)
     if chart and store is not None:
         # A limit known only from the history exists after finish, not
         # before: the read above could not ask for its range. When the chart
         # opens on one (the one asked for, or the family's default), read
         # once more, bounded the same way, with it as the charted limit.
-        found = qs.pick_chart_group(state.groups, group, harness)
-        if found is not None and (chart_calc is None or found.key != chart_calc.key):
+        found = qs.pick_chart_group(qs.chart_groups(state), group, harness)
+        if found is not None and qs.is_calendar_group(state, found):
+            # Only reported dates: no numerical history is read for it.
+            chart_calc = found
+        elif found is not None and (chart_calc is None or found.key != chart_calc.key):
             chart_calc = found
             norm, groups = qs.prepare(payload, now, cached)
             view = read(norm, groups, chart_calc)
-            state = qs.finish(norm, groups, view, now)
+            state = qs.finish(norm, groups, view, now, read_at=status_read_at)
     quota_boundary = None
     if for_snapshot:
         # Apply the file's validity policy before projecting the same members,
         # including history-only slots. No additional history or status read.
+        # An account known only by a reported date counts among the
+        # snapshot's accounts until that date passes, then leaves them.
         quota_boundary = min(
-            (end for group in state.groups for member in group.slots
-             if (end := member.prepare_snapshot(now)) is not None), default=None,
+            [end for group in state.groups for member in group.slots
+             if (end := member.prepare_snapshot(now)) is not None]
+            + [date for group in qs.chart_groups(state) for member in group.calendar_only
+               if (date := qs.calendar_date(member, now)) is not None], default=None,
         )
     out: Dict[str, Any] = {
         "summary": qs.build_summary(payload, view, now, status_read_at=status_read_at, state=state,
@@ -1557,7 +1568,16 @@ def reserve_view(
         out["quota_boundary"] = quota_boundary
     if chart:
         out["chart"] = qs.build_chart(state, chart_calc.key if chart_calc else "", harness, horizon)
-        if analytics and out["chart"] is not None:
+        if analytics and out["chart"] is not None and qs.is_calendar_group(state, chart_calc):
+            # A limit of reported dates only has no figure of its own: no
+            # window analytics. The family's Combined is the one its own
+            # numerical limits give (as computed for its default limit), so
+            # the switch to it stays; nothing of another limit is drawn as
+            # this one's.
+            own = qs.default_group(state.groups, chart_calc.harness)
+            built = qa.build(state, own, horizon, model=model, kind=kind, echo=echo) if own is not None else None
+            out["chart"]["analytics"] = dict(built, window=None) if built is not None else None
+        elif analytics and out["chart"] is not None:
             out["chart"]["analytics"] = qa.build(
                 state, qs.pick_chart_group(state.groups, chart_calc.key if chart_calc else "", harness),
                 horizon, model=model, kind=kind, echo=echo)
@@ -1592,9 +1612,12 @@ def persist_sweep(
     that it saw nothing (a gap in the record, never a zero)."""
     ok, reason = sweep_state(payload, error)
     readings: List[qs.Reading] = []
+    dates: List[qs.Reading] = []
     if ok:
-        readings = qs.recordable(qs.normalize(payload, read_at), read_at)
-    return store.record_sweep(readings, read_at, ok, reason, control=control)
+        norm = qs.normalize(payload, read_at)
+        readings = qs.recordable(norm, read_at)
+        dates = qs.date_evidence(norm, read_at)
+    return store.record_sweep(readings, read_at, ok, reason, control=control, dates=dates)
 
 
 # The collector's cycle lease: an empty file whose OS lock, taken without

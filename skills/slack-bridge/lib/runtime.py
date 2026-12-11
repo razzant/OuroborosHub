@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import functools
 import hashlib
 import json
 import logging
@@ -12,8 +13,11 @@ import httpx
 from typing import Any, Awaitable, Sequence
 
 from .events import REACTION_EVENTS
-from .host_adapter import HostBindingTerminalError, HostOutput, HostRetryError, HostTurnStatus, PresenceHostAdapter
+from .host_adapter import (
+    HostBindingTerminalError, HostOutput, HostReceiptConflict, HostRetryError, HostTurnStatus, PresenceHostAdapter,
+)
 from .provider_context import capture_context
+from .redaction import redact
 from .slack_api import (
     SlackApiError, SlackClient, SlackConfigurationError, SlackMutationUncertain, UploadInput, chunk_message,
     mutation_may_have_applied,
@@ -30,6 +34,14 @@ _NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 # Slack answers that may change on retry, by their documented descriptions.
 _UPLOAD_TEMPORARY_ERRORS = frozenset({"internal_error", "fatal_error", "request_timeout", "service_unavailable"})
 _UPLOAD_MALFORMED_ERRORS = frozenset({"invalid_json", "invalid_response", "unknown_error", "missing_upload_url"})
+# One Slack scope name, such as files:write, users:read.email or commands.
+_SCOPE_NAME = re.compile(r"[a-z][a-z0-9_.-]*(?::[a-z0-9_.-]+)*")
+_SCOPE_NAME_MAX_CHARS = 80
+_SCOPE_LIST_MAX_CHARS = 8192
+_SCOPE_HINT_NAMED = ("Slack named the missing permission in needed. A manifest entry alone grants nothing: "
+                     "check what the installed app was granted; changing it is the owner's decision.")
+_SCOPE_HINT_UNNAMED = ("Slack answered missing_scope, and this receipt holds no needed scope name from it; "
+                       "do not assume which one is missing.")
 # Budget the Host's 1800-second initial request plus a recovery buffer. A worker
 # without a role refreshes once before its finite continuation poll; a companion
 # input claim ends at the durable reference and an observation claim gets its own
@@ -77,12 +89,31 @@ def _event_directory_name(item: InboxItem) -> str:
 async def _discover_reporting(host: Any, store: BridgeStore) -> int:
     discover = getattr(host, "discover_delivery_support", None)
     mode = await discover() if discover is not None else 0
+    if getattr(host, "capabilities_listener", None) is None:
+        # A host without the listener (older adapters, test doubles) is recorded on every check, as before.
+        _record_capabilities(host, store, mode)
+    return mode
+
+
+def _record_capabilities(host: Any, store: BridgeStore, mode: int | None = None) -> None:
+    """Write what the Host binding offers into the status store.
+
+    Run by the adapter's listener once each time a discovery changes what it knows, from any caller (a submit, a
+    place check, a report or a recheck), so a later answer that restores the binding after a failed check clears
+    "events are not passed to Ouroboros" without an extra request or a write per status read. Availability never
+    turns back off within one companion, so only "active" is written here; the start value is written by run().
+    """
+    mode = getattr(host, "delivery_reporting_version", 0) if mode is None else mode
+    adapter = {"host_adapter_state": "active"} if getattr(host, "available", None) is True else {}
     store.set_runtime(
+        **adapter,
         presence_delivery_version=mode,
         presence_continuation_version=getattr(host, "continuation_version", 0),
         presence_identity=getattr(host, "presence_identity", 0),
         connector_identity=getattr(host, "connector_identity", {}),
         history_reporting_state=getattr(host, "delivery_reporting_status", "unsupported"),
+        # Why "unavailable": no Host credential (nothing is asked) or a request without an answer (asked again).
+        host_check_cause=getattr(host, "delivery_reporting_cause", ""),
         history_reporting_limitation="" if mode else "Host delivery reporting unavailable; provider sending remains enabled.",
         reaction_context_state="available" if _reactions_live(host) else "update_required",
         reaction_context_limitation="" if _reactions_live(host) else (
@@ -91,7 +122,6 @@ async def _discover_reporting(host: Any, store: BridgeStore) -> int:
         reaction_history_limitation="" if getattr(host, "explicit_completion", 0) == 1 else (
             "Host history for reactions needs an update: own reaction writes keep their provider receipt only."),
     )
-    return mode
 
 
 def _is_reaction_report(payload: Any) -> bool:
@@ -350,6 +380,28 @@ class InboundWorker:
         self.store.complete_inbox(item.row_id, item.lease_token)
 
 
+def _scope_list(value: Any) -> str:
+    """Slack's comma-separated scope list as a receipt may keep it, else ``""``.
+
+    The whole value is kept or none of it: dropping only the odd item would show a
+    shorter list than Slack sent.
+    """
+    if not isinstance(value, str) or len(value) > _SCOPE_LIST_MAX_CHARS:
+        return ""
+    names = [name.strip() for name in value.split(",") if name.strip()]
+    if not all(len(name) <= _SCOPE_NAME_MAX_CHARS and _SCOPE_NAME.fullmatch(name) and redact(name) == name
+               for name in names):
+        return ""
+    return ",".join(names)
+
+
+def _missing_scope_facts(exc: SlackApiError) -> dict[str, str]:
+    """What Slack's own ``missing_scope`` answer named, under the read tools' keys; nothing else from its body."""
+    facts = {key: names for key in ("needed", "provided") if (names := _scope_list(exc.details.get(key)))}
+    facts["hint"] = _SCOPE_HINT_NAMED if "needed" in facts else _SCOPE_HINT_UNNAMED
+    return facts
+
+
 @dataclasses.dataclass
 class _UploadAttempt:
     """What one claim of an upload row observed, kept as receipt facts, never as permission.
@@ -394,6 +446,8 @@ class _UploadAttempt:
         self.failure = {"phase": self.phase, "class": failure_class, "error": error}
         if isinstance(exc, SlackApiError) and exc.status_code:
             self.failure["http_status"] = exc.status_code
+        if isinstance(exc, SlackApiError) and exc.error == "missing_scope":
+            self.failure.update(_missing_scope_facts(exc))
         return error
 
 
@@ -490,6 +544,14 @@ class OutboundWorker:
             await self.host.report_delivery(report["payload"])
         except asyncio.CancelledError:
             raise
+        except HostReceiptConflict as exc:
+            if report.get("cleaned"):
+                # An older version's report, cleaned of a credential on the way out, whose original the Host
+                # recorded before its answer was lost: the Host holds this part's receipt, so it is done.
+                log.warning("Slack history report %s: the Host already holds this part's receipt", report["row_id"])
+                self.store.finish_report(report)
+            else:
+                self.store.finish_report(report, error=str(exc))
         except Exception as exc:
             self.store.finish_report(report, error=str(exc) or type(exc).__name__)
         else:
@@ -1012,6 +1074,8 @@ class BridgeRuntime:
         self.store = store
         self.slack = slack
         self.host = host
+        if hasattr(host, "capabilities_listener"):
+            host.capabilities_listener = functools.partial(_record_capabilities, host, store)
         self.socket = SocketModeClient(
             slack,
             store,

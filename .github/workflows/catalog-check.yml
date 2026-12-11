@@ -11,11 +11,14 @@ on:
 permissions:
   contents: read
 
-# The one razzant/ouroboros commit every hosted suite that needs a core runs against (README, Tests and widgets).
-# Declared only here (tests/test_workflows.py fails on a second pin). Move it with a PR that changes only this value:
-# this file is shared, so that PR selects every suite, and it merges when all of them pass on the new core.
+# The razzant/ouroboros commit every hosted suite that needs a core runs against (README, Tests and widgets), with one
+# temporary exception: calendar-skill also checks out OUROBOROS_SIGN_IN_CORE_SHA into sign-in-core for its service
+# sign-in check until OUROBOROS_CORE_SHA advances past it (tests/test_workflows.py rejects any other second pin or match).
+# Move OUROBOROS_CORE_SHA with a PR that changes only its value (this file is shared, so every suite runs on it).
 env:
   OUROBOROS_CORE_SHA: d945f07d341d8c43b319e35af09d8fea3704f762
+  # Temporary second pin for Calendar 2.1.0's service sign-in check until OUROBOROS_CORE_SHA advances past it.
+  OUROBOROS_SIGN_IN_CORE_SHA: b59cceb880bdb2d276e78b1e94d5ae9f9856fe3e
 
 jobs:
   catalog:
@@ -85,7 +88,7 @@ jobs:
       # OUROBOROS_CORE_SHA above. Without it those suites fail; their real-core tests never skip. The widgets suite
       # also reads the core's historical theme bridge with git show, so its checkout carries the history (about 130 MB).
       - name: Check out the pinned core
-        if: contains(fromJSON('["calendar-skill", "email-presence", "freshdesk", "github", "memory-atlas", "slack-bridge", "smart-lists", "telegram-bot", "telegram-user-session", "telephony", "widgets"]'), matrix.suite)
+        if: contains(fromJSON('["calendar-skill", "email-presence", "freshdesk", "github", "google-workspace", "memory-atlas", "slack-bridge", "smart-lists", "telegram-bot", "telegram-user-session", "telephony", "widgets"]'), matrix.suite)
         uses: actions/checkout@v4
         with:
           repository: razzant/ouroboros
@@ -112,6 +115,22 @@ jobs:
           echo "OUROBOROS_SOURCE_DIR=$GITHUB_WORKSPACE/core" >> "$GITHUB_ENV"
           echo "OUROBOROS_THEME_CORE_ROOT=$GITHUB_WORKSPACE/core" >> "$GITHUB_ENV"
           echo "OUROBOROS_CORE_ROOT=$GITHUB_WORKSPACE/core" >> "$GITHUB_ENV"
+      - name: Install the core's runtime and name the core for Google Workspace
+        if: matrix.suite == 'google-workspace'
+        run: |
+          python -m pip install -r core/requirements.txt
+          echo "OUROBOROS_SOURCE_DIR=$GITHUB_WORKSPACE/core" >> "$GITHUB_ENV"
+      # The Slack Bridge card's browser test mounts it through the core's module bridge in Chromium and WebKit. Without
+      # the browsers it fails (TRANSPORT_WIDGET_REQUIRE_BROWSERS in scripts/ci_checks.py); it never skips.
+      - name: Install Playwright's browsers for the Slack Bridge card
+        if: matrix.suite == 'slack-bridge'
+        run: |
+          python -m pip install 'playwright==1.62.0'
+          if [ "$RUNNER_OS" = Linux ]; then
+            python -m playwright install --with-deps chromium webkit
+          else
+            python -m playwright install chromium webkit
+          fi
       # The Presence consumers (tests/test_*_core_consumer.py) drive Slack and Telegram through the core's own Presence
       # routes in child processes, and GitHub's owner-account contract runs through its places module. They import
       # nothing beyond each suite's dependencies, so the checkout is all they need; scripts/ci_checks.py puts it first
@@ -173,6 +192,20 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends ffmpeg
+      - name: Check out the sign-in core for Calendar
+        if: matrix.suite == 'calendar-skill'
+        uses: actions/checkout@v4
+        with:
+          repository: razzant/ouroboros
+          ref: ${{ env.OUROBOROS_SIGN_IN_CORE_SHA }}
+          path: sign-in-core
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Run Calendar service sign-in check
+        if: matrix.suite == 'calendar-skill'
+        env:
+          OUROBOROS_SIGN_IN_CORE_ROOT: ${{ github.workspace }}/sign-in-core
+        run: python -B -m pytest -p no:cacheprovider -v -rs tests/calendar_sign_in/test_host_sign_in_core.py
       - name: Run the selected hosted suite with its runtime dependencies
         env:
           SUITE: ${{ matrix.suite }}

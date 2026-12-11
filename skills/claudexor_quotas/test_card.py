@@ -9,6 +9,8 @@ What is held here (Node, the fake DOM of the other widget tests; the rectangles 
   budget is the limit itself and stays off; a team balance says so; an amount is the engine's string, scaled only by its own decimal places; an amount not
   reported is said, never 0); nothing reported draws no line at all;
 - the cooldown the engine reports stands on the card's face; everything else of the account waits under one button (its readings, its resources whole);
+- opened, that button's details stay inside the card at every width (in real browsers: each limit in two rows, its reason across the card), and a
+  limit the card has no value for says no age on its face (the time its account was read stays in the details);
 - Clear and a second press of the picked bar let the pick go; the words of the card are in the English table and the widget asks for them.
 """
 import copy
@@ -189,6 +191,21 @@ const settle2 = async () => { for (let i = 0; i < 6; i++) await settle(); };
   click(env, 'accounts'); click(env, 'acct:codex:c2');
   assert.match(card(env).textContent, /may not apply/);
   assert.doesNotMatch(card(env).textContent, /Its window is not read/);
+  assert.doesNotMatch(card(env).textContent, /Read (just now|\d)/, 'no reading of this limit: the time its account was read is not put on it');
+  env.disposeHooks[0]();
+  // a window the account reported with no number: not read, with no age on the card; the time its account was read stays in its details
+  const unread = JSON.parse(JSON.stringify(views.plain));
+  const ug = unread.reserve.summary.groups[0];
+  Object.assign(ug.bars.find(b => b.account === 'codex:c2'), { state: 'unknown', why: 'unreadable', left: null, at_limit: false, resets_at: null });
+  env = await boot(unread);
+  if (byFocus(env.root, 'bar:' + ug.key + ':codex:c2').getAttribute('aria-pressed') !== 'true') click(env, 'bar:' + ug.key + ':codex:c2');
+  await settle2();
+  assert.match(card(env).textContent, /no reading/);
+  assert.match(card(env).textContent, /Its window is not read/);
+  assert.doesNotMatch(card(env).textContent, /Read (just now|\d)/, 'a window with no value has no reading to date on the card');
+  assert.match(card(env).textContent, /Plan: Pro/, 'the plan stays');
+  click(env, 'inspector-details');
+  assert.match(card(env).textContent, /Quota observed /, 'the account was read: its details say when');
   env.disposeHooks[0]();
 })().catch((error) => { console.error(error && error.stack ? error.stack : error); process.exitCode = 1; });
 """
@@ -441,3 +458,81 @@ def test_browser_caps_and_last_known_offers_read_true_in_real_engines(browser):
         assert "last known" in kept and "not current" in kept
     finally:
         page.close()
+
+
+def _no_numbers_view(tmp_path):
+    """The real backend's view (build_view + reserve_view) of four Antigravity accounts and the engine's two model groups
+    ("3p": every claude-* and gpt-* model; "gemini": every gemini-* model) in a 5-hour and a weekly window: three at the
+    limit of the 3p weekly window, and a fourth that names that window with no usage numbers and whose 3p 5-hour
+    reading reports a reset that has passed."""
+    import test_window_tabs as W
+    now_iso = W.qs.iso
+
+    def window(now, cid, used, seconds, prefixes, reset):
+        return {"id": cid, "label": cid.split("-")[-1], "used_ratio": used, "window_seconds": seconds,
+                "resets_at": None if reset is None else now_iso(now + reset), "applies_to_model_prefixes": prefixes}
+
+    def constraints(now, i):
+        three, gemini = ["claude-", "gpt-"], ["gemini-"]
+        if i == 3:
+            return [window(now, "3p-5h", .4, W.FIVE_H, three, -3600), window(now, "3p-weekly", None, W.WEEK, three, None)]
+        return [window(now, "3p-5h", 0, W.FIVE_H, three, 3600), window(now, "gemini-5h", .1, W.FIVE_H, gemini, 3600),
+                window(now, "3p-weekly", 1, W.WEEK, three, 3 * 86400 + 3600 * i), window(now, "gemini-weekly", .7, W.WEEK, gemini, 4 * 86400)]
+
+    return W._family(tmp_path, "agy", constraints, accounts=("a1", "a2", "a3", "a4"))
+
+
+CARD_BOXES = """() => {
+  const r = (e) => e.getBoundingClientRect(); const card = document.querySelector('.q-card'); const c = r(card); const s = getComputedStyle(card);
+  const inner = c.width - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight); const bar = document.querySelector('.q-bar');
+  // the box a reader sees: the element's own, cut by every part of the card that clips what overflows it (a chip that ends in an ellipsis)
+  const seen = (e) => { const b = r(e); let left = b.left, right = b.right, bottom = b.bottom;
+    for (let n = e.parentElement; n && n !== card; n = n.parentElement) if (getComputedStyle(n).overflowX !== 'visible') {
+      const a = r(n); left = Math.max(left, a.left); right = Math.min(right, a.right); bottom = Math.min(bottom, a.bottom); }
+    return { size: b.width || b.height, left, right, bottom }; };
+  const outside = [...card.querySelectorAll('*')].filter((e) => { const b = seen(e); return b.size && b.right > b.left
+    && (b.left < c.left - 0.5 || b.right > c.right + 0.5 || b.bottom > c.bottom + 0.5); }).map((e) => e.className + ': ' + e.textContent.slice(0, 40));
+  return { inner, outside, rows: card.querySelectorAll('.acct-lim').length, beside: bar ? c.right <= r(bar).left : null,
+    reasons: [...card.querySelectorAll('.acct-lim > .r')].map((e) => [e.textContent, r(e).width]),
+    face: [...card.querySelectorAll(':scope > .q-al')].map((e) => e.textContent).join(' | '),
+    open: (document.querySelector('[data-focus="inspector-details"]') || { getAttribute: () => '' }).getAttribute('aria-expanded'),
+    scrollX: document.documentElement.scrollWidth - innerWidth };
+}"""
+
+
+@pytest.mark.parametrize("width", [1100, 598, 390])
+def test_browser_the_opened_card_holds_every_limit_of_its_account(browser, tmp_path, width):
+    """The picked account's card stands beside the bars, --q-card-w wide at any width of the window above 520px: its details stand each
+    limit in two rows, the reason across the card, and nothing of the card leaves it. In four columns the reason took no width and
+    stood one letter under another past the card's edge, under the bars (29.11, Antigravity's 3p weekly window, an account read with no
+    usage numbers). A window with no value says no age on the card's face; one with a value keeps its own."""
+    from test_reserve import with_i18n
+    from test_window_tabs import STUB
+    view = _no_numbers_view(tmp_path)
+    key = next(g["key"] for g in view["reserve"]["summary"]["groups"] if "3p-weekly" in g["key"])
+    page = browser.new_page(viewport={"width": width, "height": 900})
+    try:
+        page.set_content('<!doctype html><html><head><meta charset="utf-8"></head><body><div id="root"></div></body></html>')
+        page.evaluate(with_i18n(STUB), view)
+        page.add_script_tag(content=WIDGET.read_text(encoding="utf-8"))
+        page.wait_for_selector(".q-plate .q-bar", timeout=8000)
+        page.click('[data-focus="ring:agy:%s"]' % key)
+        pick = lambda sid: '[data-focus="bar:%s:agy:%s"]' % (key, sid)
+        page.wait_for_selector(pick("a4"), timeout=8000)
+        page.click(pick("a4"))
+        page.click('[data-focus="inspector-details"]')
+        page.wait_for_timeout(200)
+        got = page.evaluate(CARD_BOXES)
+        if page.get_attribute(pick("a1"), "aria-pressed") != "true":
+            page.click(pick("a1"))
+        page.wait_for_timeout(200)
+        measured = page.evaluate(CARD_BOXES)
+    finally:
+        page.close()
+    assert got["open"] == "true" and got["rows"] == 4, got
+    assert not got["outside"], got
+    assert all(w >= got["inner"] - 1 for _, w in got["reasons"]), ("each reason stands across the card", got)
+    assert any("reset after the last reading" in text for text, _ in got["reasons"]), got
+    assert got["scrollX"] <= 0 and (width < 521 or got["beside"]), got
+    assert "Its window is not read" in got["face"] and not re.search(r"Read (just now|\d)", got["face"]), got["face"]
+    assert not measured["outside"] and re.search(r"Read (just now|\d)", measured["face"]), measured

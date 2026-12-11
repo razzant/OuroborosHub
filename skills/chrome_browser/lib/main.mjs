@@ -49,7 +49,7 @@ export async function main({ env = process.env, stdin = process.stdin, stdout = 
     return runtime;
   };
   const approvalTtlMs = Number(env.OUROBOROS_CHROME_APPROVAL_TTL_MS) > 0 ? Number(env.OUROBOROS_CHROME_APPROVAL_TTL_MS) : undefined;
-  const core = createServerCore({ loadRuntime, guardEnvironment, clientName: clientLabel(env), approvalTtlMs });
+  const core = createServerCore({ loadRuntime, guardEnvironment, clientName: clientLabel(env), approvalTtlMs, env });
 
   const server = new utils.Server(
       { name: SERVER_NAME, version: `${PINS.npm['@playwright/mcp'].version}+chrome_browser` },

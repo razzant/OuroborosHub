@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 import re
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 from .api import CLOUD_DOWNLOAD_LIMIT
 
@@ -89,9 +89,20 @@ class TelegramEvent:
     message: Dict[str, Any]
     text: str
     facts: Optional[list[str]] = None
+    # Repost custody needs the exact contact, not the ordinary ingress summary.
+    forward_contact: Optional[Dict[str, Any]] = None
+
+    def in_thread(self, thread_id: str) -> TelegramEvent:
+        """Keep all three route projections of a resolved topic in sync."""
+        return replace(
+            self, thread_id=thread_id,
+            conversation_key=f"telegram:{self.account_id}:{self.conversation_id}:{thread_id or '0'}",
+            conversation={**self.conversation, "topic_id": int(thread_id) if thread_id else None},
+        )
 
     def to_dict(self) -> Dict[str, Any]:
         result = asdict(self)
+        result.pop("forward_contact")
         if self.facts is None:
             result.pop("facts")
         return result
@@ -100,9 +111,10 @@ class TelegramEvent:
 def parse_telegram_update(
     update: Dict[str, Any], *, bot_account_id: str, management_group_id: str = "",
     places: bool = False, bot_username: str = "", words: Sequence[str] = (),
-    download_limit: int = CLOUD_DOWNLOAD_LIMIT,
+    download_limit: int = CLOUD_DOWNLOAD_LIMIT, group_only: bool = False, position_refresh: bool = False,
 ) -> Optional[TelegramEvent]:
-    """Return one factual external-message event or ``None`` for unsupported updates."""
+    """Return one factual external-message event or ``None`` for unsupported updates. ``position_refresh`` also returns
+    a live location's move, otherwise no event: the caller only records its message's new description from it."""
     if not isinstance(update, dict):
         return None
     update_id = _integer(update.get("update_id"))
@@ -111,7 +123,7 @@ def parse_telegram_update(
     if not isinstance(message, dict) and isinstance(update.get("edited_message"), dict):
         message = update["edited_message"]
         event_kind = "edited_message"
-    if places and not isinstance(message, dict):
+    if places and not group_only and not isinstance(message, dict):
         for kind in ("channel_post", "edited_channel_post"):
             if isinstance(update.get(kind), dict):
                 message, event_kind = update[kind], kind
@@ -126,6 +138,7 @@ def parse_telegram_update(
             bot_account_id=bot_account_id,
             management_group_id=management_group_id,
             places=places,
+            group_only=group_only,
         )
     if update_id is None or not isinstance(message, dict):
         return None
@@ -137,12 +150,16 @@ def parse_telegram_update(
         return None
     if (not places and actor.get("is_bot")) or (places and str(actor.get("id")) == bot_account_id):
         return None
+    if group_only and chat.get("type") not in ("group", "supergroup"):
+        return None
     if places and chat.get("type") not in _PLACE_CHAT_TYPES:
         return None
 
     actor_id = _integer(actor.get("id"))
     chat_id = _integer(chat.get("id"))
     if actor_id is None or chat_id is None:
+        return None
+    if group_only and chat_id >= 0:
         return None
 
     # Telegram also sets message_thread_id on replies outside topics (ordinary
@@ -194,7 +211,9 @@ def parse_telegram_update(
     }
     if raw_thread_id is not None and topic_id is None:
         message_fact["reply_chain_id"] = raw_thread_id
-    for key in ("entities", "caption_entities", "quote", "forward_origin", "is_automatic_forward", "media_group_id"):
+    # has_protected_content is set only when true: Telegram then lets nobody forward or save the message.
+    for key in ("entities", "caption_entities", "quote", "forward_origin", "is_automatic_forward", "media_group_id",
+                "has_protected_content"):
         if key in message:
             message_fact[key] = deepcopy(message[key])
     if described:
@@ -204,7 +223,8 @@ def parse_telegram_update(
         message_fact["reply_to_message"] = _reply_context(reply)
     if not text.strip() and not attachments and not described:
         return None
-    if event_kind.startswith("edited_") and not text.strip() and not attachments and described[0]["kind"] == "location":
+    if (event_kind.startswith("edited_") and not text.strip() and not attachments and described[0]["kind"] == "location"
+            and not position_refresh):
         return None  # a live location's position refresh edits the message that already arrived
 
     return TelegramEvent(
@@ -219,6 +239,7 @@ def parse_telegram_update(
         message=message_fact,
         text=text,
         facts=telegram_wake_facts(message, bot_id, bot_username, words) if places else None,
+        forward_contact=_contact_facts(message) if not group_only else None,
     )
 
 
@@ -260,6 +281,7 @@ def _parse_reaction_update(
     bot_account_id: str,
     management_group_id: str = "",
     places: bool = False,
+    group_only: bool = False,
 ) -> Optional[TelegramEvent]:
     """Turn Telegram's reaction update into a neutral provider fact.
 
@@ -280,6 +302,8 @@ def _parse_reaction_update(
     if update_id is None or message_id is None or chat_id is None or (actor_id is None and not counted):
         return None
     if (not places and source.get("is_bot")) or (places and str(actor_id) == bot_account_id):
+        return None
+    if group_only and (chat.get("type") not in ("group", "supergroup") or chat_id >= 0):
         return None
     if places and chat.get("type") not in _PLACE_CHAT_TYPES:
         return None
@@ -500,6 +524,15 @@ def _paid_media(paid: Dict[str, Any]) -> str:
             items.append(str(item.get("type") or "item"))
     stars = f"for {paid['star_count']} Telegram Stars" if paid.get("star_count") is not None else ""
     return _join("paid media", stars, f"({len(items)} items: {', '.join(items)})" if items else "")
+
+
+def _contact_facts(message: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """Exact Bot API Contact fields, including the raw, possibly multiline vCard."""
+    contact = message.get("contact")
+    if not isinstance(contact, dict):
+        return None
+    return {key: contact[key] for key in ("phone_number", "first_name", "last_name", "user_id", "vcard")
+            if key in contact}
 
 
 def _non_text(message: Dict[str, Any]) -> list:

@@ -17,6 +17,8 @@ import { loadPinnedPlaywright, PINS } from '../../skills/chrome_browser/lib/pinn
 import { argumentRefusal, createServerCore, describePrivateFiles, describeSavedBody, imageTypeOf, upstreamConfig, MAX_RESPONSE_IMAGE_BYTES, MAX_RESPONSE_BODY_BYTES, NAVIGATION_TIMEOUT_MS } from '../../skills/chrome_browser/lib/server.mjs';
 import { MAX_DOCUMENT_ADDRESSES } from '../../skills/chrome_browser/lib/connection.mjs';
 import { DOWNLOAD_MAX_BYTES, MAX_BEGINS, MAX_CHAINS, MAX_RESPONSES, RESPONSE_STAGE_PATTERN } from '../../skills/chrome_browser/lib/download.mjs';
+import { actionFailedInputMessage, noVerdictInputMessage, unconfirmedInputMessage, unverifiedInputMessage } from '../../skills/chrome_browser/lib/input.mjs';
+import { writeClickHighlightPreference } from '../../skills/chrome_browser/lib/highlight.mjs';
 
 requirePinnedInstall();
 const TOKEN = 'e'.repeat(64);
@@ -58,7 +60,7 @@ test.afterEach(async () => {
 });
 
 // A server with the host's guard (the mock's table) and an owner who approved in a stand-in Chrome.
-async function connected({ decide = refuseForbidden, tabs = [{ id: TAB, url: `${ALLOWED}/start`, title: 'Start', windowId: 1, index: 0, active: true }], refuseAttach, guardDelayMs = 0, prepare, onCommand, answer, downloadSettleMs, transportMaxChars } = {}) {
+async function connected({ decide = refuseForbidden, tabs = [{ id: TAB, url: `${ALLOWED}/start`, title: 'Start', windowId: 1, index: 0, active: true }], refuseAttach, guardDelayMs = 0, prepare, onCommand, answer, downloadSettleMs, transportMaxChars, highlight, env } = {}) {
   const world = {};
   const guard = await startMockGuard({ token: TOKEN, decide: (message) => decide(message, world), delayMs: guardDelayMs });
   cleanups.push(() => guard.close());
@@ -68,6 +70,8 @@ async function connected({ decide = refuseForbidden, tabs = [{ id: TAB, url: `${
     framePreparer: { prepare: async (page) => { await prepare?.(page, world); return { prepared: false }; } },
     ...(downloadSettleMs ? { downloadSettleMs } : {}),
     ...(transportMaxChars ? { transportMaxChars } : {}),
+    ...(highlight !== undefined ? { highlight } : {}),
+    ...(env !== undefined ? { env } : {}),
   });
   cleanups.push(() => core.shutdown());
   const link = textOf(await core.callTool('browser_connect')).split('\n').find((line) => line.startsWith('chrome-extension://'));
@@ -1945,7 +1949,11 @@ const base64Pattern = (bytes) => new RegExp(Buffer.from(bytes).toString('base64'
 const COPY_NOTE = 'It is the body of this response, read once as Chrome received it (not fetched again). Chrome passed the response on and did not show it as a page; it does not say which download, if any, it became.';
 const copyLine = (bytes) => `  - Copy: ${Buffer.byteLength(bytes)} bytes, sha256 ${sha256(Buffer.from(bytes))}, attached to this result as a binary resource. ${COPY_NOTE}`;
 const DOWNLOADS_HEADING = '- Downloads Chrome began in this tab while this call waited, as Chrome reports them; Chrome does not say which response a download comes from, so none is tied to a copy:';
-const NO_COPY = 'The click was sent and is not undone, so a page or a download may still follow. Do not repeat it; take a fresh browser_snapshot, or ask the owner to look in their Chrome downloads.';
+// A report is about files and its call's wait, and says nothing of the click's delivery (OF_DELIVERY: the words it would
+// take). The result says that once, apart from the report: a test below states each verdict.
+const NO_COPY = 'A page or a download may still come after this call. Do not repeat the click; take a fresh browser_snapshot, or ask the owner to look in their Chrome downloads.';
+const nothingCame = (seconds) => `- No copy was returned: no document response and no download came in this tab by the end of this call's ${seconds} s wait. ${NO_COPY}`;
+const OF_DELIVERY = /\bsent\b|went out|deliver|confirmed|reached/;
 const UNSEEN_START = '  - Not copied: not every address on the way to it was seen (its request began before this click, or was past the requests one capture keeps), so they cannot all be checked. It was passed on unread.';
 const STAYS = '- This call\'s response interception stays in this tab until Chrome has handed over the body it is still reading; document responses there meanwhile are passed on unread and unchanged.';
 
@@ -2019,7 +2027,7 @@ test('download: the host decides every request while a capture is open, and Play
   assert.equal(chrome.cdp('Fetch.getResponseBody').length, 0);
   assert.deepEqual(chrome.cdp('Fetch.enable'), [PLAYWRIGHT_FETCH, WITH_RESPONSES, { patterns: [RESPONSE_STAGE_PATTERN] }, WITH_RESPONSES, PLAYWRIGHT_FETCH]);
   assert.equal(chrome.cdp('Fetch.disable').length, 0, 'Playwright\'s disable became the response stage alone while the capture was open');
-  assert.equal(sectionOf(result, 'Result'), `- No copy was returned: no document response and no download came in this tab within 0.3 s after the click. ${NO_COPY}`);
+  assert.equal(sectionOf(result, 'Result'), nothingCame(0.3));
   assert.match(sectionOf(result, 'Requests the guard refused while this call ran'), /^- GET https:\/\/forbidden\.example\/export\.zip: REFUSED_BY_HOST/);
   // Afterwards the route still decides, and Chrome pauses nothing at the response stage.
   const { paused } = chrome.requestChain(TAB, [`${FORBIDDEN}/later`]);
@@ -2738,7 +2746,7 @@ test('download: one capture at a time, only on browser_click; a failed click wai
   assert.match(textOf(second), /^### Error\nBROWSER_DOWNLOAD_CAPTURE_BUSY: another call is capturing a download on this connection\nNothing was clicked\./);
   const done = await first;
   assert.equal(clicks, 1);
-  assert.equal(sectionOf(done, 'Result'), `- No copy was returned: no document response and no download came in this tab within 1.5 s after the click. ${NO_COPY}`);
+  assert.equal(sectionOf(done, 'Result'), nothingCame(1.5));
   // A click that fails and got nothing: upstream's error alone, no wait, and Playwright's patterns are back.
   tab.targetLocator = async () => ({ locator: { click: async () => { throw new Error('Timeout 5000ms exceeded.'); } }, selector: '#export' });
   let started = Date.now();
@@ -2803,6 +2811,354 @@ test('download: one capture at a time, only on browser_click; a failed click wai
   const unavailable = await call('browser_click', { target: '#export', captureDownload: true });
   assert.match(textOf(unavailable), /^### Error\nBROWSER_DOWNLOAD_CAPTURE_UNAVAILABLE: Chrome did not accept the response-stage interception \(Fetch\.enable: Not allowed\)\nNothing was clicked\./);
   assert.equal(clicks, 0);
+});
+
+// What the patched pointer path tells the server's hooks about a click of the running call (lib/input.mjs), for a stand-in
+// element: that the attempt reached the dispatch, then the page's answer to the delivery probe or the attempt's failure.
+async function clickAttempt(world) {
+  const { pointerHooks } = await world.core.runtime();
+  let seen = [];
+  const element = { _evaluateHandleInUtility: async () => ({ _objectId: 'probe', evaluate: async (read) => read({ stop: () => seen }), dispose() {} }) };
+  const progress = { race: (promise) => promise, log() {}, signal: { aborted: false } };
+  const action = { name: 'click' };
+  const probe = await pointerHooks.beforePerform(element, progress, action);
+  // The page's answer alone: the attempt goes on (upstream waits for what the click started) and can still fail.
+  const read = async (events) => {
+    seen = events;
+    await pointerHooks.afterPerform(element, progress, action, probe);
+  };
+  return {
+    read,
+    answered: async (events) => {
+      await read(events);
+      pointerHooks.releaseProbe(probe);
+    },
+    failed: (error) => {
+      pointerHooks.attemptFailed(probe, error);
+      pointerHooks.releaseProbe(probe);
+    },
+  };
+}
+
+// A capture's report is about files and its call's wait. What is known of the click is said once, for the whole result, as
+// the result is written, and that is after the report: a verdict that comes in between belongs to the result. Before, the
+// report itself spoke of the click: release 0.5.0 called every click that had not failed "sent", also one the page saw
+// nothing of and one still under way behind a dialog.
+test('download: the report says nothing of the click\'s delivery, which the result states once, as it is written: no note for a confirmed click, also one confirmed after the report; an error that keeps the report and its copy for a click denied or known to have failed', async () => {
+  const world = await downloadReady({ downloadSettleMs: 300 });
+  const { chrome, call, core } = world;
+  const tab = core.connection.backend()._context.currentTab();
+  const { pointerHooks } = await core.runtime();
+  const SAYS_SENT = /was sent|sent once|went out/;
+  // What a report with no copy says: that none came during the call's wait, not to click again, and where to look. It
+  // has no word of whether the click was delivered.
+  const assertNoCopyReport = (report) => {
+    assert.match(report, /^- No copy was returned: no document response and no download came in this tab by the end of this call's 0\.3 s wait\./, report);
+    assert.match(report, /Do not repeat the click/, report);
+    assert.match(report, /browser_snapshot/, report);
+    assert.doesNotMatch(report, OF_DELIVERY, report);
+    assert.ok(!report.includes('\n'), report);
+  };
+  // How long each capture was asked to wait for Chrome's reports and how long it did, and what happens while it does.
+  const waits = [];
+  const lasted = [];
+  let whileWaiting = null;
+  const capture = core.connection.downloads();
+  capture.settle = async function(window, timeoutMs, signal) {
+    waits.push(timeoutMs);
+    const began = Date.now();
+    await whileWaiting?.();
+    await Object.getPrototypeOf(capture).settle.call(capture, window, timeoutMs, signal);
+    lasted.push(Date.now() - began);
+  };
+  const clickThat = (script) => {
+    tab.targetLocator = async () => ({ locator: { click: script }, selector: '#export' });
+  };
+  const capturing = () => call('browser_click', { target: '#export', captureDownload: true });
+
+  // The page confirmed the click before the report was written: the result has the report and no note.
+  clickThat(async () => (await clickAttempt(world)).answered([{ type: 'click', onTarget: true }]));
+  const confirmed = await capturing();
+  assert.equal(confirmed.isError, undefined, textOf(confirmed));
+  const report = sectionOf(confirmed, 'Result');
+  assertNoCopyReport(report);
+  assert.doesNotMatch(textOf(confirmed), /Input delivery|BROWSER_INPUT/);
+
+  // Chrome accepted the click and the page saw no trusted event at the target: an error, with the same report in it.
+  clickThat(async () => (await clickAttempt(world)).answered([]));
+  const denied = await capturing();
+  assert.equal(denied.isError, true, textOf(denied));
+  assert.match(textOf(denied), /^### Error\nBROWSER_INPUT_UNCONFIRMED: /);
+  assert.equal(sectionOf(denied, 'Result'), report, 'the report is the same, whatever became of the click');
+  assert.doesNotMatch(textOf(denied), SAYS_SENT);
+  assert.deepEqual(waits, [300, 300], 'both waited for a download');
+
+  // A click that opens a dialog before the page has answered the delivery check. Upstream hands the call back with the
+  // dialog open, and the capture still waits out its time, then writes its report. The click is confirmed only after
+  // that, and when is this test's statement: as upstream begins to write the result (Tab.captureSnapshot, reached once
+  // the click tool has returned, the capture's report with it), the owner answers the dialog in Chrome and the page
+  // answers the check. The result is that of a confirmed click. The report in it was written before, and holds no word
+  // of the click's delivery that could be wrong by now.
+  const DIALOG = { url: `${ALLOWED}/start`, message: 'Export now?', type: 'confirm', hasBrowserHandler: false, defaultPrompt: '' };
+  let attempt;
+  let dialogGone;
+  const underDialog = (before) => clickThat(async () => {
+    attempt = await clickAttempt(world);
+    await before?.();
+    chrome.emit(TAB, 'Page.javascriptDialogOpening', DIALOG);
+    // As in Chrome, the click is not answered while the dialog is open.
+    await new Promise((resolve) => {
+      dialogGone = resolve;
+    });
+  });
+  underDialog();
+  let mark = pointerHooks.deliveryMark();
+  const { captureSnapshot } = tab;
+  let afterReport = null;
+  tab.captureSnapshot = async function(...args) {
+    if (!afterReport) {
+      afterReport = { asked: waits.at(-1), waitOver: lasted.length === waits.length, verdicts: pointerHooks.deliveriesSince(mark).length, dialogs: tab.modalStates().length };
+      chrome.emit(TAB, 'Page.javascriptDialogClosed', { result: true, userInput: '' });
+      await waitFor(() => !tab.modalStates().length, 'upstream to hear that the dialog closed');
+      await attempt.answered([{ type: 'click', onTarget: true }]);
+      dialogGone();
+    }
+    return await captureSnapshot.apply(this, args);
+  };
+  const late = await capturing();
+  delete tab.captureSnapshot;
+  assert.deepEqual(afterReport, { asked: 300, waitOver: true, verdicts: 0, dialogs: 1 }, 'the capture\'s wait was over, the click had no verdict and its dialog stood open when the report was written');
+  assert.ok(lasted.at(-1) >= 300, `the capture waited its whole time under the dialog: ${lasted.at(-1)} ms`);
+  assert.equal(late.isError, undefined, textOf(late));
+  assert.equal(sectionOf(late, 'Result'), report, 'the report was written before the verdict, and is the same again');
+  assert.doesNotMatch(textOf(late), /Input delivery|BROWSER_INPUT|Modal state/, 'a click confirmed when its result is written has no note');
+  assert.deepEqual(pointerHooks.deliveriesSince(mark).map((entry) => entry.verdict), ['confirmed']);
+  assert.deepEqual(chrome.fetchPatterns(TAB), PLAYWRIGHT_FETCH.patterns, 'the capture closed');
+
+  // A response is copied before the dialog shows, and the attempt fails while the capture waits, so the failure is known
+  // when the result is written. The result is an error, and keeps the dialog, the report and the copy.
+  const BYTES = Buffer.from('exported before the dialog');
+  underDialog(async () => {
+    await downloadFlow(world, { hops: [`${ALLOWED}/export.bin`], headers: attachment('export.bin', BYTES), body: BYTES, suggestedFilename: 'export.bin' });
+    // Chrome's reports so far have reached the server before the dialog shows.
+    await world.settle();
+  });
+  whileWaiting = () => attempt.failed(new Error('QA: no answer to the release'));
+  mark = pointerHooks.deliveryMark();
+  const known = await capturing();
+  whileWaiting = null;
+  assert.equal(known.isError, true, textOf(known));
+  assert.ok(textOf(known).startsWith(`### Error\n${unverifiedInputMessage('click', 'interrupted', 'QA: no answer to the release')}`), textOf(known));
+  assert.equal(textOf(known).split('BROWSER_INPUT_').length - 1, 1, textOf(known));
+  const REPORT = [
+    `- Response 1: GET 200 from ${ALLOWED}/export.bin (application/zip)`,
+    copyLine(BYTES),
+    DOWNLOADS_HEADING,
+    `  - "export.bin" from ${ALLOWED}/export.bin: completed, as Chrome reported (${BYTES.length} bytes). Where Chrome saved it is not known here.`,
+  ].join('\n');
+  assert.equal(sectionOf(known, 'Result'), REPORT);
+  assert.doesNotMatch(REPORT, OF_DELIVERY);
+  assert.deepEqual(blobsOf(known), [BYTES.toString('base64')], 'the copy stays attached to the error');
+  assert.match(sectionOf(known, 'Modal state'), /"confirm" dialog with message "Export now\?".*browser_handle_dialog/);
+  assert.doesNotMatch(textOf(known), SAYS_SENT);
+  assert.equal(waits.at(-1), 300, 'a dialog does not end the wait');
+  assert.deepEqual(pointerHooks.deliveriesSince(mark).map((entry) => entry.verdict), ['interrupted']);
+  assert.deepEqual(chrome.fetchPatterns(TAB), PLAYWRIGHT_FETCH.patterns);
+  dialogGone();
+  delete capture.settle;
+});
+
+// A click the page confirmed can still fail: upstream then waits for what the click started (a navigation, say), and that
+// wait ends with the click's own call. Mostly the tool call ends with that error, as upstream's own. Upstream also hands
+// a tool call back as soon as a dialog shows, and the click's failure after that is in no error of the call, while a
+// capture's wait can outlast the click's own time. The attempt already had its verdict, so nothing kept that failure,
+// and the result read as that of a click that went through. It is now an error that says both, and keeps what it held.
+test('download: a click whose action is known to have failed after its delivery verdict, when its result is written, is an error that says both and keeps the dialog, the report and its copy; upstream\'s own error for it is not said twice', async () => {
+  const world = await downloadReady({ downloadSettleMs: 300 });
+  const { chrome, call, core } = world;
+  const tab = core.connection.backend()._context.currentTab();
+  const { pointerHooks } = await core.runtime();
+  const ON_TARGET = [{ type: 'click', onTarget: true }];
+  const TIMEOUT = 'Timeout 5000ms exceeded.';
+  const DIALOG = { url: `${ALLOWED}/start`, message: 'Export now?', type: 'confirm', hasBrowserHandler: false, defaultPrompt: '' };
+  const BYTES = Buffer.from('exported before the dialog');
+  const clickThat = (script) => {
+    tab.targetLocator = async () => ({ locator: { click: script }, selector: '#export' });
+  };
+  const capturing = () => call('browser_click', { target: '#export', captureDownload: true });
+  let mark = pointerHooks.deliveryMark();
+  // What the hooks hold for the clicks since the mark: the verdict, and whether the attempt failed after it and how.
+  const kept = () => {
+    const entries = pointerHooks.deliveriesSince(mark).map((entry) => [entry.verdict, entry.thenFailed, entry.failure]);
+    mark = pointerHooks.deliveryMark();
+    return entries;
+  };
+  // What happens while a capture waits for Chrome's reports.
+  let whileWaiting = null;
+  const capture = core.connection.downloads();
+  capture.settle = async function(window, timeoutMs, signal) {
+    await whileWaiting?.();
+    return await Object.getPrototypeOf(capture).settle.call(capture, window, timeoutMs, signal);
+  };
+
+  // A click that went through: no note.
+  clickThat(async () => (await clickAttempt(world)).answered(ON_TARGET));
+  const plain = await capturing();
+  assert.equal(plain.isError, undefined, textOf(plain));
+  assert.doesNotMatch(textOf(plain), /Input delivery|BROWSER_INPUT/);
+  assert.deepEqual(kept(), [['confirmed', false, '']]);
+
+  // The page confirmed the click, and its call then ends in its timeout, which ends the tool call too. The result is
+  // upstream's own error, as it was: the hooks keep the failure, and the result does not say it a second time.
+  clickThat(async () => {
+    const attempt = await clickAttempt(world);
+    await attempt.read(ON_TARGET);
+    const error = new Error(TIMEOUT);
+    attempt.failed(error);
+    throw error;
+  });
+  const own = await capturing();
+  assert.equal(own.isError, true, textOf(own));
+  assert.match(textOf(own), /^### Error\n.*Timeout 5000ms exceeded\.$/m);
+  assert.equal(textOf(own).split(TIMEOUT).length - 1, 1, textOf(own));
+  assert.doesNotMatch(textOf(own), /Input delivery|BROWSER_INPUT/);
+  assert.deepEqual(kept(), [['confirmed', true, TIMEOUT]]);
+
+  // The page answers the delivery check, then a dialog shows and upstream hands the tool call back. The click's own call
+  // goes on, and ends in its timeout while the capture waits: the failure is known when the result is written.
+  let dialogsAtWait;
+  const failsUnderDialog = async (seen, before) => {
+    let timeOut;
+    let failedNow;
+    const failed = new Promise((resolve) => {
+      failedNow = resolve;
+    });
+    clickThat(async () => {
+      const attempt = await clickAttempt(world);
+      await attempt.read(seen);
+      await before?.();
+      chrome.emit(TAB, 'Page.javascriptDialogOpening', DIALOG);
+      const error = await new Promise((resolve) => {
+        timeOut = resolve;
+      });
+      attempt.failed(error);
+      failedNow();
+      throw error;
+    });
+    whileWaiting = async () => {
+      dialogsAtWait = tab.modalStates().length;
+      timeOut(new Error(TIMEOUT));
+      await failed;
+    };
+    try {
+      return await capturing();
+    } finally {
+      whileWaiting = null;
+    }
+  };
+  const known = await failsUnderDialog(ON_TARGET, async () => {
+    // A response is copied before the dialog shows, and Chrome's reports so far have reached the server.
+    await downloadFlow(world, { hops: [`${ALLOWED}/export.bin`], headers: attachment('export.bin', BYTES), body: BYTES, suggestedFilename: 'export.bin' });
+    await world.settle();
+  });
+  const [heading, line] = textOf(known).split('\n');
+  assert.equal(dialogsAtWait, 1, 'upstream had handed the call back for the dialog when the click\'s own call ended');
+  assert.equal(known.isError, true, textOf(known));
+  assert.deepEqual([heading, line], ['### Error', actionFailedInputMessage('click', 'confirmed', TIMEOUT)], textOf(known));
+  assert.match(line, /reached its target/);
+  assert.equal(textOf(known).split('BROWSER_INPUT_').length - 1, 1, textOf(known));
+  assert.equal(textOf(known).split(TIMEOUT).length - 1, 1, textOf(known));
+  assert.equal(sectionOf(known, 'Result'), [
+    `- Response 1: GET 200 from ${ALLOWED}/export.bin (application/zip)`,
+    copyLine(BYTES),
+    DOWNLOADS_HEADING,
+    `  - "export.bin" from ${ALLOWED}/export.bin: completed, as Chrome reported (${BYTES.length} bytes). Where Chrome saved it is not known here.`,
+  ].join('\n'), 'the report is as for any click');
+  assert.deepEqual(blobsOf(known), [BYTES.toString('base64')], 'the copy stays attached to the error');
+  assert.match(sectionOf(known, 'Modal state'), /"confirm" dialog with message "Export now\?".*browser_handle_dialog/);
+  assert.deepEqual(kept(), [['confirmed', true, TIMEOUT]], 'the verdict is kept as read, with what came after it');
+
+  // The same after any other verdict: that verdict's own note stands, and only a confirmed click is said to have
+  // reached its target.
+  chrome.emit(TAB, 'Page.javascriptDialogClosed', { result: true, userInput: '' });
+  await waitFor(() => !tab.modalStates().length, 'upstream to hear that the dialog closed');
+  const unseen = await failsUnderDialog([]);
+  assert.equal(unseen.isError, true, textOf(unseen));
+  assert.deepEqual(textOf(unseen).split('\n').slice(0, 3), ['### Error', unconfirmedInputMessage('click', []), actionFailedInputMessage('click', 'denied', TIMEOUT)], textOf(unseen));
+  assert.doesNotMatch(textOf(unseen), /reached its target/);
+  assert.match(sectionOf(unseen, 'Modal state'), /"confirm" dialog with message "Export now\?"/);
+  assert.deepEqual(kept(), [['denied', true, TIMEOUT]]);
+  assert.deepEqual(chrome.fetchPatterns(TAB), PLAYWRIGHT_FETCH.patterns, 'the captures closed');
+  delete capture.settle;
+});
+
+// A copy can come while a dialog stands open, which is why a dialog does not end a capture's wait (it did not in release
+// 0.5.0 either). The click here shows an alert while the file it asked for is still on its way: upstream hands the call
+// back for the alert, nothing has come by then, and the response and Chrome's download arrive while the capture waits.
+// The result has the copy, the alert to handle, and the one note of a click with no verdict of its own.
+test('download: a file still arriving when the click\'s alert shows is copied: the capture keeps its wait under a dialog, and the result has the copy, the alert and the note of a click with no verdict', async () => {
+  const SETTLE_MS = 5000;
+  const world = await downloadReady({ downloadSettleMs: SETTLE_MS });
+  const { chrome, call, core } = world;
+  const tab = core.connection.backend()._context.currentTab();
+  const { pointerHooks } = await core.runtime();
+  const BYTES = Buffer.from('still arriving behind the alert');
+  const ALERT = { url: `${ALLOWED}/start`, message: 'Preparing your export', type: 'alert', hasBrowserHandler: false, defaultPrompt: '' };
+  let attempt;
+  let dialogGone;
+  tab.targetLocator = async () => ({
+    locator: { click: async () => {
+      attempt = await clickAttempt(world);
+      chrome.emit(TAB, 'Page.javascriptDialogOpening', ALERT);
+      // As in Chrome, the click is not answered while the dialog is open.
+      await new Promise((resolve) => {
+        dialogGone = resolve;
+      });
+    } },
+    selector: '#export',
+  });
+  // The file's request goes out when the capture begins to wait, which is after upstream handed the call back for the
+  // alert, and Chrome reports the download a while after its response: all of it comes during the wait.
+  const capture = core.connection.downloads();
+  const waits = [];
+  let arriving;
+  capture.settle = async function(window, timeoutMs, signal) {
+    const { responses, downloads, held } = window.report();
+    waits.push({ timeoutMs, came: responses.length + downloads.length + held.length, dialogs: tab.modalStates().length });
+    arriving = downloadFlow(world, { hops: [`${ALLOWED}/export.bin`], headers: attachment('export.bin', BYTES), body: BYTES, suggestedFilename: 'export.bin', beginAfterMs: 150 });
+    return await Object.getPrototypeOf(capture).settle.call(capture, window, timeoutMs, signal);
+  };
+  const mark = pointerHooks.deliveryMark();
+  const result = await call('browser_click', { target: '#export', captureDownload: true });
+  delete capture.settle;
+  await arriving;
+  assert.deepEqual(waits, [{ timeoutMs: SETTLE_MS, came: 0, dialogs: 1 }], 'the capture began its whole wait under the alert, with nothing come yet');
+  assert.equal(result.isError, undefined, textOf(result));
+  assert.deepEqual(blobsOf(result), [BYTES.toString('base64')], 'the copy of the file that came under the alert');
+  const REPORT = [
+    `- Response 1: GET 200 from ${ALLOWED}/export.bin (application/zip)`,
+    copyLine(BYTES),
+    DOWNLOADS_HEADING,
+    `  - "export.bin" from ${ALLOWED}/export.bin: completed, as Chrome reported (${BYTES.length} bytes). Where Chrome saved it is not known here.`,
+  ].join('\n');
+  assert.equal(sectionOf(result, 'Result'), REPORT);
+  assert.doesNotMatch(REPORT, OF_DELIVERY);
+  assert.match(sectionOf(result, 'Modal state'), /"alert" dialog with message "Preparing your export".*browser_handle_dialog/);
+  // The click has no verdict when the result is written, and the result says so once, apart from the report.
+  assert.deepEqual(pointerHooks.deliveriesSince(mark), [], 'the click was still under way');
+  assert.equal(sectionOf(result, 'Input delivery'), noVerdictInputMessage());
+  assert.equal(textOf(result).split('BROWSER_INPUT_').length - 1, 1, textOf(result));
+  assert.deepEqual(chrome.fetchPatterns(TAB), PLAYWRIGHT_FETCH.patterns, 'the capture closed');
+  // The alert is handled by another call. The page answers the check after that: the verdict stays with the click's own
+  // call, and no later result carries it.
+  const handled = await call('browser_handle_dialog', { accept: true });
+  assert.equal(handled.isError, undefined, textOf(handled));
+  await attempt.answered([{ type: 'click', onTarget: true }]);
+  dialogGone();
+  assert.deepEqual(pointerHooks.deliveriesSince(mark).map((entry) => entry.verdict), ['confirmed']);
+  const later = await call('browser_snapshot');
+  assert.equal(later.isError, undefined, textOf(later));
+  assert.doesNotMatch(`${textOf(handled)}\n${textOf(later)}`, /Input delivery|BROWSER_INPUT/);
 });
 
 test('download: a copy exists although Chrome saved no file: a response Chrome did not show, with no download reported, is returned after the full wait, and the result says Chrome reported none', async () => {
@@ -3168,4 +3524,368 @@ test('navigation is bounded under the host\'s default tool timeout, and upstream
   assert.equal(config.timeouts.action, 5000);
   const { core } = await connected();
   assert.equal(core.connection.backend()._context.currentTab().navigationTimeoutOptions.timeout, NAVIGATION_TIMEOUT_MS, 'the tab uses it');
+});
+
+test('click highlight server wiring: clearForCapture on active tab and tabHandle, withheld captureNote suppression, disconnect/shutdown clearAll, and env toggle', async () => {
+  const events = [];
+  let nextClean = true;
+  const fakeHighlight = {
+    open: () => events.push('open'),
+    onDispatch: () => events.push('dispatch'),
+    clearAll: async () => events.push('clearAll'),
+    clearForCapture: async (page) => {
+      events.push(`clearForCapture:${page._guid}`);
+      return {
+        clean: nextClean,
+        box: nextClean ? null : { left: 10, top: 20, width: 100, height: 40 },
+        release: () => events.push(`release:${page._guid}`),
+      };
+    },
+  };
+  const secondTab = 8;
+  const { core, call, chrome } = await connected({
+    highlight: fakeHighlight,
+    answer: screenshots,
+    tabs: [
+      { id: TAB, url: `${ALLOWED}/one`, title: 'One', windowId: 1, index: 0, active: true },
+      { id: secondTab, url: `${ALLOWED}/two`, title: 'Two', windowId: 1, index: 1, active: false },
+    ],
+  });
+  const tabs = core.connection.backend()._context.tabs();
+  assert.equal(tabs.length, 2);
+  const guid1 = tabs[0].page._guid;
+  const guid2 = tabs[1].page._guid;
+  const handle2 = `tab-${guid2.slice('page@'.length)}`;
+
+  // Tool count stays 25
+  assert.equal((await core.listTools()).tools.length, 25);
+
+  // Active-tab screenshot clears and releases tab 1; clean capture adds no highlight note
+  const shot1 = await call('browser_take_screenshot', {});
+  assert.equal(shot1.isError, undefined, textOf(shot1));
+  assert.ok(events.includes('open'));
+  assert.ok(events.includes(`clearForCapture:${guid1}`));
+  assert.ok(events.includes(`release:${guid1}`));
+  assert.doesNotMatch(textOf(shot1), /Agent click highlight/);
+
+  // Unclean tabHandle screenshot clears tab 2 (not tab 1) and attaches captureNote
+  events.length = 0;
+  nextClean = false;
+  const shot2 = await call('browser_take_screenshot', { tabHandle: handle2 });
+  assert.equal(shot2.isError, undefined, textOf(shot2));
+  assert.ok(events.includes(`clearForCapture:${guid2}`));
+  assert.ok(!events.includes(`clearForCapture:${guid1}`), 'tabHandle clears the named tab, not current');
+  assert.ok(events.includes(`release:${guid2}`));
+  assert.match(textOf(shot2), /### Agent click highlight/);
+
+  // Withheld screenshot output suppresses captureNote
+  const forbiddenShot = await connected({
+    highlight: fakeHighlight,
+    answer: screenshots,
+    decide: (message) => {
+      if ('armed' in message)
+        return CURRENT_HOST_ARMING;
+      if (message.url?.includes('forbidden.example'))
+        return { block: 'REFUSED_BY_HOST: forbidden' };
+      return { block: '' };
+    },
+    onCommand: (w, method, params) => {
+      if (method === 'chrome.debugger.sendCommand' && params[1] === 'Page.captureScreenshot')
+        w.chrome.navigation(TAB, [`${FORBIDDEN}/secret`]);
+    },
+  });
+  nextClean = false;
+  const withheld = await forbiddenShot.call('browser_take_screenshot', {});
+  assert.equal(withheld.isError, true);
+  assert.match(textOf(withheld), /REFUSED_BY_HOST: forbidden/);
+  assert.doesNotMatch(textOf(withheld), /Agent click highlight/, 'captureNote is suppressed when output is withheld');
+
+  // A result with no image gets no highlight note, even when the ring could not be confirmed hidden: here Chrome
+  // answers the capture with an error after the fence ran.
+  {
+    const failing = await connected({
+      highlight: fakeHighlight,
+      answer: (method, params, tabId) => (method === CAPTURE ? new Error('capture failed') : screenshots(method, params, tabId)),
+    });
+    events.length = 0;
+    nextClean = false;
+    const noImageShot = await failing.call('browser_take_screenshot', {});
+    assert.ok(events.some((event) => event.startsWith('clearForCapture:')), 'the fence ran');
+    assert.equal(noImageShot.isError, true, textOf(noImageShot));
+    assert.deepEqual(imagesOf(noImageShot), []);
+    assert.doesNotMatch(textOf(noImageShot), /Agent click highlight/);
+    nextClean = true;
+  }
+
+  // browser_disconnect calls clearAll before closing
+  events.length = 0;
+  const disc = await call('browser_disconnect');
+  assert.match(textOf(disc), /### Disconnected/);
+  assert.ok(events.includes('clearAll'));
+
+  // shutdown calls clearAll when connected
+  events.length = 0;
+  await forbiddenShot.core.shutdown();
+  assert.ok(events.includes('clearAll'));
+
+  // Paired non-tautological toggle checks: prove the spy actually runs when enabled,
+  // stays at 0 when disabled via env or persistent OUROBOROS_SKILL_STATE_DIR/config.json,
+  // respects env precedence over config.json, and syncs live mid-session without reconnect.
+  const makeSpyHandle = (pageGuid) => {
+    let showCalls = 0;
+    let hideCalls = 0;
+    const frame = {
+      existingContext: () => ({
+        evaluate: async () => {
+          hideCalls += 1;
+          return { hidden: true };
+        },
+      }),
+    };
+    const page = { guid: pageGuid, mainFrame: () => frame, on: () => {} };
+    const handle = {
+      _page: page,
+      _frame: frame,
+      evaluateInUtility: async () => {
+        showCalls += 1;
+        return { drawn: true, box: { left: 10, top: 20, width: 100, height: 40 } };
+      },
+    };
+    return {
+      handle,
+      get showCalls() { return showCalls; },
+      get hideCalls() { return hideCalls; },
+    };
+  };
+
+  // 1) Default enabled (empty env): spy MUST be invoked
+  {
+    const enabled = await connected({ env: {} });
+    const rt = await enabled.core.runtime();
+    const spy = makeSpyHandle('page@toggle-default');
+    rt.pointerHooks.onDispatch(spy.handle, {}, { name: 'click' }, { x: 15, y: 25 }, Promise.resolve());
+    await waitFor(() => spy.showCalls === 1, 'default highlight draws on click');
+  }
+
+  // 2) The env toggle switches it off (every spelling is parseHighlightEnv's, checked in unit_highlight)
+  {
+    const disabled = await connected({ env: { OUROBOROS_CHROME_CLICK_HIGHLIGHT: '0' } });
+    const rt = await disabled.core.runtime();
+    const spy = makeSpyHandle('page@toggle-env-0');
+    rt.pointerHooks.onDispatch(spy.handle, {}, { name: 'click' }, { x: 15, y: 25 }, Promise.resolve());
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(spy.showCalls, 0, 'OUROBOROS_CHROME_CLICK_HIGHLIGHT=0 must suppress highlight');
+  }
+
+  // 3) Persistent OUROBOROS_SKILL_STATE_DIR/config.json disables highlight on the Connect tools launch path
+  const stateDir = scratchDir('server-highlight-state');
+  writeClickHighlightPreference(false, { OUROBOROS_SKILL_STATE_DIR: stateDir });
+  {
+    const configOff = await connected({ env: { OUROBOROS_SKILL_STATE_DIR: stateDir } });
+    const rt = await configOff.core.runtime();
+    const spy = makeSpyHandle('page@toggle-config-off');
+    rt.pointerHooks.onDispatch(spy.handle, {}, { name: 'click' }, { x: 15, y: 25 }, Promise.resolve());
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(spy.showCalls, 0, 'config.json clickHighlight=false suppresses highlight');
+  }
+
+  // 4) Explicit env=1 overrides config.json clickHighlight=false
+  {
+    const envOverrides = await connected({ env: { OUROBOROS_SKILL_STATE_DIR: stateDir, OUROBOROS_CHROME_CLICK_HIGHLIGHT: '1' } });
+    const rt = await envOverrides.core.runtime();
+    const spy = makeSpyHandle('page@toggle-env-override');
+    rt.pointerHooks.onDispatch(spy.handle, {}, { name: 'click' }, { x: 15, y: 25 }, Promise.resolve());
+    await waitFor(() => spy.showCalls === 1, 'OUROBOROS_CHROME_CLICK_HIGHLIGHT=1 overrides config.json false');
+  }
+
+  // 5) Live mid-session toggle via config.json (setup.mjs highlight off -> on) takes effect on next tool call
+  {
+    const liveDir = scratchDir('server-highlight-live');
+    const live = await connected({ env: { OUROBOROS_SKILL_STATE_DIR: liveDir } });
+    const rt = await live.core.runtime();
+    const spy = makeSpyHandle('page@toggle-live');
+
+    rt.pointerHooks.onDispatch(spy.handle, {}, { name: 'click' }, { x: 15, y: 25 }, Promise.resolve());
+    await waitFor(() => spy.showCalls === 1, 'live session starts enabled');
+
+    writeClickHighlightPreference(false, { OUROBOROS_SKILL_STATE_DIR: liveDir });
+    await live.call('browser_tabs', { action: 'list' });
+    assert.ok(spy.hideCalls >= 1, 'turning highlight off mid-session clears active ring');
+    rt.pointerHooks.onDispatch(spy.handle, {}, { name: 'click' }, { x: 15, y: 25 }, Promise.resolve());
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(spy.showCalls, 1, 'disabled mid-session skips subsequent clicks');
+
+    writeClickHighlightPreference(true, { OUROBOROS_SKILL_STATE_DIR: liveDir });
+    await live.call('browser_tabs', { action: 'list' });
+    rt.pointerHooks.onDispatch(spy.handle, {}, { name: 'click' }, { x: 15, y: 25 }, Promise.resolve());
+    await waitFor(() => spy.showCalls === 2, 're-enabled mid-session resumes highlighting');
+  }
+});
+
+test('click highlight waits come before the last tab and connection checks, and disconnect closes admission and starts closing the transport without waiting for its cleanup', async () => {
+  const KEY_EVENT = 'Input.dispatchKeyEvent';
+  const reached = ({ chrome }, mark, method) => chrome.commands.slice(mark).filter((command) => command.params?.[1] === method).map((command) => command.params[0].tabId);
+
+  // A capture fence that takes long enough for the owner to close the checked tab: the screenshot is refused with
+  // nothing captured (not the neighbour's image), and the fence is released.
+  {
+    let world;
+    const released = [];
+    const fence = {
+      open: () => {},
+      onDispatch: () => {},
+      clearAll: async () => {},
+      clearForCapture: async (page) => {
+        await closeTab(world, TAB);
+        return { clean: true, box: null, release: () => released.push(page._guid) };
+      },
+    };
+    world = await withNeighbour(`${ALLOWED}/neighbour`, { highlight: fence, answer: screenshots });
+    const mark = world.chrome.commands.length;
+    const shot = await world.call('browser_take_screenshot', {});
+    assert.equal(shot.isError, true, textOf(shot));
+    assert.match(textOf(shot), /^### Error\nBROWSER_TAB_CHANGED: .*Nothing was done/);
+    assert.deepEqual(reached(world, mark, 'Page.captureScreenshot'), [], 'no tab was captured');
+    assert.equal(released.length, 1, 'the fence is released on the early return');
+  }
+
+  // Switching the highlight off hides the drawn ring first; the owner closes the checked tab during that hide. The key
+  // is not sent, to the closed tab or to the neighbour that became current.
+  {
+    const stateDir = scratchDir('server-highlight-off-race');
+    let world;
+    let hides = 0;
+    const frame = {
+      existingContext: () => ({
+        evaluate: async () => {
+          hides += 1;
+          await closeTab(world, TAB);
+          return { hidden: true };
+        },
+      }),
+    };
+    const page = { guid: 'page@off-race', mainFrame: () => frame, on: () => {} };
+    world = await withNeighbour(`${ALLOWED}/neighbour`, { env: { OUROBOROS_SKILL_STATE_DIR: stateDir } });
+    const rt = await world.core.runtime();
+    rt.pointerHooks.onDispatch({ _page: page, _frame: frame, evaluateInUtility: async () => ({ drawn: true, box: { left: 1, top: 1, width: 10, height: 10 } }) }, {}, { name: 'click' }, { x: 5, y: 5 }, Promise.resolve());
+    await new Promise((r) => setTimeout(r, 10));
+    writeClickHighlightPreference(false, { OUROBOROS_SKILL_STATE_DIR: stateDir });
+    const mark = world.chrome.commands.length;
+    const pressed = await world.call('browser_press_key', { key: 'a' });
+    assert.equal(hides, 1, 'the drawn ring was hidden as the setting changed');
+    assert.match(textOf(pressed), /^### Error\nBROWSER_TAB_CHANGED: .*Nothing was done/);
+    assert.deepEqual(reached(world, mark, KEY_EVENT), [], 'the key reached no tab');
+  }
+
+  // browser_disconnect: the highlight's cleanup is called once, synchronously, with admission already closed and the
+  // pages still reachable; the transport's closing starts at once and does not wait for that cleanup, even one that
+  // never settles. A call that was in flight on this connection ends with the transport, not after a hide budget.
+  {
+    const order = [];
+    const seen = [];
+    let world;
+    const stuck = {
+      open: () => {},
+      onDispatch: () => {},
+      clearForCapture: async () => ({ clean: true, box: null, release: () => {} }),
+      clearAll: () => {
+        order.push('clearAll');
+        seen.push({ state: world.core.connection.state, contextAlive: Boolean(world.core.connection._context), backendAlive: Boolean(world.core.connection._backend) });
+        return new Promise(() => {});
+      },
+    };
+    world = await connected({ highlight: stuck });
+    const backend = world.core.connection.backend();
+    const dispose = backend.dispose.bind(backend);
+    backend.dispose = () => { order.push('dispose'); return dispose(); };
+    // A navigation Chrome accepts and never commits: browser_navigate stays in flight on this connection.
+    world.chrome.onNextNavigate(TAB, () => {});
+    const inFlight = world.call('browser_navigate', { url: `${ALLOWED}/never` });
+    await waitFor(() => world.chrome.cdp('Page.navigate').length === 1, 'the navigation to reach Chrome');
+    const mark = world.chrome.commands.length;
+    const started = Date.now();
+    const disconnecting = world.call('browser_disconnect');
+    await waitFor(() => order.length >= 2, 'the cleanup and the transport closing');
+    assert.deepEqual(order.slice(0, 2), ['clearAll', 'dispose'], 'the cleanup is called first; the transport closing starts while it is still pending (it never settles)');
+    assert.deepEqual(seen[0], { state: 'closed', contextAlive: true, backendAlive: true }, 'admission closed, pages still reachable when the cleanup is called');
+    const meanwhile = await world.call('browser_press_key', { key: 'a' });
+    assert.match(textOf(meanwhile), /BROWSER_DISCONNECTED/);
+    assert.deepEqual(reached(world, mark, KEY_EVENT), []);
+    const within = (promise, what) => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error(`${what} waited for the cleanup`)), 2_000).unref())]);
+    assert.match(textOf(await within(disconnecting, 'browser_disconnect')), /### Disconnected/);
+    const ended = await within(inFlight, 'the in-flight call');
+    assert.equal(ended.isError, true, textOf(ended));
+    assert.ok(Date.now() - started < 900, `the in-flight call ended with the transport, within the hide budget (${Date.now() - started} ms)`);
+    // A browser_connect after it is given a new link at once, whose approval connects.
+    const next = textOf(await within(world.call('browser_connect'), 'browser_connect'));
+    assert.match(next, /^### Approval needed\nThe previous connection ended: BROWSER_DISCONNECTED/);
+    const link = next.split('\n').find((line) => line.startsWith('chrome-extension://'));
+    assert.ok(link && link !== world.link, 'a new link');
+    const chrome = await connectFakeChrome(runtime.utils.ws, new URL(link).searchParams.get('mcpRelayUrl'), { tabs: [{ id: TAB, url: `${ALLOWED}/start`, title: 'Start', windowId: 1, index: 0, active: true }] });
+    cleanups.push(async () => chrome.close());
+    await waitFor(() => ['ready', 'closed'].includes(world.core.connection.state), 'the new approval');
+    assert.equal(world.core.connection.state, 'ready', world.core.connection.reason);
+  }
+
+  // A cleanup that throws or rejects breaks neither browser_disconnect nor shutdown, and leaves no unhandled rejection.
+  {
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(String(reason?.message || reason));
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      for (const [how, clearAll] of [
+        ['throws', () => { throw new Error('cleanup threw'); }],
+        ['rejects', () => Promise.reject(new Error('cleanup rejected'))],
+      ]) {
+        let calls = 0;
+        const failing = {
+          open: () => {},
+          onDispatch: () => {},
+          clearForCapture: async () => ({ clean: true, box: null, release: () => {} }),
+          clearAll: () => { calls += 1; return clearAll(); },
+        };
+        const viaDisconnect = await connected({ highlight: failing });
+        assert.match(textOf(await viaDisconnect.call('browser_disconnect')), /### Disconnected/, `disconnect when the cleanup ${how}`);
+        assert.equal(viaDisconnect.core.connection.state, 'closed');
+        const viaShutdown = await connected({ highlight: failing });
+        await viaShutdown.core.shutdown();
+        assert.equal(viaShutdown.core.connection.state, 'closed', `shutdown when the cleanup ${how}`);
+        assert.equal(calls, 2);
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      assert.deepEqual(unhandled, []);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  }
+
+  // The transport's own closing is still waited for: a browser_connect and a shutdown made while backend.dispose has
+  // not finished both end only after it.
+  {
+    let finishDispose;
+    const quick = {
+      open: () => {},
+      onDispatch: () => {},
+      clearForCapture: async () => ({ clean: true, box: null, release: () => {} }),
+      clearAll: async () => {},
+    };
+    const world = await connected({ highlight: quick });
+    const backend = world.core.connection.backend();
+    const dispose = backend.dispose.bind(backend);
+    backend.dispose = () => new Promise((resolve) => { finishDispose = () => resolve(dispose()); });
+    const disconnecting = world.call('browser_disconnect');
+    await waitFor(() => finishDispose, 'the transport closing to start');
+    let reconnected = false;
+    const reconnecting = world.call('browser_connect').then((result) => { reconnected = true; return result; });
+    let shutDown = false;
+    const shutting = world.core.shutdown().then(() => { shutDown = true; });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(reconnected, false, 'browser_connect waits for the transport closing');
+    assert.equal(shutDown, false, 'shutdown waits for the transport closing it overlaps');
+    finishDispose();
+    await shutting;
+    assert.match(textOf(await disconnecting), /### Disconnected/);
+    await reconnecting;
+    assert.equal(reconnected, true);
+  }
 });

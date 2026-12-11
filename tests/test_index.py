@@ -582,7 +582,7 @@ print(json.dumps([payload_digest(Path(c['path']), manifest_entry=c['front'].get(
         expected = set('a2a adaptive-code-review anti-slop cache_efficiency_snapshot calendar chrome_browser '
                        'claudexor_quotas confluence context-lens duckduckgo email email-presence github '
                        'google-workspace keenable memory-atlas office_reader perplexity provider_keys slack-bridge '
-                       'table_tools telegram-bot pdf_tools word_tools'.split())
+                       'table_tools telegram-bot pdf_tools word_tools amberkeep'.split())
         self.assertEqual({r['name'] for r in official['endorsements']}, expected)
         self.assertEqual({r['name'] for r in official['endorsements'] if r.get('recommended')},
                          set('duckduckgo pdf_tools word_tools anti-slop memory-atlas chrome_browser '
@@ -900,7 +900,8 @@ def test_mixed_tools_remain_write_and_email_covers_all_recipients():
     assert manifests["email-presence"]["email_send"]["target"] == ["account_id", "to", "cc", "bcc"]
     # A mixed tool stays a write and declares which calls deliver words: an edit of the bot's message, not a reaction.
     sends = manifests["telegram-bot"]["telegram_operation"]["sends"]
-    assert (sends["when"], sends["target"], sends["text"]) == ({"method": ["editMessageText"]}, "chat_id", "text")
+    assert (sends["when"], sends["target"], sends["text"]) == (
+        {"method": ["editMessageText", "editMessageCaption"]}, ["account_id", "chat_id"], "text")
     assert manifests["telegram-user-session"]["tg_edit"]["effect"] == "message"
     upload = manifests["slack-bridge"]["slack_file_upload"]
     assert (upload["effect"], upload["conversation"], upload["thread"], upload["text"]) == (
