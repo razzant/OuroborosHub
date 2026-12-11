@@ -8,7 +8,7 @@ import types
 import pytest
 
 from conftest import SKILL, import_plugin, run, until
-from hubfake import LoopbackHubServer, history, sip_line_config
+from hubfake import LoopbackHubServer, ScriptedProvider, history, sip_line_config
 from phone import config as cfg
 from phone import control
 from phone import manager as mgr
@@ -16,7 +16,7 @@ from phone.control import ControlServer, ControlUnavailable, request
 from phone.daemon import Daemon
 from phone.peer import HostClient
 from sipfake import FakeNode, SDP, contact
-from owncall import TASK, hangup_own  # noqa: E402
+from owncall import TASK, hangup_own, proof_for  # noqa: E402
 
 
 def test_control_channel_requires_its_token(tmp_path):
@@ -130,3 +130,53 @@ def test_phone_hangup_answers_ok_when_the_bye_is_never_answered(tmp_path, monkey
     assert facts["bye_in_flight"]  # the BYE goes on in the background, to its own timer
     readme = " ".join((SKILL / "README.md").read_text(encoding="utf-8").split())
     assert f"`phone_hangup` waits up to {mgr.HANGUP_WAIT_SECONDS:g} s" in readme
+
+
+def test_a_handle_with_a_long_allowed_account_id_reaches_its_call_whole(tmp_path):
+    """account_id is ``<login>@<domain>`` and the line's settings allow each part up to 200 characters, so a
+    permitted handle is longer than 200. Through the real control channel and Daemon.handle the manager gets it
+    whole and compares it exactly; a cut copy names no call."""
+
+    async def scenario():
+        hub = await LoopbackHubServer().start()
+        provider = ScriptedProvider()
+        provider.account_id = lambda: "u" * 200 + "@" + "d" * 200   # what SipProvider.account_id() returns
+        config = cfg._merge(cfg.DEFAULTS, {"outbound": {"allowed_prefixes": ["+1555"]}, "inbound": {"policy": "all"}})
+        m = mgr.CallManager(tmp_path, config, "tok", HostClient(hub.url, "tok"), provider=provider)
+        m.policy.limits.dial_cooldown_seconds = 0
+        # The companion's dispatch over this manager, served on the real control channel.
+        daemon = Daemon.__new__(Daemon)
+        daemon.manager = m
+        control_dir = tmp_path / "control"
+        server = ControlServer(control_dir, daemon.handle)
+        await server.start()
+        try:
+            result = await m.dial(number="+15550001001", purpose="p", owner_approved=True, task_id=TASK)
+            assert result["ok"] is True
+            leg = provider.legs[0]
+            leg.state = "answered"
+            leg.on_event(leg, "answered", {})
+            call = m.active
+            handle = call.handle()
+            assert len(handle["account_id"]) == 401
+            proof = proof_for(call)
+            cut = {**handle, "account_id": handle["account_id"][:200], "proof": proof}
+            refused = await asyncio.to_thread(request, control_dir, "hangup", cut)
+            whole = {**handle, "proof": proof}
+            digits = await asyncio.to_thread(request, control_dir, "dtmf", {**whole, "digits": "1"})
+            hung_up = await asyncio.to_thread(request, control_dir, "hangup", whole)
+            for _ in range(100):
+                if m.active is None and not hub.active_peers:
+                    break
+                await asyncio.sleep(0.02)
+            return refused, digits, hung_up, leg, call
+        finally:
+            await server.stop()
+            await m.stop()
+            await hub.stop()
+
+    refused, digits, hung_up, leg, call = asyncio.run(scenario())
+    assert refused["ok"] is False and refused["code"] == "PHONE_CALL_NOT_FOUND"
+    assert digits["ok"] is True, digits
+    assert hung_up["ok"] is True, hung_up
+    assert leg.hangups == ["agent_hangup"] and call.peer.closed

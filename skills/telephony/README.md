@@ -214,7 +214,9 @@ The line speaks G.711 at 8 kHz in 20 ms packets: PCMU or PCMA under the payload 
 two SDPs give them, dynamic ones included; packets of any other payload type are dropped. Media goes
 to the address the other side's SDP names. If that address stays silent while packets come from
 elsewhere (a gateway behind NAT announcing a private address), the line follows that source only when
-it is the SDP's host on another port, an address the call's SIP came from, the registrar or proxy, or a
+it is the SDP's host on another port, an address of this call's own signalling (for a call the line answered,
+where that dialog's requests come from; for a call it placed, where it sent the INVITE and where the answers
+came from), the registrar or proxy, or a
 host under **Extra hosts allowed to send calls**, and only after three consecutive packets; it then
 keeps that source until a new SDP names another address.
 

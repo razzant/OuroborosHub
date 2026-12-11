@@ -195,7 +195,10 @@ def _proof(args: Dict[str, Any]) -> Dict[str, str]:
 
 
 def _handle(args: Dict[str, Any]) -> Dict[str, str]:
-    return {key: str(args.get(key) or "").strip()[:200] for key in ("account_id", "conversation_id", "call_ref")}
+    """A call's handle as the line issued it. It is compared whole: account_id is ``<login>@<domain>``, whose two
+    parts the settings each allow up to 200 characters, so a permitted handle is longer than that. The control
+    message itself is bounded (control.MAX_MESSAGE_BYTES)."""
+    return {key: str(args.get(key) or "").strip() for key in ("account_id", "conversation_id", "call_ref")}
 
 
 def _report_late_check(check: asyncio.Task) -> None:
