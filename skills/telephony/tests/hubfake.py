@@ -185,7 +185,10 @@ class ScriptedLeg(Leg):
         return bytes(320)
 
     def write_frame(self, pcm):
-        pass
+        return True
+
+    def inbound_media_since(self):
+        return None if self.on_hold else 0.0
 
     async def send_dtmf(self, digits):
         return "rfc4733"

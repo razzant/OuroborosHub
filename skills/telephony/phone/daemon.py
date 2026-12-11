@@ -20,7 +20,7 @@ from typing import Any, Dict, Optional
 from . import config as cfg
 from .control import ControlServer
 from .manager import STOP_SECONDS, CallManager
-from .peer import HostClient
+from .peer import HostClient, HostToken
 
 log = logging.getLogger("telephony")
 RELOAD_CHECK_SECONDS = 3.0
@@ -33,35 +33,57 @@ class Daemon:
         self.password = password
         self.manager: Optional[CallManager] = None
         self._fingerprint = ""
+        self._settings_error = ""
         self._stop = asyncio.Event()
         self._reload_lock = asyncio.Lock()
 
     async def _start_manager(self, config: Dict[str, Any]) -> None:
-        last_dial = self.manager.policy.last_dial_at if self.manager is not None else 0.0
+        previous = self.manager
+        last_dial = previous.policy.last_dial_at if previous is not None else 0.0
         self.manager = CallManager(self.state_dir, config, self.password, self.host, last_dial_at=last_dial)
+        if previous is not None:
+            self.manager.policy.usage = previous.policy.usage
         await self.manager.start()
         self._fingerprint = cfg.fingerprint(config)
 
     async def handle(self, op: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        if op == "reload":
+            await self._maybe_reload(force=True)
+            status = self._status()
+            if self._settings_error:
+                return {**self._settings_refusal(), "status": status}
+            return {"ok": True, "status": status}
+        if op == "status":
+            return self._status(_proof(args) if "proof" in args else None)
         manager = self.manager
         if manager is None:
+            if self._settings_error:
+                return self._settings_refusal()
             return {"ok": False, "code": "PHONE_LINE_NOT_READY", "message": "the line is starting"}
-        if op == "status":
-            return manager.status()
         if op == "dial":
+            proof = _proof(args)
             return await manager.dial(number=str(args.get("number") or ""), purpose=str(args.get("purpose") or ""),
                                       brief=str(args.get("brief") or ""),
                                       owner_approved=args.get("owner_approved") is True,
-                                      live_call_id=str(args.get("live_call_id") or ""),
-                                      task_id=str(args.get("task_id") or ""))
+                                      live_call_id=proof["owner_call_id"], task_id=proof["task_id"])
         if op == "hangup":
-            return await manager.hangup(str(args.get("reason") or "agent_hangup"))
+            return await manager.hangup(**_handle(args), proof=_proof(args))
         if op == "dtmf":
-            return await manager.dtmf(str(args.get("digits") or ""))
-        if op == "reload":
-            await self._maybe_reload(force=True)
-            return {"ok": True, "status": self.manager.status() if self.manager else None}
+            return await manager.dtmf(str(args.get("digits") or ""), **_handle(args), proof=_proof(args))
         return {"ok": False, "code": "PHONE_CONTROL_UNKNOWN", "message": f"unknown operation {op!r}"}
+
+    def _settings_refusal(self) -> Dict[str, Any]:
+        return {"ok": False, "code": cfg.ConfigUnavailable.code, "message": self._settings_error}
+
+    def _status(self, proof: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+        if self.manager is None:
+            if self._settings_error:
+                return self._settings_refusal()
+            return {"ok": False, "code": "PHONE_LINE_NOT_READY", "message": "the line is starting"}
+        status = self.manager.status(proof)
+        if self._settings_error:
+            status["settings_error"] = {"code": cfg.ConfigUnavailable.code, "message": self._settings_error}
+        return status
 
     async def _maybe_reload(self, force: bool = False) -> None:
         """Restart the line on changed settings (``force``: whatever they are), never during a call. Reloads take
@@ -71,8 +93,22 @@ class Daemon:
         async with self._reload_lock:
             if self._stop.is_set():
                 return  # the companion is stopping: no new line
-            config = cfg.load(self.state_dir)
-            if not force and cfg.fingerprint(config) == self._fingerprint:
+            try:
+                missing_ok = self.manager is None or self._fingerprint == cfg.fingerprint(cfg.DEFAULTS)
+                config = cfg.load(self.state_dir, missing_ok=missing_ok)
+            except cfg.ConfigUnavailable as exc:
+                if self._settings_error != str(exc):
+                    log.warning("phone line settings not applied: %s", exc)
+                self._settings_error = str(exc)
+                if self.manager is not None:
+                    self.manager.settings_error = self._settings_error
+                return
+            unchanged = cfg.fingerprint(config) == self._fingerprint
+            if unchanged:
+                self._settings_error = ""
+                if self.manager is not None:
+                    self.manager.settings_error = ""
+            if not force and unchanged:
                 return
             manager = self.manager
             if manager is None:
@@ -86,6 +122,7 @@ class Daemon:
                     if self._stop.is_set():
                         return
                     await self._start_manager(config)
+            self._settings_error = ""
         log.info("phone line (re)started from settings")
 
     async def _check_settings(self) -> None:
@@ -98,13 +135,13 @@ class Daemon:
         finally:
             stopping.cancel()
         if check.done():
-            check.result()  # a failed check ends the companion, as it always did
+            check.result()  # settings read failures are reported in status; unexpected failures still surface
         else:
             check.add_done_callback(_report_late_check)
 
     async def run(self) -> None:
         control = ControlServer(self.state_dir, self.handle)
-        await self._start_manager(cfg.load(self.state_dir))
+        await self._maybe_reload()
         await control.start()
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -134,6 +171,33 @@ class Daemon:
                 await control.stop()
 
 
+def host_from_env() -> Optional[HostClient]:
+    """The Host Service client from the spawn environment, or None (the line then takes no calls). The token is
+    taken out of this process's environment into an opaque ``HostToken``; an address that is not the loopback
+    Host Service is refused rather than given the token."""
+    url = os.environ.get("HOST_SERVICE_URL", "")
+    try:
+        token = HostToken.from_env(consume=True)
+    except ValueError:
+        log.warning("no Host Service token: the line takes no calls")
+        return None
+    try:
+        return HostClient(url, token)
+    except ValueError as exc:
+        log.warning("Host Service address refused: %s", exc)
+        return None
+
+
+def _proof(args: Dict[str, Any]) -> Dict[str, str]:
+    """The tool context facts the plugin derived from the host's task record (never tool arguments)."""
+    raw = args.get("proof") if isinstance(args.get("proof"), dict) else {}
+    return {key: str(raw.get(key) or "").strip()[:200] for key in ("task_id", "owner_call_id", "voice_call_id")}
+
+
+def _handle(args: Dict[str, Any]) -> Dict[str, str]:
+    return {key: str(args.get(key) or "").strip()[:200] for key in ("account_id", "conversation_id", "call_ref")}
+
+
 def _report_late_check(check: asyncio.Task) -> None:
     if not check.cancelled() and check.exception() is not None:
         log.warning("settings check failed while the line stopped: %s", check.exception())
@@ -148,8 +212,7 @@ def main(argv=None) -> int:
     if not args.state_dir:
         log.error("no state directory (OUROBOROS_SKILL_STATE_DIR)")
         return 2
-    url, token = os.environ.get("HOST_SERVICE_URL", ""), os.environ.get("HOST_SERVICE_TOKEN", "")
-    host = HostClient(url, token) if url and token else None
+    host = host_from_env()
     password = os.environ.get(cfg.PASSWORD_KEY, "")
     state_dir = Path(args.state_dir)
     state_dir.mkdir(parents=True, exist_ok=True)

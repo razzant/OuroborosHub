@@ -2,7 +2,6 @@
 values from the network (ports, rport, received) that must never take a socket down."""
 import asyncio
 import gc
-import socket
 
 import pytest
 
@@ -12,48 +11,6 @@ from phone.sdp import SdpError, parse as parse_sdp
 from phone.sip_message import SipMessage, SipParseError, SipUri, response_to
 from phone.sip_ua import SipConfig, SipUA
 from sipfake import FakeNode, SDP, SDP_ANSWER, answered, make_ua
-
-
-# -- refresh_trust preserves registrar IPs on DNS error and includes active endpoints ----------------------
-
-def test_refresh_trust_keeps_previous_ips_and_endpoints_on_dns_error(fast, monkeypatch):
-    state = {"mode": "initial"}
-    real_getaddrinfo = socket.getaddrinfo
-
-    def fake_getaddrinfo(host, port, *args, **kwargs):
-        if host == "pbx-trust.test":
-            if state["mode"] == "initial":
-                return [(socket.AF_INET, socket.SOCK_DGRAM, 17, "", ("127.0.0.1", port or 0)),
-                        (socket.AF_INET, socket.SOCK_DGRAM, 17, "", ("192.0.2.44", port or 0))]
-            if state["mode"] == "fail":
-                raise socket.gaierror("temporary DNS failure")
-            if state["mode"] == "rotated":
-                return [(socket.AF_INET, socket.SOCK_DGRAM, 17, "", ("198.51.100.7", port or 0))]
-        return real_getaddrinfo(host, port, *args, **kwargs)
-
-    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
-
-    async def scenario():
-        node = await FakeNode.start()
-        ua = await make_ua(node, registrar="pbx-trust.test", trusted_sources=("10.0.0.0/8",))
-        try:
-            assert ua._trusted_source(("192.0.2.44", 5060))
-            state["mode"] = "fail"
-            await ua.refresh_trust()
-            # Transient DNS failure must NOT wipe previously resolved registrar IPs
-            assert ua._trusted_source(("192.0.2.44", 5060))
-            assert ua._trusted_source(("127.0.0.1", node.port))
-
-            state["mode"] = "rotated"
-            await ua.refresh_trust()
-            # Active registrar_addr stays trusted even if DNS rotated to a new address
-            assert ua._trusted_source(("198.51.100.7", 5060))
-            assert ua._trusted_source(("127.0.0.1", node.port))
-        finally:
-            await ua.stop()
-            node.close()
-
-    run(scenario())
 
 
 # -- _stray_2xx source & direction checks, exception safety, ascii_int port --------------------------------

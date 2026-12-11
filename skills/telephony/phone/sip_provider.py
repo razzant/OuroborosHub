@@ -33,8 +33,8 @@ class SipLeg(Leg):
     def read_frame(self) -> bytes:
         return self.call.read_frame()
 
-    def write_frame(self, pcm: bytes) -> None:
-        self.call.write_frame(pcm)
+    def write_frame(self, pcm: bytes) -> bool:
+        return self.call.write_frame(pcm)
 
     async def send_dtmf(self, digits: str) -> str:
         try:
@@ -60,6 +60,9 @@ class SipLeg(Leg):
     def last_media_at(self) -> float:
         return self.call.last_media_at()
 
+    def inbound_media_since(self) -> Optional[float]:
+        return self.call.inbound_media_since()
+
     @property
     def on_hold(self) -> bool:
         return self.call.on_hold
@@ -67,6 +70,9 @@ class SipLeg(Leg):
     def facts(self) -> Dict[str, Any]:
         call = self.call
         facts: Dict[str, Any] = {"jitter": dict(call.jitter.stats), **call.stats}
+        facts["bye_outcome"] = call.bye_outcome
+        if call.bye_status is not None:
+            facts["bye_status"] = call.bye_status
         if call.negotiated is not None:
             facts["codec"] = call.negotiated.codec
             facts["dtmf"] = "rfc4733" if call.negotiated.dtmf_pt is not None else "sip_info"

@@ -22,6 +22,7 @@ from phone.peer import HostClient
 from phone.rtp import RtpPacket, build_packet, parse_packet
 from phone.sdp import parse as parse_sdp
 from sipfake import SDP_ANSWER, FakeNode
+from owncall import hangup_own  # noqa: E402
 
 TOKEN = "owner-ring-token"
 OWNER_CALL = "owner-call-ring"
@@ -217,12 +218,13 @@ def test_the_line_joins_before_the_dial_and_nothing_crosses_before_the_answer(tm
             speak(hub, "to-them", "Hello, I am an AI agent.", 1000)
             await asyncio.sleep(0.8)
             facts["loud_when_spoken"] = phone.loud()
-            status = manager.status()["active_call"]
-            facts["transcript"] = [row["text"] for row in status["transcript"]]
+            mine = manager.status({"task_id": "", "owner_call_id": OWNER_CALL, "voice_call_id": OWNER_CALL})
+            facts["calls"] = [(c["state"], c["live_call_id"], "transcript" in c) for c in mine["calls"]]
+            facts["unscoped"] = "calls" in manager.status()
             facts["notices"] = [e.message.get("text", "")[:120] for e in answered_events + events(hub)
                                 if type(e).__name__ == "PeerControl" and e.message.get("type") == "context"]
             facts["sockets"], facts["opens"] = seen["sockets"], seen["opens"]
-            await manager.hangup("agent_hangup")
+            await hangup_own(manager)
         return facts
 
     facts = run(scenario())
@@ -230,7 +232,9 @@ def test_the_line_joins_before_the_dial_and_nothing_crosses_before_the_answer(tm
     assert facts["line_audio_while_ringing"] == 0 and facts["rtp_while_ringing"] == 0, facts
     assert facts["early_line_audio_after_answer"] is False, facts
     assert facts["loud_after_answer"] == 0 and facts["loud_when_spoken"] >= 5, facts
-    assert facts["transcript"] == ["Hello, I am an AI agent."], facts
+    # The owner's live call sees its phone call (no transcript: the call's words are the host room's); the
+    # line's unscoped status names no call.
+    assert facts["calls"] == [("answered", OWNER_CALL, False)] and facts["unscoped"] is False, facts
     assert facts["sockets"] == 1 and facts["opens"] == 1, facts   # one peer for the whole call
     assert sum("answered the outgoing call" in text for text in facts["notices"]) == 1, facts
 

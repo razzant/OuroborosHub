@@ -15,6 +15,7 @@ from phone import manager as mgr
 from phone.daemon import Daemon
 from phone.peer import HostClient
 from sipfake import FakeNode, SDP, contact
+from owncall import TASK, hangup_own, proof_for  # noqa: E402
 
 
 class SlowByeProvider(ScriptedProvider):
@@ -56,7 +57,7 @@ async def registrar(node: FakeNode, *, alive=lambda: True, unregister_delay: flo
 
 
 async def answered_call(m, node: FakeNode, nth: int):
-    dial = asyncio.ensure_future(m.dial(number="+15550001001", purpose="p", owner_approved=True))
+    dial = asyncio.ensure_future(m.dial(number="+15550001001", purpose="p", owner_approved=True, task_id=TASK))
     invite, addr = await node.expect("INVITE", 5, nth=nth)
     node.reply(invite, addr, 200, to_tag=f"answer{nth}", extra=contact(node), body=SDP)
     await node.expect("ACK", nth=nth)
@@ -78,7 +79,7 @@ def test_reload_waits_for_a_dial_and_never_restarts_a_line_with_a_call(tmp_path)
             m = mgr.CallManager(tmp_path, config, "tok", daemon.host, provider=provider)
             m.policy.limits.dial_cooldown_seconds = 0
             daemon.manager, daemon._fingerprint = m, cfg.fingerprint(config)
-            dial = asyncio.ensure_future(m.dial(number="+15550001001", purpose="p", owner_approved=True,
+            dial = asyncio.ensure_future(m.dial(number="+15550001001", purpose="p", owner_approved=True, task_id=TASK,
                                                 live_call_id="live-1"))
             await asyncio.wait_for(gate[0].wait(), 2)
             cfg.save(tmp_path, cfg._merge(config, {"sip": {"display_name": "Reloaded"}}))
@@ -91,7 +92,7 @@ def test_reload_waits_for_a_dial_and_never_restarts_a_line_with_a_call(tmp_path)
             # the reload saw the call under the lock and left the line alone
             assert daemon.manager is m and not m._stopping and m.active is not None
             assert provider.legs[0].hangups == [] and provider.legs[0].state != "ended"
-            await m.hangup("agent_hangup")
+            await hangup_own(m)
             await daemon._maybe_reload()  # between calls the new settings apply
             assert daemon.manager is not m and m._stopping
             await daemon.manager.stop()
@@ -167,7 +168,8 @@ def test_sigterm_during_a_dial_or_a_hangup_stops_the_line_at_once(tmp_path, monk
             if during == "hangup":
                 _, leg = await answered_place_call(m, providers[0], hub)
                 request = asyncio.ensure_future(asyncio.to_thread(
-                    control.request, tmp_path, "hangup", {"reason": "agent_hangup"}, timeout_sec=8))
+                    control.request, tmp_path, "hangup", {**m.active.handle(), "proof": proof_for(m.active),
+                                                          "reason": "agent_hangup"}, timeout_sec=8))
                 assert await until(lambda: leg.hangups, 3)  # the BYE went out and waits for an answer
             else:
                 entered, _ = hub.add_gate("open_call")  # admission hangs: the dial waits on the Host Service
@@ -228,7 +230,7 @@ def test_sigterm_with_two_unanswered_byes_and_a_silent_registrar_stops_within_th
             m.policy.limits.dial_cooldown_seconds = 0
             alive["on"] = False
             await answered_call(m, node, 1)
-            assert (await m.hangup("agent_hangup"))["ok"] is True  # its BYE goes on, unanswered, inside the line
+            assert (await hangup_own(m))["ok"] is True  # its BYE goes on, unanswered, inside the line
             assert await until(lambda: not m.busy, 3)
             await answered_call(m, node, 2)
             assert await until(lambda: hub.active_peers, 3)
@@ -360,7 +362,7 @@ def test_sigterm_while_a_settings_check_waits_for_a_dial_stops_at_once(tmp_path,
             assert await until(lambda: (tmp_path / control.CONTROL_FILE).exists(), 3)
             m = daemon.manager
             m.policy.limits.dial_cooldown_seconds = 0
-            dial = asyncio.ensure_future(m.dial(number="+15550001001", purpose="p", owner_approved=True))
+            dial = asyncio.ensure_future(m.dial(number="+15550001001", purpose="p", owner_approved=True, task_id=TASK))
             await asyncio.wait_for(gate["entered"].wait(), 3)  # the dial holds the line's lock
             cfg.save(tmp_path, cfg._merge(config, {"sip": {"display_name": "Reloaded"}}))
             await asyncio.sleep(0.5)  # several settings checks: one of them now waits for the dial to finish

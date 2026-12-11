@@ -255,7 +255,9 @@ def test_hub_place_checks_hold_for_the_manifest(tmp_path):
     assert len(places) == 1
     place = places[0]
     assert place["label"] == "Phone" and place["destination"] == "vendor:Phone" and place["scope"] == "account"
-    assert place["wakes"] == ["direct_message"]
+    assert place["wakes"] == ["direct_message"]  # outgoing requests wake a place only where its owner chose so
+    assert place["facts"] == ["direct_message",
+                              {"id": "signal.outgoing", "label": "Outgoing call requests from your work"}]
 
     plugin = import_plugin()
     api = _CapturingApi(tmp_path)
@@ -267,8 +269,13 @@ def test_hub_place_checks_hold_for_the_manifest(tmp_path):
         assert tool["effect"] in ("read", "write") and "target" in tool
         schema = api.tools[tool["name"]]["schema"]
         assert schema["type"] == "object" and schema["additionalProperties"] is False
-        if isinstance(tool["target"], str) and tool["target"]:
-            assert tool["target"] in schema["properties"] and tool["target"] in schema["required"]
+        targets = [tool["target"]] if isinstance(tool["target"], str) else list(tool["target"])
+        for name in [t for t in targets if t] + ([tool["conversation"]] if "conversation" in tool else []):
+            assert name in schema["properties"] and name in schema["required"], (tool["name"], name)
+    controls = {t["name"]: t for t in declared_tools if t["name"] in ("phone_hangup", "phone_send_dtmf")}
+    for tool in controls.values():  # one physical call in its account's place, by its exact handle
+        assert tool["target"] == ["account_id", "conversation_id"] and tool["conversation"] == "conversation_id"
+        assert "call_ref" in api.tools[tool["name"]]["schema"]["required"]
     assert place["source"]["route"] in api.routes
     assert place["settings"] in api.settings_sections
     assert api.companions == [c["name"] for c in data["companion_processes"]]

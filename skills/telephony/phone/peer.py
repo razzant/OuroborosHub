@@ -10,21 +10,29 @@ id, or ask place admission for a new Presence call with an event).
   than ever blocking the media clock;
 * call -> line: the hub sends a whole answer far faster than real time; frames
   of the current epoch are downsampled to 8 kHz and queued per caption item;
-  ``pop_line_frame`` hands out exactly one 20 ms frame per tick and counts what
-  was really played, reported back as ``played`` (every ~100 ms and at each
-  item boundary) so an interruption cuts the transcript where the line
-  stopped; ``flush`` drops everything queued at once;
-* captions become the call transcript; ``state: closed`` ends the peer.
+  ``take_line_frame`` hands out exactly one 20 ms frame per tick, and
+  ``line_frame_sent`` counts it once the line reports it handed that frame to
+  its transport. Each item counts only its contiguous prefix: after its first
+  discarded or unsent frame, nothing later of that item counts. The count goes back
+  as ``played`` (every ~100 ms and at each item boundary), so an interruption
+  cuts the host's record where the line stopped; it proves the frame reached
+  our transport, not that the phone played it, so every report also says
+  ``played_samples: 0``. ``flush`` drops everything queued;
+* captions go to ``on_caption`` (the line keeps no transcript); ``state:
+  closed`` ends the peer.
 """
 
 from __future__ import annotations
 
 import asyncio
 import collections
+import copy
 import json
 import logging
+import os
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
@@ -58,14 +66,94 @@ class PeerRefused(RuntimeError):
         self.code, self.message, self.status = code, message or code, status
 
 
+TOKEN_ENV = "HOST_SERVICE_TOKEN"
+
+
+class HostToken:
+    """The skill token, opaque everywhere but its two HTTP-auth call sites.
+
+    The same contract as the host's ``ouroboros.skill_token.SkillToken`` (``use_in_request``; redacted ``repr``,
+    ``str`` and ``format``; never pickled or copied). The companion runs as a standalone process whose
+    ``PYTHONPATH`` holds only the skill's own isolated packages, so it cannot import the host's class: this is
+    that contract kept at this process boundary, and ``tests/test_call_custody.py`` checks it against the host's
+    class when a core checkout is named.
+    """
+
+    _REDACTED = "<HostToken redacted>"
+    __slots__ = ("_value",)
+
+    def __init__(self, value: str):
+        token = str(value or "").strip()
+        if not token:
+            raise ValueError("HostToken cannot be empty")
+        object.__setattr__(self, "_value", token)
+
+    @classmethod
+    def from_env(cls, key: str = TOKEN_ENV, *, consume: bool = False) -> "HostToken":
+        """The token the host spawned this process with; ``consume`` takes it out of this process's environment
+        so nothing started later inherits it."""
+        value = os.environ.pop(key, "") if consume else os.environ.get(key, "")
+        return cls(value)
+
+    def use_in_request(self) -> str:
+        """Explicitly reveal the token at an HTTP-auth call site."""
+        return self._value
+
+    def __setattr__(self, _name: str, _value: Any) -> None:
+        raise AttributeError("HostToken is immutable")
+
+    def __repr__(self) -> str:
+        return self._REDACTED
+
+    __str__ = __repr__
+
+    def __format__(self, _format_spec: str) -> str:
+        return self._REDACTED
+
+    def __reduce__(self) -> Any:
+        raise TypeError("HostToken cannot be pickled")
+
+    def __reduce_ex__(self, _protocol: int) -> Any:
+        raise TypeError("HostToken cannot be pickled")
+
+    def __copy__(self) -> "HostToken":
+        raise copy.Error("HostToken cannot be copied")
+
+    def __deepcopy__(self, _memo: Dict[int, Any]) -> "HostToken":
+        raise copy.Error("HostToken cannot be deep-copied")
+
+    def __getstate__(self) -> Dict[str, Any]:
+        raise TypeError("HostToken state is not serializable")
+
+
+def loopback_origin(url: str) -> str:
+    """Accept the host's literal IPv4 loopback origin, without a hostname to resolve."""
+    parts = urllib.parse.urlsplit(str(url or "").strip())
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    host = (parts.hostname or "").lower()
+    if (parts.scheme != "http" or host != "127.0.0.1" or not port or parts.username is not None
+            or parts.password is not None or parts.path not in ("", "/") or parts.query or parts.fragment):
+        raise ValueError("the Host Service address must be http://127.0.0.1:<port> (loopback only)")
+    return f"http://{host}:{port}"
+
+
 class HostClient:
-    def __init__(self, url: str, token: str):
-        self.url = url.rstrip("/")
-        self.token = token
+    def __init__(self, url: str, token: "HostToken | str"):
+        self.url = loopback_origin(url)
+        self._token = token if isinstance(token, HostToken) else HostToken(token)
+
+    def auth_headers(self) -> Dict[str, str]:
+        return {"x-skill-token": self._token.use_in_request()}
+
+    def __repr__(self) -> str:
+        return f"HostClient({self.url!r}, {self._token!r})"
 
     def _post(self, path: str, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
         request = urllib.request.Request(self.url + path, data=json.dumps(body).encode("utf-8"), method="POST",
-                                         headers={"content-type": "application/json", "x-skill-token": self.token})
+                                         headers={"content-type": "application/json", **self.auth_headers()})
         try:
             with _OPENER.open(request, timeout=HTTP_TIMEOUT) as response:
                 payload = json.loads(response.read(cp.MAX_CONTROL_BYTES) or b"{}")
@@ -94,21 +182,18 @@ class HostClient:
         return payload["call_id"]
 
     def ws_url(self, call_id: str) -> str:
-        base = self.url
-        if base.startswith("https://"):
-            base = "wss://" + base[len("https://"):]
-        elif base.startswith("http://"):
-            base = "ws://" + base[len("http://"):]
-        return f"{base}/call/{call_id}/peer"
+        # The pinned loopback origin is always http: the socket goes to that same host and port, never elsewhere.
+        return "ws://" + self.url[len("http://"):] + "/call/" + urllib.parse.quote(str(call_id), safe="") + "/peer"
 
 
 class _Item:
-    __slots__ = ("item_id", "played_samples", "reported_ms")
+    __slots__ = ("item_id", "played_samples", "reported_ms", "broken")
 
     def __init__(self, item_id: str):
         self.item_id = item_id
-        self.played_samples = 0
+        self.played_samples = 0   # at 8 kHz: the contiguous prefix handed to the line's transport
         self.reported_ms = -1
+        self.broken = False       # a frame of it was not sent: the prefix is final
 
 
 class CallPeer:
@@ -136,6 +221,7 @@ class CallPeer:
         self._residual = bytearray()
         self._current: Optional[_Item] = None   # item new audio belongs to
         self._playing: Optional[_Item] = None   # item last played
+        self._pending: Optional[Tuple[_Item, int]] = None  # the frame taken this tick, until the line reports it
         self._last_report = 0.0
         self._tasks: List[asyncio.Task] = []
         self._attached = asyncio.Event()
@@ -170,7 +256,7 @@ class CallPeer:
         try:
             # The audio frame bound applies to binary messages only: a caption (no byte cutoff at the host, a
             # final one carries its item's whole text) is read whole, so its item and played report stay exact.
-            ws = await WebSocket.connect(self.host.ws_url(self.call_id), {"x-skill-token": self.host.token},
+            ws = await WebSocket.connect(self.host.ws_url(self.call_id), self.host.auth_headers(),
                                          timeout=ATTACH_TIMEOUT, max_size=cp.HEADER_SIZE + cp.MAX_FRAME_PAYLOAD)
         except WebSocketHandshakeError as exc:
             raise PeerRefused("peer_socket_refused", str(exc), exc.status) from None
@@ -392,21 +478,30 @@ class CallPeer:
 
     def _enqueue(self, frame: bytes, real_samples: int) -> None:
         if len(self._output) >= OUTPUT_LIMIT_FRAMES:
-            self._output.popleft()
+            _frame, dropped, _real = self._output.popleft()
+            self._break_item(dropped)
             self.stats["out_dropped"] += 1
         self._output.append((frame, self._current, real_samples))
 
     def _flush(self) -> None:
         self.stats["flushes"] += 1
+        self.discard_output()
         self._report_played(force=True)
-        self._output.clear()
-        self._residual.clear()
         self._down.reset()
         self._current = None
 
+    def _break_item(self, item: _Item) -> None:
+        if not item.broken:
+            item.broken = True
+            if item is self._playing:
+                self._report_played(force=True)
+
     # -- the media clock ------------------------------------------------------------------------------
-    def pop_line_frame(self) -> Optional[bytes]:
-        """This tick's 20 ms toward the line, or None (silence)."""
+    def take_line_frame(self) -> Optional[bytes]:
+        """This tick's 20 ms toward the line, or None (silence). It counts as played only once the line reports,
+        through ``line_frame_sent``, that it handed this frame to its transport."""
+        if self._pending is not None:
+            self.line_frame_sent(False)  # the previous frame was taken but never confirmed
         if self.hold_output:
             return None
         if not self._output and self._residual and self._current is not None:
@@ -416,17 +511,36 @@ class CallPeer:
             self._report_played()
             return None
         frame, item, real = self._output.popleft()
+        self._pending = (item, real)
+        self.stats["out_frames"] += 1
+        return frame
+
+    def line_frame_sent(self, sent: bool) -> None:
+        """The line's report on the frame ``take_line_frame`` gave this tick. A frame not sent ends its item's count
+        for good: a later frame of the same item never extends it (the callee would hear a gap, not a prefix)."""
+        pending, self._pending = self._pending, None
+        if pending is None:
+            return
+        item, real = pending
         if self._playing is not item:
             self._report_played(force=True)
             self._playing = item
-        item.played_samples += real
-        self.stats["out_frames"] += 1
-        # The last queued frame closes the answer for now: report it at once, not at the next 100 ms.
-        self._report_played(force=not self._output)
-        return frame
+        if item.broken:
+            return
+        if sent is True:
+            item.played_samples += real
+            self._report_played(force=not self._output)
+        else:
+            self._break_item(item)
+            self.stats["out_unsent"] = self.stats.get("out_unsent", 0) + 1
 
     def discard_output(self) -> None:
-        """Drop queued speech without playing it (it was never heard by the line)."""
+        """Drop queued speech (e.g. while mode S rings), ending these items' contiguous prefixes."""
+        self.line_frame_sent(False)
+        for _frame, item, _real in self._output:
+            self._break_item(item)
+        if self._residual and self._current is not None:
+            self._break_item(self._current)
         self._output.clear()
         self._residual.clear()
 
@@ -435,15 +549,17 @@ class CallPeer:
         if item is None or not item.item_id:
             return
         now = time.monotonic()
-        played_ms = item.played_samples // 8
-        if played_ms == item.reported_ms:
+        played_ms = item.played_samples // 8  # 8 kHz samples, floored: never more than was handed over
+        if not played_ms or played_ms == item.reported_ms:
             return
         if not force and now - self._last_report < PLAYED_REPORT_MS / 1000:
             return
         self._last_report = now
         item.reported_ms = played_ms
         self.stats["played_reports"] += 1
-        self._send_control({"type": "played", "item_id": item.item_id, "played_ms": played_ms})
+        # The milliseconds pace the call and cut an interrupted answer. The explicit zero says no sample is confirmed
+        # as played on the phone; without the field the host would take the milliseconds as proof of delivery.
+        self._send_control({"type": "played", "item_id": item.item_id, "played_ms": played_ms, "played_samples": 0})
 
     @property
     def queued_ms(self) -> int:

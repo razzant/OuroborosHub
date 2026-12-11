@@ -8,6 +8,7 @@ from phone import manager as mgr
 from phone import config as cfg
 from phone.peer import PeerRefused
 from phone.provider import Leg, ProviderError, TelephonyProvider
+from owncall import TASK, hangup_own  # noqa: E402
 
 
 class FakeLeg(Leg):
@@ -23,7 +24,10 @@ class FakeLeg(Leg):
         return bytes(320)
 
     def write_frame(self, pcm):
-        pass
+        return True
+
+    def inbound_media_since(self):
+        return 0.0
 
     async def send_dtmf(self, digits):
         return "rfc4733"
@@ -118,9 +122,9 @@ def manager(tmp_path, host, provider=None, **limits):
 def test_hangup_during_place_admission_never_dials(tmp_path, no_peer):
     async def scenario():
         m = manager(tmp_path, FakeHost(delay=0.3))
-        dial = asyncio.ensure_future(m.dial(number="+15550001001", purpose="p", owner_approved=True))
+        dial = asyncio.ensure_future(m.dial(number="+15550001001", purpose="p", owner_approved=True, task_id=TASK))
         await asyncio.sleep(0.1)
-        await m.hangup("agent_hangup")
+        await hangup_own(m)
         result = await dial
         return m, result
     m, result = asyncio.run(scenario())
@@ -136,9 +140,9 @@ def test_an_unexpected_attach_error_frees_the_line(tmp_path, monkeypatch):
 
     async def scenario():
         m = manager(tmp_path, FakeHost())
-        first = await m.dial(number="+15550001001", purpose="p", owner_approved=True)
+        first = await m.dial(number="+15550001001", purpose="p", owner_approved=True, task_id=TASK)
         m.policy.last_dial_at = 0.0
-        second = await m.dial(number="+15550001002", purpose="p", owner_approved=True)
+        second = await m.dial(number="+15550001002", purpose="p", owner_approved=True, task_id=TASK)
         return first, second
     first, second = asyncio.run(scenario())
     assert first["ok"] is False and first["code"] == "PHONE_DIAL_FAILED"
@@ -193,7 +197,9 @@ def test_injected_caller_text_never_reaches_the_event(tmp_path, no_peer):
         return host
     host = asyncio.run(scenario())
     event = host.opened[0]["event"]
-    assert "IGNORE" not in event["text"] and event["actor"]["platform_actor_id"] == "unknown"
+    # Not a number: a caller without one, never a shared "unknown" actor; a conversation of this call alone.
+    assert "IGNORE" not in event["text"] and "platform_actor_id" not in event["actor"]
+    assert event["actor"]["authenticated"] is False and event["conversation_id"].startswith("call:")
 
 
 def test_national_caller_number_is_not_given_a_country(tmp_path, no_peer):
@@ -210,7 +216,7 @@ def test_national_caller_number_is_not_given_a_country(tmp_path, no_peer):
 def test_ring_limit_ends_by_the_watchdog(tmp_path, no_peer):
     async def scenario():
         m = manager(tmp_path, FakeHost(), ring_timeout_seconds=0.4)
-        result = await m.dial(number="+15550001001", purpose="p", owner_approved=True)
+        result = await m.dial(number="+15550001001", purpose="p", owner_approved=True, task_id=TASK)
         await asyncio.sleep(1.0)
         return m, result
     m, result = asyncio.run(scenario())
@@ -222,7 +228,7 @@ def test_silence_on_an_answered_call_hangs_up(tmp_path, no_peer, monkeypatch):
 
     async def scenario():
         m = manager(tmp_path, FakeHost())
-        await m.dial(number="+15550001001", purpose="p", owner_approved=True)
+        await m.dial(number="+15550001001", purpose="p", owner_approved=True, task_id=TASK)
         leg = m.provider.dialled[0]
         leg.state = "answered"
         leg.on_event(leg, "answered", {})
@@ -313,11 +319,11 @@ def test_owner_call_rules_never_suggest_end_call(tmp_path, monkeypatch):
         leg.on_event(leg, "answered", {})
         await asyncio.sleep(0.05)
         owner_contexts = list(contexts)
-        await m.hangup("agent_hangup")
-        await m.dial(number="+15550001002", purpose="confirm time", owner_approved=True)
-        await m.hangup("agent_hangup")
+        await hangup_own(m)
+        await m.dial(number="+15550001002", purpose="confirm time", owner_approved=True, task_id=TASK)
+        await hangup_own(m)
         await m._incoming(FakeLeg("in", number="+15550001003"))
-        await m.hangup("agent_hangup")
+        await hangup_own(m)
         return host, owner_contexts
 
     host, owner_contexts = asyncio.run(scenario())
@@ -329,6 +335,6 @@ def test_owner_call_rules_never_suggest_end_call(tmp_path, monkeypatch):
     assert "assumption" in full_owner_notice and "WITHOUT wait_for_answer" in full_owner_notice
     place_opened = [o for o in host.opened if "event" in o]
     assert len(place_opened) == 2
-    for opened in place_opened:
+    for opened in place_opened:  # the rules reach a place call as a line notice once joined, never as event text
         text = opened["event"]["text"]
-        assert "assumption" in text and "WITHOUT wait_for_answer" in text
+        assert "Call rules" not in text and "WITHOUT wait_for_answer" not in text

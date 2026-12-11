@@ -36,7 +36,7 @@ def test_cooldown_and_daily_limit(tmp_path):
     with pytest.raises(PolicyRefusal) as err:
         policy.check_outbound("+74951234567", 110.0)
     assert err.value.code == "PHONE_COOLDOWN"
-    policy.usage.add(); policy.usage.add()
+    policy.usage.reserve(2); policy.usage.reserve(2)
     with pytest.raises(PolicyRefusal) as err:
         policy.check_outbound("+74951234567", 200.0)
     assert err.value.code == "PHONE_DAILY_LIMIT"
@@ -84,7 +84,7 @@ def test_usage_counter_creates_owner_only_file(tmp_path, monkeypatch):
     old = os.umask(0o022)
     try:
         path = tmp_path / "usage.json"
-        UsageCounter(path).add()
+        UsageCounter(path).reserve(20)
     finally:
         os.umask(old)
     assert (path.stat().st_mode & 0o777) == 0o600

@@ -16,13 +16,27 @@ with that engine's key). The skill is pure standard-library Python: no packages,
 
 | | Owner's call (mode S) | Phone place (mode A) |
 |---|---|---|
-| Started by | `phone_call` from the owner's own live call | an incoming call, or `phone_call` from any other work |
-| Host door | `POST /call/open` with the call's `call_id` (needs `call_peer`) | `POST /call/open` with an event (needs `presence` + `call_peer`, the place Active) |
+| Started by | `phone_call` from the owner's own live call | an incoming call, or `phone_call` from any other work (Ouroboros 7.11+) |
+| Host door | `POST /call/open` with the call's `call_id` (needs `call_peer`) | `POST /call/open` with an event (needs `presence` + `call_peer`, the place Active): the caller's `direct_message`, or the connector's own `signal.outgoing` request |
 | Who hears whom | the person called hears Ouroboros; the owner hears Ouroboros, not the person | caller and Ouroboros |
 | Owner during the call | types into the room; typed messages reach the call | sees the call as running work (Stop works); the place room keeps the transcript |
 | Line before the answer | joins the call as it dials, silent both ways until the answer: what Ouroboros says while it rings is for the owner only; the owner ending the call cancels the dial | admitted first; holds Ouroboros's words until someone answers |
 
-A caller's number is reported by the network and is never treated as the owner.
+A caller's number is reported by the network and is never treated as the owner. An outgoing request
+from other work is written by the connector as a machine (unauthenticated, never a person or the
+owner), says that nothing is dialled yet, and is addressed to the number's conversation. A place
+takes it only with the wake **Outgoing call requests from your work** (`signal.outgoing`) or any
+message; no place has it by default, and a place that does not take it may still show the request in
+its room. The line dials only after the place opened the call. Ouroboros 7.10 cannot vouch a
+connector signal at `/call/open`: there such a request is refused (`presence_payload_invalid`) and
+nothing is dialled, while incoming calls and calls from the owner's live call still work. The
+requesting work's purpose and brief are never the event's text: they reach the call as a phone line
+notice attributed to that work, after the line joins it, and the host's first prompt of the voice
+turn may not include them.
+
+Mode S is used only when the tool runs in the owner's own live call: the plugin reads the host's
+`call_open` stamp on the task (a Presence voice call has the same transport kind but no such stamp
+and is never taken for the owner's call).
 
 ## Requirements on the host
 
@@ -37,7 +51,9 @@ A caller's number is reported by the network and is never treated as the owner.
   section, the companion, a supervised task) are PluginAPI 2.0 methods; on a 2.4 host it also calls
   `refresh_companion_process` (2.4), so the line picks up a newly saved SIP password by itself.
 * For mode A: Presence places, consciousness on and not Advises, the **Phone** place connected
-  (Circles → Connect → Phone → Whole account) and **Active**, with the `direct_message` wake.
+  (Circles → Connect → Phone → Whole account) and **Active**, with the `direct_message` wake; for
+  calls placed by other work also the **Outgoing call requests from your work** wake, on Ouroboros
+  7.11 or newer.
 
 ### Running in an Ouroboros fork on 7.10
 
@@ -150,7 +166,7 @@ this version does not support.
 | Ringing | 45 s both ways, counted from the start of the call, so the place's admission and the join to the live call come out of it (`limits.ring_timeout_seconds` in `config.json`, 10-120 s): an outgoing call is then cancelled, an incoming call not yet answered is declined with 480 |
 | Outgoing destinations | only the allowed prefixes; empty list = no outgoing calls; numbers in international form (`+7…`), a national `8…` is refused |
 | Never called | premium-rate, satellite and shared-cost ranges (`+870..874`, `+881..883`, `+888`, `+979`, `+991`, `+808`, `+1900`, `+1976`, `+7809`, `+7803`, `+449`, `+3389`, `+49900`, `+49137`, `+3989`), plus owner additions |
-| No media | an answered call that receives no RTP packets from the line for 60 s is hung up (not while on hold). A party who simply stays silent still sends RTP, so that call goes on |
+| No media | an answered call that receives no RTP packets from the line for 60 s while incoming media is expected is hung up. A party who simply stays silent still sends RTP, so that call goes on |
 | Incoming calls | `off` (default), `allowlist`, `all`; the place still decides in mode A |
 | Keys (DTMF) | 1-32 keys per `phone_send_dtmf` (0-9, `*`, `#`, A-D), 160 ms each with 80 ms between; RFC 4733 `telephone-event`, or SIP INFO (`application/dtmf-relay`) when the other side offers no `telephone-event` |
 | Ports for a firewall | SIP: one UDP port, ephemeral unless `sip.local_port` is set in `config.json`; media (RTP): one even UDP port per call in 16000-32000. Allow UDP between them and the provider's signalling and media addresses; behind NAT the line's own packets keep them open (a keepalive every 25 s while registered) |
@@ -172,9 +188,23 @@ this version does not support.
   expensive), `+7` also reaches Kazakhstan. A number that answers with a dial tone and accepts DTMF
   (a calling card, a DISA line) can forward the call anywhere, past the prefix list; set geographic
   permissions and a spending limit at the provider too.
-* Audio is never recorded. `phone_status` and `calls.jsonl` in the skill state keep the caption
-  transcript of recent calls.
-* Agent instructions (SKILL.md and each call's event text): introduce itself as Ouroboros, an AI agent,
+* Audio is never recorded, and the skill keeps no transcript: the words of a call live in the host's
+  call room. `calls.jsonl` in the skill state keeps the line's facts of each ended call (number,
+  direction, times, outcome, SIP status, bridge counters); rows written by earlier versions are left
+  as they are.
+* `phone_status` shows anyone the line: registration, whether it is busy, the limits, a settings
+  error. A call's facts and `phone_hangup`/`phone_send_dtmf` need the call's handle (`account_id`,
+  `conversation_id`, opaque `call_ref`) and a tool context the host itself stamped: the task that
+  placed the call, the owner's live call it joined, or the voice turn running on the call the place
+  opened. The handle comes back from `phone_call` and in a phone line notice on the call; no tool
+  ever falls back to the active or the last call, and a handle of an ended call never reaches its
+  successor. A Silent or Paused Phone place holds these two tools like any write aimed at it.
+  The line can accept menu keys and close its own end without proof of receipt by the other side.
+* The Host Service token stays inside the companion: read once from its environment (and removed
+  from it), kept in a value that refuses to print, copy or serialize itself, and sent only as the
+  `x-skill-token` header to the Host Service's loopback origin. Both the HTTP and the WebSocket
+  client use the host's literal `127.0.0.1` and its assigned port, with no proxy and no redirects.
+* The call rules are in SKILL.md and reach the voice session as line notices: introduce yourself as Ouroboros, an AI agent,
   and say for whom it calls; money, irreversible bookings and personal data only with the owner's
   confirmation, asked with `escalate` without waiting so the voice session keeps running.
 
@@ -200,9 +230,12 @@ trimmed back to it. One monotonic 20 ms clock sends RTP and feeds the hub; the t
 event loop are paid one by one, between reads of the packets that came meanwhile, so a stall does not
 drain the jitter buffer into silence. The hub sends whole answers faster than real time; the
 bridge queues them per caption item, plays one frame per tick, reports `played` milliseconds, and
-drops everything at `flush`, so an interruption cuts the transcript where the line actually
-stopped. Captions share the call socket with the audio but not its one-frame size bound: the Host
-Service never cuts a caption, and the bridge reads each one whole, however long.
+drops everything at `flush`. The host uses those milliseconds for pacing and to cut an interrupted
+answer where the line stopped sending. `played` counts only the continuous start of an answer that
+the line handed to its transport. Each report carries `played_samples: 0`: the line cannot confirm
+the phone actually played any of that audio. Older versions of the host read only the milliseconds.
+Captions share the call socket with the audio but not its one-frame size bound: the Host Service
+never cuts a caption, and the bridge reads each one whole, however long.
 
 ## Known limitations
 

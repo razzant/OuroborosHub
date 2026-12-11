@@ -150,6 +150,7 @@ class RtpEndpoint(asyncio.DatagramProtocol):
         self._on_packet = on_packet
         self.transport: Optional[asyncio.DatagramTransport] = None
         self.remote: Optional[Tuple[str, int]] = None
+        self.receive_enabled = True
         # Whether media from an address other than the SDP's may be followed (a far end behind NAT); None: only the
         # SDP's own host on another port.
         self.may_follow: Optional[Callable[[Tuple[str, int]], bool]] = None
@@ -194,13 +195,21 @@ class RtpEndpoint(asyncio.DatagramProtocol):
     def set_remote(self, address: Tuple[str, int]) -> None:
         if not self._valid_addr(address):
             raise ValueError(f"bad RTP remote address: {address!r}")
+        self.clear_remote()
         self._signalled = address  # a new SDP address: what was followed for the previous one is forgotten
         self.remote = address
+
+    def clear_remote(self) -> None:
+        """Forget the target, the signalled address and anything followed: nothing is sent until a new SDP gives
+        one (another early dialog's media must not become the answering dialog's)."""
+        self._signalled = self.remote = self._followed = None
         self._heard_signalled = False
-        self._followed = None
         self._candidate, self._candidate_count = None, 0
+        self.last_received = 0.0
 
     def datagram_received(self, data: bytes, addr) -> None:  # type: ignore[override]
+        if not self.receive_enabled:
+            return  # do not credit or follow packets in a locally send-only or inactive interval
         packet = parse_packet(data)
         if packet is None:
             return
@@ -239,18 +248,23 @@ class RtpEndpoint(asyncio.DatagramProtocol):
         self.stats["latched"] += 1
         return True
 
-    def send_payload(self, payload_type: int, payload: bytes, *, samples: int = 160, marker: bool = False) -> None:
-        if self.transport is None or not self._valid_addr(self.remote):
-            return
+    def send_payload(self, payload_type: int, payload: bytes, *, samples: int = 160, marker: bool = False) -> bool:
+        """Whether the local UDP transport accepted the datagram, not whether the peer received it."""
+        transport = self.transport
+        if transport is None or transport.is_closing() or not self._valid_addr(self.remote):
+            return False
         packet = RtpPacket(payload_type, self.sequence, self.timestamp, self.ssrc, payload, marker)
         try:
-            self.transport.sendto(build_packet(packet), self.remote)
-        except (OSError, ValueError, OverflowError):
+            transport.sendto(build_packet(packet), self.remote)
+        except (OSError, ValueError, OverflowError, RuntimeError):
             self.stats["send_errors"] = self.stats.get("send_errors", 0) + 1
-            return
+            return False
+        if transport.is_closing():
+            return False  # a fatal synchronous send error can close an asyncio datagram transport without raising
         self.sequence = (self.sequence + 1) & 0xFFFF
         self.timestamp = (self.timestamp + samples) & 0xFFFFFFFF
         self.stats["sent"] += 1
+        return True
 
     def send_packet(self, packet: RtpPacket) -> None:
         if self.transport is None or not self._valid_addr(self.remote):

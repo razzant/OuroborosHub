@@ -18,6 +18,7 @@ from sipfake import FakeNode
 from test_daemon import SlowByeProvider
 from test_manager import FakeHost, FakeProvider
 from test_manager_lifecycle import HeldProvider
+from owncall import TASK, hangup_own  # noqa: E402
 
 
 HUNG_UP = "The other party hung up"
@@ -87,13 +88,13 @@ def test_while_the_last_call_is_being_closed_the_line_is_busy(tmp_path, monkeypa
             api = types.SimpleNamespace(refresh_companion_process=lambda name: refreshes.append(name) or "restarted")
             facts["password"] = plugin.apply_saved_password(api, ask=lambda op, args, timeout: status)
             facts["refreshes"] = refreshes
-            facts["dial"] = await m.dial(number="+15550001002", purpose="p2", owner_approved=True)
+            facts["dial"] = await m.dial(number="+15550001002", purpose="p2", owner_approved=True, task_id=TASK)
             incoming = ScriptedLeg("in", "+15550001003")
             await m._incoming(incoming)
             facts["incoming_rejected"] = list(incoming.rejected)
             facts["closed"] = await until(lambda: not hub.active_peers, 3)
             facts["free"] = await until(lambda: not m.status().get("line_busy"), 3)
-            facts["after"] = await m.dial(number="+15550001004", purpose="p3", owner_approved=True)
+            facts["after"] = await m.dial(number="+15550001004", purpose="p3", owner_approved=True, task_id=TASK)
             facts["rows"] = [(row.get("outcome"), row.get("reason")) for row in history(tmp_path)]
         finally:
             await m.stop()
@@ -104,7 +105,7 @@ def test_while_the_last_call_is_being_closed_the_line_is_busy(tmp_path, monkeypa
     assert facts["active"] is None
     assert facts["dial"]["ok"] is False and facts["dial"]["code"] == "PHONE_LINE_BUSY", facts["dial"]
     assert facts["incoming_rejected"] == [486]
-    assert facts["status"]["active_call"] is None and facts["status"].get("line_busy") is True
+    assert facts["status"]["on_call"] is False and facts["status"].get("line_busy") is True
     assert facts["password"] == "deferred_call_active" and facts["refreshes"] == []
     assert facts["closed"] and facts["free"], facts  # once the call is closed the line takes calls again
     assert facts["after"]["ok"] is True, facts["after"]
@@ -171,7 +172,7 @@ def test_the_line_stopping_mid_dial_is_a_clean_cancel(tmp_path, monkeypatch, cap
         m = mgr.CallManager(tmp_path, config, "", FakeHost())
         await m.start()
         try:
-            dial = asyncio.ensure_future(m.dial(number="+15550001001", purpose="p", owner_approved=True,
+            dial = asyncio.ensure_future(m.dial(number="+15550001001", purpose="p", owner_approved=True, task_id=TASK,
                                                 live_call_id="live-1"))
             await asyncio.wait_for(gate["entered"].wait(), 3)
             stop = asyncio.ensure_future(m.stop())

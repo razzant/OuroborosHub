@@ -16,6 +16,7 @@ from phone.daemon import Daemon
 from phone.peer import CallPeer, HostClient
 from sipfake import FakeNode
 from test_manager import FakeHost
+from owncall import TASK, hangup_own  # noqa: E402
 
 
 ON_HOLD = "put the call on hold"
@@ -87,9 +88,9 @@ def test_hangup_at_every_await_point_leaves_nothing_open(tmp_path, monkeypatch, 
 
         try:
             if stage.startswith("dial_place_"):
-                task = asyncio.ensure_future(m.dial(number="+15550001001", purpose="p", owner_approved=True))
+                task = asyncio.ensure_future(m.dial(number="+15550001001", purpose="p", owner_approved=True, task_id=TASK))
                 await asyncio.wait_for(entered.wait(), 2.0)
-                hang = asyncio.ensure_future(m.hangup("agent_hangup"))
+                hang = asyncio.ensure_future(hangup_own(m))
                 await asyncio.sleep(0.03)
                 release.set()
                 res = await asyncio.wait_for(task, 2.0)
@@ -101,10 +102,10 @@ def test_hangup_at_every_await_point_leaves_nothing_open(tmp_path, monkeypatch, 
             elif stage in ("dial_owner_open_call", "dial_owner_ws_connect", "dial_owner_ws_hello",
                            "dial_owner_provider_dial"):  # the line joins the owner's call before it dials
                 task = asyncio.ensure_future(
-                    m.dial(number="+15550001001", purpose="p", owner_approved=True, live_call_id="live-1")
+                    m.dial(number="+15550001001", purpose="p", owner_approved=True, task_id=TASK, live_call_id="live-1")
                 )
                 await asyncio.wait_for(entered.wait(), 2.0)
-                hang = asyncio.ensure_future(m.hangup("agent_hangup"))
+                hang = asyncio.ensure_future(hangup_own(m))
                 await asyncio.sleep(0.03)
                 release.set()
                 res = await asyncio.wait_for(task, 2.0)
@@ -114,12 +115,12 @@ def test_hangup_at_every_await_point_leaves_nothing_open(tmp_path, monkeypatch, 
                     assert hub.hellos == []
 
             elif stage == "dial_owner_answered":
-                res = await m.dial(number="+15550001001", purpose="p", owner_approved=True, live_call_id="live-1")
+                res = await m.dial(number="+15550001001", purpose="p", owner_approved=True, task_id=TASK, live_call_id="live-1")
                 assert res["ok"] is True
                 leg = provider.legs[0]
                 leg.state = "answered"
                 leg.on_event(leg, "answered", {})
-                await m.hangup("agent_hangup")
+                await hangup_own(m)
 
             elif stage.startswith("incoming_"):
                 leg = ScriptedLeg("in", "+15550001002", accept_gate=accept_gate)
@@ -129,7 +130,7 @@ def test_hangup_at_every_await_point_leaves_nothing_open(tmp_path, monkeypatch, 
                 if stage == "incoming_ws_connect":
                     leg.end("remote_cancelled", 487)
                 else:
-                    await m.hangup("agent_hangup")
+                    await hangup_own(m)
                 await asyncio.sleep(0.03)
                 release.set()
                 await asyncio.wait_for(inc, 2.0)
@@ -190,14 +191,14 @@ def test_late_ended_from_previous_call_does_not_kill_next_call(tmp_path, monkeyp
             m = mgr.CallManager(tmp_path, config, "tok", HostClient(hub.url, "tok"), provider=provider)
             m.policy.limits.dial_cooldown_seconds = 0
 
-            first = await m.dial(number="+15550001001", purpose="first", owner_approved=True)
+            first = await m.dial(number="+15550001001", purpose="first", owner_approved=True, task_id=TASK)
             assert first["ok"] is True
             leg_a = provider.legs[0]
-            await m.hangup("agent_hangup")
+            await hangup_own(m)
             assert m.active is None
 
             entered, release = hub.add_gate("open_call")
-            second_task = asyncio.ensure_future(m.dial(number="+15550001002", purpose="second", owner_approved=True))
+            second_task = asyncio.ensure_future(m.dial(number="+15550001002", purpose="second", owner_approved=True, task_id=TASK))
             await asyncio.wait_for(entered.wait(), 2.0)
             # Call A's SIP transaction finally times out while Call B is in admission
             leg_a.end("cancelled", 487)
@@ -227,10 +228,10 @@ def test_hangup_during_provider_dial_and_stopping_guard_and_reload_lock(tmp_path
 
             # 1. hangup while provider.dial is awaiting
             dial_task = asyncio.ensure_future(
-                m.dial(number="+15550001001", purpose="p", owner_approved=True, live_call_id="live-1")
+                m.dial(number="+15550001001", purpose="p", owner_approved=True, task_id=TASK, live_call_id="live-1")
             )
             await asyncio.wait_for(entered.wait(), 2.0)
-            await m.hangup("agent_hangup")
+            await hangup_own(m)
             release.set()
             res = await asyncio.wait_for(dial_task, 2.0)
             assert res["ok"] is False and res["code"] == "PHONE_CALL_CANCELLED"
@@ -238,7 +239,7 @@ def test_hangup_during_provider_dial_and_stopping_guard_and_reload_lock(tmp_path
 
             # 2. dial refuses while _stopping is True
             m._stopping = True
-            stopped_res = await m.dial(number="+15550001002", purpose="p", owner_approved=True, live_call_id="live-1")
+            stopped_res = await m.dial(number="+15550001002", purpose="p", owner_approved=True, task_id=TASK, live_call_id="live-1")
             assert stopped_res["ok"] is False and stopped_res["code"] == "PHONE_LINE_NOT_READY"
             await m.stop()
 
@@ -287,9 +288,9 @@ def test_no_peer_leak_on_place_admission_hangup_or_owner_call_answered_race(tmp_
                 config = cfg._merge(cfg.DEFAULTS, {"outbound": {"allowed_prefixes": ["+1555"]}})
                 m = mgr.CallManager(tmp_path / "p1", config, "tok", HostClient(hub.url, "tok"),
                                     provider=ScriptedProvider())
-                t = asyncio.ensure_future(m.dial(number="+15550001001", purpose="p", owner_approved=True))
+                t = asyncio.ensure_future(m.dial(number="+15550001001", purpose="p", owner_approved=True, task_id=TASK))
                 await asyncio.wait_for(entered.wait(), 2.0)
-                await m.hangup("agent_hangup")
+                await hangup_own(m)
                 release.set()
                 res = await asyncio.wait_for(t, 2.0)
                 assert res["code"] == "PHONE_CALL_CANCELLED"
@@ -314,7 +315,7 @@ def test_no_peer_leak_on_place_admission_hangup_or_owner_call_answered_race(tmp_
                 provider = ScriptedProvider()
                 config = cfg._merge(cfg.DEFAULTS, {"outbound": {"allowed_prefixes": ["+1555"]}})
                 m = mgr.CallManager(tmp_path / "p2", config, "tok", HostClient(hub.url, "tok"), provider=provider)
-                res = await m.dial(number="+15550001001", purpose="p", owner_approved=True, live_call_id="live-1")
+                res = await m.dial(number="+15550001001", purpose="p", owner_approved=True, task_id=TASK, live_call_id="live-1")
                 assert res["ok"] is False and res["code"] == "PHONE_DIAL_FAILED"
                 assert provider.legs == [] and m.active is None and m.last.end_reason == "dial_failed"
                 await m.stop()
@@ -350,7 +351,7 @@ def test_a_limit_on_a_call_with_a_peer_writes_exactly_one_history_row(tmp_path, 
                 incoming = asyncio.ensure_future(m._incoming(leg))
                 await asyncio.wait_for(gate[0].wait(), 3)  # the peer has joined the call; the line still rings
             else:
-                result = await m.dial(number="+15550001001", purpose="p", owner_approved=True)
+                result = await m.dial(number="+15550001001", purpose="p", owner_approved=True, task_id=TASK)
                 assert result["ok"] is True
                 leg = provider.legs[0]
                 if reason != "no_answer_timeout":
@@ -400,7 +401,7 @@ def test_the_ring_limit_ends_a_call_nobody_answers_long_before_timer_b(tmp_path,
         try:
             m.policy.limits.dial_cooldown_seconds = 0
             m.policy.limits.ring_timeout_seconds = 0.5
-            result = await m.dial(number="+15550001001", purpose="p", owner_approved=True, live_call_id="live-1")
+            result = await m.dial(number="+15550001001", purpose="p", owner_approved=True, task_id=TASK, live_call_id="live-1")
             assert result["ok"] is True, result
             invite, addr = await node.expect("INVITE")  # and nothing ever answers it
             started = time.monotonic()
@@ -432,7 +433,7 @@ def test_the_agent_hears_of_a_hold_that_came_with_the_answer_after_the_answer(tm
         provider = HeldProvider()
         m, _ = scripted_manager(tmp_path, hub, provider)
         try:
-            result = await m.dial(number="+15550001001", purpose="p", owner_approved=True,
+            result = await m.dial(number="+15550001001", purpose="p", owner_approved=True, task_id=TASK,
                                   live_call_id="live-1" if mode == "owner_call" else "")
             assert result["ok"] is True, result
             leg = provider.legs[0]

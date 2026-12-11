@@ -69,7 +69,7 @@ def test_the_documents_state_what_the_code_enforces(tmp_path):
     assert f"a keepalive every {int(sip_ua.KEEPALIVE_SECONDS)} s while registered" in readme
     assert f"{rtp.DTMF_DIGIT_MS} ms each with {rtp.DTMF_GAP_MS} ms between" in readme and "1-32 keys" in readme
     m = mgr.CallManager(tmp_path, cfg.DEFAULTS, "", None, provider=ScriptedProvider())
-    assert run(m.dtmf("1" * 32))["code"] == "PHONE_NOT_CONNECTED"  # 32 keys are a valid request
+    assert run(m.dtmf("1" * 32))["code"] == "PHONE_CALL_NOT_FOUND"  # 32 keys are valid: it looks for the call
     assert run(m.dtmf("1" * 33))["code"] == "PHONE_DTMF_INVALID"
 
     # trusted sources: IPv4 only, nothing wider than the validator's /8

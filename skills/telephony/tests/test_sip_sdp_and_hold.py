@@ -5,7 +5,6 @@ import asyncio
 import pytest
 
 from conftest import run, until
-from phone.jitter import FRAME_BYTES
 from phone.sip_ua import SipUA
 from sipfake import FakeNode, SDP, answered, contact, make_ua
 
@@ -24,22 +23,6 @@ def reinvite(node: FakeNode, ua: SipUA, call, cseq: int, body: bytes):
     ack = node.request("ACK", f"sip:line@127.0.0.1:{ua.local_port}", call_id=call.dialog.call_id,
                        from_tag="remote1", to="<sip:line@127.0.0.1>", to_tag=call.dialog.local_tag, cseq=cseq)
     return ack
-
-
-class UdpSink(asyncio.DatagramProtocol):
-    def __init__(self):
-        self.packets = []
-        self.transport = None
-
-    def connection_made(self, transport):
-        self.transport = transport
-
-    def datagram_received(self, data, addr):
-        self.packets.append(data)
-
-    @property
-    def port(self):
-        return self.transport.get_extra_info("sockname")[1]
 
 
 # -- 200 OK without SDP after 183 with SDP reuses early-media SDP ------------------------------------------
@@ -64,41 +47,6 @@ def test_200_ok_without_sdp_after_183_early_media_keeps_call_alive(fast):
             assert node.count("BYE") == 0
         finally:
             await ua.stop()
-            node.close()
-
-    run(scenario())
-
-
-# -- A 2xx without SDP after held early media --------------------------------------------------------------
-
-@pytest.mark.parametrize("early", ["sendonly", "inactive"])
-def test_an_answer_without_sdp_after_held_early_media_starts_two_way(fast, early):
-    async def scenario():
-        node = await FakeNode.start()
-        _, sink = await asyncio.get_running_loop().create_datagram_endpoint(UdpSink, local_addr=("127.0.0.1", 0))
-        ua = await make_ua(node)
-        try:
-            events = []
-            call = await ua.dial("+15550001001", on_event=lambda c, k, d: events.append((k, d)))
-            invite, addr = await node.expect("INVITE")
-            node.reply(invite, addr, 183, to_tag="r1", extra=contact(node), body=sdp(port=sink.port, direction=early))
-            await asyncio.sleep(0.05)
-            assert call.on_hold is True  # early media: the remote only plays ringback
-            node.reply(invite, addr, 200, to_tag="r1", extra=contact(node))  # the answer carries no SDP
-            await node.expect("ACK")
-            await asyncio.sleep(0.05)
-            assert call.state == "answered" and not call.ended.done()
-            assert call.on_hold is False and call.negotiated.direction == "sendrecv"
-            call.write_frame(bytes(FRAME_BYTES))
-            for _ in range(20):
-                if sink.packets:
-                    break
-                await asyncio.sleep(0.01)
-            assert sink.packets  # the agent is heard
-            assert [k for k, _ in events if k == "hold"] == []
-        finally:
-            await ua.stop()
-            sink.transport.close()
             node.close()
 
     run(scenario())
@@ -130,42 +78,6 @@ def test_an_answer_without_sdp_after_an_early_hold_at_0_0_0_0_is_hung_up(fast):
     held_without_address, reason, events = run(scenario())
     assert held_without_address
     assert reason == "bad_sdp" and "answered" not in events and events.count("ended") == 1
-
-
-def test_an_answer_without_sdp_after_an_earlier_address_still_starts_two_way(fast):
-    # A guard, not a regression test: the BYE for an answer without SDP is only for a call that never got
-    # any media address.
-    async def scenario():
-        node = await FakeNode.start()
-        loop = asyncio.get_running_loop()
-        received = []
-
-        class Sink(asyncio.DatagramProtocol):
-            def datagram_received(self, data, addr):
-                received.append(data)
-
-        sink, _ = await loop.create_datagram_endpoint(Sink, local_addr=("127.0.0.1", 0))
-        port = sink.get_extra_info("sockname")[1]
-        ua = await make_ua(node)
-        try:
-            call = await ua.dial("+15550001001", on_event=lambda *a: None)
-            invite, addr = await node.expect("INVITE")
-            node.reply(invite, addr, 183, to_tag="r1", extra=contact(node), body=sdp(port=port))
-            await asyncio.sleep(0.05)
-            node.reply(invite, addr, 183, to_tag="r1", extra=contact(node), body=sdp(address="0.0.0.0", version=2))
-            await asyncio.sleep(0.05)
-            node.reply(invite, addr, 200, to_tag="r1", extra=contact(node))
-            await node.expect("ACK")
-            await asyncio.sleep(0.05)
-            call.write_frame(bytes(320))
-            assert await until(lambda: received, 1)
-            return call.state, call.on_hold, node.count("BYE")
-        finally:
-            await ua.stop()
-            sink.close()
-            node.close()
-
-    assert run(scenario()) == ("answered", False, 0)
 
 
 # -- Hold via c=IN IP4 0.0.0.0 without direction change emits hold event -----------------------------------

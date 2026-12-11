@@ -38,41 +38,76 @@ def _ask(op: str, args: Dict[str, Any], timeout: float) -> Dict[str, Any]:
         return {"ok": False, "code": "PHONE_COMPANION_UNAVAILABLE", "reason": exc.reason, "message": str(exc)}
 
 
-def live_call_id(ctx: Any) -> str:
-    """The live call this turn belongs to, if any.
-
-    Current hosts record it as ``execution_transport`` (kind ``live_conversation``) in the task
-    metadata; ``live_call`` is read too for hosts that published it under that name.
-    """
+def _metadata(ctx: Any) -> Dict[str, Any]:
     metadata = getattr(ctx, "task_metadata", None)
-    if not isinstance(metadata, dict):
-        return ""
-    transport = metadata.get("execution_transport")
+    return metadata if isinstance(metadata, dict) else {}
+
+
+def voice_call_id(ctx: Any) -> str:
+    """The live call whose voice turn this tool runs in (the owner's call or a Presence call), else ``""``.
+
+    Read from the host's own task record (``execution_transport``, kind ``live_conversation``), never from the
+    tool's arguments."""
+    transport = _metadata(ctx).get("execution_transport")
     if isinstance(transport, dict) and transport.get("kind") == "live_conversation":
-        call_id = str(transport.get("call_id") or "").strip()
-        if call_id:
-            return call_id
-    live = metadata.get("live_call")
-    return str(live.get("call_id") or "").strip() if isinstance(live, dict) else ""
+        return str(transport.get("call_id") or "").strip()[:200]
+    return ""
+
+
+def owner_live_call_id(ctx: Any) -> str:
+    """The owner's own live call this turn runs in, else ``""``.
+
+    A Presence voice call carries the same transport kind, so the kind alone proves nothing. Only the owner's call
+    opened at the host's call door is stamped ``host_fact = {kind: call_open, call_id: <the same call>}``
+    (Ouroboros 7.10 and newer); a turn admitted through a Presence place carries ``presence`` metadata and is never
+    the owner's call. The older ``live_call`` key is not read: no host stamps it, and nothing may stand in for the
+    host's own stamp."""
+    metadata = _metadata(ctx)
+    call_id = voice_call_id(ctx)
+    fact = metadata.get("host_fact")
+    if not call_id or metadata.get("presence") or not isinstance(fact, dict):
+        return ""
+    if fact.get("kind") != "call_open" or str(fact.get("call_id") or "").strip() != call_id:
+        return ""
+    return call_id
+
+
+def live_call_id(ctx: Any) -> str:  # the name earlier versions exported
+    return owner_live_call_id(ctx)
+
+
+def proof(ctx: Any) -> Dict[str, str]:
+    """What the line may check a tool call against: facts of the host's task record, never tool inputs."""
+    return {"task_id": str(getattr(ctx, "task_id", "") or "")[:200], "owner_call_id": owner_live_call_id(ctx),
+            "voice_call_id": voice_call_id(ctx)}
 
 
 def phone_call(ctx: Any = None, *, number: str = "", purpose: str = "", brief: str = "",
                owner_approved: bool = False) -> str:
     args = {"number": number, "purpose": purpose, "brief": brief, "owner_approved": owner_approved is True,
-            "live_call_id": live_call_id(ctx), "task_id": str(getattr(ctx, "task_id", "") or "")}
+            "proof": proof(ctx)}
     return _reply(_ask("dial", args, DIAL_TIMEOUT_SEC))
 
 
-def phone_hangup(ctx: Any = None) -> str:
-    return _reply(_ask("hangup", {"reason": "agent_hangup"}, CONTROL_TIMEOUT_SEC))
+def _handle(account_id: Any, conversation_id: Any, call_ref: Any) -> Dict[str, str]:
+    return {"account_id": str(account_id or ""), "conversation_id": str(conversation_id or ""),
+            "call_ref": str(call_ref or "")}
 
 
-def phone_send_dtmf(ctx: Any = None, *, digits: str = "") -> str:
-    return _reply(_ask("dtmf", {"digits": digits}, CONTROL_TIMEOUT_SEC))
+def phone_hangup(ctx: Any = None, *, account_id: str = "", conversation_id: str = "", call_ref: str = "") -> str:
+    args = {**_handle(account_id, conversation_id, call_ref), "proof": proof(ctx), "reason": "agent_hangup"}
+    return _reply(_ask("hangup", args, CONTROL_TIMEOUT_SEC))
+
+
+def phone_send_dtmf(ctx: Any = None, *, account_id: str = "", conversation_id: str = "", call_ref: str = "",
+                    digits: str = "") -> str:
+    args = {**_handle(account_id, conversation_id, call_ref), "proof": proof(ctx), "digits": digits}
+    return _reply(_ask("dtmf", args, CONTROL_TIMEOUT_SEC))
 
 
 def phone_status(ctx: Any = None) -> str:
-    return _reply({**_ask("status", {}, CONTROL_TIMEOUT_SEC), "in_live_call": bool(live_call_id(ctx))})
+    return _reply({**_ask("status", {"proof": proof(ctx)}, CONTROL_TIMEOUT_SEC),
+                   "in_owner_live_call": bool(owner_live_call_id(ctx))})
 
 
 # -- routes -----------------------------------------------------------------------------------------
@@ -85,33 +120,79 @@ def _json(payload: Dict[str, Any], status: int = 200):
 
 def _account(config: Dict[str, Any]) -> str:
     sip = config.get("sip") or {}
-    user, domain = str(sip.get("username") or ""), str(sip.get("domain") or sip.get("registrar") or "")
+    user = str(sip.get("username") or "").strip()
+    domain = str(sip.get("domain") or "").strip() or str(sip.get("registrar") or "").strip()
     return f"{user}@{domain}" if user and domain else ""
 
 
-async def _status_route(_request: Any):
+def _requested_account(request: Any) -> str:
+    try:
+        value = request.query_params.get("account_id")
+    except Exception:
+        value = None
+    return str(value or "").strip()
+
+
+async def _status_route(request: Any):
+    """The line for a Place sheet, Connect and the skill card.
+
+    With ``?account_id=``, only that account: the line's real state when it is the account the line is
+    registered as now; "restarting" when it is the saved account the line has not yet taken up between calls;
+    otherwise "not this line" with no facts of the line. The reply names exactly the asked account, never a
+    neighbour or a Connect candidate. Settings that cannot be read do not hide the running line. Without the query
+    (Connect, the card), the line as it is, and the saved account to connect when settings are available."""
+    asked = _requested_account(request)
     await asyncio.to_thread(apply_saved_password, _API)
-    config = await asyncio.to_thread(line_config.load, _STATE_DIR)
+    settings_error = None
+    try:
+        config = await asyncio.to_thread(line_config.load, _STATE_DIR)
+    except line_config.ConfigUnavailable as exc:
+        config = {}
+        settings_error = {"code": exc.code, "message": str(exc)}
     live = await asyncio.to_thread(_ask, "status", {}, 5)
+    settings_error = settings_error or live.get("settings_error")
     line = (live.get("line") or {}) if live.get("ok") else {}
+    actual = str(line.get("account") or "")         # the identity the running line has, registered or trying
+    saved = _account(config) if not settings_error else ""   # the account the settings name (maybe not yet taken)
     state = line.get("registration") or ("companion not running" if not live.get("ok") else "unknown")
-    active = (live.get("active_call") or live.get("line_busy")) if live.get("ok") else None
-    account = _account(config)
-    text = ("On a call" if active else
+    busy = bool(live.get("on_call") or live.get("line_busy")) if live.get("ok") else False
+    labels = {"direct_message": "A phone call to this line",
+              "signal.outgoing": "Outgoing call requests from your work"}
+    if asked and asked != actual:
+        pending = asked == saved
+        payload: Dict[str, Any] = {
+            "account_id": asked, "title": "Phone line", "labels": labels, "on_call": False, "line": {},
+            "text": ("Restarting with new settings" if pending and live.get("ok") else
+                     "Line not running" if pending else
+                     "Settings unavailable" if settings_error else "Not this line's account"),
+            "tone": "warn", "connect": [],
+        }
+        if settings_error:
+            payload["settings_error"] = settings_error
+        return _json(payload)
+    text = ("On a call" if busy else
             "Registered" if state == "registered" else
-            "Not configured" if not account else f"Line {state}")
-    tone = "ok" if state == "registered" else "warn"
-    payload: Dict[str, Any] = {
-        "title": "Phone line", "text": text, "tone": tone, "line": line, "on_call": bool(active),
-        "labels": {"direct_message": "A phone call to or from this line"},
-    }
+            "Settings unavailable" if settings_error else
+            "Not configured" if not (actual or saved) else f"Line {state}")
+    tone = "ok" if state == "registered" and not settings_error and not live.get("usage_error") else "warn"
+    payload = {"title": "Phone line", "text": text, "tone": tone, "line": line, "on_call": busy, "labels": labels}
+    if asked:
+        payload["account_id"] = asked
+    if settings_error:
+        payload["settings_error"] = settings_error
+    if live.get("usage_error"):
+        payload["usage_error"] = live["usage_error"]
+    account = saved if not asked else ""
     payload["connect"] = [{"account_id": account, "conversation_id": "", "label": f"Line {account}"}] if account else []
     return _json(payload)
 
 
 async def _settings_route(request: Any):
     if request.method == "GET":
-        config = await asyncio.to_thread(line_config.load, _STATE_DIR)
+        try:
+            config = await asyncio.to_thread(line_config.load, _STATE_DIR)
+        except line_config.ConfigUnavailable as exc:
+            return _json({"ok": False, "error": str(exc), "code": exc.code}, 503)
         return _json(line_config.to_form(config))
     try:
         body = await request.json()
@@ -120,9 +201,9 @@ async def _settings_route(request: Any):
     if not isinstance(body, dict):
         return _json({"ok": False, "error": "Expected the phone line settings"}, 400)
     try:
-        current = await asyncio.to_thread(line_config.load, _STATE_DIR)
-        updated = line_config.from_form(current, body)
-        await asyncio.to_thread(line_config.save, _STATE_DIR, updated)
+        updated = await asyncio.to_thread(line_config.update_from_form, _STATE_DIR, body)
+    except line_config.ConfigUnavailable as exc:
+        return _json({"ok": False, "error": str(exc), "code": exc.code}, 503)
     except ValueError as exc:
         return _json({"ok": False, "error": str(exc)}, 400)
     await asyncio.to_thread(apply_saved_password, _API)
@@ -159,7 +240,7 @@ def apply_saved_password(api: Any, ask=None) -> str:
     if not isinstance(status, dict):
         return "deferred_status_unknown"
     if status.get("ok") is True:
-        if status.get("active_call") or status.get("line_busy"):  # a call, or one still being closed
+        if status.get("on_call") or status.get("line_busy") or status.get("active_call"):  # a call, or one closing
             return "deferred_call_active"
     elif status.get("reason") != "not_running":
         return "deferred_status_unknown"
@@ -216,19 +297,28 @@ def register(api: Any) -> None:
     global _STATE_DIR, _API
     _STATE_DIR = pathlib.Path(api.get_state_dir())
     _API = api
+    handle_props = {
+        "account_id": {"type": "string", "description": "The call handle's account_id (from phone_call or a phone "
+                                                        "line notice on the call)."},
+        "conversation_id": {"type": "string", "description": "The call handle's conversation_id."},
+        "call_ref": {"type": "string", "description": "The call handle's call_ref: this one physical call."},
+    }
     api.register_tool(
         "phone_call", phone_call,
         description=(
             "Place a phone call through the owner's phone line. Call only a number your owner named or confirmed "
             "for this purpose (owner_approved=true); otherwise ask them first. From the owner's live call, the "
-            "person called joins that call and you talk to them there. From other work, the conversation runs as a "
-            "Presence call in the Phone place, with this purpose and brief as its instructions. Returns while it "
-            "rings; phone_status follows it. The line refuses numbers outside the allowed prefixes, premium or "
-            "satellite ranges, a second simultaneous call, and calls beyond the daily limit."),
+            "person called joins that call and you talk to them there. From other work, the line asks the Phone "
+            "place to open a Presence call (Ouroboros 7.11+, and only if the owner let that place take outgoing "
+            "call requests) and dials only once it opened; the purpose and brief reach that call as a note "
+            "attributed to your work, not as the owner's words. Returns while it rings, with the call's handle "
+            "(account_id, conversation_id, call_ref) for phone_hangup and phone_send_dtmf. The line refuses "
+            "numbers outside the allowed prefixes, premium or satellite ranges, a second simultaneous call, and "
+            "calls beyond the daily limit."),
         schema={"type": "object", "properties": {
             "number": {"type": "string", "description": "E.164 number, e.g. +74951234567."},
             "purpose": {"type": "string", "description": "Why you call, in one or two sentences (said to no one; "
-                                                        "it instructs the call)."},
+                                                        "the call sees it as your work's note)."},
             "brief": {"type": "string", "description": "What you may say and agree to, facts you may share, and "
                                                       "what needs the owner's confirmation first."},
             "owner_approved": {"type": "boolean", "description": "True only if your owner named this number or "
@@ -238,19 +328,27 @@ def register(api: Any) -> None:
     )
     api.register_tool(
         "phone_hangup", phone_hangup,
-        description="Hang up the phone call on the line (or stop it ringing). Say goodbye first.",
-        schema={"type": "object", "properties": {}, "additionalProperties": False}, timeout_sec=CONTROL_TIMEOUT_SEC + 5,
+        description=("Hang up one phone call (or stop it ringing), named by its handle. Say goodbye first. Only the "
+                     "work that placed the call, or the live call it runs in, may hang it up. Success confirms "
+                     "local closure, not receipt by the other side."),
+        schema={"type": "object", "properties": dict(handle_props),
+                "required": ["account_id", "conversation_id", "call_ref"], "additionalProperties": False},
+        timeout_sec=CONTROL_TIMEOUT_SEC + 5,
     )
     api.register_tool(
         "phone_send_dtmf", phone_send_dtmf,
-        description="Press keys on the answered phone call (voice menus, extensions): 0-9, *, #, A-D.",
-        schema={"type": "object", "properties": {"digits": {"type": "string", "description": "Keys in order, e.g. 1 or 2#."}},
-                "required": ["digits"], "additionalProperties": False}, timeout_sec=CONTROL_TIMEOUT_SEC + 5,
+        description=("Press keys on one answered phone call, named by its handle (voice menus, extensions): 0-9, "
+                     "*, #, A-D. Success means the line accepted the keys; it does not confirm the callee received them."),
+        schema={"type": "object", "properties": {
+            **handle_props, "digits": {"type": "string", "description": "Keys in order, e.g. 1 or 2#."}},
+                "required": ["account_id", "conversation_id", "call_ref", "digits"], "additionalProperties": False},
+        timeout_sec=CONTROL_TIMEOUT_SEC + 5,
     )
     api.register_tool(
         "phone_status", phone_status,
-        description=("The phone line and its call: registration, state (dialing, ringing, answered, ended), "
-                     "duration, outcome and the transcript so far; the last call when none is active."),
+        description=("The phone line: registration, whether it is busy, limits and settings errors. Also the calls "
+                     "this work placed or runs on, with their handles, state, duration and outcome; never other "
+                     "work's calls. The call's words are in the call's own room, not here."),
         schema={"type": "object", "properties": {}, "additionalProperties": False}, timeout_sec=CONTROL_TIMEOUT_SEC + 5,
     )
     api.register_route("status", _status_route, methods=("GET",))

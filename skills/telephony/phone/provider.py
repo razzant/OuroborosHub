@@ -5,7 +5,8 @@ An adapter turns one provider's signalling and media into line legs that speak
 provider API; it sees a ``Leg``:
 
 * ``read_frame()`` returns this tick's 20 ms of received audio (silence if none);
-* ``write_frame(pcm)`` takes this tick's 20 ms of audio to send;
+* ``write_frame(pcm)`` reports whether the local transport accepted this PCM frame;
+* ``inbound_media_since()`` identifies the current inbound media interval, if expected;
 * ``clear_output()`` drops audio the provider itself still buffers (a provider
   with its own playout queue, such as a media-stream websocket, needs it on
   interruption; RTP sends every frame as it is written and needs nothing);
@@ -45,7 +46,8 @@ class Leg(abc.ABC):
     def read_frame(self) -> bytes: ...
 
     @abc.abstractmethod
-    def write_frame(self, pcm: bytes) -> None: ...
+    def write_frame(self, pcm: bytes) -> bool:
+        """True only when this PCM frame was handed to the transport, not proof of remote playback."""
 
     def clear_output(self) -> None:
         """Drop provider-side buffered output (no-op for RTP)."""
@@ -71,6 +73,10 @@ class Leg(abc.ABC):
     def last_media_at(self) -> float:
         """Monotonic time of the last media received (0.0: none yet); the manager's silence timeout reads it."""
         return 0.0
+
+    def inbound_media_since(self) -> Optional[float]:
+        """Monotonic start, 0.0 to use call answer time, or None when no inbound media is expected."""
+        return None if self.on_hold else 0.0
 
     @property
     def on_hold(self) -> bool:

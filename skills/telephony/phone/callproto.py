@@ -28,7 +28,10 @@ MAX_FRAME_PAYLOAD = 64 * 1024
 MAX_CONTROL_BYTES = 16 * 1024
 MIN_RATE, MAX_RATE = 8000, 192000
 PEER_MESSAGE_TYPES = ("hello", "mute", "played", "context", "participant", "share", "bye")
-SERVER_MESSAGE_TYPES = ("state", "activity", "turn", "caption", "flush")
+# What the hub may send. The peer acts on ``state``, ``caption`` and ``flush`` and ignores the rest, including
+# types a newer hub adds (``video`` is one): compatibility is that subset, never the exact list.
+SERVER_MESSAGE_TYPES = ("state", "activity", "turn", "caption", "flush", "video")
+HANDLED_SERVER_MESSAGES = ("state", "caption", "flush")
 STATE_LIVE = "live"
 STATE_CLOSED = "closed"
 

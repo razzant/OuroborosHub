@@ -13,13 +13,23 @@ import ipaddress
 import json
 import os
 import re
+import tempfile
+import threading
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 CONFIG_FILE = "config.json"
 PASSWORD_KEY = "TELEPHONY_SIP_PASSWORD"
 PROFILES = ("generic", "twilio")
 MIN_TRUSTED_PREFIX = 8   # a trusted CIDR range is at most a /8 (16.7 million addresses)
+INBOUND_POLICIES = ("off", "allowlist", "all")
+DEFAULT_LIMITS = {"max_call_seconds": 600, "calls_per_day": 20, "dial_cooldown_seconds": 30,
+                  "ring_timeout_seconds": 45}
+MAX_CALL_SECONDS_CAP = 1800
+LIMIT_RANGES = {"max_call_seconds": (60, MAX_CALL_SECONDS_CAP), "calls_per_day": (1, 200),
+                "dial_cooldown_seconds": (5, 3600), "ring_timeout_seconds": (10, 120)}
+E164 = re.compile(r"\+[1-9][0-9]{6,14}")
+_SAVE_LOCK = threading.Lock()  # the host settings writer, not the read-only companion
 
 DEFAULTS: Dict[str, Any] = {
     "provider": "sip",
@@ -29,7 +39,7 @@ DEFAULTS: Dict[str, Any] = {
             "dial_domain": "", "local_host": "", "local_port": 0, "trusted_sources": [], "sdp_address": "auto"},
     "outbound": {"allowed_prefixes": [], "extra_blocked_prefixes": []},
     "inbound": {"policy": "off", "allowlist": []},
-    "limits": {"max_call_seconds": 600, "calls_per_day": 20, "dial_cooldown_seconds": 30, "ring_timeout_seconds": 45},
+    "limits": DEFAULT_LIMITS,
 }
 
 # Flat form fields <-> nested document.
@@ -66,23 +76,98 @@ def _merge(base: Dict[str, Any], extra: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
-def load(state_dir: Path) -> Dict[str, Any]:
-    path = Path(state_dir) / CONFIG_FILE
+class ConfigUnavailable(ValueError):
+    code = "PHONE_SETTINGS_UNAVAILABLE"
+
+
+def _unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("repeated field in state document")
+    return result
+
+
+def _invalid_constant(_value):
+    raise ValueError("non-finite number in state document")
+
+
+def read_json_object(path: Path, *, missing_ok: bool = True) -> Optional[Dict[str, Any]]:
+    """Report a missing first-run file separately from a damaged or empty document."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        data = {}
-    return _merge(DEFAULTS, data if isinstance(data, dict) else {})
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        if not missing_ok or path.is_symlink():  # a dangling state link is not a first run
+            raise
+        return None
+    data = json.loads(text, object_pairs_hook=_unique_fields, parse_constant=_invalid_constant)
+    if not isinstance(data, dict):
+        raise ValueError("expected a state document object")
+    return data
+
+
+def write_json_atomic(path: Path, data: Dict[str, Any]) -> None:
+    """Publish once the owner-only sibling is flushed; sync the rename on POSIX."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=f".{path.name}.", suffix=".tmp", delete=False) as stream:
+            tmp = Path(stream.name)
+            json.dump(data, stream, ensure_ascii=False, indent=2, allow_nan=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+        tmp = None
+        if os.name == "posix":
+            fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
+def _load_document(state_dir: Path, *, missing_ok: bool = True) -> Dict[str, Any]:
+    try:
+        data = read_json_object(Path(state_dir) / CONFIG_FILE, missing_ok=missing_ok) or {}
+        _sections(data)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ConfigUnavailable("The phone line settings could not be read. The saved file was left unchanged.") from exc
+    return _merge(DEFAULTS, data)
+
+
+def load(state_dir: Path, *, missing_ok: bool = True) -> Dict[str, Any]:
+    config = _load_document(state_dir, missing_ok=missing_ok)
+    try:
+        validate(config)
+    except ValueError as exc:
+        raise ConfigUnavailable(f"The saved phone line settings are invalid: {exc}") from exc
+    return config
+
+
+def _save_document(state_dir: Path, config: Dict[str, Any]) -> None:
+    try:
+        write_json_atomic(Path(state_dir) / CONFIG_FILE, config)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ConfigUnavailable("Could not confirm that the phone line settings were saved.") from exc
 
 
 def save(state_dir: Path, config: Dict[str, Any]) -> None:
-    path = Path(state_dir) / CONFIG_FILE
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        json.dump(config, stream, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    """Save a complete validated settings document."""
+    validate(config)
+    with _SAVE_LOCK:
+        _load_document(state_dir)  # don't replace unreadable settings with a new document
+        _save_document(state_dir, config)
+
+
+def update_from_form(state_dir: Path, form: Dict[str, Any]) -> Dict[str, Any]:
+    with _SAVE_LOCK:
+        current = _load_document(state_dir)
+        updated = from_form(current, form)
+        _save_document(state_dir, updated)
+        return updated
 
 
 def to_form(config: Dict[str, Any]) -> Dict[str, Any]:
@@ -101,11 +186,13 @@ def to_form(config: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _split_lines(text: Any) -> List[str]:
-    if isinstance(text, list):
+    if isinstance(text, list) and all(isinstance(item, str) for item in text):
         items = text
+    elif isinstance(text, str):
+        items = re.split(r"[\n,;]+", text)
     else:
-        items = re.split(r"[\n,;]+", str(text or ""))
-    return [str(item).strip() for item in items if str(item).strip()]
+        raise ValueError("must be text or a list of text values")
+    return [item.strip() for item in items if item.strip()]
 
 
 def from_form(current: Dict[str, Any], form: Dict[str, Any]) -> Dict[str, Any]:
@@ -125,29 +212,29 @@ def from_form(current: Dict[str, Any], form: Dict[str, Any]) -> Dict[str, Any]:
                 continue
             if not (text.isascii() and text.isdigit()):
                 raise ValueError(f"{name} must be a whole number")
-            value: Any = int(text)
+            try:
+                value: Any = int(text)
+            except ValueError:
+                raise ValueError(f"{name} is too large") from None
         elif kind == "list":
-            value = _split_lines(raw)
+            try:
+                value = _split_lines(raw)
+            except ValueError as exc:
+                raise ValueError(f"{name} {exc}") from None
         elif kind == "bool":
-            value = raw is True or str(raw).strip().lower() in ("true", "1", "on", "yes")
+            text = str(raw).strip().lower()
+            if text not in ("true", "1", "on", "yes", "false", "0", "off", "no"):
+                raise ValueError(f"{name} must be true or false")
+            value = text in ("true", "1", "on", "yes")
         else:
-            value = str(raw or "").strip()
-            if len(value) > 200 or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
-                raise ValueError(f"{name} must be one short line without control characters")
+            value = _line_text(name, raw).strip()
         target = config
         for key in path[:-1]:
             target = target.setdefault(key, {})
         target[path[-1]] = value
     validate(config)
-    if config.get("profile") not in PROFILES:
-        raise ValueError("profile must be generic or twilio")
-    if config["inbound"].get("policy") not in ("off", "allowlist", "all"):
-        raise ValueError("inbound_policy must be off, allowlist or all")
-    if config["profile"] == "twilio":
-        registrar = str(config["sip"].get("registrar") or "")
-        if registrar and not registrar.endswith(".twilio.com"):
-            raise ValueError("a Twilio SIP Domain registrar ends with .twilio.com, e.g. mydomain.sip.twilio.com")
-        expires = int(config["sip"].get("expires") or 600)
+    if config["profile"] == "twilio" and "expires" in form and str(form["expires"]).strip():
+        expires = config["sip"]["expires"]
         config["sip"]["expires"] = min(max(expires, 600), 3600)
     return config
 
@@ -158,11 +245,8 @@ DISPLAY = re.compile(r'^[^"\\<>\x00-\x1f\x7f]{0,64}$')
 
 
 def _host_ok(text: str) -> bool:
-    text = text.strip()
-    if text.startswith("[") and text.endswith("]"):
-        text = text[1:-1]
     try:
-        ipaddress.ip_address(text)
+        ipaddress.IPv4Address(text)
         return True
     except ValueError:
         if ":" in text or all(part.isdigit() for part in text.rstrip(".").split(".")):
@@ -171,60 +255,112 @@ def _host_ok(text: str) -> bool:
 
 
 def _hostport_ok(text: str) -> bool:
-    text = text.strip()
-    if text.startswith("["):
-        host, _, rest = text[1:].partition("]")
-        host = f"[{host}]"
-        port = rest[1:] if rest.startswith(":") else ""
-        if rest and not rest.startswith(":"):
-            return False
-    elif text.count(":") == 1:
-        host, _, port = text.partition(":")
-    else:
-        host, port = text, ""
-    if port and not (port.isascii() and port.isdigit() and 0 < int(port) < 65536):
-        return False
-    return _host_ok(host)
+    host, colon, port = text.partition(":")
+    return _host_ok(host) and (not colon or (port.isascii() and port.isdigit() and 0 < int(port) < 65536))
+
+
+def _line_text(name: str, value: Any) -> str:
+    if not isinstance(value, str) or len(value) > 200 or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError(f"{name} must be one short line without control characters")
+    return value
+
+
+def _sections(config: Dict[str, Any]) -> None:
+    for section in ("sip", "outbound", "inbound", "limits"):
+        if section in config and not isinstance(config[section], dict):
+            raise ValueError(f"{section} must be an object")
+
+
+def _text_list(section: Dict[str, Any], key: str, field: str):
+    values = section.get(key, [])
+    if not isinstance(values, list) or any(not isinstance(v, str) for v in values):
+        raise ValueError(f"{field} must be a list of text values")
+    return values
+
+
+def clean_number(text: str) -> str:
+    return re.sub(r"[\s\-().]", "", text)
+
+
+def prefix_value(text: str) -> str:
+    text = clean_number(text)
+    if not text.startswith("+"):
+        text = "+" + text
+    return text if re.fullmatch(r"\+[1-9][0-9]{0,14}", text) else ""
+
+
+def _check_interval(section: Dict[str, Any], key: str, low: int, high: int) -> None:
+    if key in section and (type(section[key]) is not int or not low <= section[key] <= high):
+        raise ValueError(f"{key} must be a whole number from {low} to {high}")
 
 
 def validate(config: Dict[str, Any]) -> None:
     """Everything that reaches SIP headers or sockets: a bad value is refused here, never at the line's start."""
-    sip = config.get("sip") or {}
+    _sections(config)
+    profile = config.get("profile", "generic")
+    if profile not in PROFILES:
+        raise ValueError("profile must be generic or twilio")
+    sip = config.get("sip", {})
     for key in ("registrar", "domain", "dial_domain"):
-        value = str(sip.get(key) or "")
+        value = _line_text(key, sip.get(key, ""))
         if value and not _host_ok(value):
-            raise ValueError(f"{key} must be a host name or an IP address")
-    proxy = str(sip.get("outbound_proxy") or "")
+            raise ValueError(f"{key} must be a host name or an IPv4 address")
+    registrar = sip.get("registrar", "")
+    if profile == "twilio" and registrar and not registrar.rstrip(".").lower().endswith(".twilio.com"):
+        raise ValueError("a Twilio SIP Domain registrar ends with .twilio.com, e.g. mydomain.sip.twilio.com")
+    proxy = _line_text("outbound_proxy", sip.get("outbound_proxy", ""))
     if proxy and not _hostport_ok(proxy):
-        raise ValueError("outbound_proxy must be host or host:port with a port 1-65535")
-    for key, low in (("port", 1), ("local_port", 0)):
-        value = sip.get(key)
-        if value in (None, ""):
+        raise ValueError("outbound_proxy must be an IPv4 address or host name, optionally with a port 1-65535")
+    for key in ("local_host", "sdp_address"):
+        value = _line_text(key, sip.get(key, ""))
+        if not value or (key == "sdp_address" and value in ("auto", "local")):
             continue
-        if isinstance(value, bool) or not isinstance(value, int) or not low <= value < 65536:
-            raise ValueError(f"{key} must be {low}-65535")
+        try:
+            ipaddress.IPv4Address(value)
+        except ValueError:
+            raise ValueError(f"{key} must be an IPv4 address") from None
+    _check_interval(sip, "port", 1, 65535)
+    _check_interval(sip, "local_port", 0, 65535)
+    if "expires" in sip and (type(sip["expires"]) is not int or sip["expires"] < 1):
+        raise ValueError("expires must be a positive whole number")
+    if "register" in sip and type(sip["register"]) is not bool:
+        raise ValueError("register must be true or false")
     for key in ("username", "auth_username", "caller_id"):
-        value = str(sip.get(key) or "")
-        if value and not SIP_USER.match(value):
+        value = _line_text(key, sip.get(key, ""))
+        if value and not SIP_USER.fullmatch(value):
             raise ValueError(f"{key} may hold letters, digits and - _ . ! ~ * ' ( ) & = + $ , % only")
-    if not DISPLAY.match(str(sip.get("display_name") or "")):
+    if not DISPLAY.fullmatch(_line_text("display_name", sip.get("display_name", ""))):
         raise ValueError("display_name must be at most 64 characters without quotes, backslashes or < >")
-    for source in sip.get("trusted_sources") or []:
-        text = str(source).strip()
+    for source in _text_list(sip, "trusted_sources", "trusted_sources"):
+        text = _line_text("trusted_sources", source).strip()
         if not text:
             continue
-        stripped = text[1:-1] if text.startswith("[") and text.endswith("]") else text
         try:
-            network = ipaddress.ip_network(stripped, strict=False)
+            network = ipaddress.ip_network(text, strict=False)
         except ValueError:
-            if ":" in text or not _host_ok(text):
-                raise ValueError(f"trusted source {text!r} is not an IPv4 address, IPv4 CIDR range or host name")
+            if not _host_ok(text):
+                raise ValueError("trusted_sources entries must be IPv4 addresses, IPv4 CIDR ranges or host names")
             continue
         if not isinstance(network, ipaddress.IPv4Network):
-            raise ValueError(f"IPv6 trusted source {text!r} is not supported (the SIP line uses IPv4 UDP)")
+            raise ValueError("IPv6 trusted sources are not supported (the SIP line uses IPv4 UDP)")
         if network.prefixlen < MIN_TRUSTED_PREFIX:
-            raise ValueError(f"trusted source {text!r} is wider than /{MIN_TRUSTED_PREFIX} and would trust a large "
+            raise ValueError(f"trusted source is wider than /{MIN_TRUSTED_PREFIX} and would trust a large "
                              "part of the internet; list the provider's own ranges")
+    outbound, inbound = config.get("outbound", {}), config.get("inbound", {})
+    for key in ("allowed_prefixes", "extra_blocked_prefixes"):
+        for entry in _text_list(outbound, key, key):
+            if not prefix_value(_line_text(key, entry)):
+                raise ValueError(f"{key} entries must be international prefixes of 1–15 digits (e.g. +1)")
+    if inbound.get("policy", "off") not in INBOUND_POLICIES:
+        raise ValueError("inbound_policy must be off, allowlist or all")
+    for entry in _text_list(inbound, "allowlist", "inbound_allowlist"):
+        number = clean_number(_line_text("inbound_allowlist", entry))
+        if number.startswith("00"):
+            number = "+" + number[2:]
+        if not E164.fullmatch(number) and not re.fullmatch(r"(?!00)[0-9]{1,32}", number):
+            raise ValueError("inbound_allowlist entries must be international numbers or literal national digits")
+    for key, (low, high) in LIMIT_RANGES.items():
+        _check_interval(config.get("limits", {}), key, low, high)
 
 
 def fingerprint(config: Dict[str, Any]) -> str:

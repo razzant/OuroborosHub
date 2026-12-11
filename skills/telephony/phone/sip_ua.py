@@ -23,17 +23,31 @@ without a reply. Requests inside a dialog are accepted from those addresses and
 from the dialog's own remote party.
 
 A forked INVITE keeps the first 2xx; every other 2xx, and any 2xx that cannot
-be used, gets its ACK and a BYE.
+be used, gets its ACK and a BYE. A 2xx without SDP takes the answer of an 18x
+of its own dialog (same To tag, same INVITE), without changing its direction.
+Each change of media owner discards the previous target, source pin and
+buffer even if the new SDP advertises the same address and port.
 
 Not done: TCP/TLS, SRTP, DNS SRV/NAPTR (give the registrar host and port),
-PRACK (100rel is never offered). The SIP password is used only inside the
-digest computation and is never logged.
+PRACK (100rel is never offered). What needs them is refused, never sent over
+plain UDP instead: a ``sips:`` Request-URI, Contact or Record-Route, a next hop
+with another ``transport``, an audio stream over another RTP profile. A media
+host name is resolved (IPv4) before media goes there; in a re-INVITE or UPDATE
+a host name the call has not resolved yet is refused with 488.
+
+The SIP password is used only inside the digest computation and is never
+logged. Credentials are made only for a request sent to an authentication
+endpoint (``_is_authority``: the registrar or outbound proxy address in use,
+or another DNS answer for the same host with the configured port), and only
+for a challenge that came from one; an exchange keeps the endpoint it started
+with through its retries. An ACK copies its INVITE's credentials only when it
+goes to the very endpoint that INVITE went to. A request inside a dialog that
+goes straight to the far end is never authenticated.
 """
 
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import ipaddress
 import logging
 import re
@@ -46,8 +60,8 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 from . import digest, g711
 from .jitter import FRAME_BYTES, FRAME_SAMPLES, JitterBuffer
 from .rtp import DTMF_EVENTS, DtmfReceiver, RtpEndpoint, RtpPacket, dtmf_packets, DTMF_GAP_MS
-from .sdp import (TELEPHONE_EVENT, Negotiated, SdpError, SessionDescription, negotiate, offer_formats,
-                  parse as parse_sdp)
+from .sdp import (TELEPHONE_EVENT, Negotiated, SdpError, SessionDescription, is_ip_literal, negotiate,
+                  offer_formats, parse as parse_sdp)
 from .sip_message import (NameAddr, SipMessage, SipParseError, SipUri, ascii_int, new_branch, new_call_id,
                           new_tag, parse as parse_sip, response_to, split_commas)
 
@@ -56,6 +70,12 @@ log = logging.getLogger("telephony.sip")
 T1, T2, TRANSACTION_TIMEOUT = 0.5, 4.0, 32.0
 KEEPALIVE_SECONDS = 25.0
 TRUST_REFRESH_SECONDS = 300.0
+# Nonce counts kept per (endpoint, header, realm, nonce), least recently used first. Beyond the bound the least
+# recently used entry no running exchange holds is forgotten; a nonce forgotten that way starts again at 1 (its
+# server then answers stale and challenges anew).
+MAX_NONCE_COUNTS = 32
+MAX_EARLY_DIALOGS = 16           # early dialogs whose SDP is kept for a 2xx without one; the oldest goes first
+MAX_MEDIA_HOSTS = 8              # media host names a call keeps resolved
 MAX_RINGING_SECONDS = 300.0      # safety net only: the call manager cancels at its own ring limit
 LATE_2XX_GUARD_SECONDS = 64.0    # how long an ended outgoing call still answers a late 2xx with ACK+BYE
 STOP_SECONDS = 3.0               # a stop with no deadline of its own: its hang-ups and unregistration share it
@@ -108,6 +128,10 @@ class SipError(RuntimeError):
         self.code, self.status = code, status
 
 
+class MediaHostUnresolved(SdpError):
+    """An SDP names its media by a host name this call has not resolved (or that does not resolve to IPv4)."""
+
+
 def _signed32(value: int) -> int:
     return ((value + 0x80000000) & 0xFFFFFFFF) - 0x80000000
 
@@ -151,12 +175,13 @@ class ClientTransaction:
     """RFC 3261 §17.1: INVITE (Timers A/B/D) and non-INVITE (Timers E/F/K) client transactions."""
 
     def __init__(self, ua: "SipUA", request: SipMessage, dest: Address,
-                 on_provisional: Optional[Callable[[SipMessage], None]] = None):
+                 on_provisional: Optional[Callable[[SipMessage, Optional[Address]], None]] = None):
         self.ua, self.request, self.dest = ua, request, dest
         self.method = request.method
         self.branch = request.top_via.branch
         self.on_provisional = on_provisional
         self.final: asyncio.Future = asyncio.get_running_loop().create_future()
+        self.final_source: Optional[Address] = None   # where the final response came from
         self.provisional_seen = False
         self._timer: Optional[asyncio.Task] = None
 
@@ -221,11 +246,11 @@ class ClientTransaction:
                 # Timers D/K: keep absorbing retransmitted finals (and ACK them) for a while.
                 asyncio.get_running_loop().call_later(TRANSACTION_TIMEOUT, self.ua._client_tx.pop, self.key, None)
 
-    def receive(self, response: SipMessage) -> None:
+    def receive(self, response: SipMessage, source: Optional[Address] = None) -> None:
         if response.status < 200:
             self.provisional_seen = True
-            if self.on_provisional is not None:
-                self.on_provisional(response)
+            if not self.final.done() and self.on_provisional is not None:
+                self.on_provisional(response, source)
             return
         if self.method == "INVITE" and response.status >= 300:
             self.ua._send(self._ack_for_failure(response), self.dest)  # also for retransmitted finals
@@ -233,6 +258,7 @@ class ClientTransaction:
             # §17.1.1.2: a 2xx terminates the INVITE client transaction; its retransmissions go to the dialog.
             self.ua._client_tx.pop(self.key, None)
         if not self.final.done():
+            self.final_source = source
             self.final.set_result(response)
 
     def _ack_for_failure(self, response: SipMessage) -> SipMessage:
@@ -297,11 +323,22 @@ class SipCall:
         self._cancel_wanted = False
         self._cancel_sent = False
         self._answering_tag = ""
-        self._sent_invites: Dict[int, SipMessage] = {}   # CSeq number -> each INVITE sent (its ACK copies credentials)
+        # CSeq number -> each INVITE sent and where it went (its ACK copies its credentials only to that endpoint)
+        self._sent_invites: Dict[int, Tuple[SipMessage, Address]] = {}
         self._stray_tags: Set[str] = set()
+        # (INVITE CSeq, To tag) of an early dialog -> the SDP its latest 18x carried; the applied one is _early_key
+        self._early_sdp: Dict[Tuple[int, str], Tuple[bytes, Optional[Address]]] = {}
+        self._early_key: Optional[Tuple[int, str]] = None
+        self._early_pending: Optional[SipMessage] = None
+        self._media_peer_ips: Set[str] = set()    # outbound NAT-follow candidates for the current media owner
+        self._media_hosts: Dict[str, str] = {}    # media host name -> the IPv4 address it resolved to
+        self._sdp_gen = 0                          # remote SDPs applied so far: a late resolution checks it
+        self._inbound_since: Optional[float] = None
         self._stray_acks: Dict[str, Tuple[SipMessage, Address]] = {}
         self._bye_sent_tags: Set[str] = set()
         self._bye_task: Optional[asyncio.Task] = None     # the one BYE of this dialog, shared by every caller
+        self.bye_outcome = "not_attempted"
+        self.bye_status: Optional[int] = None             # status of an actual final response, not a timeout code
         self._fixed_dest: Optional[Address] = None        # set when a 2xx's own routing could not be used
         self._ack_for_2xx: Optional[Tuple[SipMessage, Address]] = None
         self._pending_ok: Dict[int, Tuple[SipMessage, Address, asyncio.Task]] = {}
@@ -337,26 +374,91 @@ class SipCall:
     def _media_source_ok(self, address: Address) -> bool:
         """Whether media from an address the SDP did not name may be followed: a far end behind NAT sends it from
         where its SIP comes from (this call's own signalling addresses), or from the provider's trusted hosts."""
-        return address[0] in self.peer_ips or self.ua._trusted_source(address)
+        peers = self.peer_ips if self.direction == "in" else self._media_peer_ips
+        return address[0] in peers or self.ua._trusted_source(address)
 
-    def _apply_remote_sdp(self, body: bytes, *, answer_to_offer: bool) -> None:
+    async def _resolve_media_host(self, body: bytes) -> Optional[Tuple[str, str]]:
+        """Resolve without mutating the call. Only the current, accepted SDP may cache its answer."""
         media = parse_sdp(body.decode("utf-8", "replace"))
+        host = media.address
+        if is_ip_literal(host) or host in self._media_hosts:
+            return None
+        try:
+            answers = await self.ua._resolve_all(host, media.port)
+        except SipError as exc:
+            raise MediaHostUnresolved(f"media host {host!r} not resolved: {exc}") from None
+        for answer in answers:
+            try:
+                ip = ipaddress.IPv4Address(answer)
+            except ValueError:
+                continue
+            if not (ip.is_multicast or ip.is_unspecified or ip.is_reserved):
+                return host, str(ip)
+        raise MediaHostUnresolved(f"media host {host!r} has no unicast IPv4 address")
+
+    def _forget_early_media(self) -> None:
+        """An INVITE retry cannot carry the challenged attempt's media or pending SDP."""
+        self.negotiated = None
+        self.on_hold = False
+        self._early_key = None
+        self._early_pending = None
+        self._early_sdp.clear()
+        self._media_peer_ips.clear()
+        self._media_hosts.clear()
+        self._inbound_since = None
+        self.reset_media_input()
+        if self.rtp is not None:
+            self.rtp.clear_remote()
+            self.rtp.receive_enabled = False
+
+    def _apply_remote_sdp(self, body: bytes, *, answer_to_offer: bool,
+                          resolved: Optional[Tuple[str, str]] = None,
+                          early_key: Optional[Tuple[int, str]] = None,
+                          media_peers: Optional[Set[str]] = None) -> None:
+        media = parse_sdp(body.decode("utf-8", "replace"))
+        if not is_ip_literal(media.address):
+            numeric = resolved[1] if resolved and resolved[0] == media.address else self._media_hosts.get(media.address)
+            if numeric is None:
+                raise MediaHostUnresolved(f"media host {media.address!r} not resolved")
+            media.address = numeric  # RTP sends to, and matches sources against, the one address resolved
         if ":" in media.address and media.address != "::" and ":" not in self.ua.local_host:
             raise SdpError("IPv6 media address on IPv4 RTP endpoint")
         preferred = self.ua.config.codecs if not answer_to_offer else ("PCMU", "PCMA")
         # Our own offer listed config.codecs at their static numbers: an answer to it is read against them.
         offered = None if answer_to_offer else offer_formats(self.ua.config.codecs)
         negotiated = negotiate(media, preferred, offered=offered)
+        # Parsed and validated: commit the owner, endpoint and interval together before notifying observers.
         previous = self.negotiated
         was_on_hold = self.on_hold
-        self.negotiated = negotiated
-        self.on_hold = negotiated.direction in ("sendonly", "inactive") or media.address in ("0.0.0.0", "::")
-        if self.rtp is not None and (previous is None or previous.remote != negotiated.remote):
-            if media.address not in ("0.0.0.0", "::") and media.port:
-                try:
+        routable = media.address not in ("0.0.0.0", "::") and media.port != 0
+        receive = routable and negotiated.direction in ("sendrecv", "sendonly")
+        reset = (previous is None or previous.remote != negotiated.remote or previous.direction != negotiated.direction
+                 or (early_key is not None and early_key != self._early_key))
+        if reset:
+            self.reset_media_input()
+            self._marker_next = True
+            if self.rtp is not None:
+                if routable:
                     self.rtp.set_remote(negotiated.remote)
-                except ValueError as exc:
-                    raise SdpError(str(exc)) from exc
+                else:
+                    self.rtp.clear_remote()
+        if self.rtp is not None:
+            self.rtp.receive_enabled = receive
+        if early_key is not None:
+            self._early_key = early_key
+        if media_peers is not None:
+            self._media_peer_ips = media_peers
+        if resolved:
+            if resolved[0] not in self._media_hosts and len(self._media_hosts) >= MAX_MEDIA_HOSTS:
+                del self._media_hosts[next(iter(self._media_hosts))]
+            self._media_hosts[resolved[0]] = resolved[1]
+        self.negotiated = negotiated
+        self.on_hold = not routable or negotiated.direction in ("sendonly", "inactive")
+        if not receive:
+            self._inbound_since = None
+        elif reset or self._inbound_since is None:
+            self._inbound_since = time.monotonic() if self.answered_at is not None else 0.0
+        self._sdp_gen += 1
         if self.state == "answered" and self.on_hold != was_on_hold:
             # Only a change of hold on a running call is news: early media and the answer itself are not, and a
             # direction change that keeps the stream two-way (recvonly from them) is no hold at all.
@@ -369,6 +471,9 @@ class SipCall:
         self._rx_prev_ssrc = None
         self._rx_partial.clear()
         self.jitter.reset()
+        self.dtmf_rx = DtmfReceiver()
+        if self.rtp is not None:
+            self.rtp.last_received = 0.0
 
     def _on_rtp(self, packet: RtpPacket) -> None:
         negotiated = self.negotiated
@@ -455,19 +560,22 @@ class SipCall:
     def last_media_at(self) -> float:
         return self.rtp.last_received if self.rtp is not None else 0.0
 
-    def write_frame(self, pcm: bytes) -> None:
+    def inbound_media_since(self) -> Optional[float]:
+        return self._inbound_since if self.state == "answered" and self.rtp is not None else None
+
+    def write_frame(self, pcm: bytes) -> bool:
         """Send this tick's 20 ms of audio, or the DTMF event in progress instead."""
-        if self.rtp is None or self.negotiated is None or self.state != "answered":
-            return
+        if self.rtp is None or self.negotiated is None or self.state != "answered" or self.on_hold:
+            return False
         if self._dtmf_tick():
-            return
-        if self.on_hold:
-            return
+            return False
         payload = g711.encode(pcm, self.negotiated.codec)
-        self.rtp.send_payload(self.negotiated.payload_type, payload, samples=FRAME_SAMPLES,
-                              marker=self._marker_next)
+        if not self.rtp.send_payload(self.negotiated.payload_type, payload, samples=FRAME_SAMPLES,
+                                     marker=self._marker_next):
+            return False
         self._marker_next = False
         self.stats["tx_frames"] += 1
+        return True
 
     def _dtmf_tick(self) -> bool:
         """This tick's RFC 4733 packet of the key being sent, if any (True: it goes instead of the audio). Each
@@ -513,12 +621,12 @@ class SipCall:
             self._end_dtmf_event(active)  # cut short: no end packets under a number the session no longer has
         digits, self._dtmf_queue = "".join(self._dtmf_queue), []
         if digits:
+            # Legacy count of digits transferred out of the RTP queue, not delivery. The INFO result is separate.
             self.stats["dtmf_by_info"] = self.stats.get("dtmf_by_info", 0) + len(digits)
             self._info_keys = self.ua._spawn(self._queued_keys_by_info(digits, self._info_keys), label="dtmf_info")
 
     async def _queued_keys_by_info(self, digits: str, previous: Optional[asyncio.Task]) -> None:
-        """Keys the RFC 4733 queue held when telephone-event left the session, by SIP INFO in their order, off the
-        media clock. A failure ends them (the agent heard "sent" already; later keys alone would be wrong keys)."""
+        """Send the keys moved from the RTP queue in order. A failure ends this sequence rather than sending its suffix."""
         if previous is not None:
             await asyncio.wait([previous])
         try:
@@ -531,7 +639,15 @@ class SipCall:
 
     async def _key_by_info(self, digit: str) -> None:
         body = f"Signal={digit}\r\nDuration=160\r\n".encode()
-        await self.ua._in_dialog_request(self, "INFO", body=body, content_type="application/dtmf-relay")
+        try:
+            response = await self.ua._in_dialog_request(self, "INFO", body=body, content_type="application/dtmf-relay")
+        except (SipError, digest.DigestError, SipParseError, ValueError) as exc:
+            self.stats["dtmf_info_unconfirmed"] = self.stats.get("dtmf_info_unconfirmed", 0) + 1
+            raise SipError("dtmf_unconfirmed", "SIP INFO had no confirmed response") from exc
+        if not 200 <= response.status < 300:
+            self.stats["dtmf_info_rejected"] = self.stats.get("dtmf_info_rejected", 0) + 1
+            raise SipError("dtmf_rejected", f"SIP INFO rejected ({response.status})", response.status)
+        self.stats["dtmf_info_confirmed"] = self.stats.get("dtmf_info_confirmed", 0) + 1
 
     async def send_dtmf(self, digits: str) -> str:
         if self.state == "answered" and self.negotiated is not None and self.negotiated.dtmf_pt is None:
@@ -545,6 +661,8 @@ class SipCall:
             self._dtmf_queue.extend(digits)
             return "rfc4733"
         for digit in digits:  # the remote offered no telephone-event: SIP INFO
+            if self.state != "answered":
+                raise SipError("not_answered", "DTMF needs an answered call")
             await self._key_by_info(digit)
         return "sip_info"
 
@@ -578,8 +696,11 @@ class SipCall:
         return self._bye_task
 
     async def _bye_then_finish(self, reason: str) -> None:
+        self.bye_outcome = "unconfirmed"
         try:
-            await self.ua._in_dialog_request(self, "BYE")
+            response = await self.ua._in_dialog_request(self, "BYE")
+            self.bye_status = response.status
+            self.bye_outcome = "confirmed" if 200 <= response.status < 300 else "rejected"
         except (SipError, digest.DigestError, SipParseError, ValueError):
             pass
         finally:
@@ -682,11 +803,14 @@ class SipUA:
         self._stop_task: Optional[asyncio.Task] = None
         self._trusted_ips: Set[str] = set()
         self._trusted_nets: List[ipaddress.IPv4Network] = []
-        self._resolved_trust: Dict[str, Set[str]] = {}
+        self._resolved_trust: Dict[Address, List[str]] = {}
+        # (IPv4, port) of the registrar and outbound proxy: their DNS answers with the configured port
+        self._authority_endpoints: Set[Address] = set()
         self._reg_call_id = ""
         self._reg_tag = new_tag()
         self._reg_cseq = 0
-        self._nc: Dict[str, int] = {}
+        self._nc: Dict[Tuple[Address, str, str, str], int] = {}   # see MAX_NONCE_COUNTS
+        self._nc_holds: Dict[int, Set[Tuple[Address, str, str, str]]] = {}  # running exchange -> nonces it uses
         self._register_now = asyncio.Event()
 
     def _spawn(self, coro, *, call: Optional[SipCall] = None, label: str = "") -> asyncio.Task:
@@ -742,18 +866,12 @@ class SipUA:
         return (await self._resolve_all(host, port))[0], port
 
     async def refresh_trust(self) -> None:
-        """Every address of the registrar, the proxy and the trusted sources, read from DNS now."""
+        """Refresh configured names; select new destinations only for transactions not yet started."""
         cfg = self.config
-        ips: Set[str] = set()
-        if self.registrar_addr is not None:
-            ips.add(self.registrar_addr[0])
-        if self.proxy_addr is not None:
-            ips.add(self.proxy_addr[0])
         nets: List[ipaddress.IPv4Network] = []
-        hosts = [(cfg.registrar, cfg.registrar_port)]
-        if cfg.outbound_proxy:
-            host, port = split_hostport(cfg.outbound_proxy)
-            hosts.append((host, port))
+        registrar = (cfg.registrar, cfg.registrar_port)
+        proxy = split_hostport(cfg.outbound_proxy) if cfg.outbound_proxy else None
+        hosts = [registrar] + ([proxy] if proxy is not None else [])
         for source in cfg.trusted_sources:
             source = source.strip()
             if not source:
@@ -765,21 +883,28 @@ class SipUA:
                 continue
             if isinstance(network, ipaddress.IPv4Network):
                 nets.append(network)
-        active_keys: Set[str] = set()
-        for host, port in hosts:
-            key = host.strip().strip("[]").lower()
-            active_keys.add(key)
+        resolved: Dict[Address, List[str]] = {}
+        for host, port in dict.fromkeys(hosts):
+            key = (host, port)
             try:
-                resolved = set(await self._resolve_all(host, port))
-                self._resolved_trust[key] = resolved
-                ips.update(resolved)
+                resolved[key] = await self._resolve_all(host, port)
             except SipError as exc:
                 log.warning("trusted source not resolved: %s", exc)
-                ips.update(self._resolved_trust.get(key, set()))
-        for stale in set(self._resolved_trust) - active_keys:
-            del self._resolved_trust[stale]
-        if ips or nets:
-            self._trusted_ips, self._trusted_nets = ips, nets
+                resolved[key] = self._resolved_trust.get(key, [])
+
+        def selected(key: Address, current: Optional[Address]) -> Optional[Address]:
+            answers = resolved[key]
+            if current is not None and current[1] == key[1] and current[0] in answers:
+                return current  # a resolver changing the order alone need not move an active route
+            return (answers[0], key[1]) if answers else None
+
+        self.registrar_addr = selected(registrar, self.registrar_addr)
+        self.proxy_addr = selected(proxy, self.proxy_addr) if proxy is not None else None
+        self._resolved_trust = resolved
+        self._authority_endpoints = {(ip, authority[1]) for authority in (registrar, proxy) if authority is not None
+                                     for ip in resolved[authority]}
+        self._trusted_ips = {ip for answers in resolved.values() for ip in answers}
+        self._trusted_nets = nets
 
     async def start(self) -> None:
         if self._stop_task is not None and not self._stop_task.done():
@@ -789,13 +914,11 @@ class SipUA:
         self.registration.update(state="starting" if self.config.register else "disabled", status=0, expires=0,
                                  detail="")
         cfg = self.config
-        self.registrar_addr = await self._resolve(cfg.registrar, cfg.registrar_port)
-        if cfg.outbound_proxy:
-            host, port = split_hostport(cfg.outbound_proxy)
-            self.proxy_addr = await self._resolve(host, port)
+        await self.refresh_trust()
+        if self.registrar_addr is None or (cfg.outbound_proxy and self.proxy_addr is None):
+            raise SipError("dns_failed", "cannot resolve the configured SIP registrar or outbound proxy")
         if not self.local_host:
             self.local_host = _route_source(self.proxy_addr or self.registrar_addr)
-        await self.refresh_trust()
         loop = asyncio.get_running_loop()
         _, udp = await loop.create_datagram_endpoint(lambda: _Udp(self), local_addr=(self.local_host, cfg.local_port))
         if self._stop_task is not None:  # stopped while it started (a reload meeting SIGTERM): nothing may run on
@@ -890,6 +1013,26 @@ class SipUA:
 
     def _out_dest(self) -> Address:
         return self.proxy_addr or self.registrar_addr
+
+    def _is_authority(self, addr: Optional[Address]) -> bool:
+        """Whether ``addr`` is exactly an authentication endpoint (IPv4 and port): the registrar or outbound proxy
+        address in use, or a DNS answer for the same name with the configured port. Neither a trusted source nor a
+        call's own party is one, nor is another port on the same host."""
+        if addr is None:
+            return False
+        return addr in self._authority_endpoints or addr in (self.registrar_addr, self.proxy_addr)
+
+    def _check_routing(self, remote_target: str, route_set: List[str]) -> None:
+        """Refuse a dialog's routing this UDP line cannot follow without downgrading it: a ``sips:`` target or
+        route asks for TLS on every hop (RFC 3261 §26.2.2), and the next hop we send to (the first route, else the
+        target; the outbound proxy when one is set) must not ask for another transport."""
+        uris = [SipUri.parse(remote_target)] + [NameAddr.parse(route).uri for route in route_set]
+        if any(uri.scheme == "sips" for uri in uris):
+            raise SipParseError("sips routing needs TLS, which this line does not offer")
+        next_hop = uris[1] if route_set else uris[0]
+        transport = next_hop.params.get("transport", "udp").lower()
+        if self.proxy_addr is None and transport != "udp":
+            raise SipParseError(f"next hop asks for transport {transport}, this line sends UDP only")
 
     def _trusted_source(self, addr: Address) -> bool:
         if addr[0] in self._trusted_ips:
@@ -1011,16 +1154,20 @@ class SipUA:
         call._pending_ok[cseq] = (ok, addr, self._spawn(retransmit(), call=call if initial else None,
                                                         label="ok_retransmit"))
 
-    def _authorize(self, request: SipMessage, challenges: Dict[str, digest.Challenge]) -> bool:
-        """Answer every remembered challenge (WWW and proxy) on ``request``, with a fresh nonce count each."""
-        if not self.config.password or not challenges:
+    def _authorize(self, request: SipMessage, challenges: Dict[str, digest.Challenge], dest: Address) -> bool:
+        """Answer every remembered challenge (WWW and proxy) on ``request``, with a fresh nonce count each, only
+        when it goes to an authentication endpoint (``_is_authority``): a digest computed for anyone else would
+        hand that party something to guess the password from. The exchange that owns ``challenges`` holds its
+        nonce counts until ``_release_nonces``."""
+        if not self.config.password or not challenges or not self._is_authority(dest):
             return False
         headers: List[Tuple[str, str]] = []
-        counts: Dict[str, int] = {}
+        counts: Dict[Tuple[Address, str, str, str], int] = {}
         try:
             for target, challenge in challenges.items():
-                count = counts.get(challenge.nonce, self._nc.get(challenge.nonce, 0)) + 1
-                counts[challenge.nonce] = count
+                key = (dest, target, challenge.realm, challenge.nonce)
+                count = counts.get(key, self._nc.get(key, 0)) + 1
+                counts[key] = count
                 value = digest.authorization(
                     challenge, method=request.method, uri=request.uri,
                     username=self.config.auth_username or self.config.username,
@@ -1029,10 +1176,29 @@ class SipUA:
         except digest.DigestError as exc:
             log.warning("SIP auth: %s", exc)
             return False
-        self._nc.update(counts)
+        for key, count in counts.items():
+            self._nc.pop(key, None)  # most recently used last
+            self._nc[key] = count
+        self._nc_holds.setdefault(id(challenges), set()).update(counts)
+        if len(self._nc) > MAX_NONCE_COUNTS:
+            held = set().union(*self._nc_holds.values())
+            for key in [key for key in self._nc if key not in held][:len(self._nc) - MAX_NONCE_COUNTS]:
+                del self._nc[key]
         for target, value in headers:
             request.set(target, value)
         return True
+
+    def _release_nonces(self, challenges: Dict[str, digest.Challenge]) -> None:
+        """The exchange that owned ``challenges`` is over: its nonce counts may be forgotten like any other."""
+        self._nc_holds.pop(id(challenges), None)
+
+    def _challenge_usable(self, tx: ClientTransaction) -> bool:
+        """A 401/407 is learned only when its request went to an authentication endpoint and the challenge came
+        from one (other responses are taken from any interface of the server, see ``_response``)."""
+        if self._is_authority(tx.dest) and self._is_authority(tx.final_source):
+            return True
+        log.warning("SIP auth: a challenge outside the registrar and proxy endpoints is not answered")
+        return False
 
     @staticmethod
     def _learn_challenge(response: SipMessage, challenges: Dict[str, digest.Challenge]) -> bool:
@@ -1062,32 +1228,36 @@ class SipUA:
         challenges: Dict[str, digest.Challenge] = {}
         request = self._register_request(expires)
         response = None
-        for attempt in range(4):
-            tx = ClientTransaction(self, request, self._out_dest())
-            tx.start()
-            response = await tx.final
-            if response.status in (401, 407) and attempt < 3:
-                if not self._learn_challenge(response, challenges):
-                    return response
-                request = self._register_request(expires)
-                try:
-                    if not self._authorize(request, challenges):
+        dest = self._out_dest()  # the whole exchange, retries included, goes to one endpoint
+        try:
+            for attempt in range(4):
+                tx = ClientTransaction(self, request, dest)
+                tx.start()
+                response = await tx.final
+                if response.status in (401, 407) and attempt < 3:
+                    if not self._challenge_usable(tx) or not self._learn_challenge(response, challenges):
                         return response
-                except digest.DigestError as exc:
-                    log.warning("SIP auth: %s", exc)
-                    return response
-                continue
-            if response.status == 423 and attempt < 3:
-                minimum = ascii_int(response.get("Min-Expires"))
-                if minimum:
-                    expires = minimum
-                    self.config.expires = expires
                     request = self._register_request(expires)
-                    if challenges and not self._authorize(request, challenges):
+                    try:
+                        if not self._authorize(request, challenges, dest):
+                            return response
+                    except digest.DigestError as exc:
+                        log.warning("SIP auth: %s", exc)
                         return response
                     continue
+                if response.status == 423 and attempt < 3:
+                    minimum = ascii_int(response.get("Min-Expires"))
+                    if minimum:
+                        expires = minimum
+                        self.config.expires = expires
+                        request = self._register_request(expires)
+                        if challenges and not self._authorize(request, challenges, dest):
+                            return response
+                        continue
+                return response
             return response
-        return response
+        finally:
+            self._release_nonces(challenges)
 
     def _learn_public(self, response: SipMessage) -> bool:
         via = response.top_via
@@ -1230,22 +1400,23 @@ class SipUA:
                     call._finish(call.end_reason or "cancelled")
                     return
                 tx = ClientTransaction(self, call.invite, call.invite_dest,
-                                       on_provisional=lambda r, c=call: self._invite_provisional(c, r))
+                                       on_provisional=lambda r, source: self._invite_provisional(call, r, source))
                 call.invite_tx = tx
-                call._sent_invites[call.invite.cseq[0]] = call.invite
+                call._sent_invites[call.invite.cseq[0]] = (call.invite, call.invite_dest)
                 tx.start()
                 response = await tx.final
                 if response.status in (401, 407) and attempts < 2 and not call._cancel_wanted:
                     attempts += 1
-                    if not self._learn_challenge(response, challenges):
+                    if not self._challenge_usable(tx) or not self._learn_challenge(response, challenges):
                         call._finish("auth_failed", response.status)
                         return
                     call.dialog.local_cseq += 1
                     retry = self._invite_request(call, call.invite.uri)
-                    if not self._authorize(retry, challenges):
+                    if not self._authorize(retry, challenges, call.invite_dest):
                         call._finish("auth_failed", response.status)
                         return
                     call.invite = retry
+                    call._forget_early_media()
                     continue
                 break
         except SipError as exc:
@@ -1256,6 +1427,8 @@ class SipUA:
             log.warning("INVITE failed: %s", exc)
             call._finish("bad_response", 0)
             return
+        finally:
+            self._release_nonces(challenges)  # the ACK of a 2xx copies the INVITE's headers, no new count
         if 200 <= response.status < 300:
             try:
                 await self._invite_answered(call, response)
@@ -1270,7 +1443,7 @@ class SipUA:
             reason = call.end_reason or "cancelled"
         call._finish(reason, response.status)
 
-    def _invite_provisional(self, call: SipCall, response: SipMessage) -> None:
+    def _invite_provisional(self, call: SipCall, response: SipMessage, source: Optional[Address] = None) -> None:
         if response.status == 100:
             if call._cancel_wanted and not call._cancel_sent:
                 self._send_cancel(call)
@@ -1279,17 +1452,68 @@ class SipUA:
             if not call._cancel_sent:
                 self._send_cancel(call)
             return
+        invite = call.invite
+        if (call.state not in ("new", "ringing") or call._answering_tag or self._stopping
+                or invite is None or response.cseq[0] != invite.cseq[0]):
+            return  # a late provisional of a challenged INVITE: no dialog of the INVITE now running
         tag = response.to_addr.tag
         if tag and call.dialog is not None and not call.dialog.remote_tag:
             call.dialog.remote_tag = tag
         if response.body and response.get("Content-Type").lower().startswith("application/sdp"):
+            key = (response.cseq[0], tag)
             try:
-                call._apply_remote_sdp(response.body, answer_to_offer=False)
-                call.on_event(call, "early_media", {"status": response.status})
+                call._apply_remote_sdp(response.body, answer_to_offer=False, early_key=key,
+                                       media_peers={addr[0] for addr in (source, call.invite_dest) if addr})
+            except MediaHostUnresolved:
+                pending = call._early_pending
+                if pending is not None and pending.get("To") == response.get("To") and pending.body == response.body:
+                    return  # retransmission of the provisional already being resolved
+                call._early_pending = response
+                self._spawn(self._early_media_resolved(call, invite, response, key, source), call=call,
+                            label="early_media_host")
             except SdpError:
                 pass
+            else:
+                self._early_media_applied(call, response, key, source)
         if call.state != "ringing":
             call._set_state("ringing", status=response.status)
+
+    @staticmethod
+    def _early_media_applied(call: SipCall, response: SipMessage, key: Tuple[int, str],
+                             source: Optional[Address]) -> None:
+        """Remember the early SDP just applied under its own dialog (INVITE CSeq, To tag); an 18x without a To
+        tag plays its media but belongs to no dialog an answer could inherit it from."""
+        if key[1]:
+            call._early_sdp.pop(key, None)
+            call._early_sdp[key] = (response.body, source)
+            while len(call._early_sdp) > MAX_EARLY_DIALOGS:
+                del call._early_sdp[next(iter(call._early_sdp))]
+        call._early_pending = None
+        call.on_event(call, "early_media", {"status": response.status})
+
+    async def _early_media_resolved(self, call: SipCall, invite: SipMessage, response: SipMessage,
+                                    key: Tuple[int, str], source: Optional[Address]) -> None:
+        """An 18x whose media host name had to be resolved first: applied only if the call still rings for the
+        same INVITE and no other SDP was applied meanwhile (a later 18x or the answer wins)."""
+        try:
+            resolved = await call._resolve_media_host(response.body)
+        except SdpError as exc:
+            if call._early_pending is response:
+                call._early_pending = None
+            log.warning("early media not used: %s", exc)
+            return
+        if (call.state != "ringing" or call._cancel_wanted or call._answering_tag or self._stopping
+                or call.invite is not invite or call._early_pending is not response
+                or (call.invite_tx is not None and call.invite_tx.final.done())):
+            return
+        try:
+            call._apply_remote_sdp(response.body, answer_to_offer=False, resolved=resolved, early_key=key,
+                                   media_peers={addr[0] for addr in (source, call.invite_dest) if addr})
+        except SdpError as exc:
+            call._early_pending = None
+            log.warning("early media not used: %s", exc)
+            return
+        self._early_media_applied(call, response, key, source)
 
     def _send_cancel(self, call: SipCall) -> None:
         """One CANCEL for the current INVITE (§9.1). If even the INVITE's final never comes, the call ends here
@@ -1316,13 +1540,14 @@ class SipUA:
 
         asyncio.get_running_loop().call_later(TRANSACTION_TIMEOUT, give_up)
 
-    def _build_2xx_ack(self, call: SipCall, cseq: int) -> SipMessage:
+    def _build_2xx_ack(self, call: SipCall, cseq: int, dest: Address) -> SipMessage:
         """The ACK of a 2xx to this call's INVITE numbered ``cseq``: an in-dialog request carrying that INVITE's
-        own credentials (``_credentials``), never a digest of its own."""
+        own credentials (``_credentials``), never a digest of its own, and those only when it goes to the very
+        endpoint that INVITE went to (a far end reached directly, or another server, never challenged them)."""
         ack = self._dialog_request(call, "ACK", cseq=cseq)
-        invite = call._sent_invites.get(cseq)
-        if invite is not None:
-            ack.headers += _credentials(invite)
+        sent = call._sent_invites.get(cseq)
+        if sent is not None and sent[1] == dest:
+            ack.headers += _credentials(sent[0])
         return ack
 
     async def _invite_answered(self, call: SipCall, response: SipMessage) -> None:
@@ -1330,6 +1555,7 @@ class SipUA:
             tag = response.to_addr.tag
             remote_target = _parse_target_uri(response.get("Contact"), call.invite.uri)
             route_set = _parse_route_set(list(reversed(response.get_all("Record-Route"))))
+            self._check_routing(remote_target, route_set)
             if not tag:
                 raise SipParseError("missing To tag in 2xx")
         except (SipParseError, ValueError) as exc:
@@ -1338,44 +1564,51 @@ class SipUA:
             return
         dialog = call.dialog
         call._answering_tag = tag
+        call._early_pending = None
         dialog.remote_tag = tag
         dialog.remote_target = remote_target
         dialog.route_set = route_set
         dest = await self._dialog_dest(call)
-        ack = self._build_2xx_ack(call, call.invite.cseq[0])
+        ack = self._build_2xx_ack(call, call.invite.cseq[0], dest)
         call._ack_for_2xx = (ack, dest)
         self._send(ack, dest)
         if call._cancel_wanted or call.ended.done() or self._stopping:
             # The callee answered as we cancelled or gave up: end it properly with a BYE.
             await self._bye_after_race(call)
             return
-        if response.body.strip():
+        has_answer = bool(response.body.strip())
+        key = (response.cseq[0], tag)
+        early_body, early_source = call._early_sdp.get(key, (None, None))
+        answer = response.body if has_answer else early_body if call._early_key != key else None
+        source = call.invite_tx.final_source if call.invite_tx is not None else None
+        media_peers = {addr[0] for addr in (early_source, source, dest, call.invite_dest) if addr}
+        if answer is not None:
             try:
-                call._apply_remote_sdp(response.body, answer_to_offer=False)
+                resolved = await call._resolve_media_host(answer)
+                if call._cancel_wanted or call.ended.done() or self._stopping:
+                    await self._bye_after_race(call)  # given up while the media host was resolved
+                    return
+                call._apply_remote_sdp(answer, answer_to_offer=False, resolved=resolved, early_key=key,
+                                       media_peers=media_peers)
             except SdpError as exc:
                 log.warning("unusable SDP answer: %s", exc)
-                await self._bye_after_race(call, reason="bad_sdp")
+                call._forget_early_media()
+                reason = "media_host_unresolved" if isinstance(exc, MediaHostUnresolved) else "bad_sdp"
+                await self._bye_after_race(call, reason=reason)
                 return
-        elif call.negotiated is None or call.rtp is None or call.rtp.remote is None:
-            # No 2xx answer, and no 18x ever gave an address to send media to (an early hold at 0.0.0.0 gives
-            # none): the call could only stay silent until the silence limit.
-            log.warning("unusable SDP answer: empty body and no media address from early media")
+        if not has_answer and (call._early_key != key or call.rtp is None or call.rtp.remote is None):
+            # No 2xx SDP and no current address in that dialog's 18x. A prior address is not consent to resume.
+            log.warning("unusable SDP answer: empty body and no media address from this dialog's early media")
+            call._forget_early_media()
             await self._bye_after_race(call, reason="bad_sdp")
             return
-        elif call.on_hold:
-            # The 2xx must carry the answer (RFC 3261 §13.2.1) and carries none; the one we have came in an
-            # unreliable 18x and held the stream (sendonly, inactive, or 0.0.0.0 after an earlier 18x gave an
-            # address), as early media often does. The answered call starts two-way to the last address an 18x
-            # gave: if nothing flows, the silence limit ends it with a notice, where an inherited hold would keep
-            # a dead call open with no notice at all.
-            call.on_hold = False
-            call.negotiated = dataclasses.replace(call.negotiated, direction="sendrecv")
+        call._early_sdp.clear()
+        call._media_peer_ips = media_peers
         call.reset_media_input()  # early media (ringback, announcements) is not the answering party
         call.answered_at = time.monotonic()
         call._set_state("answered")
         if call.on_hold and not call.ended.done():
-            # The 2xx's own answer holds the stream (its SDP applied while the call still rang): news for the agent,
-            # and the silence limit is off while it lasts.
+            # The negotiated direction holds outbound audio; inbound expectations are reported separately.
             call.on_event(call, "hold", {"on_hold": True})
 
     async def _refuse_2xx(self, call: SipCall, response: SipMessage, reason: str) -> None:
@@ -1393,7 +1626,7 @@ class SipUA:
             dialog.route_set = []
             call._answering_tag = call._answering_tag or tag  # its retransmissions get the same ACK again
             call._fixed_dest = call.invite_dest
-            ack = self._build_2xx_ack(call, call.invite.cseq[0])
+            ack = self._build_2xx_ack(call, call.invite.cseq[0], call.invite_dest)
             call._ack_for_2xx = (ack, call.invite_dest)
             self._send(ack, call.invite_dest)
         await self._bye_after_race(call, reason=reason)
@@ -1409,6 +1642,20 @@ class SipUA:
         if call.ended.done():
             return
         await asyncio.shield(call._bye_once("bad_sdp"))
+
+    async def _ack_answer_resolved(self, call: SipCall, body: bytes, generation: int) -> None:
+        """The SDP answer of a late-offer ACK whose media host name had to be resolved first: applied unless the
+        call ended or another SDP was applied meanwhile (that one is newer)."""
+        try:
+            resolved = await call._resolve_media_host(body)
+            if call.state != "answered" or self._stopping or call._sdp_gen != generation or call._awaiting_ack_answer:
+                return
+            call._apply_remote_sdp(body, answer_to_offer=False, resolved=resolved)
+        except SdpError as exc:
+            if call.state != "answered" or self._stopping or call._sdp_gen != generation or call._awaiting_ack_answer:
+                return
+            log.warning("unusable SDP answer in ACK: %s", exc)
+            await self._bye_bad_ack(call)
 
     def _remember_ended(self, call: SipCall) -> None:
         now = time.monotonic()
@@ -1443,19 +1690,23 @@ class SipUA:
     async def _dialog_dest(self, call: SipCall) -> Address:
         """Where in-dialog requests go: the proxy, else the first route, else the remote target, resolved
         without blocking the loop (a Record-Route or Contact may name a host)."""
-        if self.proxy_addr is not None:
-            return self.proxy_addr
         if call._fixed_dest is not None:
             return call._fixed_dest
+        if self.config.outbound_proxy and call.invite_dest is not None:
+            return call.invite_dest  # keep an outgoing dialog on the configured proxy its INVITE used
+        if self.proxy_addr is not None:
+            return self.proxy_addr
         dialog = call.dialog
+        self._check_routing(dialog.remote_target, dialog.route_set)
         uri = NameAddr.parse(dialog.route_set[0]).uri if dialog.route_set else SipUri.parse(dialog.remote_target)
         host, port = uri.address()
         key = (host, port)
         if key not in call._dest_cache:
+            fallback = call.invite_dest or self._out_dest()
             try:
                 call._dest_cache[key] = await self._resolve(host, port)
             except SipError:
-                call._dest_cache[key] = call.invite_dest or self._out_dest()
+                call._dest_cache[key] = fallback
         dest = call._dest_cache[key]
         call.peer_ips.add(dest[0])
         return dest
@@ -1465,17 +1716,27 @@ class SipUA:
         challenges: Dict[str, digest.Challenge] = {}
         request = self._dialog_request(call, method, body=body, content_type=content_type)
         response = None
-        for attempt in range(3):
-            tx = ClientTransaction(self, request, await self._dialog_dest(call))
-            tx.start()
-            response = await tx.final
-            if response.status in (401, 407) and attempt < 2 and self._learn_challenge(response, challenges):
-                retry = self._dialog_request(call, method, body=body, content_type=content_type)
-                if self._authorize(retry, challenges):
-                    request = retry
-                    continue
+        dest = await self._dialog_dest(call)  # the whole exchange, retries included, goes to one endpoint
+        try:
+            for attempt in range(3):
+                tx = ClientTransaction(self, request, dest)
+                tx.start()
+                response = await tx.final
+                if (response.status in (401, 407) and attempt < 2 and self._challenge_usable(tx)
+                        and self._learn_challenge(response, challenges)):
+                    # A target refresh may have arrived while this request waited. Retry the same URI and Route.
+                    call.dialog.local_cseq += 1
+                    retry = SipMessage(method=method, uri=request.uri, headers=request.headers, body=request.body)
+                    retry.remove("Via")
+                    retry.add("Via", self._via(new_branch()), first=True)
+                    retry.set("CSeq", f"{call.dialog.local_cseq} {method}")
+                    if self._authorize(retry, challenges, dest):
+                        request = retry
+                        continue
+                return response
             return response
-        return response
+        finally:
+            self._release_nonces(challenges)
 
     # -- receiving ------------------------------------------------------------------------------------------
     def _datagram(self, data: bytes, addr: Address) -> None:
@@ -1510,7 +1771,7 @@ class SipUA:
             call = next((c for c in self._calls.values() if c.invite_tx is tx), None)
             if call is not None:
                 call.peer_ips.add(addr[0])
-            tx.receive(response)
+            tx.receive(response, addr)  # a challenge is used only from an authentication endpoint
             return
         if method == "INVITE" and 200 <= response.status < 300:
             self._stray_2xx(response, addr)
@@ -1523,6 +1784,9 @@ class SipUA:
         live = next((c for c in self._calls.values()
                      if c.direction == "out" and c.dialog and c.dialog.call_id == call_id), None)
         ended = self._ended.get(call_id)
+        if ended is not None and time.monotonic() - ended[1] > LATE_2XX_GUARD_SECONDS:
+            del self._ended[call_id]  # past its guard: a 2xx now belongs to no call of ours
+            ended = None
         ended_call = ended[0] if ended and ended[0].direction == "out" else None
         call = live or ended_call
         if call is None or call.dialog is None or call.invite is None:
@@ -1555,6 +1819,7 @@ class SipUA:
                 try:
                     remote_target = _parse_target_uri(response.get("Contact"), call.invite.uri)
                     route_set = _parse_route_set(list(reversed(response.get_all("Record-Route"))))
+                    self._check_routing(remote_target, route_set)
                 except (SipParseError, ValueError) as exc:
                     # Its own routing is unusable: the ACK and the BYE go where the INVITE went, to its URI.
                     log.warning("late 2xx with unusable routing: %s", exc)
@@ -1576,7 +1841,7 @@ class SipUA:
                 )
                 dest = await self._dialog_dest(stray)
                 call.peer_ips.update(stray.peer_ips)
-                ack = self._build_2xx_ack(stray, response.cseq[0])
+                ack = self._build_2xx_ack(stray, response.cseq[0], dest)
                 call._stray_acks[tag] = (ack, dest)
                 self._send(ack, dest)
                 if tag not in call._bye_sent_tags:
@@ -1596,21 +1861,26 @@ class SipUA:
         self._track_hangup(self._spawn(ack_and_bye(), label="stray_2xx"))
 
     def _find_call(self, request: SipMessage) -> Optional[SipCall]:
+        """The call whose dialog the request belongs to: its Call-ID, our tag as To tag and the far end's as From tag
+        (RFC 3261 §12.2.2). A request without a To tag belongs to no dialog (an initial INVITE and its CANCEL are
+        matched by their transaction), nor does one from another fork's dialog."""
         call_id = request.call_id
         to_tag = request.to_addr.tag
+        from_tag = request.from_addr.tag
+        if not to_tag or not from_tag:
+            return None
         for call in self._calls.values():
             dialog = call.dialog
             if dialog is None or dialog.call_id != call_id:
                 continue
-            if not to_tag or to_tag == dialog.local_tag:
+            if to_tag == dialog.local_tag and from_tag == dialog.remote_tag:
                 return call
         return None
 
     def _request(self, request: SipMessage, addr: Address) -> None:
         method = request.method
         call = self._find_call(request)
-        in_dialog = call is not None and bool(request.to_addr.tag)
-        if in_dialog:
+        if call is not None:
             allowed = self._trusted_source(addr) or addr[0] in call.peer_ips
         else:
             allowed = self._trusted_source(addr)
@@ -1637,6 +1907,7 @@ class SipUA:
                 if pending is not None:
                     pending[2].cancel()
                 if call._awaiting_ack_answer and call._awaiting_ack_cseq in (None, cseq_num):
+                    call._sdp_gen += 1  # supersede DNS for an earlier ACK even if this answer also needs DNS
                     call._awaiting_ack_answer = False
                     call._awaiting_ack_cseq = None
                     if not request.body.strip():
@@ -1645,6 +1916,9 @@ class SipUA:
                     else:
                         try:
                             call._apply_remote_sdp(request.body, answer_to_offer=False)
+                        except MediaHostUnresolved:
+                            self._spawn(self._ack_answer_resolved(call, request.body, call._sdp_gen), call=call,
+                                        label="ack_media_host")
                         except SdpError as exc:
                             log.warning("unusable SDP answer in ACK: %s", exc)
                             self._spawn(self._bye_bad_ack(call), call=call, label="bad_ack_bye")
@@ -1727,6 +2001,7 @@ class SipUA:
     def _reinvite(self, call: SipCall, request: SipMessage, addr: Address) -> None:
         contact = request.get("Contact")
         remote_target = _parse_target_uri(contact, call.dialog.remote_target) if contact else call.dialog.remote_target
+        self._check_routing(remote_target, call.dialog.route_set)
         if request.method == "UPDATE" and not request.body:
             # No offer: a target refresh only (RFC 3311 §5.2; a session-timer refresh, RFC 4028). Its 200 carries
             # no SDP (an offer may not ride in a response to UPDATE), and an offer of ours whose answer is due in
@@ -1734,6 +2009,10 @@ class SipUA:
             call.dialog.remote_target = remote_target
             self._respond(request, 200, addr, to_tag=call.dialog.local_tag,
                           extra=[("Contact", self.contact()), ("Allow", ALLOW)])
+            return
+        if call.direction == "out" and call.state != "answered":
+            # Only a provisional of the active INVITE, or its final answer, owns early outbound media here.
+            self._respond(request, 491, addr)
             return
         if request.method == "UPDATE" and call._awaiting_ack_answer:
             # An offer while ours still waits for its answer in that ACK: refused, and the exchange under way, the
@@ -1752,6 +2031,8 @@ class SipUA:
             try:
                 call._apply_remote_sdp(request.body, answer_to_offer=True)
             except SdpError:
+                # Also a media host name this call has not resolved before (MediaHostUnresolved): the answer is
+                # due now, and the session stays as it was.
                 self._respond(request, 488, addr)
                 return
         call.local_sdp.bump()
@@ -1772,6 +2053,9 @@ class SipUA:
         if self._stopping:
             self._respond(request, 480, addr)
             return
+        if SipUri.parse(request.uri).scheme == "sips":
+            self._respond(request, 416, addr)  # TLS end to end, which this UDP line cannot give (RFC 3261 §8.2.2.1)
+            return
         from_addr = request.from_addr
         local_uri = _name_addr(request.get("To"))
         remote_uri = _name_addr(request.get("From"))
@@ -1780,6 +2064,7 @@ class SipUA:
         if not contact:
             SipUri.parse(remote_target).address()
         route_set = _parse_route_set(list(request.get_all("Record-Route")))
+        self._check_routing(remote_target, route_set)
         cseq_num = request.cseq[0]
         call = SipCall(self, "in", _caller_number(request))
         call._incoming_invite, call._incoming_addr = request, addr
@@ -1808,7 +2093,12 @@ class SipUA:
                 return
             try:
                 if request.body:
-                    call._apply_remote_sdp(request.body, answer_to_offer=True)
+                    resolved = await call._resolve_media_host(request.body)
+                    if call.ended.done() or self._stopping:  # cancelled or stopped while it resolved
+                        if not call.ended.done():
+                            await call.reject(480, reason="shutdown")
+                        return
+                    call._apply_remote_sdp(request.body, answer_to_offer=True, resolved=resolved)
             except SdpError as exc:
                 log.warning("incoming call refused: %s", exc)
                 await call.reject(488, reason="bad_sdp")
@@ -1817,10 +2107,18 @@ class SipUA:
 
         self._spawn(prepare(), call=call, label="incoming_prepare")
 
+    def _cancel_target(self, request: SipMessage, addr: Address) -> Optional[SipCall]:
+        """The ringing incoming call a CANCEL cancels: its INVITE server transaction (RFC 3261 §9.2), the same
+        branch, Call-ID and CSeq number, from the address that INVITE came from."""
+        branch = request.top_via.branch
+        return next((c for c in self._calls.values() if c.direction == "in" and c._incoming_invite is not None
+                     and c._incoming_invite.top_via.branch == branch and c._incoming_addr == addr
+                     and c._incoming_invite.call_id == request.call_id
+                     and c._incoming_invite.cseq[0] == request.cseq[0]), None)
+
     def _incoming_cancel(self, request: SipMessage, addr: Address) -> None:
         branch = request.top_via.branch
-        target = next((c for c in self._calls.values() if c.direction == "in" and c._incoming_invite is not None
-                       and c._incoming_invite.top_via.branch == branch), None)
+        target = self._cancel_target(request, addr)
         if target is None:
             # A call already declined: its INVITE's server transaction lives on while the final response stands
             # (retransmitted until the ACK). A CANCEL that crossed that response matches it and changes nothing,

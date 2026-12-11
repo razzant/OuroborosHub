@@ -42,7 +42,10 @@ class Line(Leg):
         return bytes(320)  # what silent packets decode to
 
     def write_frame(self, pcm):
-        pass
+        return True
+
+    def inbound_media_since(self):
+        return 0.0
 
     async def send_dtmf(self, digits):
         return "rfc4733"

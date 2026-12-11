@@ -15,6 +15,14 @@ from phone.peer import CallPeer, HostClient, PeerRefused
 TOKEN = "test-token"
 
 
+def sent_frame(peer):
+    """This test sink accepts every frame the peer passes it, unlike a provider bearing the actual send result."""
+    frame = peer.take_line_frame()
+    if frame is not None:
+        peer.line_frame_sent(True)
+    return frame
+
+
 def tone(freq, rate, n, amp=8000):
     return struct.pack(f"<{n}h", *[int(amp * math.sin(2 * math.pi * freq * i / rate)) for i in range(n)])
 
@@ -110,6 +118,14 @@ def test_open_call_refusals_and_grant(server):
 
 def test_bridge_audio_both_ways_played_flush_and_close(server):
     from ouroboros import call_protocol as cp
+    from ouroboros.gateway.call_contracts import PEER_CONTROLS
+
+    def played_report(item_id, played_ms):
+        result = {"type": "played", "item_id": item_id, "played_ms": played_ms}
+        # Older doors discard unknown fields; the peer itself must always send an explicit zero.
+        if "played_samples" in PEER_CONTROLS["played"].__annotations__:
+            result["played_samples"] = 0
+        return result
 
     async def scenario():
         host = HostClient(server["url"], TOKEN)
@@ -147,7 +163,7 @@ def test_bridge_audio_both_ways_played_flush_and_close(server):
         await asyncio.sleep(0.3)
         frames = []
         for _ in range(60):
-            f = peer.pop_line_frame()
+            f = sent_frame(peer)
             if f is not None:
                 frames.append(f)
             await asyncio.sleep(0.001)
@@ -156,7 +172,7 @@ def test_bridge_audio_both_ways_played_flush_and_close(server):
         assert dominant(played_out[1600:], 8000, [220, 440, 880]) == 440
         await asyncio.sleep(0.2)
         played = [e.message for e in await drain(hub, {"PeerControl"}) if e.message["type"] == "played"]
-        assert played and played[-1] == {"type": "played", "item_id": "item-1", "played_ms": 1000}
+        assert played and played[-1] == played_report("item-1", 1000)
         assert any(c.get("text") == "Hello" for c in captions)
 
         # interruption: 2 s queued, 10 frames played, hub flushes
@@ -164,19 +180,19 @@ def test_bridge_audio_both_ways_played_flush_and_close(server):
         hub.play(tone(440, 24000, 48000), "item-2")
         await asyncio.sleep(0.3)
         for _ in range(10):
-            assert peer.pop_line_frame() is not None
+            assert sent_frame(peer) is not None
         epoch = hub.flush()
         await asyncio.sleep(0.2)
-        assert peer.epoch == epoch and peer.pop_line_frame() is None and peer.stats["flushes"] >= 1
+        assert peer.epoch == epoch and sent_frame(peer) is None and peer.stats["flushes"] >= 1
         played = [e.message for e in await drain(hub, {"PeerControl"}) if e.message["type"] == "played"]
-        assert played[-1] == {"type": "played", "item_id": "item-2", "played_ms": 200}
+        assert played[-1] == played_report("item-2", 200)
 
         # old-epoch audio after the flush is dropped
         hub._epoch = (hub._epoch - 1) & 0xFFFF
         hub.play(tone(440, 24000, 4800), "item-2")
         hub._epoch = epoch
         await asyncio.sleep(0.2)
-        assert peer.pop_line_frame() is None and peer.stats["out_stale"] >= 1
+        assert sent_frame(peer) is None and peer.stats["out_stale"] >= 1
 
         peer.send_context("[Phone line notice] The other party pressed key 5.")
         await asyncio.sleep(0.2)
@@ -224,18 +240,19 @@ def test_a_caption_of_any_length_never_cuts_the_call_audio(server):
             async def played(item):
                 hub.play(tone(440, 24000, 24000), item)
                 await asyncio.sleep(0.4)
-                return sum(1 for _ in range(60) if peer.pop_line_frame() is not None)
+                return sum(1 for _ in range(60) if sent_frame(peer) is not None)
 
             long_text = "я" * 66000                 # 132 000 bytes of UTF-8: twice the audio frame bound
             hub.send_caption("ouroboros", long_text, True, "long-1")
+            # A current hub may first send the item's empty, non-final binding caption: only words count here.
             facts = {"long_frames": await played("long-1"),
-                     "long_caption": [len(c["text"]) for c in captions if c.get("item_id") == "long-1"]}
+                     "long_caption": [len(c["text"]) for c in captions if c.get("item_id") == "long-1" and c["text"]]}
             assert closed == [] and facts["long_caption"] == [66000] and facts["long_frames"] == 50, (closed, facts)
             hub.send_caption("ouroboros", "x" * (2 << 20), True, "huge-1")      # 2 MiB, still a caption
             hub.send_caption("ouroboros", "after", True, "after-1")
             facts.update(after_frames=await played("after-1"),
-                         after=[c["text"] for c in captions if c.get("item_id") == "after-1"],
-                         huge=[len(c["text"]) for c in captions if c.get("item_id") == "huge-1"],
+                         after=[c["text"] for c in captions if c.get("item_id") == "after-1" and c["text"]],
+                         huge=[len(c["text"]) for c in captions if c.get("item_id") == "huge-1" and c["text"]],
                          closed=list(closed), connected=peer.connected)
             return facts
         finally:
@@ -264,11 +281,11 @@ def test_the_first_long_caption_of_a_new_reply_keeps_its_audio_and_played_ms_wit
             hub.send_caption("ouroboros", "Old reply.", True, "old")
             hub.play(tone(440, 24000, 24000), "old")                  # 1 s, played to its end
             await asyncio.sleep(0.4)
-            old_frames = sum(1 for _ in range(60) if peer.pop_line_frame() is not None)
+            old_frames = sum(1 for _ in range(60) if sent_frame(peer) is not None)
             hub.send_caption("ouroboros", "я" * 600_000, False, "new")  # 1.2 MB of UTF-8 opens the new reply
             hub.play(tone(440, 24000, 48000), "new")                  # 2 s queued
             await asyncio.sleep(0.5)
-            new_frames = sum(1 for _ in range(10) if peer.pop_line_frame() is not None)   # 200 ms played
+            new_frames = sum(1 for _ in range(10) if sent_frame(peer) is not None)   # 200 ms played
             hub.send_caption("ouroboros", " and more", False, "new")  # the same reply goes on
             await asyncio.sleep(0.2)
             epoch = hub.flush()                                       # the other party interrupts
@@ -276,7 +293,7 @@ def test_the_first_long_caption_of_a_new_reply_keeps_its_audio_and_played_ms_wit
             played = [e.message for e in await drain(hub, {"PeerControl"}) if e.message["type"] == "played"]
             return {"old_frames": old_frames, "new_frames": new_frames, "played": played,
                     "new_captions": [len(c["text"]) for c in captions if c.get("item_id") == "new"],
-                    "flushed": (peer.epoch == epoch, peer.pop_line_frame() is None),
+                    "flushed": (peer.epoch == epoch, sent_frame(peer) is None),
                     "closed": list(closed), "connected": peer.connected}
         finally:
             await peer.close("done")

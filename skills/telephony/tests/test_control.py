@@ -3,6 +3,7 @@ and a hang-up that answers within its bound."""
 import asyncio
 import json
 import time
+import types
 
 import pytest
 
@@ -15,6 +16,7 @@ from phone.control import ControlServer, ControlUnavailable, request
 from phone.daemon import Daemon
 from phone.peer import HostClient
 from sipfake import FakeNode, SDP, contact
+from owncall import TASK, hangup_own  # noqa: E402
 
 
 def test_control_channel_requires_its_token(tmp_path):
@@ -95,7 +97,7 @@ def test_phone_hangup_answers_ok_when_the_bye_is_never_answered(tmp_path, monkey
             assert await until(lambda: (tmp_path / control.CONTROL_FILE).exists(), 3)
             m = daemon.manager
             m.policy.limits.dial_cooldown_seconds = 0
-            dial = asyncio.ensure_future(m.dial(number="+15550001001", purpose="p", owner_approved=True,
+            dial = asyncio.ensure_future(m.dial(number="+15550001001", purpose="p", owner_approved=True, task_id=TASK,
                                                 live_call_id="live-1"))
             invite, addr = await node.expect("INVITE")
             node.reply(invite, addr, 200, to_tag="r1", extra=contact(node), body=SDP)
@@ -103,7 +105,9 @@ def test_phone_hangup_answers_ok_when_the_bye_is_never_answered(tmp_path, monkey
             assert (await dial)["ok"] is True
             assert await until(lambda: hub.active_peers, 3)
             started = time.monotonic()
-            text = await asyncio.to_thread(plugin.phone_hangup)  # the tool, with its own control timeout
+            handle = m.active.handle()  # the tool, named by the handle, from the task that placed the call
+            ctx = types.SimpleNamespace(task_id=TASK, task_metadata={})
+            text = await asyncio.to_thread(lambda: plugin.phone_hangup(ctx, **handle))  # its own control timeout
             facts["seconds"] = time.monotonic() - started
             facts["text"] = text
             facts["active"] = m.active

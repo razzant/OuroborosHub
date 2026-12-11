@@ -13,12 +13,48 @@ from phone.sip_provider import sip_config
 plugin = import_plugin()
 
 
-def test_live_call_id_from_execution_transport_and_legacy_key():
-    ctx = types.SimpleNamespace(task_metadata={"execution_transport": {"kind": "live_conversation", "call_id": "c1"}})
-    assert plugin.live_call_id(ctx) == "c1"
-    assert plugin.live_call_id(types.SimpleNamespace(task_metadata={"live_call": {"call_id": "c2"}})) == "c2"
-    other = types.SimpleNamespace(task_metadata={"execution_transport": {"kind": "worker", "call_id": "x"}})
-    assert plugin.live_call_id(other) == "" and plugin.live_call_id(None) == ""
+def _ctx(task_id="t1", **metadata):
+    return types.SimpleNamespace(task_id=task_id, task_metadata=metadata)
+
+
+def test_only_the_hosts_call_open_stamp_marks_the_owners_live_call():
+    live = {"kind": "live_conversation", "call_id": "c1"}
+    owner = _ctx(execution_transport=live, host_fact={"kind": "call_open", "call_id": "c1"})
+    assert plugin.owner_live_call_id(owner) == "c1" and plugin.voice_call_id(owner) == "c1"
+    assert plugin.proof(owner) == {"task_id": "t1", "owner_call_id": "c1", "voice_call_id": "c1"}
+    # A Presence voice call has the same transport kind: never the owner's call, still its own voice turn.
+    presence = _ctx(execution_transport=live, presence={"place_id": "p"},
+                    host_fact={"kind": "call_open", "call_id": "c1"})
+    bare = _ctx(execution_transport=live)
+    other_call = _ctx(execution_transport=live, host_fact={"kind": "call_open", "call_id": "c2"})
+    other_kind = _ctx(execution_transport=live, host_fact={"kind": "schedule", "call_id": "c1"})
+    for ctx in (presence, bare, other_call, other_kind):
+        assert plugin.owner_live_call_id(ctx) == "" and plugin.voice_call_id(ctx) == "c1"
+    # The old key no host stamps, another transport, no context: nothing.
+    legacy = _ctx(live_call={"call_id": "c2"}, host_fact={"kind": "call_open", "call_id": "c2"})
+    worker = _ctx(execution_transport={"kind": "worker", "call_id": "x"})
+    for ctx in (legacy, worker, None):
+        assert plugin.owner_live_call_id(ctx) == "" and plugin.voice_call_id(ctx) == ""
+    assert plugin.proof(None) == {"task_id": "", "owner_call_id": "", "voice_call_id": ""}
+
+
+def test_the_tools_send_the_hosts_facts_and_the_handle_never_other_inputs(tmp_path, monkeypatch):
+    sent = []
+    monkeypatch.setattr(plugin, "_ask", lambda op, args, timeout: sent.append((op, args)) or {"ok": True})
+    ctx = _ctx(execution_transport={"kind": "live_conversation", "call_id": "c1"}, presence={"place_id": "p"})
+    plugin.phone_call(ctx, number="+15550001001", purpose="p", brief="b", owner_approved=True)
+    plugin.phone_hangup(ctx, account_id="a@x", conversation_id="+15550001001", call_ref="r1")
+    plugin.phone_send_dtmf(ctx, account_id="a@x", conversation_id="+15550001001", call_ref="r1", digits="1")
+    status = json.loads(plugin.phone_status(ctx))
+    mine = {"task_id": "t1", "owner_call_id": "", "voice_call_id": "c1"}
+    handle = {"account_id": "a@x", "conversation_id": "+15550001001", "call_ref": "r1"}
+    assert sent == [
+        ("dial", {"number": "+15550001001", "purpose": "p", "brief": "b", "owner_approved": True, "proof": mine}),
+        ("hangup", {**handle, "proof": mine, "reason": "agent_hangup"}),
+        ("dtmf", {**handle, "proof": mine, "digits": "1"}),
+        ("status", {"proof": mine}),
+    ]
+    assert status["in_owner_live_call"] is False
 
 
 def test_tools_without_companion_say_so(tmp_path, monkeypatch):
@@ -26,7 +62,7 @@ def test_tools_without_companion_say_so(tmp_path, monkeypatch):
     reply = plugin.phone_call(None, number="+74951234567", purpose="x", owner_approved=True)
     assert reply.startswith("⚠️ PHONE_COMPANION_UNAVAILABLE")
     status = json.loads(plugin.phone_status(None).split("\n", 1)[-1])
-    assert status["ok"] is False and status["in_live_call"] is False
+    assert status["ok"] is False and status["in_owner_live_call"] is False
 
 
 def test_register_declares_everything():
