@@ -1,0 +1,23 @@
+{
+  "category": [
+    "messaging"
+  ],
+  "connects": [
+    "Phone"
+  ],
+  "description": "Phone calls through a SIP line over UDP, IPv4 and G.711 (a SIP provider or cloud PBX that supports them, or a Twilio SIP Domain). Ouroboros places and answers calls, and Live Conversation holds the conversation on the owner's voice engine (Gemini Live, Grok or OpenAI Realtime, with its key). The line enforces limits on numbers, call length and calls per day; no packages to install.",
+  "digest": "57b9c36b0e1540c0dbc8f1dc0f665f7e9ff3fde66d99076b54fcf2079bc3b206",
+  "icon": "ui/icon.svg",
+  "name": "telephony",
+  "owner": "ouroboros-agent",
+  "schema_version": 2,
+  "source": {
+    "kind": "hosted",
+    "path": "skills/telephony"
+  },
+  "title": "Phone line",
+  "type": "extension",
+  "version": "0.3.0",
+  "when_to_use": "The owner asks Ouroboros to phone someone (a clinic, a restaurant, a shop, a person) or to answer calls to a phone line, and a SIP account (at a SIP provider or cloud PBX that works over UDP, IPv4 and G.711, or a Twilio SIP Domain) is set up in this skill.",
+  "withdrawn": null
+}
