@@ -13,10 +13,17 @@ from phone import config as cfg
 from phone import control
 from phone import manager as mgr
 from phone.control import ControlServer, ControlUnavailable, request
-from phone.daemon import Daemon
+from phone.daemon import Daemon, _handle
 from phone.peer import HostClient
+from phone.provider import ProviderError
+from phone.sip_provider import SipProvider, sip_config
 from sipfake import FakeNode, SDP, contact
 from owncall import TASK, hangup_own, proof_for  # noqa: E402
+
+# A longest-allowed login and validation-only domain names ending in the reserved .example suffix.
+LONG_LOGIN = "u" * 64
+LONG_DOMAIN = ".".join(["test-host"] + ["example"] * 16)  # 137 characters
+LONGER_DOMAIN = ".".join(["test-host"] + ["example"] * 25)  # 209 characters
 
 
 def test_control_channel_requires_its_token(tmp_path):
@@ -132,16 +139,48 @@ def test_phone_hangup_answers_ok_when_the_bye_is_never_answered(tmp_path, monkey
     assert f"`phone_hangup` waits up to {mgr.HANGUP_WAIT_SECONDS:g} s" in readme
 
 
+# -- A long handle -----------------------------------------------------------------------------------------
+
+def _prior_handle(args):
+    """What the companion's dispatch did to a handle before this release: it cut every field at 200 characters."""
+    return {key: str(args.get(key) or "").strip()[:200] for key in ("account_id", "conversation_id", "call_ref")}
+
+
+def line_config(login=LONG_LOGIN, domain=LONG_DOMAIN):
+    return cfg._merge(cfg.DEFAULTS, {"sip": {"registrar": "pbx.example", "domain": domain, "username": login,
+                                                     "register": False},
+                                        "outbound": {"allowed_prefixes": ["+1555"]}, "inbound": {"policy": "all"}})
+
+
+def test_the_settings_bound_the_two_parts_of_an_account_id():
+    """``<login>@<domain>``: the login may be 64 characters and the domain 200, so an account_id the line can really
+    have is longer than 200; a longer login or domain is refused as settings."""
+    config = line_config()
+    cfg.validate(config)
+    sip = sip_config(config, "secret")
+    assert (sip.username, sip.aor_domain) == (LONG_LOGIN, LONG_DOMAIN)
+    provider = SipProvider(line_config(), "secret", lambda leg: None, lambda status: None)
+    account = provider.account_id()
+    assert account == f"{LONG_LOGIN}@{LONG_DOMAIN}" and len(account) == 202
+    for too_long in (line_config(login=LONG_LOGIN + "u"), line_config(domain=LONGER_DOMAIN)):
+        with pytest.raises(ValueError):
+            cfg.validate(too_long)  # the settings form refuses either value
+        with pytest.raises(ProviderError) as refused:
+            sip_config(too_long, "secret")  # and the line does not start with it
+        assert refused.value.code == "not_configured"
+
+
 def test_a_handle_with_a_long_allowed_account_id_reaches_its_call_whole(tmp_path):
-    """account_id is ``<login>@<domain>`` and the line's settings allow each part up to 200 characters, so a
-    permitted handle is longer than 200. Through the real control channel and Daemon.handle the manager gets it
-    whole and compares it exactly; a cut copy names no call."""
+    """account_id is ``<login>@<domain>`` (up to 64 and 200 characters), so a permitted handle is longer than 200.
+    Through the real control channel and Daemon.handle the manager gets it whole and compares it exactly; the copy
+    the earlier truncating dispatch would have made names no call."""
 
     async def scenario():
         hub = await LoopbackHubServer().start()
         provider = ScriptedProvider()
-        provider.account_id = lambda: "u" * 200 + "@" + "d" * 200   # what SipProvider.account_id() returns
-        config = cfg._merge(cfg.DEFAULTS, {"outbound": {"allowed_prefixes": ["+1555"]}, "inbound": {"policy": "all"}})
+        line = SipProvider(line_config(), "secret", lambda leg: None, lambda status: None)
+        provider.account_id = line.account_id  # what SipProvider.account_id() returns for settings the line accepts
+        config = line_config()
         m = mgr.CallManager(tmp_path, config, "tok", HostClient(hub.url, "tok"), provider=provider)
         m.policy.limits.dial_cooldown_seconds = 0
         # The companion's dispatch over this manager, served on the real control channel.
@@ -158,11 +197,13 @@ def test_a_handle_with_a_long_allowed_account_id_reaches_its_call_whole(tmp_path
             leg.on_event(leg, "answered", {})
             call = m.active
             handle = call.handle()
-            assert len(handle["account_id"]) == 401
+            assert handle["account_id"] == line.account_id() and len(handle["account_id"]) == 202
             proof = proof_for(call)
-            cut = {**handle, "account_id": handle["account_id"][:200], "proof": proof}
-            refused = await asyncio.to_thread(request, control_dir, "hangup", cut)
             whole = {**handle, "proof": proof}
+            cut = _prior_handle(whole)  # the same request, as the truncating dispatch passed it on
+            assert len(cut["account_id"]) == 200 and cut["account_id"] != handle["account_id"]
+            assert _handle(whole) == handle  # the companion's dispatch now passes the handle on as issued
+            refused = await asyncio.to_thread(request, control_dir, "hangup", cut)
             digits = await asyncio.to_thread(request, control_dir, "dtmf", {**whole, "digits": "1"})
             hung_up = await asyncio.to_thread(request, control_dir, "hangup", whole)
             for _ in range(100):

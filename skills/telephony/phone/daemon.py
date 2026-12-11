@@ -195,9 +195,9 @@ def _proof(args: Dict[str, Any]) -> Dict[str, str]:
 
 
 def _handle(args: Dict[str, Any]) -> Dict[str, str]:
-    """A call's handle as the line issued it. It is compared whole: account_id is ``<login>@<domain>``, whose two
-    parts the settings each allow up to 200 characters, so a permitted handle is longer than that. The control
-    message itself is bounded (control.MAX_MESSAGE_BYTES)."""
+    """A call's handle as the line issued it. It is compared whole: account_id is ``<login>@<domain>``, and the
+    settings allow a login of up to 64 characters and a domain of up to 200, so a permitted account_id is up to
+    265 characters long. The control message itself is bounded (control.MAX_MESSAGE_BYTES)."""
     return {key: str(args.get(key) or "").strip() for key in ("account_id", "conversation_id", "call_ref")}
 
 

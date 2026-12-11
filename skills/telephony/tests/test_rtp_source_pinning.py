@@ -10,6 +10,7 @@ import time
 
 from phone import g711
 from phone.rtp import LATCH_PACKETS, RtpEndpoint, RtpPacket, build_packet, parse_packet
+from phone.sip_message import response_to
 from phone.sip_ua import SipConfig, SipUA
 from sipfake import FakeNode
 
@@ -263,7 +264,8 @@ def test_the_call_allows_its_own_sip_addresses_and_trusted_hosts_only():
     """A call the line placed follows media from the addresses its own completed negotiation named (where its INVITE
     went and its answers come from) and from the provider's trusted hosts, and from nowhere else. The registrar's
     address is allowed by that call's negotiation, not by being the registrar or a local address: before the answer
-    no media source is followed but a trusted host."""
+    no media source is followed but a trusted host. Here the registrar is also a trusted host of this line, so its
+    case passes by that trust alone; the next test names a source nothing else allows."""
 
     async def scenario():
         node = await FakeNode.start()
@@ -304,3 +306,56 @@ def test_the_call_allows_its_own_sip_addresses_and_trusted_hosts_only():
 
     facts = run(scenario())
     assert facts == {"stranger": False, "trusted": True, "registrar_before_answer": False, "registrar": True}, facts
+
+
+# -- What the answer itself names --------------------------------------------------------------------------
+
+ANSWERER = ("198.51.100.9", 5060)   # where the answers below come from (TEST-NET-2: a label, nothing is sent to it)
+
+
+async def answered_from(ua, node, invite, addr, source, contact_uri):
+    """A 200 OK that the UDP transport hands the UA from ``source`` (the ordinary response path, nothing else
+    changed); the ACK is awaited at ``node``."""
+    answer = response_to(invite, 200, to_tag="remote1", extra=[("Contact", contact_uri)], body=sdp(*LABEL).encode())
+    ua._datagram(answer.encode(), source)
+    await node.expect("ACK")
+    await asyncio.sleep(0.03)
+
+
+def test_an_answer_names_the_address_it_came_from_as_a_media_source_by_that_answer_alone():
+    """A call the line placed, answered through the ordinary response path by a host that is neither its registrar
+    nor a trusted host. The address the answer came from is one of this call's own media sources because of that
+    answer: a neighbouring address is not, and this one is not either once the answer's own set is set aside."""
+    named = ("198.51.100.9", 7000)
+
+    async def scenario():
+        node = await FakeNode.start()
+        ua = await make_line(node)
+        try:
+            call = await ua.dial("+15550001001", on_event=lambda *a: None)
+            invite, addr = await node.expect("INVITE")
+            await answered_from(ua, node, invite, addr, ANSWERER, f"<sip:far@127.0.0.1:{node.port}>")
+            assert call.state == "answered"
+            facts = {"trusted": ua._trusted_source(ANSWERER),
+                     "named": call._media_peer_ips == {ANSWERER[0], "127.0.0.1"},   # the answer's source, the ACK's
+                     "answerer": call.rtp.may_follow(named),                        # and the INVITE's address
+                     "neighbour": call.rtp.may_follow(("198.51.100.10", 7000))}
+            chosen = call._media_peer_ips
+            call._media_peer_ips = set()
+            facts["answerer_without_the_answer"] = call.rtp.may_follow(named)
+            call._media_peer_ips = chosen
+            for _ in range(LATCH_PACKETS):                # the far end behind NAT, at the address its answer came from
+                call.rtp.datagram_received(packet(), named)
+            facts["followed"] = call.rtp.remote == named
+            hangup = asyncio.ensure_future(call.hangup())
+            bye, baddr = await node.expect("BYE")
+            node.reply(bye, baddr, 200)
+            await hangup
+            return facts
+        finally:
+            await ua.stop(time.monotonic() + 0.2)
+            node.close()
+
+    facts = run(scenario())
+    assert facts == {"trusted": False, "named": True, "answerer": True, "neighbour": False,
+                     "answerer_without_the_answer": False, "followed": True}, facts
