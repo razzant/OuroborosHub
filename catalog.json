@@ -1,7 +1,7 @@
 {
   "description": "Official Ouroboros skills catalog.",
   "name": "OuroborosHub",
-  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/97757e35714c4c2fb9ef633bd4ac1d2c1dc575c0",
+  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/ea325305aefdea8c63460819b00bb72b901e81a5",
   "schema_version": 1,
   "skills": [
     {
@@ -4629,6 +4629,351 @@
       "slug": "telegram-user-session",
       "type": "extension",
       "version": "0.4.5"
+    },
+    {
+      "connects": [
+        "Phone"
+      ],
+      "description": "Phone calls through a SIP line over UDP, IPv4 and G.711 (a SIP provider or cloud PBX that supports them, or a Twilio SIP Domain). Ouroboros places and answers calls, and Live Conversation holds the conversation on the owner's voice engine (Gemini Live, Grok or OpenAI Realtime, with its key). The line enforces limits on numbers, call length and calls per day; no packages to install.",
+      "files": [
+        {
+          "path": "QUICKSTART.ru.md",
+          "sha256": "7360c368d7c0432497b07279818649aa378cac202e97d6e9bac9347dff6d7051",
+          "size": 9921
+        },
+        {
+          "path": "README.md",
+          "sha256": "69c9086f79e605518781bbd12fe1165da6e34c09e1669c95c27211c4d0c7c2e8",
+          "size": 21939
+        },
+        {
+          "path": "SKILL.md",
+          "sha256": "9330f68b4e94d96b9c615e141ec1e1234a4bdfafe044ee34616b455a0e7ddadd",
+          "size": 8880
+        },
+        {
+          "path": "phone/__init__.py",
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "size": 0
+        },
+        {
+          "path": "phone/callproto.py",
+          "sha256": "bf914d1fd889831cde615e2c96c0fd072c25402525d4f2d994388c606e338586",
+          "size": 3676
+        },
+        {
+          "path": "phone/config.py",
+          "sha256": "85f87dcb5d7bb6eaed97e235b69436669a38ea624b60824332a6a198ae340399",
+          "size": 15651
+        },
+        {
+          "path": "phone/control.py",
+          "sha256": "9bd40cd62e95d6d0692fdc25c200c2f6d08b1125aa620995db767a522fcc522b",
+          "size": 8606
+        },
+        {
+          "path": "phone/daemon.py",
+          "sha256": "a48c5d26ebe369713afc34ac75bdbf4659d642eb38fcf2a68d2ec3165beee457",
+          "size": 10778
+        },
+        {
+          "path": "phone/digest.py",
+          "sha256": "095c03d391ebe24365c759fb53c2ca81efa6b9fc9b0caa3eee37255627e1a376",
+          "size": 4592
+        },
+        {
+          "path": "phone/dsp.py",
+          "sha256": "9f79ee535530084365ee7a2abc98afdf329a4c7e8820d665f02fddf2bb982a94",
+          "size": 5359
+        },
+        {
+          "path": "phone/g711.py",
+          "sha256": "ae73a61a35425d6ff079978a72e4d58fcd3ad802d90480d076111b8cf2c20464",
+          "size": 3770
+        },
+        {
+          "path": "phone/jitter.py",
+          "sha256": "7a4211ffcafb75a603bba80b56a07f4934fa537b0d667623e3e65f54e5ac7685",
+          "size": 8306
+        },
+        {
+          "path": "phone/manager.py",
+          "sha256": "392a05ed54eefad53d6f9fc179cac51cfee85b0b6cd505e837c04515fb622718",
+          "size": 60650
+        },
+        {
+          "path": "phone/peer.py",
+          "sha256": "c201496f9eb52eb203d9448a4af24e550fc3e05ffa8e466ebb8e9c5772e1f4d8",
+          "size": 25569
+        },
+        {
+          "path": "phone/policy.py",
+          "sha256": "a811ffd3f7300e549447da81fbeac3145e19eba7584417218bca1a3fd979bd2f",
+          "size": 11735
+        },
+        {
+          "path": "phone/provider.py",
+          "sha256": "1c0b802f8504cefcc4fdea7471c7ff26cda318230d673824e90c4ef127774a3d",
+          "size": 5177
+        },
+        {
+          "path": "phone/rtp.py",
+          "sha256": "6e487938e39bde94d89de6ca39a416f9078bc96131f32810abadad9b1fec8668",
+          "size": 12450
+        },
+        {
+          "path": "phone/sdp.py",
+          "sha256": "52d9ea263138a5910294c34f10401f487128e23b30088d30cd3b0d409fc0bc43",
+          "size": 13455
+        },
+        {
+          "path": "phone/sip_message.py",
+          "sha256": "f9436588c8e15cbbf9a24ce5b6bba4b14343beac5d2d3bfe4d8ae4c47d93673c",
+          "size": 17304
+        },
+        {
+          "path": "phone/sip_provider.py",
+          "sha256": "8553ea692c66082602b0597abea9824230d9a96c0eca2b58d93341a1706a3e74",
+          "size": 8133
+        },
+        {
+          "path": "phone/sip_ua.py",
+          "sha256": "88bb5e87fd4666b920b51b5885cc5d223b10a2490addfa534f7486e9e38966c6",
+          "size": 118576
+        },
+        {
+          "path": "phone/ws.py",
+          "sha256": "10dcbf5ab35b3f70ad9d1a45bf586d052e171dc346a6553491aee1fc1837e937",
+          "size": 9826
+        },
+        {
+          "path": "plugin.py",
+          "sha256": "96ac9cf25be2e44ed2d5b961c33024c2058f6d35f7de050bea697092cdc345e2",
+          "size": 19903
+        },
+        {
+          "path": "scripts/phone_line.py",
+          "sha256": "b174984e000990e349e714a74190569f9e03e6d1ec7cbb4fa9132e1476216e53",
+          "size": 294
+        },
+        {
+          "path": "tests/conftest.py",
+          "sha256": "0fd746ffa81bed14d18494e04c0f985ca01e0143075e9289128f5fc424a30b4a",
+          "size": 3816
+        },
+        {
+          "path": "tests/hubfake.py",
+          "sha256": "2e33d4363716641dc3f203d3b6b0a32632e4e150111459ff0fd1331569df97a4",
+          "size": 10774
+        },
+        {
+          "path": "tests/owncall.py",
+          "sha256": "a2da8d7cc64865b2a4b8745dc9e760b964254482f642f61e32f9486eb00b62a4",
+          "size": 1293
+        },
+        {
+          "path": "tests/sipfake.py",
+          "sha256": "f0443946b276f0ed749472deab4efc7f0cb25519222dbd6eca0150ea44f3ca50",
+          "size": 4946
+        },
+        {
+          "path": "tests/test_call_custody.py",
+          "sha256": "978cf330a4e93db8960ccf8179adc0d86bb451a5b54b0468bf911a9101850d30",
+          "size": 14819
+        },
+        {
+          "path": "tests/test_callproto.py",
+          "sha256": "068d865e5c19717b8e0d8d71f019be8ae7fb266df7004abc0e595be84f9f3484",
+          "size": 7944
+        },
+        {
+          "path": "tests/test_control.py",
+          "sha256": "7ff3843bfde59ca2aa0683cad085661355e550cf8aabb30df826c9b36a7acc2d",
+          "size": 11091
+        },
+        {
+          "path": "tests/test_daemon.py",
+          "sha256": "4f318aef7019a1e51e10e1cb10ca5b68f8f75094eb5539dc5e6c0886c8997cb0",
+          "size": 19750
+        },
+        {
+          "path": "tests/test_digest.py",
+          "sha256": "4b36bbbcf9381287d4fd2125f3e9e7b6f82368d8116e948b3bf6e0055cef6ccd",
+          "size": 2557
+        },
+        {
+          "path": "tests/test_documentation.py",
+          "sha256": "588246772e1485e71cee6fee71509ffd6fc35311a808c28d9e722d8e5c75b832",
+          "size": 5627
+        },
+        {
+          "path": "tests/test_dsp.py",
+          "sha256": "c179d37fcb038d2492143f615a643a56f2b6495a0e772e57e3fbe44c96782591",
+          "size": 2611
+        },
+        {
+          "path": "tests/test_g711.py",
+          "sha256": "0ae009d1afc8ae2af0dc55b01f6aed5a841278f5f46e46ca629b0cb4a34d64ed",
+          "size": 1674
+        },
+        {
+          "path": "tests/test_jitter.py",
+          "sha256": "5786f234d386c5c52f57b942c14e77186d1cdbdda85727ffa4bef273cc20c497",
+          "size": 3789
+        },
+        {
+          "path": "tests/test_local_state.py",
+          "sha256": "9f02595c01cdaea8861994e23d2e79deec0da5ecc0826d14579bff9e706230d8",
+          "size": 15528
+        },
+        {
+          "path": "tests/test_manager.py",
+          "sha256": "45e9b10448cb6fdd4dae129991dcd0b19a69029b1ddbfbefbc133ccddbe1a8a8",
+          "size": 12746
+        },
+        {
+          "path": "tests/test_manager_lifecycle.py",
+          "sha256": "169f0b11f77612b1e920fc6836c977ce392c0e9bf879fbf51174b6229dd9ea97",
+          "size": 21052
+        },
+        {
+          "path": "tests/test_manager_stop.py",
+          "sha256": "092d0c07a0960c4acc20909a9886142db3dcbb82fdedd5079c3f5c1e90b096cb",
+          "size": 10364
+        },
+        {
+          "path": "tests/test_media_seam.py",
+          "sha256": "6cd1aa059405a2de431d1531be8ae917528449b3d762b77e5e6c893b5ebb1e38",
+          "size": 7704
+        },
+        {
+          "path": "tests/test_media_timeout.py",
+          "sha256": "27360adc8d3a76071b9f4ceb0c43fa261e2f376ca3f9f6e19be0d938e4efd6a9",
+          "size": 3323
+        },
+        {
+          "path": "tests/test_owner_call_ringing.py",
+          "sha256": "adef109e7e2469754bf656008454e5166a0c6435a4109db031148c0dba4f1231",
+          "size": 16269
+        },
+        {
+          "path": "tests/test_peer_connection.py",
+          "sha256": "6de0a45d2efb53345545654970c894762352bfa6133735192257feda16625312",
+          "size": 13549
+        },
+        {
+          "path": "tests/test_peer_hub.py",
+          "sha256": "40c1efda71eea4aa9979a569ebf8c4a99519652b20b0c6f338b644a0b7f806bc",
+          "size": 14648
+        },
+        {
+          "path": "tests/test_plugin_config.py",
+          "sha256": "5755cab6745be3f80a904d55851c7ffd01c69e53db1dda2dc9c4f481e1ae1258",
+          "size": 7833
+        },
+        {
+          "path": "tests/test_plugin_manifest.py",
+          "sha256": "4746d3b95916161f0207966c2bf482ca0684733ec203b4c941408c74c7245acb",
+          "size": 12120
+        },
+        {
+          "path": "tests/test_plugin_password_refresh.py",
+          "sha256": "6b2420cf487c8f5c9eae2db12417505bc6ced7353028c00d394f85d3f0d1111f",
+          "size": 7654
+        },
+        {
+          "path": "tests/test_policy.py",
+          "sha256": "eb53e951627a1b180894b90f77fd49c69bc697b3455abe729c650ea6c0d7cf86",
+          "size": 4131
+        },
+        {
+          "path": "tests/test_rtp.py",
+          "sha256": "6f721a4ebc805371baa94c53343b08c43b951257b6d9eb973ced13f1fbfbb5e6",
+          "size": 1769
+        },
+        {
+          "path": "tests/test_rtp_media.py",
+          "sha256": "db7d4ed7af1357f615a8e5879f241eb46043f4a3c26bbc91eeb47bce86402ec9",
+          "size": 6034
+        },
+        {
+          "path": "tests/test_rtp_source_pinning.py",
+          "sha256": "47e23fbeb35d32f8fcad30e8db7a3614e948be4de4b78245c1e1fb8ccf6ab147",
+          "size": 16583
+        },
+        {
+          "path": "tests/test_rx_stream_continuity.py",
+          "sha256": "0da7d229f9da1f379dce3a12bb84c79c935731d416e0a8856838fac1d73a6777",
+          "size": 12748
+        },
+        {
+          "path": "tests/test_sdp.py",
+          "sha256": "ac4b038da4be6c38205dbfdf908e205f227cd55f501fd88ebad043d61f02478d",
+          "size": 1573
+        },
+        {
+          "path": "tests/test_sdp_payload_mapping.py",
+          "sha256": "4ee67acbaf933d38010138def976b690473335bc6e63c8b879e72214e3f992da",
+          "size": 38772
+        },
+        {
+          "path": "tests/test_sip_ack_bye_cancel.py",
+          "sha256": "880797252167fb2e6860c8eaae51bec32095d092380b9c750dd96e4748182596",
+          "size": 19286
+        },
+        {
+          "path": "tests/test_sip_forks.py",
+          "sha256": "c815d84692c2c2b71d1c68415cbf3966ba4f7a0c9ad7f30fbe4b563a871776e1",
+          "size": 7474
+        },
+        {
+          "path": "tests/test_sip_message.py",
+          "sha256": "dbd43e392eb30c311470433310b48b5ee128dea2ba668acb98039d3294dba7ef",
+          "size": 3513
+        },
+        {
+          "path": "tests/test_sip_response_cache.py",
+          "sha256": "61c026efd36f4d2d21bff898c603d29d5916462f6287689cdc9bbcfc78951e95",
+          "size": 19775
+        },
+        {
+          "path": "tests/test_sip_sdp_and_hold.py",
+          "sha256": "9dd27665d2073ea454ebebd49b8aa0ed4112010fee22e098585da71812921348",
+          "size": 12158
+        },
+        {
+          "path": "tests/test_sip_sources.py",
+          "sha256": "2de731eec85bd282cf05f9f0e6ea3d68cc55dbbd451bc9750679d7f664d97825",
+          "size": 9686
+        },
+        {
+          "path": "tests/test_sip_ua.py",
+          "sha256": "cbcbd6b4345f6273c42d3b9aa3bd99daab4bc74c5f4cb1343dc8544ef5bca3cf",
+          "size": 27469
+        },
+        {
+          "path": "tests/test_suite_guards.py",
+          "sha256": "8420baa94d8ab5b07f72ea0dacf46a5a4d10bca8e701a5d983af64e8b38bb9d6",
+          "size": 4790
+        },
+        {
+          "path": "tests/test_transport_boundaries.py",
+          "sha256": "2dc9ae713379e65ce798e775a068f3b6e8aa8e0ac2de3de2027f05d542e650c4",
+          "size": 27677
+        },
+        {
+          "path": "ui/icon.svg",
+          "sha256": "e6baf7727834ad3c8106bbf743fbbed89216e254f8f23c3e85a30360902adda9",
+          "size": 356
+        }
+      ],
+      "icon": "ui/icon.svg",
+      "name": "telephony",
+      "slug": "telephony",
+      "title": "Phone line",
+      "type": "extension",
+      "version": "0.3.0",
+      "when_to_use": "The owner asks Ouroboros to phone someone (a clinic, a restaurant, a shop, a person) or to answer calls to a phone line, and a SIP account (at a SIP provider or cloud PBX that works over UDP, IPv4 and G.711, or a Twilio SIP Domain) is set up in this skill."
     },
     {
       "description": "Connect T-Bank's official T-Invest MCP server from Settings → Extensions → MCP servers. Read portfolio and market data or use a trading token to place and manage orders. Includes sandbox setup and the Russian Trusted Root CA prerequisite.",
