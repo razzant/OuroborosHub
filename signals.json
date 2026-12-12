@@ -4,7 +4,7 @@
       "stars": 0
     }
   },
-  "generated_at": "2026-12-11T21:00:15.930946Z",
+  "generated_at": "2026-12-12T19:46:36.026830Z",
   "schema_version": 1,
   "skills": {
     "2gis": {
@@ -325,6 +325,11 @@
     "telegram-user-session": {
       "comments": 0,
       "discussion_url": "https://github.com/razzant/OuroborosHub/discussions/227",
+      "votes": 0
+    },
+    "telephony": {
+      "comments": 0,
+      "discussion_url": "https://github.com/razzant/OuroborosHub/discussions/394",
       "votes": 0
     },
     "tinvest-mcp-guide": {
