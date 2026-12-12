@@ -790,15 +790,16 @@
         ".wt-controls+.tl-model-panel{margin-top:var(--space-2)}",
         ".wt-controls~.tl-hero{margin-top:var(--space-3)}",
         // Pre-first-reset verdict strip above the chart (typical pooled forecast and no-new-use summary).
-        ".tl-verdict{display:flex;align-items:center;justify-content:space-between;gap:var(--space-2) var(--space-4);margin-top:var(--space-2);padding:var(--space-2) var(--space-3);border-radius:var(--radius-row);background:var(--tint-2)}",
-        ".tl-verdict-main{min-width:0;flex:1 1 auto}",
+        // The words keep at least 15em; figures that would leave them less wrap under them at the right.
+        ".tl-verdict{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--space-2) var(--space-4);margin-top:var(--space-2);padding:var(--space-2) var(--space-3);border-radius:var(--radius-row);background:var(--tint-2)}",
+        ".tl-verdict-main{min-width:0;flex:1 1 15em}",
         ".tl-verdict-head{display:flex;align-items:center;gap:var(--space-1h);font-size:var(--type-body);font-weight:var(--weight-semibold);line-height:var(--lh-ui);color:var(--text-primary)}",
         ".tl-verdict-head>span{min-width:0;overflow-wrap:anywhere}",
         ".tl-verdict-head.warn{color:var(--warn-text)}",
         ".tl-verdict-head.bad{color:var(--bad-text)}",
         ".tl-verdict-head.ok{color:var(--status-ok)}",
         ".tl-verdict-sub{margin-top:var(--space-0);font-size:var(--type-meta);line-height:var(--lh-ui);color:var(--text-meta);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}",
-        ".tl-verdict-figs{display:flex;flex-wrap:wrap;align-items:baseline;gap:var(--space-2) var(--space-4);flex:none;text-align:right;font-variant-numeric:tabular-nums}",
+        ".tl-verdict-figs{display:flex;flex-wrap:wrap;justify-content:flex-end;align-items:baseline;gap:var(--space-2) var(--space-4);flex:0 1 auto;margin-left:auto;text-align:right;font-variant-numeric:tabular-nums}",
         ".tl-vfig{display:flex;flex-direction:column;align-items:flex-end;gap:var(--space-0)}",
         ".tl-vfig-k{font-size:var(--type-meta);line-height:var(--lh-tight);color:var(--text-meta);white-space:nowrap}",
         ".tl-vfig-v{font-size:var(--type-section);font-weight:var(--weight-semibold);line-height:var(--lh-tight);color:var(--text-primary);white-space:nowrap}",
@@ -812,7 +813,7 @@
         ".chart-svg .deplete-dot{r:var(--chart-dot-reset);fill:var(--surface);stroke:var(--warn-text);stroke-width:var(--ring-w)}",
         ".chart-svg .deplete-dot.bad{stroke:var(--bad-text)}",
         ".chart-svg .deplete-line{stroke:var(--bad-text);stroke-width:var(--ring-w);stroke-dasharray:var(--chart-dash-reset);opacity:.65}",
-        "@media(max-width:600px){.tl-verdict{flex-direction:column;align-items:stretch;gap:var(--space-1h)}.tl-verdict-figs{justify-content:flex-start;text-align:left;gap:var(--space-2) var(--space-4)}.tl-vfig{align-items:flex-start}.wt-controls>.tl-model{margin-left:0}}",
+        "@media(max-width:600px){.tl-verdict{flex-direction:column;align-items:stretch;gap:var(--space-1h)}.tl-verdict-main{flex-basis:auto}.tl-verdict-figs{justify-content:flex-start;margin-left:0;text-align:left;gap:var(--space-2) var(--space-4)}.tl-vfig{align-items:flex-start}.wt-controls>.tl-model{margin-left:0}}",
         "@media(max-width:520.98px){.tl-block{padding-inline:var(--space-1)}.reserve-detail{grid-template-columns:minmax(0,1fr)}.reserve-detail dt{padding-bottom:0;border-bottom:0}.reserve-detail dd{padding-top:var(--space-0)}.schedule-card{overflow-x:auto}.cp-tiles{grid-auto-flow:row}.cp-tile{padding:var(--space-2) var(--space-3)}.tl-model{max-width:100%}.tl-hero{display:block}.tl-next{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 var(--space-2);margin-top:var(--space-1);text-align:left}.tl-block .tl-controls{gap:var(--space-2)}}",
         /* capsule: account card */
         // On a narrow screen (520px and under) the stamp and the chart word take a row of their own, the words of the stamp and of the reset wrap: the card is narrower than the plate they stood in.
