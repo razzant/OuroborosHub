@@ -12,6 +12,8 @@ What is held here:
   their own, not a count of watched hours;
 - an account that cannot run now: the stop still on at the first reset is said ("No usable … from ~… to ~…"), what
   is on restricted accounts then, the reset's own figures, and the stop from now in a few words ("earlier stop now");
+- figures dated days ahead never squeeze the words to a few letters a line: the words keep at least 15em, figures
+  that would leave them less stand under them at the right, inside the strip; a phone stacks both at the left;
 - a translation pinned for the older per-account "runs out" sentences never stands in for the pool's (no "{n}").
 The 48-hour rate is given (quota_forecast.estimate_typical_pace is replaced for the test; the estimator is tested
 elsewhere); a short synthetic record keeps the chart real.
@@ -296,6 +298,62 @@ def test_an_account_that_cannot_run_now_is_said_so(browser, tmp_path, monkeypatc
         assert not errors, errors
     finally:
         page.close()
+
+
+LAYOUT = """() => {
+  const strip = document.querySelector('.tl-block .tl-verdict');
+  const box = (e) => e.getBoundingClientRect();
+  const pad = getComputedStyle(strip);
+  const left = box(strip).left + parseFloat(pad.paddingLeft), right = box(strip).right - parseFloat(pad.paddingRight);
+  const words = strip.querySelector('.tl-verdict-main');
+  const main = box(words), sub = box(strip.querySelector('.tl-verdict-sub'));
+  const figs = [...strip.querySelectorAll('.tl-vfig')].map(box);
+  const rows = {};
+  figs.forEach((f) => { (rows[Math.round(f.top)] = rows[Math.round(f.top)] || []).push(f); });
+  return {
+    em: parseFloat(getComputedStyle(words).fontSize), words: main.width, wordsBottom: main.bottom,
+    blank: main.bottom - sub.bottom, figs: figs.length, figsTop: Math.min(...figs.map((f) => f.top)),
+    outside: figs.filter((f) => f.left < left - 0.5 || f.right > right + 0.5).length,
+    rows: Object.values(rows).map((r) => [Math.min(...r.map((f) => f.left)) - left, right - Math.max(...r.map((f) => f.right))]),
+    overflow: document.documentElement.scrollWidth > window.innerWidth,
+  };
+}"""
+
+
+def test_figures_days_ahead_go_under_the_words_and_never_squeeze_them(browser, tmp_path, monkeypatch):
+    """The owner's card (724 px): A runs out 15 min before restricted B's reset and resumes at its own, all days ahead.
+    Beside three such figures the words were left 32 px, a letter or two a line; narrower, the figures went past the
+    strip and then the page. Now: room beside them at 1120 px; under the words at the right at 724 and 640 px (wrapping
+    inside the strip); stacked at the left on a phone, with no blank under the words. Two figures that fit one row
+    on a phone start at its left too."""
+    def blocked(t, now):
+        return [_snap("acct-a", [_con("primary", 0.70, WEEK, now + 40 * H, "Weekly")], t),
+                _snap("acct-b", [_con("primary", 0.40, WEEK, now + 30.25 * H, "Weekly")], t)]
+
+    cases = ((blocked, _rate(0.01), ("acct-b",), ["Usable", "Resumes", "Before"], (1120, 724, 640, 360)),
+             (_one(0.60, 30 * H), _rate(0.005), (), ["Before", "After"], (1120, 390)))
+    for n, (accounts, rate, disabled, names, widths) in enumerate(cases):
+        views, _now_ = _views(tmp_path / str(n), monkeypatch, accounts, rate, disabled=disabled)
+        page, errors = _open(browser, views)
+        try:
+            figs = page.evaluate(READ)["figs"]
+            assert [f.split("~")[0].split(" ")[0] for f in figs] == names, figs
+            assert all(re.search(r"\d [A-Z][a-z]{2} \d\d:\d\d", f) for f in figs), figs  # days ahead: day and month
+            for width in widths:
+                page.set_viewport_size({"width": width, "height": 1300})
+                page.evaluate("() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))")
+                got = page.evaluate(LAYOUT)
+                assert got["figs"] == len(names) and not got["outside"] and not got["overflow"], (width, got)
+                assert got["words"] >= 15 * got["em"] - 0.5 and got["blank"] <= 0.5, (width, got)
+                if width == 1120:
+                    assert got["figsTop"] < got["wordsBottom"], (width, got)
+                else:
+                    assert got["figsTop"] >= got["wordsBottom"] - 0.5, (width, got)
+                side = 1 if width > 600 else 0  # each row of figures ends at the right; on a phone it starts at the left
+                assert all(abs(row[side]) <= 1 for row in got["rows"]), (width, got)
+            assert not errors, errors
+        finally:
+            page.close()
 
 
 def test_a_translation_pinned_for_the_older_sentences_never_stands_in_for_the_pools(browser, tmp_path, monkeypatch):

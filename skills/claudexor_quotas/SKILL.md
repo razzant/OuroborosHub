@@ -1,7 +1,7 @@
 ---
 name: claudexor_quotas
 description: "Claudexor quota dashboard and read-only quota_summary: measured reserve, reported resets, watched pace and dated resources. Eligible hosts may show a brief advisory snapshot. No automatic provider refresh or routing changes."
-version: 0.14.1
+version: 0.14.2
 type: extension
 runtime: python3
 entry: plugin.py
@@ -34,7 +34,7 @@ ui_tab:
     page: costs
 ---
 
-# Claudexor Quotas (v0.14.1)
+# Claudexor Quotas (v0.14.2)
 
 The composer quota chip opens this widget. `GET chip` uses the same passive
 cached read as `quotas?reuse=1&chart=0`; it never requests provider refresh.
@@ -84,6 +84,17 @@ it (`api.get_state_dir()`):
 - `quota_collector.lock` — an empty lease file, never removed while the skill
   runs. Its OS lock serializes collector cycles across unload/reload; it holds
   no account or quota data. SQLite may also keep its standard WAL/SHM files.
+
+## What changed in 0.14.2
+
+- **The verdict strip puts long figures under its words.** Three figures dated
+  days ahead (Usable empty, Resumes, Before …) kept their whole width beside the
+  verdict, so on a 724-px card the words were left about 32 px, a letter or two a
+  line, and narrower cards pushed the figures past the strip. The words now keep
+  at least 15em; figures that would leave them less stand under them at the
+  right, wrapping inside the strip. Where they fit beside the words, and in
+  cards of 600 px or less, the strip is drawn as before. Layout only: the
+  forecast, its texts, languages, settings and permissions are unchanged.
 
 ## What changed in 0.14.1
 
