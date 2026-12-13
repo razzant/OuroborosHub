@@ -1,7 +1,7 @@
 {
   "description": "Official Ouroboros skills catalog.",
   "name": "OuroborosHub",
-  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/71666055cf73fab0c11e5dad95bfb3133bba6fde",
+  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/12637f5a4ef04e1bc1f49be73def736f67e0a932",
   "schema_version": 1,
   "skills": [
     {
@@ -1661,13 +1661,13 @@
       "files": [
         {
           "path": "SKILL.md",
-          "sha256": "b05788eb249d109d48811930fbe7b35b9f4596fa6448b21ef9b78ef03208d434",
-          "size": 1751
+          "sha256": "b3396ba49c5121aabaef8a2d2f36c55cd16d5e21aeb4315046b237a68a64c7cc",
+          "size": 2140
         },
         {
           "path": "plugin.py",
-          "sha256": "c305f146897ac5cb4c218ec6c47a8fb01a2585a5c615143a5cdb56351ce0a39a",
-          "size": 6421
+          "sha256": "94b8e3aefd06b9a95014c814e53008c5c79e47f138d832957845e7ae1db17501",
+          "size": 7581
         }
       ],
       "install_specs": [
@@ -1676,7 +1676,7 @@
       "name": "duckduckgo",
       "slug": "duckduckgo",
       "type": "extension",
-      "version": "0.1.4",
+      "version": "0.1.5",
       "when_to_use": "User asks to search the web, find information, look up facts, or research a topic — and no OpenAI key is available for web_search."
     },
     {
