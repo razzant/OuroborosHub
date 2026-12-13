@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 from typing import Any, Dict, List
+from urllib.parse import urlsplit
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -21,10 +22,29 @@ _MAX_RESULTS_CAP = 20
 _DEFAULT_RESULTS = 5
 
 
+def _web_url(href: Any) -> str:
+    """A relative result has no known base because ddgs can combine several search engines."""
+    if not isinstance(href, str):
+        return ""
+    url = href.strip(" \t\r\n\f\v")
+    if any(c <= " " or c == "\x7f" for c in url):
+        return ""
+    try:
+        parts = urlsplit(url)
+        if parts.scheme not in {"http", "https"} or not parts.hostname or "\\" in parts.netloc:
+            return ""
+        if any(c.isspace() for c in parts.netloc):
+            return ""
+        _ = parts.port  # Access checks the port syntax and range.
+    except ValueError:
+        return ""
+    return parts.scheme + url[len(parts.scheme):]
+
+
 def _search(query: str, max_results: int = _DEFAULT_RESULTS) -> Dict[str, Any]:
     """Perform a DuckDuckGo text search.
 
-    Returns a dict with either ``results`` (list) or ``error`` (str).
+    Report incomplete results and return an error if no web links remain.
     """
     cleaned = (query or "").strip()
     if not cleaned:
@@ -52,13 +72,22 @@ def _search(query: str, max_results: int = _DEFAULT_RESULTS) -> Dict[str, Any]:
 
     results: List[Dict[str, str]] = []
     for item in raw:
+        url = _web_url(item.get("href")) if isinstance(item, dict) else ""
+        if not url:
+            continue
         results.append({
             "title": str(item.get("title", "")),
-            "url": str(item.get("href", "")),
+            "url": url,
             "snippet": str(item.get("body", "")),
         })
 
-    return {"query": cleaned, "results": results, "count": len(results)}
+    payload = {"query": cleaned, "results": results, "count": len(results)}
+    if not results:
+        payload["error"] = "No search results." if not raw else "No results had an absolute HTTP or HTTPS URL."
+    elif len(results) < len(raw):
+        payload["omitted_count"] = len(raw) - len(results)
+        payload["warning"] = "Partial results. Entries without an absolute HTTP or HTTPS URL were omitted."
+    return payload
 
 
 # ---------------------------------------------------------------------------

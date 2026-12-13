@@ -1,7 +1,7 @@
 ---
 name: duckduckgo
 description: Web search via DuckDuckGo — free, no API key required. Returns titles, URLs, and snippets.
-version: 0.1.4
+version: 0.1.5
 type: extension
 runtime: python3
 entry: plugin.py
@@ -50,6 +50,13 @@ No API keys required — works with any Ouroboros configuration.
 - **HTTP route**: `POST /api/extensions/duckduckgo/search` — JSON body `{"query": "...", "max_results": 5}`
 - **Widget**: declarative form on the Widgets page for manual searches
 
+## Results
+
+Each result includes a title, an absolute HTTP or HTTPS URL and a snippet.
+`count` is the number returned. A partial response includes `warning` and
+`omitted_count` for entries without a usable web address. If no usable
+results remain, the tool returns `error` and the route responds with HTTP 502.
+
 ## Dependencies
 
 Requires the `ddgs` Python package. Ouroboros installs it automatically
@@ -57,4 +64,5 @@ from the manifest `dependencies` declaration during review/install.
 
 ## Network policy
 
-Connects to DuckDuckGo servers only. No other external hosts are contacted.
+The `ddgs` library uses its default selection of search engines, which can
+include services beyond DuckDuckGo. The extension does not open result links.

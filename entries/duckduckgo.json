@@ -3,7 +3,7 @@
     "search"
   ],
   "description": "Web search via DuckDuckGo — free, no API key required. Returns titles, URLs, and snippets.",
-  "digest": "f4cf2de55241e6c5eb969f51cadf10d914f2793b7f43d0428341d34cef4c3bd6",
+  "digest": "7f945c001d1eaa52d59a152f6b2572478fed324b4711a6c074034889f8d846cd",
   "install_specs": [
     "ddgs"
   ],
@@ -19,7 +19,7 @@
   },
   "title": "Web search",
   "type": "extension",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "when_to_use": "User asks to search the web, find information, look up facts, or research a topic — and no OpenAI key is available for web_search.",
   "withdrawn": null
 }
