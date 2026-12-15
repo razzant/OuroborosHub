@@ -4,8 +4,8 @@
     "ouroboros",
     "documents"
   ],
-  "description": "Carry chosen memory, user context, and unfinished work into Ouroboros project rooms or pack confirmed selections for handoff: start from a pasted summary or explicit export/package, orient with grounded prompts and an open task, reconcile with revision checks, and verify before applying.",
-  "digest": "ac11504e4d2ac71f615fb991aa9bd35f1f985a3d316a1bc6f033d0df4c8c9f94",
+  "description": "Carry selected memory and unfinished work into Ouroboros project rooms or pack confirmed records for handoff. Stage chosen Hermes skills and read change evidence so the agent can adapt them before review and enablement.",
+  "digest": "d5988983586a33ba0f10de0ea45d1017c472dd56a87adc8c80b6d7294039f459",
   "name": "amberkeep",
   "owner": "ouroboros-agent",
   "schema_version": 2,
@@ -15,7 +15,7 @@
   },
   "title": "Amberkeep",
   "type": "instruction",
-  "version": "0.1.2",
-  "when_to_use": "The user wants to introduce themselves or carry over memory, decisions, instructions, projects, or unfinished work from another AI assistant (ChatGPT, Claude, Claude Code, Codex, Hermes, Dots, Duet), pastes a summary from a previous assistant, or shares an export file or Portable Memory package to continue work in an Ouroboros room.",
+  "version": "0.2.0",
+  "when_to_use": "The user wants to carry over memory, decisions, instructions, projects or unfinished work from another AI assistant (ChatGPT, Claude, Claude Code, Codex, Hermes, Dots, Duet), pastes a summary, shares an export or Portable Memory package, wants to pack selected records for handoff, or asks to transfer a Hermes skill or understand a Hermes self-improvement patch.",
   "withdrawn": null
 }

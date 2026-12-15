@@ -4,7 +4,7 @@
 The owner picks what travels. This CLI reads one named source, shows a
 bounded portrait, builds a package of exactly the picked records, and lets
 a person check a carried quote against a named original. Offline,
-standard library only, no network. Six commands:
+standard library only, no network. Memory commands:
 
     inspect   SOURCE [--kind KIND] [--label LABEL] [--rows ROWS.json]
               [--raw | --record LOCATOR | --page N [--limit N]]
@@ -16,6 +16,9 @@ standard library only, no network. Six commands:
     quote     PKG.zip --record ID [--context N] [--original PATH]
     portrait  PKG.zip
     verify    PKG.zip
+
+Separate skill transfer: hermes-inspect, hermes-stage and hermes-evidence.
+These commands copy selected files as data, not memory records or installs.
 
 Two package formats, honestly separate:
 
@@ -2262,15 +2265,37 @@ COMMANDS = {
 }
 
 
+def _add_hermes_commands(sub):
+    inspect = sub.add_parser("hermes-inspect", help="list skills or inspect one skill's files and SHA-256")
+    inspect.add_argument("source", metavar="SOURCE")
+    inspect.add_argument("--skill", metavar="LOCATOR", help="show the files of this one exact skill")
+    inspect.add_argument("--offset", type=int, default=0, help="next_offset from the previous page")
+
+    stage = sub.add_parser("hermes-stage", help="copy selected Hermes source files to a fresh task directory")
+    stage.add_argument("source", metavar="SOURCE")
+    stage.add_argument("directory", metavar="NEW-DIR")
+    stage.add_argument("--skill", nargs=2, metavar=("LOCATOR", "SHA256"), action="append", required=True,
+                       help="exact locator and SHA-256 from hermes-inspect; repeat for each confirmed skill")
+
+    evidence = sub.add_parser("hermes-evidence", help="list evidence names or read one selected change artifact")
+    evidence.add_argument("source", metavar="SOURCE")
+    mode = evidence.add_mutually_exclusive_group()
+    mode.add_argument("--member", metavar="PATH", help="exact relative file in the named folder or archive")
+    mode.add_argument("--list", dest="list_members", action="store_true", help="page of evidence names, without text")
+    evidence.add_argument("--offset", type=int, default=0, help="character or --list entry offset (see next_offset)")
+    evidence.add_argument("--length", type=int, default=12000, help="characters of evidence text (max 12000)")
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         prog="amberkeep.py",
-        description="Carry chosen memory from one AI assistant to another.",
+        description="Carry chosen memory, or stage selected Hermes skill files.",
         # Printed as written, so the path below is never wrapped mid-name.
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=("select and inspect --rows create a new file only in the folder they run in\n"
                 "(the task's own folder: run_command cwd='task_drive'), never inside this skill\n"
-                "and never over an existing file. Run it as python3 -B, so no cache lands here.\n"
+                "and never over an existing file. hermes-stage creates a fresh directory there.\n"
+                "Run it as python3 -B, so no cache lands here.\n"
                 f"This copy: {Path(__file__).resolve()}"))
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -2334,9 +2359,13 @@ def main(argv=None) -> int:
     verify_p = sub.add_parser("verify", help="check a package and report")
     verify_p.add_argument("package")
 
+    _add_hermes_commands(sub)
     args = parser.parse_args(argv)
     try:
-        document = COMMANDS[args.command](args)
+        if args.command in COMMANDS:
+            document = COMMANDS[args.command](args)
+        else:
+            document = _load_module("hermes.py", "amberkeep_hermes_via_cli").run(args, _output_target, _write_output)
     except (CommandError, ValueError, zipfile.BadZipFile, zlib.error, EOFError,
             RecursionError) as exc:
         print(_json_text({"refused": str(exc), "command": args.command}))
