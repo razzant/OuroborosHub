@@ -165,9 +165,8 @@ SUITES = {
     # ffprobe and these encoders the suite stops with an error, so those cases run and never skip.
     'anime-studio': {'skills': ['anime_studio'], 'tests': ['skills/anime_studio/tests'],
                      'dependencies': ['httpx', 'Pillow', 'starlette'], 'ffmpeg_encoders': ['libx264', 'aac']},
-    # The provider keys widget's issuer-binding regressions: purely synthetic settings, an intercepted
-    # HTTP boundary and a loopback TLS stand-in behind throwaway OpenSSL authorities keep the suite
-    # offline; beyond the interpreter it needs only the openssl binary (Ubuntu images and macOS ship one).
+    # The provider keys widget's issuer-binding regressions: purely synthetic settings and an
+    # intercepted HTTP boundary keep the suite offline; it needs nothing beyond the interpreter.
     'provider-keys': {'skills': ['provider_keys'], 'tests': ['tests/test_provider_keys.py']},
     # The Amberkeep regressions: invented Portable Memory packages built in the test,
     # so the suite is offline and needs nothing beyond the interpreter. The reader's
