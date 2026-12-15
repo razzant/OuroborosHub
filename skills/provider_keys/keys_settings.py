@@ -21,9 +21,11 @@ OTHER = {"xai": ("xAI", "XAI_API_KEY"), "gemini": ("Google Gemini", "GEMINI_API_
 LABELS = {k: v[0] for k, v in {**BUILTINS, **OTHER}.items()}
 CONNECTIONS = "OUROBOROS_CONNECTIONS"
 LEGACY_BASE, COMPAT_BASE = "OPENAI_BASE_URL", "OPENAI_COMPATIBLE_BASE_URL"
+# Settings → Host computer → Advanced → Extra certificate bundle: a PEM path for the requests, never shown.
+BUNDLE = "OUROBOROS_EXTRA_CA_BUNDLE"
 UNPROBED = ("zai", "minimax", "cloudru", "gigachat")
 KEYS = tuple(v[1] for k, v in {**BUILTINS, **OTHER}.items() if k not in UNPROBED) + (
-    LEGACY_BASE, COMPAT_BASE, "GOOGLE_API_KEY", CONNECTIONS)
+    LEGACY_BASE, COMPAT_BASE, "GOOGLE_API_KEY", CONNECTIONS, BUNDLE)
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 IDENTITY_KEY = token_bytes(32)
 OPAQUE = re.compile(r"sk-|xai-|AIza|Bearer\s|[A-Za-z0-9_+/=]{20,}", re.I)
@@ -74,10 +76,13 @@ class Credential:
 
 
 def inventory(api):
+    """Credentials, absent providers, the public settings state, keys by identity, and the extra bundle path.
+
+    One read serves them all, so a request's key and the trust it is sent with are the same revision."""
     result = api.get_settings_state(KEYS)
     state = result["status"]
     if state == "access_closed":
-        return [], [], {"state": state, "not_granted": [], "disabled": []}, {}
+        return [], [], {"state": state, "not_granted": [], "disabled": []}, {}, ""
     if state != "ok":
         raise ValueError("settings_unreadable")
     values = result["values"]
@@ -190,6 +195,8 @@ def inventory(api):
         if text(values.get(setting)) or setting in denied:
             add(kind, text(values.get(setting)), setting, label, reason="not_granted" if setting in denied else "")
     absent = [{"kind": k, "label": v} for k, v in LABELS.items() if k not in UNPROBED and k not in present]
+    # Read like the core reads it; a withheld or empty setting keeps the default trust.
+    bundle = str(values.get(BUNDLE) or "").strip()
     return list(credentials.values()), absent, {
         "state": "not_granted" if denied else "ok", "not_granted": denied, "disabled": disabled,
-    }, keys
+    }, keys, bundle

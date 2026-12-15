@@ -2,7 +2,7 @@
 name: provider_keys
 title: Provider keys
 description: Account credit, key limits and provider-reported usage for configured provider keys.
-version: 1.0.3
+version: 1.0.4
 type: extension
 runtime: python3
 entry: plugin.py
@@ -20,6 +20,7 @@ env_from_settings:
   - XAI_API_KEY
   - GEMINI_API_KEY
   - GOOGLE_API_KEY
+  - OUROBOROS_EXTRA_CA_BUNDLE
 when_to_use: Open Widgets to compare balances and spending limits for configured API connections.
 model_experience:
   what_model_sees: A local widget for the owner. No model tools or automatic context are added.
@@ -63,6 +64,7 @@ The widget reads the following Settings through the host's grant-aware Settings 
 | XAI_API_KEY | Read the voice key's flags and scopes. |
 | GEMINI_API_KEY | Check the Gemini voice key's model-list access. |
 | GOOGLE_API_KEY | If the readable Gemini voice key is absent, check this Google API key's Gemini model-list access; it is not the voice key. |
+| OUROBOROS_EXTRA_CA_BUNDLE | Extra certificate bundle in Settings → Host computer → Advanced: add this PEM file's certificates to the default HTTPS trust. The card never shows the path. |
 
 There is no presence-only grant for built-in credentials. The unsupported list
 describes capability, not which built-in keys are configured. The widget does not
@@ -71,4 +73,11 @@ setting is granted as a whole so built-in overrides can be checked; disabled or
 unknown routes never send a request, and unsupported credentials are not retained.
 The dedicated compatible base takes its paired key (or no key); it never borrows
 the legacy key. Requests go to fixed provider endpoints, not to configured URLs,
-and do not follow redirects. There are no disk snapshots.
+and do not follow redirects. They check the certificate and host name against the
+default trust, plus the extra bundle's certificates when that setting names a file;
+the file is read again for each request, off the widget's lock. The widget compares
+the device, file identity, timestamps and size before and after reading. It stops
+the request if those metadata show a change; it does not compare the file bytes.
+Before sending, the widget reads Settings again and confirms the same key, job
+binding and bundle path. A bundle that cannot be read or holds no PEM certificate
+stops the request instead of falling back. There are no disk snapshots.

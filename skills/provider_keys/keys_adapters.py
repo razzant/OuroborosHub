@@ -1,14 +1,18 @@
 """Free provider reads. Only typed, explicitly selected fields leave this module."""
 import json
 import math
+import os
 import re
+import ssl
+import stat
 import time
 from http.client import HTTPException
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from urllib.request import build_opener, HTTPRedirectHandler, ProxyHandler, Request
+from urllib.request import build_opener, HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request
 
 MAX_RETRY_S = 86400
 MONEY_FIELDS = ("limit_usd", "remaining_usd", "spend_usd")
@@ -35,9 +39,75 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def http(url, headers, timeout):
+class BundleError(Exception):
+    """The extra certificate bundle cannot serve. ``reason`` says why; nothing names the path."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _bundle_identity(cafile):
+    """The ordinary-file identity the core's CA reader compares around its reads.
+
+    Anything but a regular file — missing, a folder, a device or pipe whose read could block —
+    is unreadable here, as a plain open would refuse it.
+    """
+    info = os.stat(cafile)
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError(f"not a regular file: {cafile}")
+    return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size
+
+
+def https_context(bundle):
+    """urllib's default HTTPS trust with the bundle's certificates added, built anew for each request.
+
+    No bundle returns None: urllib then builds its own default handler exactly as without the setting.
+    The path is expanded once, and the file is read as OpenSSL reads a CA file and counted alone, as
+    the core counts it. Every read must see one ordinary file revision: the identity is compared
+    around them, so a file swapped while it is being read is refused instead of silently accepted
+    as a context mixing revisions. A file that cannot be read or adds no certificate also stops the
+    request: the default trust alone would only repeat the failure it was set to cure. The caller
+    builds it before read(), off its own lock, so nothing else waits on the file.
+    """
+    if not bundle:
+        return None
+    try:
+        cafile = Path(bundle).expanduser()
+        before = _bundle_identity(cafile)
+    except (OSError, RuntimeError, ValueError):  # Unreadable file, unresolved home, or NUL in the path.
+        raise BundleError("ca_bundle_unreadable") from None
+    der = False
+    try:
+        with open(cafile, "rb") as file:
+            der = re.match(rb"\x30[\x81-\x84]", file.read(2)) is not None  # An ASN.1 SEQUENCE: DER, never PEM.
+        counted = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        counted.load_verify_locations(cafile=cafile)
+        if not counted.cert_store_stats()["x509"]:
+            raise BundleError("ca_bundle_invalid")
+        context = ssl.create_default_context()
+        context.load_verify_locations(cafile=cafile)
+    except ssl.SSLError:
+        raise BundleError("ca_bundle_der" if der else "ca_bundle_invalid") from None
+    except (OSError, ValueError):
+        raise BundleError("ca_bundle_unreadable") from None
+    try:
+        after = _bundle_identity(cafile)
+    except (OSError, ValueError):
+        after = None
+    if after != before:
+        # A concurrent writer replaced the file between these reads; the next request re-reads it.
+        raise BundleError("ca_bundle_changed")
+    # As http.client prepares its own default context for HTTP/1.1.
+    context.set_alpn_protocols(["http/1.1"])
+    if context.post_handshake_auth is not None:
+        context.post_handshake_auth = True
+    return context
+
+
+def http(url, headers, timeout, context=None):
     end = time.monotonic() + timeout
-    opener = build_opener(NoRedirect(), ProxyHandler({}))
+    opener = build_opener(NoRedirect(), ProxyHandler({}), *([HTTPSHandler(context=context)] if context else []))
     try:
         response = opener.open(Request(url, headers=headers), timeout=timeout)
     except HTTPError as error:
@@ -371,7 +441,10 @@ def decode(kind, endpoint, body):
     raise ValueError("unsupported metadata response")
 
 
-def read(kind, key, endpoint, now, timeout):
+def read(kind, key, endpoint, now, timeout, trust=None):
+    """One metadata read. ``trust`` is the https_context() prepared for this request: the
+    context itself, None for the default trust, or the BundleError that refused it. The
+    bundle file is never re-read here."""
     url = URLS[kind][endpoint]
     if endpoint == "costs":
         url += "?" + urlencode({"start_time": int(now-86400), "limit": 1})
@@ -386,7 +459,9 @@ def read(kind, key, endpoint, now, timeout):
     attempt = {"attempt_at": timestamp(now), "status": None, "reason": None, "retry_at": None}
     fields, account = {}, None
     try:
-        status, body, response_headers = http(url, headers, timeout)
+        if isinstance(trust, BundleError):
+            raise trust  # The preparation refused this request before it was sent.
+        status, body, response_headers = http(url, headers, timeout, trust)
         response_headers = response_headers or {}
         retry = response_headers.get("retry-after")
         attempt["status"] = status
@@ -415,10 +490,13 @@ def read(kind, key, endpoint, now, timeout):
             attempt["reason"] = reason
             if status == 429:
                 attempt["retry_at"] = retry_at(retry, now + (time.monotonic() - started))
+    except BundleError as error:
+        attempt["reason"] = error.reason  # Nothing was sent.
     except TimeoutError:
         attempt["reason"] = "request_timeout"
     except URLError as error:
-        attempt["reason"] = "request_timeout" if isinstance(error.reason, TimeoutError) else "unreachable"
+        attempt["reason"] = ("request_timeout" if isinstance(error.reason, TimeoutError) else
+                             "tls_untrusted" if isinstance(error.reason, ssl.SSLCertVerificationError) else "unreachable")
     except OSError:
         attempt["reason"] = "unreachable"
     except HTTPException:
