@@ -1,0 +1,20 @@
+{
+  "category": [
+    "documents"
+  ],
+  "description": "Ask Ouroboros to draft or revise a presentation, then edit the same slides yourself inside Ouroboros. Hand edits are protected from agent changes. Download a portable Slides file to keep editing, or export a PowerPoint copy.",
+  "digest": "c9f8f3a4ca7e2c18305a93bd8c42342c78309a15d682b7acac3fbe2b33486299",
+  "name": "slides",
+  "owner": "ouroboros-agent",
+  "pitch": "Draft a presentation in chat and edit it in Slides",
+  "schema_version": 2,
+  "source": {
+    "kind": "hosted",
+    "path": "skills/slides"
+  },
+  "title": "Slides",
+  "type": "extension",
+  "version": "0.1.0",
+  "when_to_use": "Create, edit, review or present slides inside Ouroboros. Use it to place a task's image on a slide, export to PPTX, or preview a PPTX before importing a new deck.",
+  "withdrawn": null
+}

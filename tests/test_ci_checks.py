@@ -111,7 +111,7 @@ class SelectionTests(unittest.TestCase):
             'anime_studio': {'anime-studio'}, 'provider_keys': {'provider-keys'}, 'whisper-voice': {'whisper-voice'},
             'amberkeep': {'amberkeep'}, 'a2a': {'a2a'},
             'table_tools': {'table-tools'}, 'confluence': {'confluence'},
-            'telephony': {'telephony'},
+            'telephony': {'telephony'}, 'slides': {'widgets'},
         }
         for skill, expected in consumers.items():
             with self.subTest(skill=skill):
@@ -147,6 +147,12 @@ class SelectionTests(unittest.TestCase):
             with self.subTest(event=event), patch.object(ci, 'refresh_legacy_entries') as refresh:
                 self.assertEqual(set(ci.prepare(Path('/synthetic'), event, {})), set(ci.SUITES))
                 refresh.assert_called_once_with(Path('/synthetic'), None)
+
+    def test_slides_uses_the_existing_pinned_widgets_job(self):
+        widgets = ci.SUITES['widgets']
+        self.assertEqual(widgets['core_env'], 'OUROBOROS_THEME_CORE_ROOT')
+        self.assertIn('tests/slides', widgets['tests'])
+        self.assertEqual(ci.selected_suites({'tests/slides/test_editor_browser.py'}), ['widgets'])
 
     def test_git_diff_includes_both_sides_of_a_cross_skill_rename(self):
         with tempfile.TemporaryDirectory(prefix='hub-paths-') as tmp:
