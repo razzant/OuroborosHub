@@ -1,7 +1,7 @@
 ---
 name: calendar
 description: Единый календарь владельца — локальные календари, CalDAV (включая Яндекс) и Google (личный или одобренный IT OAuth-клиент); события, повторения, доступ, связанные копии, свободные окна, напоминания и виджет День/Неделя.
-version: 2.1.1
+version: 2.1.2
 type: extension
 runtime: python3
 entry: plugin.py
