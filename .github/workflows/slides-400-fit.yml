@@ -1,0 +1,107 @@
+name: Slides 400 paired fit diagnostic
+
+on:
+  push:
+    branches: [qa/slides-400-fit]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  HUB_BASE: c7becd6030ee6d1d28364a77d147be15b6e83b53
+  CORE_SHA: d945f07d341d8c43b319e35af09d8fea3704f762
+
+jobs:
+  paired-fit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: razzant/ouroboros
+          ref: ${{ env.CORE_SHA }}
+          path: core
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Verify paired inputs
+        run: |
+          (. /etc/os-release; test "$ID:$VERSION_ID" = ubuntu:26.04)
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C core rev-parse HEAD)" = "$CORE_SHA"
+          git merge-base --is-ancestor "$HUB_BASE" "$GITHUB_SHA"
+          git diff --quiet "$HUB_BASE" "$GITHUB_SHA" -- . \
+            ':(exclude,top)tests/slides/test_editor_browser.py' \
+            ':(exclude,top)original-fit-diagnostics.patch' \
+            ':(exclude,top).github/workflows/slides-400-fit.yml'
+          evidence="$RUNNER_TEMP/slides-fit-evidence"
+          mkdir -p "$evidence"
+          sha256sum -c <<'HASHES'
+          a630e4a57c11b8bb13224b003253c7bb6b65117d7cc33c969e52c9429efe7504  tests/slides/test_editor_browser.py
+          cf3a661174ac1130dc3c3c177104ef011742c41296bf85f83974d6b2a2f6f1de  original-fit-diagnostics.patch
+          HASHES
+          printf 'hub_base %s\nqa_head %s\ncore %s\n' \
+            "$HUB_BASE" "$GITHUB_SHA" "$CORE_SHA" > "$evidence/inputs.txt"
+          sha256sum tests/slides/test_editor_browser.py original-fit-diagnostics.patch >> "$evidence/inputs.txt"
+
+      - name: Install the catalog widgets dependencies
+        run: |
+          python -m pip install --no-cache-dir -r core/requirements.txt PyYAML pytest
+          python -m playwright install --with-deps chromium webkit
+
+      - name: Run original and revised tests on the same runner
+        env:
+          OUROBOROS_THEME_CORE_ROOT: ${{ github.workspace }}/core
+          PYTHONPATH: ${{ github.workspace }}/core
+        run: |
+          file=tests/slides/test_editor_browser.py
+          node="$file::test_selected_text_fit_is_advisory"
+          result=0
+          for phase in original revised; do
+            out="$RUNNER_TEMP/slides-fit-evidence/$phase"
+            scratch="$RUNNER_TEMP/slides-fit-$phase"
+            mkdir -p "$out"
+            if [[ "$phase" == original ]]; then
+              if ! git show "$HUB_BASE:$file" > "$file" ||
+                 ! git apply --include="$file" original-fit-diagnostics.patch; then
+                echo "::error::Could not prepare the original diagnostic test"
+                result=1
+                continue
+              fi
+            else
+              git restore --source="$GITHUB_SHA" --worktree -- "$file"
+            fi
+            sha256sum "$file" > "$out/test.sha256"
+            rc=0
+            python -B -m pytest -q -rs -p no:cacheprovider -o addopts= -n 0 \
+              --basetemp="$scratch" --junitxml="$out/junit.xml" \
+              "$node[chromium]" "$node[webkit]" || rc=$?
+            printf 'pytest_exit=%s\n' "$rc" > "$out/status.txt"
+            if [[ "$rc" != 0 ]]; then result=1; fi
+            if [[ -d "$scratch" ]]; then
+              find "$scratch" -mindepth 2 -maxdepth 2 -type f \
+                \( -name '*-original-fit.json' -o -name '*-original-fit.png' \
+                -o -name '*-text-fit-*.json' -o -name '*-text-fit-*.png' \
+                -o -name '*-slide1.xml' \) -exec cp -t "$out" -- {} +
+            fi
+          done
+          exit "$result"
+
+      - name: Upload focused evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: slides-400-fit-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/slides-fit-evidence
+          retention-days: 3

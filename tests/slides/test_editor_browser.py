@@ -340,11 +340,14 @@ def test_selected_text_fit_is_advisory(slides_host, tmp_path, engine):
     from playwright.sync_api import expect, sync_playwright
 
     url, tool = slides_host
+    # Leave room around a single line without relying on Georgia being installed
+    # or on the ascent/descent of a top-aligned font at the clipping edge.
+    # A generic monospace face makes the suffix wrap with room to spare.
     headline = {"type": "text", "x": 120, "y": 214, "w": 820, "h": 132,
-                "style": {"font": "Georgia, serif", "size": 96, "color": "#F0EBE1"},
+                "style": {"font": "monospace", "valign": "middle", "size": 96, "color": "#F0EBE1"},
                 "runs": [{"text": "Восход Земли"}]}
-    caption = {**slide_text("Аполлон-8 · декабрь 1968"), "x": 120, "y": 400, "w": 1500,
-               "style": {"size": 48, "color": "#F0EBE1"}}
+    caption = {**slide_text("Аполлон-8 · декабрь 1968"), "x": 120, "y": 530, "w": 1500,
+               "style": {"font": "monospace", "size": 32, "color": "#F0EBE1"}}
     deck = tool("create", title="Земля над Луной · Аполлон-8",
                 slides=[{"background": "#101216", "elements": [headline, caption]}])
     assert deck["ok"], deck
@@ -356,6 +359,22 @@ def test_selected_text_fit_is_advisory(slides_host, tmp_path, engine):
         result = tool("read", document_id=deck_id)
         assert result["ok"], result
         return result["slides"][0]["elements"][0]
+
+    def canvas_layout(box, phase, *, lines, fits):
+        # Measure the painted stage, not the inspector's hidden Range probe.
+        # Leave a margin in both directions so rounding cannot decide the case.
+        layout = box.evaluate("""box => {
+            const runs = box.querySelector('.sl-text-runs'), css = getComputedStyle(runs);
+            return {boxHeight: box.clientHeight, boxWidth: box.clientWidth,
+                    textHeight: runs.offsetHeight, textWidth: runs.scrollWidth,
+                    lineHeight: parseFloat(css.lineHeight), font: css.fontFamily};
+        }""")
+        (tmp_path / f"{engine}-text-fit-{phase}.json").write_text(json.dumps(layout), encoding="utf-8")
+        assert layout["textHeight"] == pytest.approx(lines * layout["lineHeight"], abs=1), layout
+        assert layout["textWidth"] <= layout["boxWidth"], layout
+        clearance = layout["boxHeight"] - layout["textHeight"]
+        assert (clearance >= 12 if fits else clearance <= -12), layout
+        return layout
 
     with sync_playwright() as pw:
         browser = launch_editor_browser(pw, engine, tmp_path)
@@ -375,17 +394,21 @@ def test_selected_text_fit_is_advisory(slides_host, tmp_path, engine):
             saved = frame.locator(".sl-save-state")
             warning = frame.get_by_text("Text does not fit this box.", exact=False)
             expect(field).to_be_focused()
-            expect(warning).to_be_hidden()
+            expect(field).to_have_value(headline["runs"][0]["text"])
+            layout = canvas_layout(box, "initial", lines=1, fits=True)
+            page.screenshot(path=str(tmp_path / f"{engine}-text-fit-initial.png"))
+            expect(warning, f"Fitting title on stage: {layout}").to_be_hidden()
             original = saved_headline()
             field.press("End")
             page.keyboard.insert_text(" · 1968")
             expect(field).to_have_value(full_text)
             expect(box).to_have_text(full_text)
             expect(saved).to_have_text("Saved")
-            assert box.evaluate("box => box.querySelector('.sl-text-runs').offsetHeight > box.clientHeight")
-            assert saved_headline() == {**original, "runs": [{"text": full_text}], "guard": ["runs"]}
+            layout = canvas_layout(box, "edited", lines=2, fits=False)
+            edited = {**original, "runs": [{"text": full_text}], "guard": ["runs"]}
+            assert saved_headline() == edited
             page.screenshot(path=str(tmp_path / f"{engine}-text-fit-edited.png"))
-            expect(warning).to_be_visible(timeout=2500)
+            expect(warning, f"Clipped title on stage: {layout}").to_be_visible(timeout=2500)
             expect(warning).to_be_in_viewport(ratio=1)
             expect(warning).to_have_attribute("role", "status")
             expect(field).to_have_accessible_description("Text does not fit this box. Resize it in Placement or shorten the text.")
@@ -396,7 +419,9 @@ def test_selected_text_fit_is_advisory(slides_host, tmp_path, engine):
             expect(warning).to_be_visible()
             picker = frame.get_by_label("Select an object or slide")
             picker.select_option(other_id)
-            expect(warning).to_be_hidden()
+            caption_box = canvas.locator(f'[data-element-id="{other_id}"]')
+            layout = canvas_layout(caption_box, "top-aligned-caption", lines=1, fits=True)
+            expect(warning, f"Fitting top-aligned caption: {layout}").to_be_hidden()
             picker.select_option(object_id)
             expect(warning).to_be_visible()
             assert_inspector_fits(frame)
@@ -422,18 +447,22 @@ def test_selected_text_fit_is_advisory(slides_host, tmp_path, engine):
             height.fill("270")
             height.press("Tab")
             expect(saved).to_have_text("Saved")
-            expect(warning).to_be_hidden()
-            assert saved_headline()["h"] == 270 and saved_headline()["runs"] == [{"text": full_text}]
+            layout = canvas_layout(box, "resized", lines=2, fits=True)
+            expect(warning, f"Fitting title after resize: {layout}").to_be_hidden()
+            assert saved_headline() == {**edited, "h": 270, "guard": ["h", "runs"]}
             frame.get_by_role("button", name="Undo", exact=True).click()
-            expect(warning).to_be_visible()
-            assert saved_headline()["h"] == 132
+            expect(saved).to_have_text("Saved")
+            layout = canvas_layout(box, "undone", lines=2, fits=False)
+            expect(warning, f"Clipped title after undo: {layout}").to_be_visible()
+            assert saved_headline() == edited
             frame.get_by_text("Font & alignment", exact=True).click()
             size = frame.get_by_label("Size", exact=True)
             size.fill("56")
             field.focus()
             expect(saved).to_have_text("Saved")
-            expect(warning).to_be_hidden()
-            assert saved_headline()["style"]["size"] == 56
+            layout = canvas_layout(box, "smaller-font", lines=1, fits=True)
+            expect(warning, f"Fitting title after font change: {layout}").to_be_hidden()
+            assert saved_headline() == {**edited, "style": {**edited["style"], "size": 56}, "guard": ["runs", "style"]}
             expect(field).to_have_value(full_text)
             frame.get_by_text("Font & alignment", exact=True).click()
             frame.get_by_text("Placement", exact=True).click()

@@ -1,0 +1,35 @@
+--- a/tests/slides/test_editor_browser.py
++++ b/tests/slides/test_editor_browser.py
+@@ -375,7 +375,31 @@
+             saved = frame.locator(".sl-save-state")
+             warning = frame.get_by_text("Text does not fit this box.", exact=False)
+             expect(field).to_be_focused()
+-            expect(warning).to_be_hidden()
++            metrics = box.evaluate(r"""box => {
++                const art = box.querySelector('.sl-art'), runs = art.querySelector('.sl-text-runs');
++                const bounds = art.getBoundingClientRect(), style = getComputedStyle(runs);
++                const x = bounds.width / art.clientWidth, y = bounds.height / art.clientHeight;
++                const range = document.createRange();
++                return {text: runs.textContent, fontFamily: style.fontFamily, fontSize: style.fontSize,
++                        lineHeight: style.lineHeight, align: getComputedStyle(art).justifyContent,
++                        box: [art.clientWidth, art.clientHeight],
++                        textBox: [runs.scrollWidth, runs.offsetHeight],
++                        lineCount: Math.round(runs.offsetHeight / parseFloat(style.lineHeight)),
++                        wordRects: Array.from(runs.children).flatMap(span => {
++                            const text = span.firstChild;
++                            return Array.from(text.data.matchAll(/\S+/gu)).map(word => {
++                                range.setStart(text, word.index);
++                                range.setEnd(text, word.index + word[0].length);
++                                return [word[0], Array.from(range.getClientRects(), rect => ({
++                                    left: (rect.left - bounds.left) / x, right: (rect.right - bounds.left) / x,
++                                    top: (rect.top - bounds.top) / y, bottom: (rect.bottom - bounds.top) / y,
++                                }))];
++                            });
++                        })};
++            }""")
++            (tmp_path / f"{engine}-original-fit.json").write_text(json.dumps(metrics), encoding="utf-8")
++            page.screenshot(path=str(tmp_path / f"{engine}-original-fit.png"))
++            expect(warning, f"Original top-aligned title: {metrics}").to_be_hidden()
+             original = saved_headline()
+             field.press("End")
+             page.keyboard.insert_text(" · 1968")
