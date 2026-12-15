@@ -1,7 +1,7 @@
 {
   "description": "Official Ouroboros skills catalog.",
   "name": "OuroborosHub",
-  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/3af79b1b03e4756512b8d1474655c7b26153172a",
+  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/0b66db2f3a411d793b5a8adc2c902c76d7563b35",
   "schema_version": 1,
   "skills": [
     {
@@ -3303,40 +3303,40 @@
       "files": [
         {
           "path": "SKILL.md",
-          "sha256": "a25cd9b7ce0715dea5ea80c12938d1d5755c88922eaf79cb0254dcf3282ce270",
-          "size": 3843
+          "sha256": "d791a4bb2a95c1f24a3637414a687c461e8504500393b95128b1841e013453f7",
+          "size": 4654
         },
         {
           "path": "keys_adapters.py",
-          "sha256": "fb2212a5d3e749bfb04d58f340bd17d247dfd93f5ff97af93bf6a364384691bf",
-          "size": 21322
+          "sha256": "36bae8eb913621042123e4b82acd5c7cbeddcc5d521296f4d9d2739ea6ad03e8",
+          "size": 25056
         },
         {
           "path": "keys_settings.py",
-          "sha256": "cac7bc345cb7b9d6e9131395ee0e112000c13fd2a13539ff242061dcaec1a103",
-          "size": 8871
+          "sha256": "185acce9d561bfc5227ec798b58c2f8960f808eb56052e8f74b2f482969a9024",
+          "size": 9397
         },
         {
           "path": "keys_snapshot.py",
-          "sha256": "6b9578d1856cceaeadbd83d317fcd4127968e70213cda95dd6d98a96f2ab1697",
-          "size": 12644
+          "sha256": "cdf5f6dd7431cb193821f3802017cc3526c33bdf57614f0756d716d7e125c81f",
+          "size": 13016
         },
         {
           "path": "plugin.py",
-          "sha256": "132d7a933373bde213681e1c52cc036c5bd9740df5ee6c9f14db8bddad2f528e",
-          "size": 10889
+          "sha256": "9cd221052262c0cfe08807c05d82e7d8c88d359b1491b23c81f4a9c1c9272b68",
+          "size": 12003
         },
         {
           "path": "widget.js",
-          "sha256": "f4469ab4cf5b07aa6ce30ee44a5d194bd6beb083100b46bc69a078bf6497d044",
-          "size": 54015
+          "sha256": "cfdea7f6ac0dcf80f2f5e00d2d0e20e7090bf0248b4dee17ce746804495249db",
+          "size": 54590
         }
       ],
       "name": "provider_keys",
       "slug": "provider_keys",
       "title": "Provider keys",
       "type": "extension",
-      "version": "1.0.3",
+      "version": "1.0.4",
       "when_to_use": "Open Widgets to compare balances and spending limits for configured API connections."
     },
     {
