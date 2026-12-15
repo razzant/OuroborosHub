@@ -1,7 +1,7 @@
 {
   "description": "Official Ouroboros skills catalog.",
   "name": "OuroborosHub",
-  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/54fbf808ff2fb0d87c9e41fb36cb4078eedb18da",
+  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/f00d9d329d240dd2305162341d8934e43b80b0df",
   "schema_version": 1,
   "skills": [
     {
@@ -4023,6 +4023,102 @@
       "type": "extension",
       "version": "1.13.1",
       "when_to_use": "User wants Ouroboros to receive Slack messages or files, reply in Slack conversations and threads, or send proactive Slack text messages."
+    },
+    {
+      "description": "Ask Ouroboros to draft or revise a presentation, then edit the same slides yourself inside Ouroboros. Hand edits are protected from agent changes. Download a portable Slides file to keep editing, or export a PowerPoint copy.",
+      "files": [
+        {
+          "path": "FORMAT.md",
+          "sha256": "5f3a289a1dceb50a0764c37e9d9b5d711dd3997591a98c0fa070405963555698",
+          "size": 25772
+        },
+        {
+          "path": "SKILL.md",
+          "sha256": "e8d82ff920f0038962ba3ff7e3f829ab2dab78cd774aa1808383268450459c6c",
+          "size": 8965
+        },
+        {
+          "path": "canvas.js",
+          "sha256": "b44d33bc236ac42d66cc164e29a0a55e8f1c4d76989ceefc021071fac1550c8e",
+          "size": 16443
+        },
+        {
+          "path": "client.js",
+          "sha256": "a371e7c148509960d0dab928def0fc3c737d89c12ab86d00f01f9f2e7876a2a5",
+          "size": 10853
+        },
+        {
+          "path": "document.py",
+          "sha256": "53af47bf0e5ed67a00d84a0fa840a455b55f6afbbf41c521be0fd6af7a073b6d",
+          "size": 34945
+        },
+        {
+          "path": "files.py",
+          "sha256": "cf445fcc7af83c4c279cba8e2cebcde11b14a248eaff22473cbe96d61cb4ecfd",
+          "size": 22335
+        },
+        {
+          "path": "plugin.py",
+          "sha256": "a8776e2c797e749cf14fe9a6eec7a7a6fcadf6f0e0e27d0a0591d7152354b328",
+          "size": 18656
+        },
+        {
+          "path": "pptx_common.py",
+          "sha256": "ce8801d0f7caf4d247ec20db0cf6b683429007ceb800e4293d92f3adc84698fc",
+          "size": 13105
+        },
+        {
+          "path": "pptx_export.py",
+          "sha256": "84b98260ffc38a8785adcc20d9b4accce2629980e96762d88907dd6e0f4955c9",
+          "size": 20421
+        },
+        {
+          "path": "pptx_import.py",
+          "sha256": "9a75e07fa21f6450741ab0f533e30be9258e510eaa189d7f187439494564a4b5",
+          "size": 48040
+        },
+        {
+          "path": "pptx_io.py",
+          "sha256": "2bdd60220f45376d0297eb3077d8a2e7aa2bff3d7ed33224173843a1094937f8",
+          "size": 589
+        },
+        {
+          "path": "pptx_theme.py",
+          "sha256": "fe770f1bae12127c44b688f3a06555ca56771cec73913508c3be36651625089e",
+          "size": 2178
+        },
+        {
+          "path": "slides.css",
+          "sha256": "181ce4b040ed408d2e3cf304801e75cfdab913a18055c5dd35f5ec0d70dc8cda",
+          "size": 20258
+        },
+        {
+          "path": "store.py",
+          "sha256": "a97ed95e1b6a0beb04f1a9591684d8cb9a5104d57e744dd08e5a2544ffb8f64c",
+          "size": 36292
+        },
+        {
+          "path": "text.js",
+          "sha256": "1fe201c0ebb9204fb2c13904986c846b58daa42a5167d53a57a63ea3259104b9",
+          "size": 8757
+        },
+        {
+          "path": "view.js",
+          "sha256": "4b01b549fa82476ec62c2b06e502d9b2c6f24f7287e9d3adf871db24e1eda023",
+          "size": 43489
+        },
+        {
+          "path": "widget.js",
+          "sha256": "8869595df304780c7b9ca417e65a90b694e83336d4cea73ec2557c7af1ec2525",
+          "size": 50742
+        }
+      ],
+      "name": "slides",
+      "slug": "slides",
+      "title": "Slides",
+      "type": "extension",
+      "version": "0.1.0",
+      "when_to_use": "Create, edit, review or present slides inside Ouroboros. Use it to place a task's image on a slide, export to PPTX, or preview a PPTX before importing a new deck."
     },
     {
       "description": "Personal lists in one skill-local store: a free group tree, verbatim entries captured from clear owner intent in chat, completion, moves and an undoable trash, a read-only subtree selection, checksummed export/restore with typed refusals for a missing store, and a four-column kanban widget with tags, expandable cards and a separate task archive. No network, purchases or reminders.",
