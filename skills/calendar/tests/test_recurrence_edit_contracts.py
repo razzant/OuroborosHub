@@ -41,6 +41,8 @@ def test_interval_validation_and_bounded_progress(tmp_path,monkeypatch,interval)
                 raise ReviewSafetyStop('review instrumentation stopped underlying iterator after eight emissions')
             yield value
     monkeypatch.setattr(rrule,'_iter',bounded_iter)
+    # The reminder planner expands occurrences up to eight days past its clock; a wall clock near this series' date would push the real expansion past the eight-emission guard.
+    monkeypatch.setattr(tools.rem,'now_utc',lambda:datetime(2026,12,10,9,0,tzinfo=timezone.utc))
     ctx=context(tmp_path)
     result=json.loads(tools.cal_create(ctx,title='Interval probe',start=start,rrule=text,confirm=True))
     failed={}
