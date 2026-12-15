@@ -1,7 +1,7 @@
 {
   "description": "Official Ouroboros skills catalog.",
   "name": "OuroborosHub",
-  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/0b66db2f3a411d793b5a8adc2c902c76d7563b35",
+  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/54fbf808ff2fb0d87c9e41fb36cb4078eedb18da",
   "schema_version": 1,
   "skills": [
     {
@@ -557,7 +557,7 @@
       "files": [
         {
           "path": "SKILL.md",
-          "sha256": "f1f11552897fbfdbdba0d3477f74c22198a86e61babee08305eaeeb8cf9941a7",
+          "sha256": "831ba3ccd534b932e792c4c4d88c85d9e47c04661317ce3914c17872c69d5a82",
           "size": 71268
         },
         {
@@ -897,8 +897,8 @@
         },
         {
           "path": "tests/test_recurrence_edit_contracts.py",
-          "sha256": "ca4a1ecf504aec4e6f41babf8c40591f1676288430dd033b59467f9ec9d8ad1c",
-          "size": 49844
+          "sha256": "1d1f83d0f69620f3448716e6874d8b234eca3cb9c6b23153987f9a1da5b7933f",
+          "size": 50118
         },
         {
           "path": "tests/test_recurrence_intake.py",
@@ -974,7 +974,7 @@
       "name": "calendar",
       "slug": "calendar",
       "type": "extension",
-      "version": "2.1.1",
+      "version": "2.1.2",
       "when_to_use": "Владелец говорит «что у меня сегодня / завтра / на неделе», «поставь / создай / забей встречу, обед, тренировку на 16», «найди окно на час», «перенеси … на 17», «отмени …», «напомни о …», «покажи мою занятость в рабочем календаре», «обычно я завтракаю в 6:30» (служебное событие-распорядок), «подключи Яндекс / Google»."
     },
     {
