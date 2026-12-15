@@ -246,17 +246,28 @@ function textOverflows(box, element) {
     box.style.height = `${element.h}px`;
     paintText(box, element);
     const bounds = box.getBoundingClientRect();
+    const lines = box.firstElementChild;
+    const lineBounds = lines.getBoundingClientRect();
+    const top = bounds.top - 1, bottom = bounds.bottom + 1;
+    // A Range can extend past its line box because it reports font bounds.
+    // Check vertical clipping only on sides the laid-out block crosses.
+    const checkTop = lineBounds.top < top, checkBottom = lineBounds.bottom > bottom;
     const range = document.createRange();
-    for (const span of box.firstElementChild.children) {
+    for (const span of lines.children) {
         const text = span.firstChild;
         if (!text) continue;
+        const lineHeight = checkTop || checkBottom ? parseFloat(getComputedStyle(span).lineHeight) : 0;
         // Hanging whitespace at the edge does not cut off any text.
         for (const part of text.data.matchAll(/\S+/gu)) {
             range.setStart(text, part.index);
             range.setEnd(text, part.index + part[0].length);
             for (const rect of range.getClientRects()) {
-                if (rect.left < bounds.left - 1 || rect.right > bounds.right + 1 ||
-                    rect.top < bounds.top - 1 || rect.bottom > bounds.bottom + 1) return true;
+                if (rect.left < bounds.left - 1 || rect.right > bounds.right + 1) return true;
+                if (!checkTop && !checkBottom) continue;
+                // Blank lines can extend the block without clipping words.
+                // Remove negative half-leading per run before testing a word.
+                const inset = Math.max(0, (rect.height - lineHeight) / 2);
+                if ((checkTop && rect.top + inset < top) || (checkBottom && rect.bottom - inset > bottom)) return true;
             }
         }
     }
