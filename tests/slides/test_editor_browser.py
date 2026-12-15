@@ -333,6 +333,21 @@ def test_present_stays_inside_the_widget(slides_host, tmp_path, engine):
             browser.close()
 
 
+def stage_text_layout(box):
+    # Read the painted stage independently of the inspector's hidden probe.
+    return box.evaluate("""box => {
+        const art = box.querySelector('.sl-art'), runs = art.firstElementChild;
+        const outer = art.getBoundingClientRect(), block = runs.getBoundingClientRect();
+        const scale = outer.height / art.clientHeight;
+        return {boxHeight: art.clientHeight, boxWidth: art.clientWidth,
+                textHeight: runs.offsetHeight, textWidth: runs.scrollWidth,
+                lineHeight: parseFloat(getComputedStyle(runs).lineHeight),
+                font: getComputedStyle(runs).fontFamily, size: getComputedStyle(runs).fontSize,
+                top: (block.top - outer.top) / scale, bottom: (block.bottom - outer.bottom) / scale,
+                valign: getComputedStyle(art).justifyContent};
+    }""")
+
+
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_selected_text_fit_is_advisory(slides_host, tmp_path, engine):
     from xml.etree import ElementTree as ET
@@ -340,14 +355,11 @@ def test_selected_text_fit_is_advisory(slides_host, tmp_path, engine):
     from playwright.sync_api import expect, sync_playwright
 
     url, tool = slides_host
-    # Leave room around a single line without relying on Georgia being installed
-    # or on the ascent/descent of a top-aligned font at the clipping edge.
-    # A generic monospace face makes the suffix wrap with room to spare.
     headline = {"type": "text", "x": 120, "y": 214, "w": 820, "h": 132,
-                "style": {"font": "monospace", "valign": "middle", "size": 96, "color": "#F0EBE1"},
+                "style": {"font": "Georgia, serif", "size": 96, "color": "#F0EBE1"},
                 "runs": [{"text": "Восход Земли"}]}
-    caption = {**slide_text("Аполлон-8 · декабрь 1968"), "x": 120, "y": 530, "w": 1500,
-               "style": {"font": "monospace", "size": 32, "color": "#F0EBE1"}}
+    caption = {**slide_text("Аполлон-8 · декабрь 1968"), "x": 120, "y": 400, "w": 1500,
+               "style": {"size": 48, "color": "#F0EBE1"}}
     deck = tool("create", title="Земля над Луной · Аполлон-8",
                 slides=[{"background": "#101216", "elements": [headline, caption]}])
     assert deck["ok"], deck
@@ -360,20 +372,14 @@ def test_selected_text_fit_is_advisory(slides_host, tmp_path, engine):
         assert result["ok"], result
         return result["slides"][0]["elements"][0]
 
-    def canvas_layout(box, phase, *, lines, fits):
-        # Measure the painted stage, not the inspector's hidden Range probe.
-        # Leave a margin in both directions so rounding cannot decide the case.
-        layout = box.evaluate("""box => {
-            const runs = box.querySelector('.sl-text-runs'), css = getComputedStyle(runs);
-            return {boxHeight: box.clientHeight, boxWidth: box.clientWidth,
-                    textHeight: runs.offsetHeight, textWidth: runs.scrollWidth,
-                    lineHeight: parseFloat(css.lineHeight), font: css.fontFamily};
-        }""")
+    def canvas_layout(box, phase, *, width=820, height=132, size=96, lines, fits):
+        layout = stage_text_layout(box)
         (tmp_path / f"{engine}-text-fit-{phase}.json").write_text(json.dumps(layout), encoding="utf-8")
+        assert (layout["boxWidth"], layout["boxHeight"], layout["size"]) == (width, height, f"{size}px"), layout
+        assert layout["valign"] == "flex-start" and layout["top"] == pytest.approx(0, abs=1), layout
         assert layout["textHeight"] == pytest.approx(lines * layout["lineHeight"], abs=1), layout
         assert layout["textWidth"] <= layout["boxWidth"], layout
-        clearance = layout["boxHeight"] - layout["textHeight"]
-        assert (clearance >= 12 if fits else clearance <= -12), layout
+        assert (layout["bottom"] <= -12 if fits else layout["bottom"] >= 12), layout
         return layout
 
     with sync_playwright() as pw:
@@ -396,9 +402,11 @@ def test_selected_text_fit_is_advisory(slides_host, tmp_path, engine):
             expect(field).to_be_focused()
             expect(field).to_have_value(headline["runs"][0]["text"])
             layout = canvas_layout(box, "initial", lines=1, fits=True)
+            assert "Georgia" in layout["font"], layout
             page.screenshot(path=str(tmp_path / f"{engine}-text-fit-initial.png"))
             expect(warning, f"Fitting title on stage: {layout}").to_be_hidden()
             original = saved_headline()
+            assert original["style"]["valign"] == "top" and original["style"]["font"] == "Georgia, serif"
             field.press("End")
             page.keyboard.insert_text(" · 1968")
             expect(field).to_have_value(full_text)
@@ -420,7 +428,7 @@ def test_selected_text_fit_is_advisory(slides_host, tmp_path, engine):
             picker = frame.get_by_label("Select an object or slide")
             picker.select_option(other_id)
             caption_box = canvas.locator(f'[data-element-id="{other_id}"]')
-            layout = canvas_layout(caption_box, "top-aligned-caption", lines=1, fits=True)
+            layout = canvas_layout(caption_box, "top-aligned-caption", width=1500, height=190, size=48, lines=1, fits=True)
             expect(warning, f"Fitting top-aligned caption: {layout}").to_be_hidden()
             picker.select_option(object_id)
             expect(warning).to_be_visible()
@@ -447,27 +455,92 @@ def test_selected_text_fit_is_advisory(slides_host, tmp_path, engine):
             height.fill("270")
             height.press("Tab")
             expect(saved).to_have_text("Saved")
-            layout = canvas_layout(box, "resized", lines=2, fits=True)
+            layout = canvas_layout(box, "resized", height=270, lines=2, fits=True)
             expect(warning, f"Fitting title after resize: {layout}").to_be_hidden()
+            expect(height).to_have_value("270")
             assert saved_headline() == {**edited, "h": 270, "guard": ["h", "runs"]}
             frame.get_by_role("button", name="Undo", exact=True).click()
             expect(saved).to_have_text("Saved")
             layout = canvas_layout(box, "undone", lines=2, fits=False)
             expect(warning, f"Clipped title after undo: {layout}").to_be_visible()
+            expect(height).to_have_value("132")
             assert saved_headline() == edited
             frame.get_by_text("Font & alignment", exact=True).click()
             size = frame.get_by_label("Size", exact=True)
-            size.fill("56")
+            size.fill("48")
             field.focus()
             expect(saved).to_have_text("Saved")
-            layout = canvas_layout(box, "smaller-font", lines=1, fits=True)
+            layout = canvas_layout(box, "smaller-font", size=48, lines=1, fits=True)
             expect(warning, f"Fitting title after font change: {layout}").to_be_hidden()
-            assert saved_headline() == {**edited, "style": {**edited["style"], "size": 56}, "guard": ["runs", "style"]}
+            expect(size).to_have_value("48")
+            assert saved_headline() == {**edited, "style": {**edited["style"], "size": 48}, "guard": ["runs", "style"]}
             expect(field).to_have_value(full_text)
             frame.get_by_text("Font & alignment", exact=True).click()
             frame.get_by_text("Placement", exact=True).click()
             field.scroll_into_view_if_needed()
             page.screenshot(path=str(tmp_path / f"{engine}-text-fit-repaired.png"))
+            assert not any(faults), faults
+        finally:
+            browser.close()
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_selected_text_fit_checks_clipped_fragments(slides_host, tmp_path, engine):
+    from playwright.sync_api import expect, sync_playwright
+
+    url, tool = slides_host
+    # An oversized block of blank lines is not the same as cropped lettering.
+    # Use an independently known one-letter overflow for the width control.
+    mixed = [{"text": "Small "}, {"text": "BIG", "size": 96}]
+    cases = [
+        ("font metrics", [{"text": "Восход Земли"}], 820, 132, 96, "top", (False, False, False), False),
+        # pre-wrap may hang the trailing spaces beyond the edge, so their
+        # reported scroll width isn't an oracle for horizontal text clipping.
+        ("trailing blanks", [{"text": "  X                    \n\n "}], 240, 52, 36, "top", (False, True, None), False),
+        ("leading blanks", [{"text": " \n\nX"}], 240, 52, 36, "bottom", (True, False, False), False),
+        ("wide glyph", [{"text": "W"}], 24, 180, 96, "top", (False, False, True), True),
+        ("mixed top", mixed, 820, 66, 36, "top", (False, True, False), True),
+        ("mixed middle", mixed, 820, 66, 36, "middle", (True, True, False), True),
+        ("mixed bottom", mixed, 820, 66, 36, "bottom", (True, False, False), True),
+    ]
+    deck = tool("create", title="Text box clipping controls", slides=[{"elements": [{
+        "type": "text", "x": 120, "y": 214, "w": width, "h": height,
+        "style": {"font": "monospace", "size": size, "valign": valign}, "runs": runs,
+    }]} for _, runs, width, height, size, valign, _, _ in cases])
+    assert deck["ok"], deck
+
+    with sync_playwright() as pw:
+        browser = launch_editor_browser(pw, engine, tmp_path)
+        try:
+            page = editor_page(browser, url, viewport={"width": 722, "height": 850})
+            faults = observe_browser_faults(page)
+            page.goto(f"{url}/?placement=message")
+            frame = page.frame_locator("#mount iframe")
+            rail = frame.locator(".sl-rail")
+            picker = frame.get_by_label("Select an object or slide")
+            warning = frame.locator("#slides-text-fit")
+            for created, case in zip(deck["created"], cases, strict=True):
+                name, runs, width, height, size, _, clipped_sides, warns = case
+                slide_id, (object_id,) = created["slide_id"], created["element_ids"]
+                rail.locator(f'[data-slide-id="{slide_id}"]').click()
+                picker.select_option(object_id)
+                text = "".join(run["text"] for run in runs)
+                expect(frame.get_by_label("Slide text", exact=True)).to_have_value(text)
+                box = frame.locator(f'[data-surface="stage"] [data-element-id="{object_id}"]')
+                layout = stage_text_layout(box)
+                assert (layout["boxWidth"], layout["boxHeight"], layout["size"]) == (width, height, f"{size}px"), (name, layout)
+                above, below, wide = clipped_sides
+                # A comfortably crossing block is independent of Range font metrics.
+                for delta, crosses in [(-layout["top"], above), (layout["bottom"], below),
+                                       (layout["textWidth"] - width, wide)]:
+                    if crosses is not None:
+                        assert (delta >= 10 if crosses else delta <= 1), (name, layout)
+                if name == "font metrics":
+                    assert layout["textHeight"] == pytest.approx(layout["lineHeight"], abs=1), layout
+                if warns:
+                    expect(warning, f"{name}: {layout}").to_contain_text("Text does not fit this box.")
+                else:
+                    expect(warning, f"{name}: {layout}").to_have_text("")
             assert not any(faults), faults
         finally:
             browser.close()

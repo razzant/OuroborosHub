@@ -3,7 +3,7 @@
     "documents"
   ],
   "description": "Ask Ouroboros to draft or revise a presentation, then edit the same slides yourself inside Ouroboros. Hand edits are protected from agent changes. Download a portable Slides file to keep editing, or export a PowerPoint copy.",
-  "digest": "1e97f6617bc15155dfaca60fed3d95efacd988d43ba8b69bcdfbc916241e5293",
+  "digest": "c9f8f3a4ca7e2c18305a93bd8c42342c78309a15d682b7acac3fbe2b33486299",
   "name": "slides",
   "owner": "ouroboros-agent",
   "pitch": "Draft a presentation in chat and edit it in Slides",

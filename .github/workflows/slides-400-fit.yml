@@ -43,24 +43,26 @@ jobs:
           git merge-base --is-ancestor "$HUB_BASE" "$GITHUB_SHA"
           git diff --quiet "$HUB_BASE" "$GITHUB_SHA" -- . \
             ':(exclude,top)tests/slides/test_editor_browser.py' \
-            ':(exclude,top)original-fit-diagnostics.patch' \
+            ':(exclude,top)skills/slides/view.js' \
+            ':(exclude,top)entries/slides.json' \
             ':(exclude,top).github/workflows/slides-400-fit.yml'
           evidence="$RUNNER_TEMP/slides-fit-evidence"
           mkdir -p "$evidence"
           sha256sum -c <<'HASHES'
-          a630e4a57c11b8bb13224b003253c7bb6b65117d7cc33c969e52c9429efe7504  tests/slides/test_editor_browser.py
-          7a53ccbf98fba64c70bcd8ca758fb64143859fe1f33b5018cd612c69347c6226  original-fit-diagnostics.patch
+          2feada9f66217233427c5c0c35c2196b5ec1c6ae2b2e9aeb585fdaf188d443ed  tests/slides/test_editor_browser.py
+          4b01b549fa82476ec62c2b06e502d9b2c6f24f7287e9d3adf871db24e1eda023  skills/slides/view.js
+          0acfeec62ed3c3777050fe5d33673276821eb0f4270173f7908c0c4af46eb320  entries/slides.json
           HASHES
           printf 'hub_base %s\nqa_head %s\ncore %s\n' \
             "$HUB_BASE" "$GITHUB_SHA" "$CORE_SHA" > "$evidence/inputs.txt"
-          sha256sum tests/slides/test_editor_browser.py original-fit-diagnostics.patch >> "$evidence/inputs.txt"
+          sha256sum tests/slides/test_editor_browser.py skills/slides/view.js entries/slides.json >> "$evidence/inputs.txt"
 
       - name: Install the catalog widgets dependencies
         run: |
           python -m pip install --no-cache-dir -r core/requirements.txt PyYAML pytest
           python -m playwright install --with-deps chromium webkit
 
-      - name: Run original and revised tests on the same runner
+      - name: Compare original and corrected layout with identical browser tests
         env:
           OUROBOROS_THEME_CORE_ROOT: ${{ github.workspace }}/core
           PYTHONPATH: ${{ github.workspace }}/core
@@ -71,37 +73,42 @@ jobs:
             done
           fi
           file=tests/slides/test_editor_browser.py
-          node="$file::test_selected_text_fit_is_advisory"
-          result=0
+          view=skills/slides/view.js
           for phase in original revised; do
             out="$RUNNER_TEMP/slides-fit-evidence/$phase"
             scratch="$RUNNER_TEMP/slides-fit-$phase"
             mkdir -p "$out"
-            if [[ "$phase" == original ]]; then
-              if ! git show "$HUB_BASE:$file" > "$file" ||
-                 ! git apply --include="$file" original-fit-diagnostics.patch; then
-                echo "::error::Could not prepare the original diagnostic test"
-                result=1
-                continue
-              fi
-            else
-              git restore --source="$GITHUB_SHA" --worktree -- "$file"
-            fi
-            sha256sum "$file" > "$out/test.sha256"
+            ref="$HUB_BASE"
+            if [[ "$phase" == revised ]]; then ref="$GITHUB_SHA"; fi
+            git restore --source="$ref" --worktree -- "$view"
+            sha256sum "$file" "$view" > "$out/test.sha256"
             rc=0
             python -B -m pytest -q -rs -p no:cacheprovider -o addopts= -n 0 \
               --basetemp="$scratch" --junitxml="$out/junit.xml" \
-              "$node[chromium]" "$node[webkit]" || rc=$?
+              "$file::test_selected_text_fit_is_advisory" \
+              "$file::test_selected_text_fit_checks_clipped_fragments" || rc=$?
             printf 'pytest_exit=%s\n' "$rc" > "$out/status.txt"
-            if [[ "$rc" != 0 ]]; then result=1; fi
             if [[ -d "$scratch" ]]; then
               find "$scratch" -mindepth 2 -maxdepth 2 -type f \
-                \( -name '*-original-fit.json' -o -name '*-original-fit.png' \
-                -o -name '*-text-fit-*.json' -o -name '*-text-fit-*.png' \
-                -o -name '*-slide1.xml' \) -exec cp -t "$out" -- {} +
+                \( -name '*-text-fit-*.json' -o -name '*-text-fit-*.png' -o -name '*-slide1.xml' \) \
+                -exec cp -t "$out" -- {} +
             fi
           done
-          exit "$result"
+          python - "$RUNNER_TEMP/slides-fit-evidence" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          from pathlib import Path
+          for phase in ('original', 'revised'):
+              out = Path(sys.argv[1]) / phase
+              tests = list(ET.parse(out / 'junit.xml').iter('testcase'))
+              failures = [t.get('name') for t in tests if t.find('failure') is not None]
+              print(phase, len(tests), 'failed:', failures)
+              assert len(tests) == 4 and not any(t.find('skipped') is not None or t.find('error') is not None for t in tests)
+              if phase == 'original':
+                  assert 'test_selected_text_fit_is_advisory[webkit]' in failures
+                  assert (out / 'status.txt').read_text().strip() == 'pytest_exit=1'
+              else:
+                  assert not failures and (out / 'status.txt').read_text().strip() == 'pytest_exit=0'
+          PY
 
       - name: Upload focused evidence
         if: ${{ always() }}
