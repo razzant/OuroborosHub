@@ -47,14 +47,13 @@ SUITES = {
                          'tests': ['skills/cache_efficiency_snapshot', 'tests/test_cache_dashboard_browser.py'],
                          'dependencies': ['playwright==1.62.0'],
                          'env': {'CACHE_DASHBOARD_REQUIRE_RUNTIME': '1'}},
-    # The dashboard cards through the core's own module bridge and theme in Chromium and WebKit, and once through its
-    # historical pre-onTheme bridge (read with git show): catalog-check.yml gives this suite the pinned core with its
-    # history, its runtime and both browsers. The browser harnesses' lease host (tests/widget_lease_gateway.py) is
-    # checked against the core's lease controls here.
+    # Dashboard cards and Slides through the core's module bridge in Chromium and WebKit; dashboards also mount
+    # through the historical pre-onTheme bridge (git show). Includes the lease contract and Slides's backend and
+    # PPTX tests. catalog-check.yml supplies the pinned core, history, runtime and browsers.
     'widgets': {'skills': ['cache_efficiency_snapshot', 'claudexor_quotas', 'context-lens', 'memory-atlas',
-                           'token-usage', 'smart_lists', 'calendar', 'telegram-bot'],
+                           'token-usage', 'smart_lists', 'calendar', 'telegram-bot', 'slides'],
                 'tests': ['tests/test_widget_theme_contracts.py', 'tests/test_dashboard_theme_browser.py',
-                          'tests/test_widget_lease_gateway.py'],
+                          'tests/test_widget_lease_gateway.py', 'tests/slides'],
                 'shared': ['tests/fixtures/dashboard_theme_responses.json', 'tests/widget_lease_gateway.py'],
                 'core_env': 'OUROBOROS_THEME_CORE_ROOT'},
     # The quota widget's whole payload suite: its Node harnesses and its real Chromium and WebKit cases. catalog-check.yml

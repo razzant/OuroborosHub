@@ -19,11 +19,12 @@ DASHBOARDS = (
     "calendar",
     "slack-bridge",  # transport card, module widget.js
     "telegram-bot",  # transport card, module widget.js
+    "slides",
 )
-# memory-atlas is an ES module entry (render.entry_type: module) that only PluginAPI 2.1 hosts load, and every one of
-# them has the theme bridge: it keeps no legacy palette and is checked by the module test below, and in a real host
-# by tests/memory_atlas/test_widget_browser.py.
-CLASSIC = tuple(name for name in DASHBOARDS if name != "memory-atlas")
+# Native ESM widgets need the host's file lease and bridge. Their compatibility is also
+# exercised in test_widget_browser.py (Atlas) and test_editor_browser.py (Slides).
+MODULES = {"memory-atlas": ("app/main.js", "2.1"), "slides": ("widget.js", "2.0")}
+CLASSIC = tuple(name for name in DASHBOARDS if name not in MODULES)
 
 
 def test_dashboard_manifests_opt_into_host_appearance():
@@ -56,3 +57,13 @@ def test_module_entry_dashboard_follows_the_host_theme_only_through_the_bridge()
     assert re.search(r"dataset\.theme\s*=\s*theme === 'light' \? 'light' : 'dark'", entry)
     assert "__ouroWidgetOnDispose(() => { themeOff();" in entry
     assert re.search(r"data-theme\s*=\s*[\"']?light", (root / "app" / "atlas.css").read_text(encoding="utf-8"))
+
+
+def test_native_module_widgets_declare_their_module_entry():
+    for name, (entry, api) in MODULES.items():
+        root = ROOT / "skills" / name
+        skill = (root / "SKILL.md").read_text(encoding="utf-8")
+        plugin = (root / "plugin.py").read_text(encoding="utf-8")
+        assert f'plugin_api: "{api}"' in skill and "entry_type: module" in skill and f"entry: {entry}" in skill, name
+        assert '"entry_type": "module"' in plugin and f'"entry": "{entry}"' in plugin, name
+        assert (root / entry).is_file(), name

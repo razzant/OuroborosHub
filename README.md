@@ -436,16 +436,26 @@ through the core's manifest, contribution and icon validators.
 
 Module widgets can declare `render.appearance: host` and feature-detect
 `OuroborosWidget.onTheme`. Preserve state while applying Light/Dark, unsubscribe
-on disposal, and retain a usable palette on older hosts. The real-bridge
-browser suites require a local core checkout with git history, Playwright,
-Chromium and WebKit. CI gives the `widgets`, `calendar-skill`, `smart-lists` and
-`telegram-user-session` jobs the pinned core, its runtime and both browsers. The `slack-bridge` job
-checks out the same pinned core without installing its runtime: it installs the suite's own
-dependencies, Playwright 1.62.0, Chromium and WebKit. Only the dashboard suite (`widgets`) reads the
-core's history:
+on disposal, and keep a usable default palette on compatible hosts without the
+theme hook. The real-bridge browser suites need the core checkout pinned in
+[`catalog-check.yml`](.github/workflows/catalog-check.yml), Playwright, Chromium
+and WebKit. Only the dashboard browser test reads the core's Git history.
+The existing `widgets` CI job also runs `tests/slides`: backend and PPTX checks
+with pytest, plus browser tests using the core's bridge and a temporary Slides
+store. `python-pptx` is optional; install it to run the extra independent
+PowerPoint reader and writer checks. The `calendar-skill`, `smart-lists` and
+`telegram-user-session` jobs also install the pinned core's runtime and both
+browsers. The `slack-bridge` job uses the same core checkout, its own dependencies
+and Playwright 1.62.0. To run these suites locally on a test machine (add
+`--with-deps` to the Playwright install command on Linux):
 
 ```bash
-OUROBOROS_THEME_CORE_ROOT=/path/to/ouroboros python -m pytest -p no:cacheprovider -q tests/test_dashboard_theme_browser.py tests/test_calendar_host_browser.py tests/test_smart_lists_browser.py tests/test_telegram_participant_widget_browser.py \
+python -m pip install pytest -r /path/to/ouroboros/requirements.txt \
+  icalendar python-dateutil 'telethon>=1.45,<2' 'PySocks>=1.7.1'
+python -m playwright install chromium webkit
+OUROBOROS_THEME_CORE_ROOT=/path/to/ouroboros python -m pytest -p no:cacheprovider -q \
+  tests/slides tests/test_dashboard_theme_browser.py tests/test_calendar_host_browser.py \
+  tests/test_smart_lists_browser.py tests/test_telegram_participant_widget_browser.py \
   tests/test_slack_bridge_widget_browser.py
 ```
 
