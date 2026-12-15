@@ -385,6 +385,10 @@ Chrome (`chrome_browser`) keeps its tests outside the payload, in
 the exact npm packages `skills/chrome_browser/pins.json` records, named by `OUROBOROS_CHROME_NODE_MODULES`.
 Nothing there skips: without them, a run says what to install.
 
+Amberkeep can stage chosen Hermes skill files for adaptation alongside its existing memory transfer.
+See [the Hermes transfer guide](skills/amberkeep/references/hermes-transfer.md) for accepted input,
+selection, and review before activation. The `amberkeep` CI suite uses synthetic inputs offline.
+
 Memory Atlas keeps its tests outside the payload, in `tests/memory_atlas`. Most of them start one
 isolated Ouroboros from the core checkout named by `ATLAS_CORE`, which must provide PluginAPI 2.1
 `read_memory` (`ouroboros/memory_reader.py`) and the transfer contract (`source_author`, transfer metadata,

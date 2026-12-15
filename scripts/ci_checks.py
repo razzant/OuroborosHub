@@ -168,13 +168,11 @@ SUITES = {
     # The provider keys widget's issuer-binding regressions: purely synthetic settings and an
     # intercepted HTTP boundary keep the suite offline; it needs nothing beyond the interpreter.
     'provider-keys': {'skills': ['provider_keys'], 'tests': ['tests/test_provider_keys.py']},
-    # The Amberkeep regressions: invented Portable Memory packages built in the test,
-    # so the suite is offline and needs nothing beyond the interpreter. The reader's
-    # own test, the CLI's flow test and the offline export readers' test travel
-    # together, so every Amberkeep test runs in CI.
+    # Synthetic memory packages, exports and Hermes skills; no runtime or services.
     'amberkeep': {'skills': ['amberkeep'],
                   'tests': ['tests/test_amberkeep_portable.py', 'tests/test_amberkeep_flow.py',
-                            'tests/test_amberkeep_readers.py', 'tests/test_amberkeep_output.py']},
+                            'tests/test_amberkeep_readers.py', 'tests/test_amberkeep_output.py',
+                            'tests/test_amberkeep_hermes.py']},
     # Wiki client regressions and the offline Jira web-link flow against a stateful fake TWG CLI.
     'confluence': {'skills': ['confluence'], 'tests': ['skills/confluence/tests'], 'dependencies': ['httpx']},
     'table-tools': {'skills': ['table_tools'], 'tests': ['skills/table_tools/tests'],
