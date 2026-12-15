@@ -49,7 +49,7 @@ jobs:
           mkdir -p "$evidence"
           sha256sum -c <<'HASHES'
           a630e4a57c11b8bb13224b003253c7bb6b65117d7cc33c969e52c9429efe7504  tests/slides/test_editor_browser.py
-          cf3a661174ac1130dc3c3c177104ef011742c41296bf85f83974d6b2a2f6f1de  original-fit-diagnostics.patch
+          7a53ccbf98fba64c70bcd8ca758fb64143859fe1f33b5018cd612c69347c6226  original-fit-diagnostics.patch
           HASHES
           printf 'hub_base %s\nqa_head %s\ncore %s\n' \
             "$HUB_BASE" "$GITHUB_SHA" "$CORE_SHA" > "$evidence/inputs.txt"
@@ -65,6 +65,11 @@ jobs:
           OUROBOROS_THEME_CORE_ROOT: ${{ github.workspace }}/core
           PYTHONPATH: ${{ github.workspace }}/core
         run: |
+          if command -v fc-match >/dev/null; then
+            for family in Georgia serif monospace; do
+              fc-match "$family:lang=ru" || echo "No font match for $family"
+            done
+          fi
           file=tests/slides/test_editor_browser.py
           node="$file::test_selected_text_fit_is_advisory"
           result=0
