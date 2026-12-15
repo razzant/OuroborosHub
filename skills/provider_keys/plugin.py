@@ -17,6 +17,7 @@ class Board:
         self.lock = threading.RLock()
         self.pool = ThreadPoolExecutor(max_workers=PARALLEL, thread_name_prefix="provider-metadata")
         self.creds, self.absent, self.settings = [], [], {}
+        self.bundle = ""  # The extra certificate bundle path: held for requests, never published.
         self.ids, self.records, self.pending, self.order = {}, {}, {}, {}
         self.serial = 0
         self.closed = self.running = False
@@ -26,18 +27,18 @@ class Board:
 
     def sync(self):
         try:
-            creds, absent, settings, keys = inventory(self.api)
+            creds, absent, settings, keys, bundle = inventory(self.api)
         except (KeyError, TypeError, ValueError, OSError, RuntimeError, RecursionError):
-            creds, absent, settings, keys = [], [], {
+            creds, absent, settings, keys, bundle = [], [], {
                 "state": "settings_unreadable", "not_granted": [], "disabled": [],
-            }, {}
-        if (self.creds, self.absent, self.settings) == (creds, absent, settings):
+            }, {}, ""
+        if (self.creds, self.absent, self.settings, self.bundle) == (creds, absent, settings, bundle):
             return keys
         self.ids = {c.identity: self.ids.get(c.identity) or uuid.uuid4().hex for c in creds}
         valid = set(self.ids.values())
         self.records = {k: v for k, v in self.records.items() if k[0] in valid}
         self.order = {k: v for k, v in self.order.items() if k[0] in valid}
-        self.creds, self.absent, self.settings = creds, absent, settings
+        self.creds, self.absent, self.settings, self.bundle = creds, absent, settings, bundle
         self.dirty = True
         return keys
 
@@ -61,10 +62,27 @@ class Board:
             key = self.sync().get(cred.identity)
             if not key or self.ids.get(cred.identity) != ident[0]:
                 return None
-        remaining = deadline - time.monotonic()
-        if remaining > 0:
-            return adapters.read(cred.kind, key, ident[1], time.time(), min(8, remaining))
-        return None
+            bundle = self.bundle  # From the same read as the key.
+        if deadline - time.monotonic() <= 0:
+            return None
+        # The trust is built off the lock: its file read must never hold up a snapshot or
+        # a refresh. A bundle that refuses the request is carried to read() as its outcome.
+        try:
+            trust = adapters.https_context(bundle)
+        except adapters.BundleError as refused:
+            trust = refused
+        with self.lock:
+            # A snapshot can retire this job's ID while trust is being built, even
+            # if the same key is restored by the time we read settings again.
+            if self.closed:
+                return None
+            current_key = self.sync().get(cred.identity)
+            if current_key != key or self.ids.get(cred.identity) != ident[0] or self.bundle != bundle:
+                return None
+        remaining = deadline - time.monotonic()  # Monotonic, and after the preparation.
+        if remaining <= 0:
+            return None
+        return adapters.read(cred.kind, key, ident[1], time.time(), min(8, remaining), trust)
 
     def respond(self, reason, counts=None, skipped=None):
         outcome = {"reason": reason, **(counts or dict(succeeded=0, failed=0, deferred=0, retry_wait=0, unfinished=0))}
@@ -208,7 +226,7 @@ class Board:
         with self.lock:
             self.closed = True
             self.creds, self.absent, self.ids, self.records, self.order = [], [], {}, {}, {}
-            self.settings = {"state": "access_closed", "not_granted": [], "disabled": []}
+            self.settings, self.bundle = {"state": "access_closed", "not_granted": [], "disabled": []}, ""
             self.pool.shutdown(wait=False, cancel_futures=True)
             self.pending.clear()
 

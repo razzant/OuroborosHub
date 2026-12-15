@@ -14,6 +14,7 @@
     'use strict';
 
     var BASE = '/api/extensions/provider_keys/';
+    var BUNDLE_SETTING = 'OUROBOROS_EXTRA_CA_BUNDLE';  // the one file field among the granted settings
     var REQUEST_TIMEOUT_MS = 16000;
     var JOIN_TIMEOUT_MS = 14000;
     var JOIN_POLL_MS = 1000;
@@ -241,7 +242,8 @@
         costs: 'Organization costs', usage: 'Usage report', balance: 'Balance', rate_limits: 'Rate limits'
     };
     var ERROR_REASONS = { key_rejected: 1, api_key_invalid: 1, forbidden: 1, payment_required: 1, rate_limited: 1,
-        provider_error: 1, invalid_response: 1, request_timeout: 1, unreachable: 1 };
+        provider_error: 1, invalid_response: 1, request_timeout: 1, unreachable: 1, tls_untrusted: 1,
+        ca_bundle_unreadable: 1, ca_bundle_invalid: 1, ca_bundle_der: 1, ca_bundle_changed: 1 };
     var PHASE = { deferred: 'deferred to a later refresh', unfinished: 'did not finish within this refresh',
         not_attempted: 'not attempted yet', retry_wait: 'waiting to retry' };
     var RATE_LIMIT_WORDS = 'No rate-limit figures from the free metadata read';
@@ -458,14 +460,19 @@
             add(pk, callout('bad', rows0 ? 'Settings could not be read' : '', 'The widget cannot tell which keys are configured' + (rows0 ? '; the figures below are from earlier.' : '.')));
         }
         var denied = (settings.not_granted || []).filter(Boolean);
-        if (denied.length) {
-            add(pk, callout('', 'Grant ' + (denied.length === 1 ? 'this key' : 'these keys') + ' to the widget in Skills',
-                denied.length + (denied.length === 1 ? ' setting is' : ' settings are') + ' not readable by Provider keys: ' + denied.join(', ') + '.'));
+        var keys = denied.filter(function (s) { return s !== BUNDLE_SETTING; });
+        var bundleDenied = denied.indexOf(BUNDLE_SETTING) !== -1;
+        if (keys.length) {
+            add(pk, callout('', 'Grant ' + (keys.length === 1 ? 'this key' : 'these keys') + ' to the widget in Skills',
+                keys.length + (keys.length === 1 ? ' setting is' : ' settings are') + ' not readable by Provider keys: ' + keys.join(', ') + '.'));
+        }
+        if (bundleDenied) {
+            add(pk, callout('', '', "Provider keys can't read Extra certificate bundle. HTTPS uses the default certificates."));
         }
         var rows = snap.rows || [];
         var model = rows.filter(function (r) { return r.group !== 'other'; });
         var other = rows.filter(function (r) { return r.group === 'other'; });
-        if (!rows.length && settings.state === 'ok' && !denied.length) {
+        if (!rows.length && !keys.length && (settings.state === 'ok' || (settings.state === 'not_granted' && bundleDenied))) {
             add(pk, callout('', '', 'No readable keys are configured. Add a supported key in Settings → Accounts and keys.'));
         }
         var names = Object.create(null);
