@@ -1,4 +1,5 @@
 """Check each registered IMAP operation through the Host guard before dispatch and retry."""
+import imaplib
 from contextlib import contextmanager
 
 import pytest
@@ -21,6 +22,7 @@ class RecordingBox:
     @contextmanager
     def open(self, folder=None, *, readonly=True):
         self.sessions.append((folder, readonly))
+        self.untagged_responses = {"UIDVALIDITY": [b"7"], "UIDNEXT": [b"5"]} if folder else {}
         yield self
 
     def list(self, *args):
@@ -31,8 +33,10 @@ class RecordingBox:
             return "OK", [b'(\\Noselect) ' + self.delimiter + b' ""']
         return "OK", [b'() ' + self.delimiter + b' ' + args[1].encode("ascii")]
 
-    def response(self, key):
-        return key, [b"7" if key == "UIDVALIDITY" else b"5"]
+    # Use the stdlib's consuming reads against the simulated SELECT or EXAMINE replies.
+    debug = 0
+    response = imaplib.IMAP4.response
+    _untagged_response = imaplib.IMAP4._untagged_response
 
     def uid(self, *args):
         if args[0] == "FETCH":  # identity peek before a prepared write; never a write itself
@@ -44,6 +48,64 @@ class RecordingBox:
     def create(self, name):
         self.writes.append(("CREATE", name))
         return "OK", [b"done"]
+
+
+@pytest.mark.parametrize("prepared", [False, True], ids=["direct", "prepared"])
+@pytest.mark.parametrize(("action", "options", "command"), [
+    ("move", {"destination": "Archive"}, ("MOVE", "4", '"Archive"')),
+    ("copy", {"destination": "Archive"}, ("COPY", "4", '"Archive"')),
+    ("flags", {"flags": [r"\Seen"]}, ("STORE", "4", "+FLAGS.SILENT", r"(\Seen)")),
+])
+def test_mailbox_write_consumes_selected_metadata_once(action, options, command, prepared):
+    box = RecordingBox()
+    client = MailClient({})
+    client.imap = box.open
+    targets = []
+
+    assert client.mailbox(action=action, uid=4, uidvalidity=7, **options,
+                          prepare_targets=targets.append if prepared else None) == {
+        "ok": True, "uid": 4, "uidvalidity": 7,
+    }
+    assert box.sessions == [("INBOX", action == "copy")]
+    assert box.untagged_responses == {}
+    assert len(targets) == int(prepared)
+    assert box.writes == [command]
+
+
+@pytest.mark.parametrize("prepared", [False, True], ids=["direct", "prepared"])
+@pytest.mark.parametrize(("uid", "uidvalidity"), [(4, 6), (None, 7), (0, 7), (-1, 7), ("bad", 7)])
+def test_mailbox_refuses_invalid_message_identity_before_preparation_or_write(uid, uidvalidity, prepared):
+    box = RecordingBox()
+    client = MailClient({})
+    client.imap = box.open
+
+    def unexpected(*args):
+        pytest.fail(f"Unexpected command or preparation: {args!r}")
+
+    box.uid = unexpected
+    with pytest.raises(ValueError):
+        client.mailbox(action="move", destination="Archive", uid=uid, uidvalidity=uidvalidity,
+                       prepare_targets=unexpected if prepared else None)
+
+
+def test_mailbox_preparation_can_return_needs_arguments_before_move():
+    box = RecordingBox()
+    client = MailClient({})
+    client.imap = box.open
+    needed = {"status": "needs_arguments"}
+
+    def prepare(targets):
+        assert targets == {
+            "destination": "Archive", "folder_names": ["INBOX"],
+            "message_conversation_id": "<imap-fixture@example.invalid>",
+            "message_thread_id": "<imap-fixture@example.invalid>",
+        }
+        assert not box.writes
+        return needed
+
+    assert client.mailbox(action="move", destination="Archive", uid=4, uidvalidity=7,
+                          prepare_targets=prepare) is needed
+    assert not box.writes
 
 
 def guarded_calls(tmp_path, monkeypatch, tool, scopes, *, delimiter=b'"/"', box=None):

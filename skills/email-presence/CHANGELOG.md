@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.11.1
+
+- Fix IMAP move, copy and flag changes (including mark read) after target
+  preparation. Validate the message against the selected folder's UIDVALIDITY
+  once and use that value in the result.
+
 ## 0.11.0
 
 - Hosts with service sign-in manage Gmail on the email-presence card, with a

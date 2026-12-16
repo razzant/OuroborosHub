@@ -514,12 +514,6 @@ class MailClient:
 
         with self.imap(None if action in {"list", "create"} else folder,
                        readonly=action not in {"move", "flags"}) as box:
-            if prepare_targets and action in {"copy", "move", "flags"}:
-                validity, _ = self.metadata(box)
-                if validity != int(uidvalidity or 0) or not uid or int(uid) < 1:
-                    raise ValueError("A current UID and UIDVALIDITY from search/read are required")
-                if needed := prepare([] if action == "copy" else [folder], self.identity_root(box, folder, uid)):
-                    return needed
             if action == "list":
                 rows = self._list_entries(self._ok(box.list(), "list"), "folder", strict=False)
                 return {"folders": [self.decode_folder(line.decode("utf-8", errors="replace")) for _m, _r, line in rows]}
@@ -528,9 +522,13 @@ class MailClient:
                     return needed
                 self._ok(box.create(self.folder_name(destination)), "create")
                 return {"ok": True}
+            # imaplib.response() consumes the selection replies; reuse this validity through dispatch.
             validity, _ = self.metadata(box)
             if validity != int(uidvalidity or 0) or not uid or int(uid) < 1:
                 raise ValueError("A current UID and UIDVALIDITY from search/read are required")
+            if prepare_targets and action in {"copy", "move", "flags"}:
+                if needed := prepare([] if action == "copy" else [folder], self.identity_root(box, folder, uid)):
+                    return needed
             if action in {"copy", "move"}:
                 if action == "move" and not any(
                     (cap.decode("ascii", errors="ignore") if isinstance(cap, bytes) else str(cap)).upper() == "MOVE"
