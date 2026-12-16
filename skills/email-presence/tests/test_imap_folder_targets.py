@@ -1,5 +1,6 @@
 """Check each registered IMAP operation through the Host guard before dispatch and retry."""
 import imaplib
+import re
 from contextlib import contextmanager
 
 import pytest
@@ -50,12 +51,15 @@ class RecordingBox:
         return "OK", [b"done"]
 
 
-@pytest.mark.parametrize("prepared", [False, True], ids=["direct", "prepared"])
-@pytest.mark.parametrize(("action", "options", "command"), [
+_MESSAGE_WRITES = [
     ("move", {"destination": "Archive"}, ("MOVE", "4", '"Archive"')),
     ("copy", {"destination": "Archive"}, ("COPY", "4", '"Archive"')),
     ("flags", {"flags": [r"\Seen"]}, ("STORE", "4", "+FLAGS.SILENT", r"(\Seen)")),
-])
+]
+
+
+@pytest.mark.parametrize("prepared", [False, True], ids=["direct", "prepared"])
+@pytest.mark.parametrize(("action", "options", "command"), _MESSAGE_WRITES)
 def test_mailbox_write_consumes_selected_metadata_once(action, options, command, prepared):
     box = RecordingBox()
     client = MailClient({})
@@ -72,8 +76,60 @@ def test_mailbox_write_consumes_selected_metadata_once(action, options, command,
     assert box.writes == [command]
 
 
+class FetchValidityBox(RecordingBox, imaplib.IMAP4):
+    """Inject status lines during FETCH, letting the stdlib parse and consume them."""
+
+    def __init__(self, updates):
+        super().__init__()
+        self._mode_ascii()
+        self.tagre = re.compile(rb"(?!)")  # Only untagged lines are fed to the parser.
+        self.updates = updates
+        self.fetches = []
+
+    def uid(self, *args):
+        if args[0] == "FETCH":
+            self.fetches.append(args)
+            for value in self.updates:
+                self._get_line = lambda: b"* OK [UIDVALIDITY " + value + b"] Selected mailbox identity"
+                self._get_response()
+        return super().uid(*args)
+
+
+@pytest.mark.parametrize(("updates", "allowed"), [
+    ((b"7",), True), ((b"8",), False), ((b"8", b"7"), False),
+], ids=["unchanged", "changed", "changed-then-repeated"])
+@pytest.mark.parametrize(("action", "options", "command"), [
+    *_MESSAGE_WRITES, ("mark_read", {}, _MESSAGE_WRITES[-1][2]),
+])
+def test_prepared_write_checks_uidvalidity_from_fetch(action, options, command, updates, allowed):
+    box = FetchValidityBox(updates)
+    client = MailClient({})
+    client.imap = box.open
+    targets = []
+    kwargs = {"uid": 4, "uidvalidity": 7, "prepare_targets": targets.append}
+
+    def write():
+        if action == "mark_read":
+            return client.mark_read(**kwargs)
+        return client.mailbox(action=action, **options, **kwargs)
+
+    if allowed:
+        assert write() == {"ok": True, "uid": 4, "uidvalidity": 7}
+        assert len(targets) == 1
+        assert box.writes == [command]
+    else:
+        with pytest.raises(ValueError, match="^A current UID and UIDVALIDITY from search/read are required$"):
+            write()
+        assert not targets and not box.writes
+    assert box.fetches == [("FETCH", "4", "(BODY.PEEK[HEADER])")]
+    assert "UIDVALIDITY" not in box.untagged_responses
+
+
 @pytest.mark.parametrize("prepared", [False, True], ids=["direct", "prepared"])
-@pytest.mark.parametrize(("uid", "uidvalidity"), [(4, 6), (None, 7), (0, 7), (-1, 7), ("bad", 7)])
+@pytest.mark.parametrize(("uid", "uidvalidity"), [
+    (4, 6), (None, 7), (0, 7), (-1, 7), ("bad", 7), (4.5, 7), (4, 7.5),
+    (True, 7), (4, False), ("4.0", 7), (4, " 7"), (float("inf"), 7), (4, float("nan")),
+])
 def test_mailbox_refuses_invalid_message_identity_before_preparation_or_write(uid, uidvalidity, prepared):
     box = RecordingBox()
     client = MailClient({})
@@ -86,6 +142,32 @@ def test_mailbox_refuses_invalid_message_identity_before_preparation_or_write(ui
     with pytest.raises(ValueError):
         client.mailbox(action="move", destination="Archive", uid=uid, uidvalidity=uidvalidity,
                        prepare_targets=unexpected if prepared else None)
+    if (uid, uidvalidity) != (4, 6):  # A valid-looking but stale identity needs selection to compare it.
+        assert not box.sessions
+
+
+@pytest.mark.parametrize(("uid", "uidvalidity"), [("4", "7"), (4, 7), (4.0, 7.0)])
+def test_prepared_mailbox_write_accepts_exact_integer_representations(uid, uidvalidity):
+    box = RecordingBox()
+    client = MailClient({})
+    client.imap = box.open
+    account = {"id": "imap:fixture", "provider": "imap"}
+    identity = {"folder": "INBOX", "uid": uid, "uidvalidity": uidvalidity}
+    ref = MailService.wrap_ref(account, identity)
+    normalized = MailService.unwrap_ref(account, ref)
+    assert type(normalized["uid"]) is type(normalized["uidvalidity"]) is int
+    result = client.mailbox(action="move", destination="Archive", **identity,
+                            prepare_targets=lambda targets: None)
+    assert result == {"ok": True, "uid": 4, "uidvalidity": 7}
+    assert box.writes == [("MOVE", "4", '"Archive"')]
+
+
+@pytest.mark.parametrize(("uid", "uidvalidity"), [(4.5, 7), (4, 7.5), (True, 7), (4, "-7")])
+def test_unwrap_ref_refuses_malformed_imap_identity(uid, uidvalidity):
+    account = {"id": "imap:fixture", "provider": "imap"}
+    ref = MailService.wrap_ref(account, {"folder": "INBOX", "uid": uid, "uidvalidity": uidvalidity})
+    with pytest.raises(ValueError, match="Use the complete message_ref"):
+        MailService.unwrap_ref(account, ref)
 
 
 def test_mailbox_preparation_can_return_needs_arguments_before_move():

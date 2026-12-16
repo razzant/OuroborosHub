@@ -3,8 +3,9 @@
 ## 0.11.1
 
 - Fix IMAP move, copy and flag changes (including mark read) after target
-  preparation. Validate the message against the selected folder's UIDVALIDITY
-  once and use that value in the result.
+  preparation. Read the selected folder's UIDVALIDITY once and reuse it in the
+  result. Reject non-integer or non-positive UID and UIDVALIDITY values, and
+  refuse writes if the target lookup reports a changed UIDVALIDITY.
 
 ## 0.11.0
 

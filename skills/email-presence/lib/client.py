@@ -23,6 +23,21 @@ _PAGE_PREFIX = "imap-page:"
 _PAGE_FIELDS = {"scope", "folder", "uidvalidity", "criteria", "top", "below"}
 _SEARCH_NOTE = ("Newest UID first: the order this folder stored the messages, not necessarily their date. "
                 "An empty result is not proof that a message never arrived: server-side search can miss matches.")
+_CURRENT_IDENTITY = "A current UID and UIDVALIDITY from search/read are required"
+
+
+def normalize_imap_identity(uid, uidvalidity):
+    """Accept exact positive integers from JSON, never truncate an identifier."""
+    def positive_integer(value):
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return int(value)
+        if isinstance(value, float) and value > 0 and value.is_integer():
+            return int(value)
+        if isinstance(value, str) and re.fullmatch(r"[0-9]+", value) and (number := int(value)) > 0:
+            return number
+        raise ValueError(_CURRENT_IDENTITY)
+
+    return positive_integer(uid), positive_integer(uidvalidity)
 
 
 _STAGE_REMEDIES = {
@@ -347,14 +362,19 @@ class MailClient:
             if not page:
                 return unique_reply_source(matches, token)
 
-    def identity_root(self, box, folder, uid):
+    def identity_root(self, box, folder, uid, uidvalidity):
         """The selected message's RFC conversation exactly as intake derives it from the full source.
 
         The whole header section is parsed first, preserving malformed lines and parser boundaries. Only
         when they give no identity (absent or damaged Message-ID and no reply headers) is the full source read, as
         intake hashes it."""
         def peek(section):
-            data = self._ok(box.uid("FETCH", str(int(uid)), f"({section})"), "fetch")
+            data = self._ok(box.uid("FETCH", str(uid), f"({section})"), "fetch")
+            # SELECT metadata was consumed already. Check every new code from
+            # this FETCH before looking up more data or preparing a write.
+            _, updates = box.response("UIDVALIDITY")
+            if any(value is not None and int(value) != uidvalidity for value in (updates or ())):
+                raise ValueError(_CURRENT_IDENTITY)
             part = next((p for p in data if isinstance(p, tuple) and isinstance(p[1], bytes)), None)
             if part is None:
                 raise RuntimeError(f"IMAP UID {uid} disappeared before its conversation could be read")
@@ -371,10 +391,11 @@ class MailClient:
 
     def read(self, *, uid, uidvalidity, folder="INBOX", include_attachment_data=False):
         """Peek only: a read-only session and BODY.PEEK leave every flag unchanged."""
+        uid, uidvalidity = normalize_imap_identity(uid, uidvalidity)
         with self.imap(folder, readonly=True) as box:
             validity, _ = self.metadata(box)
-            if validity != int(uidvalidity):
-                raise ValueError(f"Folder {folder!r} reports UIDVALIDITY {validity}, but this request names {int(uidvalidity)}; "
+            if validity != uidvalidity:
+                raise ValueError(f"Folder {folder!r} reports UIDVALIDITY {validity}, but this request names {uidvalidity}; "
                                  "nothing was read. Use the uid, uidvalidity and folder of one email_search result, "
                                  "or its message_ref, and search this folder again if needed.")
             return self.fetch(box, folder, uid, validity, include_attachment_data=include_attachment_data)
@@ -500,6 +521,7 @@ class MailClient:
             raise ValueError("A destination folder is required")
         destination = self._canonical_folder(destination) if addressed else ""
         if action not in {"list", "create"}:
+            uid, uidvalidity = normalize_imap_identity(uid, uidvalidity)
             folder = self._canonical_folder(folder)
 
         def prepare(names, root=None):
@@ -524,10 +546,10 @@ class MailClient:
                 return {"ok": True}
             # imaplib.response() consumes the selection replies; reuse this validity through dispatch.
             validity, _ = self.metadata(box)
-            if validity != int(uidvalidity or 0) or not uid or int(uid) < 1:
-                raise ValueError("A current UID and UIDVALIDITY from search/read are required")
+            if validity != uidvalidity:
+                raise ValueError(_CURRENT_IDENTITY)
             if prepare_targets and action in {"copy", "move", "flags"}:
-                if needed := prepare([] if action == "copy" else [folder], self.identity_root(box, folder, uid)):
+                if needed := prepare([] if action == "copy" else [folder], self.identity_root(box, folder, uid, validity)):
                     return needed
             if action in {"copy", "move"}:
                 if action == "move" and not any(
@@ -535,15 +557,15 @@ class MailClient:
                     for cap in box.capabilities
                 ):
                     raise RuntimeError("Server does not support atomic UID MOVE; use copy and flags explicitly")
-                self._ok(box.uid(action.upper(), str(int(uid)), self.folder_name(destination)), action)
+                self._ok(box.uid(action.upper(), str(uid), self.folder_name(destination)), action)
             elif action == "flags":
                 flags = flags or []
                 if not flags or any(not re.fullmatch(r"\\?[A-Za-z0-9_-]+", f) for f in flags):
                     raise ValueError("flags must contain IMAP flag atoms")
-                self._ok(box.uid("STORE", str(int(uid)), "-FLAGS.SILENT" if remove_flags else "+FLAGS.SILENT", "(" + " ".join(flags) + ")"), "store")
+                self._ok(box.uid("STORE", str(uid), "-FLAGS.SILENT" if remove_flags else "+FLAGS.SILENT", "(" + " ".join(flags) + ")"), "store")
             else:
                 raise ValueError("Supported actions: list, create, copy, move, flags")
-            return {"ok": True, "uid": int(uid), "uidvalidity": validity}
+            return {"ok": True, "uid": uid, "uidvalidity": validity}
 
     def draft(self, *, to, subject, body="", folder="Drafts", reply_to_message_id="", references=None,
               cc=(), bcc=(), html_body="", body_type="plain", attachments=(), sender=""):

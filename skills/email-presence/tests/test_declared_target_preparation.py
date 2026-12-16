@@ -1,5 +1,5 @@
 """Declared target facts must describe the actual provider body, without new policy."""
-import json,os,sys
+import imaplib,json,os,sys
 from pathlib import Path
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -57,6 +57,10 @@ def harness(provider='gmail'):
         client=MailClient.__new__(MailClient)
         class Box:
             capabilities=(b'IMAP4rev1',b'MOVE')
+            debug=0
+            response=imaplib.IMAP4.response
+            _untagged_response=imaplib.IMAP4._untagged_response
+            def __init__(self):self.untagged_responses={'UIDVALIDITY':[b'7'],'UIDNEXT':[b'2']}
             def list(self,reference,pattern):return 'OK',[b'(\\Noselect) "/" ""']
             def create(self,target):requests.append({'create':target});return 'OK',[b'created']
             def uid(self,*args):
@@ -66,7 +70,6 @@ def harness(provider='gmail'):
         @contextmanager
         def imap(*args,**kwargs):yield Box()
         client.imap=imap
-        client.metadata=lambda box:(7,2)
     service=MailService.__new__(MailService)
     @contextmanager
     def target(account_id=''):

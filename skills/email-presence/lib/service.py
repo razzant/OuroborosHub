@@ -13,7 +13,7 @@ from functools import wraps
 from pathlib import Path
 
 from .accounts import AccountError, AccountStore, SETTING_KEYS, public_message_ref
-from .client import MailClient
+from .client import MailClient, normalize_imap_identity
 from .delivery import tool_origin
 from .gmail import GmailClient
 from .gmail_host import GmailSignIn, read_view
@@ -183,7 +183,8 @@ class MailService:
             if account["provider"] in {"gmail", "ews"} and isinstance(result, str):
                 return {"message_ref": result}
             if account["provider"] == "imap" and isinstance(result, dict) and set(result) == {"uid", "uidvalidity", "folder"}:
-                return result
+                uid, uidvalidity = normalize_imap_identity(result["uid"], result["uidvalidity"])
+                return {**result, "uid": uid, "uidvalidity": uidvalidity}
         except AccountError:
             raise
         except (ValueError, TypeError, KeyError):
