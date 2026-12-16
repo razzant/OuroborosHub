@@ -4,7 +4,7 @@
       "stars": 0
     }
   },
-  "generated_at": "2026-12-14T21:07:07.674224Z",
+  "generated_at": "2026-12-16T01:03:49.613421Z",
   "schema_version": 1,
   "skills": {
     "2gis": {
@@ -300,6 +300,11 @@
     "slack-bridge": {
       "comments": 0,
       "discussion_url": "https://github.com/razzant/OuroborosHub/discussions/187",
+      "votes": 0
+    },
+    "slides": {
+      "comments": 0,
+      "discussion_url": "https://github.com/razzant/OuroborosHub/discussions/402",
       "votes": 0
     },
     "smart_lists": {
