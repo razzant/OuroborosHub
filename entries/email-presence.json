@@ -6,7 +6,7 @@
     "Email"
   ],
   "description": "Multi-account Gmail API, Exchange EWS and IMAP/SMTP mail tools with optional Presence intake and durable delivery.",
-  "digest": "79b46563dd26404c07862ccd1f0019183b112097dea176834a2561f6a38c0b91",
+  "digest": "8568800c16ea5c8da0916c699616a88180db6ceeef0646a0e29b1ebbf0c5cda8",
   "icon": "ui/icon.svg",
   "install_specs": [
     "httpx",

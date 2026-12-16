@@ -24,6 +24,24 @@ _PAGE_FIELDS = {"scope", "folder", "uidvalidity", "criteria", "top", "below"}
 _SEARCH_NOTE = ("Newest UID first: the order this folder stored the messages, not necessarily their date. "
                 "An empty result is not proof that a message never arrived: server-side search can miss matches.")
 _CURRENT_IDENTITY = "A current UID and UIDVALIDITY from search/read are required"
+_UIDVALIDITY_CODE = re.compile(rb"\[(uidvalidity)(?= |\])", re.IGNORECASE)
+
+
+class _IMAPResponseCodes:
+    def _match(self, regex, data):
+        # Older imaplib versions match only uppercase response code names. Normalize just
+        # this name where the parser handles tagged and untagged status text, never literals.
+        if regex is imaplib.Response_code and (code := _UIDVALIDITY_CODE.match(data)) and code[1] != b"UIDVALIDITY":
+            data = b"[UIDVALIDITY" + data[code.end():]
+        return super()._match(regex, data)
+
+
+class _IMAP4(_IMAPResponseCodes, imaplib.IMAP4):
+    pass
+
+
+class _IMAP4_SSL(_IMAPResponseCodes, imaplib.IMAP4_SSL):
+    pass
 
 
 def normalize_imap_identity(uid, uidvalidity):
@@ -146,8 +164,8 @@ class MailClient:
         with _stage("tls"):
             context = self._tls_context()
         with _stage("connect"):
-            box = (imaplib.IMAP4_SSL(host, port, ssl_context=context, timeout=30) if security == "ssl"
-                   else imaplib.IMAP4(host, port, timeout=30))
+            box = (_IMAP4_SSL(host, port, ssl_context=context, timeout=30) if security == "ssl"
+                   else _IMAP4(host, port, timeout=30))
         try:
             with _stage("tls"):
                 if security == "starttls":

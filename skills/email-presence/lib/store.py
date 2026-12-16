@@ -1224,28 +1224,37 @@ class EmailStore:
             return conversation_root(references=value.get('references'), in_reply_to=value.get('in_reply_to'),
                                      message_id=value.get('message_id'))
 
-        def preserve_projection(db, old, old_source):
-            if (legacy_ews_source(old) or root(old) != root(record)
-                    or old.get('references') != record.get('references')):
-                # An independent key keeps the old interpretation when its ordinary cache slot is refreshed.
-                fingerprint = hashlib.sha256(json.dumps(old, sort_keys=True).encode()).hexdigest()
-                self._put(db, _read_source_key(old.get('message_id'), ['historical', old_source, fingerprint]), old)
-
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
+
+            def preserve_projection(old, incoming, physical):
+                if old != incoming and (legacy_ews_source(old) or root(old) != root(incoming)
+                                        or old.get('references') != incoming.get('references')):
+                    # Content-addressed history is insert-only; a refresh can never replace it.
+                    payload = json.dumps(old, sort_keys=True)
+                    fingerprint = hashlib.sha256(payload.encode()).hexdigest()
+                    history = _read_source_key(old.get('message_id'), ['historical', physical, fingerprint])
+                    db.execute("INSERT INTO runtime_state VALUES(?,?,?) ON CONFLICT(key) DO NOTHING",
+                               (history, payload, time.time()))
+
+            def write_source(physical, incoming, *, refresh_only=False, compared=None):
+                slot = _read_source_key(incoming.get('message_id'), physical)
+                stored = self._get(db, slot)
+                if refresh_only and stored is None:
+                    return
+                if isinstance(stored, dict) and stored != compared:
+                    preserve_projection(stored, incoming, physical)
+                self._put(db, slot, incoming)
+
             previous, source = self._get(db, key), _physical_source(record)
             earlier = _physical_source(previous) if isinstance(previous, dict) else None
             if isinstance(previous, dict):
                 if earlier == source:
-                    preserve_projection(db, previous, earlier)
-                if source and earlier and earlier != source and reply_authority(previous) != reply_authority(record):
-                    self._put(db, _read_source_key(previous.get("message_id"), earlier), previous)
-            own = _read_source_key(record.get("message_id"), source) if source else ""
-            stored = self._get(db, own) if own else None
-            if stored is not None:
-                if isinstance(stored, dict) and (earlier != source or stored != previous):
-                    preserve_projection(db, stored, source)
-                self._put(db, own, record)
+                    preserve_projection(previous, record, earlier)
+                elif source and earlier and reply_authority(previous) != reply_authority(record):
+                    write_source(earlier, previous)
+            if source:
+                write_source(source, record, refresh_only=True, compared=previous if earlier == source else None)
             self._put(db, key, record)
 
     def receipt(self, request_id, *, with_letter=False):

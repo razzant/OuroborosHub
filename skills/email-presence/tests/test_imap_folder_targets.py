@@ -5,7 +5,7 @@ from contextlib import contextmanager
 
 import pytest
 
-from lib.client import MailClient
+from lib.client import MailClient, _IMAP4
 from lib.service import MailService
 from test_declared_target_preparation import published_targets
 from test_write_targets import host_guard, tools_for
@@ -76,28 +76,39 @@ def test_mailbox_write_consumes_selected_metadata_once(action, options, command,
     assert box.writes == [command]
 
 
-class FetchValidityBox(RecordingBox, imaplib.IMAP4):
+class FetchValidityBox(RecordingBox, _IMAP4):
     """Inject status lines during FETCH, letting the stdlib parse and consume them."""
 
-    def __init__(self, updates):
+    def __init__(self, updates, *, code=b"UIDVALIDITY", report_on=1, tagged=False):
         super().__init__()
         self._mode_ascii()
-        self.tagre = re.compile(rb"(?!)")  # Only untagged lines are fed to the parser.
+        self.tagre = re.compile(rb"(?P<tag>T1) (?P<type>OK) (?P<data>.*)")
+        self.tagged_commands = {b"T1": None}
         self.updates = updates
+        self.code = code
+        self.report_on = report_on
+        self.status_prefix = b"T1 OK " if tagged else b"* OK "
         self.fetches = []
 
     def uid(self, *args):
         if args[0] == "FETCH":
             self.fetches.append(args)
-            for value in self.updates:
-                self._get_line = lambda: b"* OK [UIDVALIDITY " + value + b"] Selected mailbox identity"
-                self._get_response()
+            if len(self.fetches) == self.report_on:
+                for value in self.updates:
+                    status = self.status_prefix + b"[" + self.code + b" " + value + b"] Selected mailbox identity"
+                    self._get_line = lambda: status
+                    self._get_response()
+            if self.report_on == 2:
+                # Without Message-ID or ancestry, identity_root has to fetch the full source.
+                section = b"BODY[HEADER]" if len(self.fetches) == 1 else b"BODY[]"
+                raw = b"Subject: Fixture\r\n\r\n" + (b"Body" if section == b"BODY[]" else b"")
+                return "OK", [(b"4 (" + section + b" {%d}" % len(raw), raw), b")"]
         return super().uid(*args)
 
 
 @pytest.mark.parametrize(("updates", "allowed"), [
-    ((b"7",), True), ((b"8",), False), ((b"8", b"7"), False),
-], ids=["unchanged", "changed", "changed-then-repeated"])
+    ((), True), ((b"7",), True), ((b"8",), False), ((b"8", b"7"), False),
+], ids=["absent", "unchanged", "changed", "changed-then-repeated"])
 @pytest.mark.parametrize(("action", "options", "command"), [
     *_MESSAGE_WRITES, ("mark_read", {}, _MESSAGE_WRITES[-1][2]),
 ])
@@ -123,6 +134,24 @@ def test_prepared_write_checks_uidvalidity_from_fetch(action, options, command, 
         assert not targets and not box.writes
     assert box.fetches == [("FETCH", "4", "(BODY.PEEK[HEADER])")]
     assert "UIDVALIDITY" not in box.untagged_responses
+
+
+@pytest.mark.parametrize('code', [b'UIDVALIDITY', b'uidvalidity', b'UidValidity'])
+@pytest.mark.parametrize('tagged', [False, True], ids=['untagged', 'tagged'])
+@pytest.mark.parametrize('report_on', [1, 2], ids=['headers', 'full-source'])
+@pytest.mark.parametrize('value', [b'7', b'8'], ids=['same', 'stale'])
+def test_identity_read_checks_case_insensitive_response_code(code, tagged, report_on, value):
+    client = MailClient({})
+    box = FetchValidityBox((value,), code=code, report_on=report_on, tagged=tagged)
+    with box.open('INBOX'):
+        validity, _ = client.metadata(box)
+        if value == b'7':
+            assert client.identity_root(box, 'INBOX', 4, validity)
+        else:
+            with pytest.raises(ValueError, match='UIDVALIDITY'):
+                client.identity_root(box, 'INBOX', 4, validity)
+    assert len(box.fetches) == report_on
+    assert 'UIDVALIDITY' not in box.untagged_responses
 
 
 @pytest.mark.parametrize("prepared", [False, True], ids=["direct", "prepared"])

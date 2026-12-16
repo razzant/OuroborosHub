@@ -5,9 +5,10 @@
 - Fix IMAP move, copy and flag changes (including mark read) after target
   preparation. Read the selected folder's UIDVALIDITY once and reuse it in the
   result. Reject non-integer or non-positive UID and UIDVALIDITY values, and
-  refuse writes if the target lookup reports a changed UIDVALIDITY.
+  refuse writes if the target lookup reports a changed UIDVALIDITY, regardless of the response code's case.
 - A paused conversation still protects its retained mail when you use a whole-number
-  float, a string UID, or a different case for `INBOX`, and after you reread the message.
+  float, a string UID, or a different case for `INBOX`, and when a reread or a
+  duplicate Message-ID replaces a cached conversation projection.
 
 ## 0.11.0
 

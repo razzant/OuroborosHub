@@ -9,7 +9,7 @@ from lib.client import MailClient
 from lib.mime import _message_ids, conversation_root, emitted_conversation, parse_message, reply_chain
 from lib.runtime import EmailRuntime
 from lib.service import MailService
-from lib.store import EmailStore
+from lib.store import EmailStore, _physical_source, _read_source_key
 from test_binding_core import DeliveryClient, release_hold
 from test_imap_folder_targets import RecordingBox
 from test_reply_identity_compatibility import configure_host, invoke
@@ -135,6 +135,26 @@ def test_explicit_folder_reread_keeps_historical_reply_scope(tmp_path, monkeypat
                          reply_to_message_id=MID, reply_folder='INBOX', request_id='reread'), guard)
     assert args['conversation_id'] == DECOY and args['emitted_conversation_id'] == ROOT
     assert 'Paused' in result['refusal'] and store.queued_message('reread') is None
+
+
+@pytest.mark.parametrize('refresh', [False, True], ids=['retain-other-source', 'refresh-own-source'])
+def test_replacing_a_read_source_preserves_its_reference_projection(tmp_path, refresh):
+    store = EmailStore(tmp_path)
+    coordinates = {'folder': 'INBOX', 'uidvalidity': 7, 'uid': 1}
+    displaced = {**coordinates, 'message_id': MID, 'references': [DECOY, ROOT],
+                 'headers': {'references': [f'(cfws {DECOY}) {ROOT}']}}
+    current = {**coordinates, 'folder': 'inbox', 'message_id': MID, 'references': [ROOT],
+               'reply_to': ['primary@example.invalid']}
+    another = {**current, 'folder': 'Archive', 'reply_to': ['archive@example.invalid']}
+    slot = _read_source_key(MID, _physical_source(displaced))
+    store.put(slot, displaced)
+    store.put('read_message:' + MID, another if refresh else current)
+
+    store.remember_read(current if refresh else another)
+
+    assert store.get(slot) == current
+    assert store.historical_message_roots(coordinates) == [DECOY]
+    assert store.historical_message_roots({**coordinates, 'folder': 'Archive'}) == []
 
 
 @pytest.mark.parametrize('action', ['flags', 'delete_draft', 'replace_draft'])
