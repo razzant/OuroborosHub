@@ -5,14 +5,16 @@ from dataclasses import replace
 
 import pytest
 
+from lib.client import MailClient
 from lib.mime import _message_ids, conversation_root, emitted_conversation, parse_message, reply_chain
 from lib.runtime import EmailRuntime
 from lib.service import MailService
 from lib.store import EmailStore
 from test_binding_core import DeliveryClient, release_hold
+from test_imap_folder_targets import RecordingBox
 from test_reply_identity_compatibility import configure_host, invoke
 from test_reply_source_authority import service_for
-from test_write_targets import host_guard
+from test_write_targets import host_guard, tools_for
 
 pytest_plugins = ['test_binding_core']
 ROOT, DECOY, MID = '<paused-root@example.invalid>', '<decoy@example.invalid>', '<message@example.invalid>'
@@ -207,3 +209,66 @@ def test_imap_cached_historical_scope_survives_default_and_casefolded_folder(tmp
         args['folder'] = folder
     held = call('email_mailbox', args)
     assert held['code'] == 'historical_source_held' and 'paused' in held['error']
+
+
+@pytest.mark.parametrize('form', ['float', 'digit-string', 'cached-inbox-ref', 'captured-inbox-ref'])
+@pytest.mark.parametrize('prepared', [False, True], ids=['direct', 'prepared'])
+@pytest.mark.parametrize('action', ['move', 'copy', 'flags', 'mark_read'])
+def test_imap_mutations_hold_the_same_physical_source(tmp_path, monkeypatch, core_host, action, prepared, form):
+    class ThreadBox(RecordingBox):
+        def uid(self, *args):
+            if args[0] == 'FETCH':
+                return 'OK', [(args[1].encode(), raw_message()), b')']
+            return super().uid(*args)
+
+    box = ThreadBox()
+    client = MailClient({})
+    client.imap = box.open
+    account, call = tools_for(tmp_path, 'imap', client)
+    store = EmailStore(tmp_path / 'email')
+    old = old_capture()
+    old.update(uidvalidity=7, folder='iNbOx' if form.endswith('-ref') else 'INBOX')
+    if form == 'captured-inbox-ref':
+        store.ingest(old)
+    else:
+        store.stage_inbound_attachments(old)
+        store.remember_read(old)
+    drive, _ = configure_host(monkeypatch, core_host, account, [(DECOY, 'paused'), (ROOT, 'active')])
+    tool = 'email_mark_read' if action == 'mark_read' else 'email_mailbox'
+    guard = host_guard(tmp_path, monkeypatch, tool, account, [], drive=drive)
+    args = dict(account_id=account)
+    if action != 'mark_read':
+        args['action'] = action
+    if action in ('move', 'copy'):
+        args['destination'] = 'Archive'
+    elif action == 'flags':
+        args['flags'] = [r'\Seen']
+    if not prepared:
+        args.update(message_conversation_id=ROOT, message_thread_id=ROOT)
+        if action != 'copy':
+            args['folder_names'] = ['INBOX']
+
+    def selection(uid):
+        if form.endswith('-ref'):
+            return {'message_ref': MailService.wrap_ref({'id': account},
+                    {'folder': 'InBoX', 'uid': uid, 'uidvalidity': 7})}
+        if form == 'float':
+            return dict(uid=float(uid), uidvalidity=7.0)
+        return dict(uid=f'{uid:03}', uidvalidity='007')
+
+    held_args = {**args, **selection(1)}
+    assert not guard(held_args)
+    held = call(tool, held_args)
+    assert (held.get('code'), box.sessions, box.writes) == ('historical_source_held', [], [])
+
+    active_args = {**args, **selection(2)}
+    if prepared:
+        assert not guard(active_args)
+        first = call(tool, active_args)
+        assert first.get('status') == 'needs_arguments' and not box.writes
+        active_args = first['retry_arguments']
+    assert not guard(active_args)
+    assert call(tool, active_args)['ok']
+    expected = (action.upper(), '2', '"Archive"') if action in ('move', 'copy') else (
+        'STORE', '2', '+FLAGS.SILENT', r'(\Seen)')
+    assert box.writes == [expected]

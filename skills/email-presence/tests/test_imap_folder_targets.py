@@ -118,7 +118,7 @@ def test_prepared_write_checks_uidvalidity_from_fetch(action, options, command, 
         assert len(targets) == 1
         assert box.writes == [command]
     else:
-        with pytest.raises(ValueError, match="^A current UID and UIDVALIDITY from search/read are required$"):
+        with pytest.raises(ValueError, match="UIDVALIDITY"):
             write()
         assert not targets and not box.writes
     assert box.fetches == [("FETCH", "4", "(BODY.PEEK[HEADER])")]

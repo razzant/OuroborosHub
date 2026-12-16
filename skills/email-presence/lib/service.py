@@ -334,9 +334,8 @@ class MailService:
         # The provider's fresh parser checks actual ancestry. A retained old projection may also have a Place;
         # neither a new read nor a parser upgrade releases restrictions attached to that historical scope.
         if account.get('provider') == 'imap':
-            folder = selection.get('folder', 'INBOX')  # same default and INBOX case semantics as MailClient.mailbox
-            if isinstance(folder, str):
-                selection = {**selection, 'folder': MailClient._canonical_folder(folder)}
+            uid, uidvalidity = normalize_imap_identity(selection.get('uid'), selection.get('uidvalidity'))
+            selection = {**selection, 'uid': uid, 'uidvalidity': uidvalidity}
         scopes = store.historical_message_roots(selection)
         if scopes:
             with self._presence_host() as host:

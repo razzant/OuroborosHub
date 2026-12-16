@@ -15,8 +15,10 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from email.utils import parseaddr
+from itertools import product
 from pathlib import Path
 
+from .client import MailClient, normalize_imap_identity
 from .delivery import email_report
 from .mime import conversation_root, mailbox_addresses, prior_imap_capture, recipient_groups
 
@@ -36,6 +38,7 @@ _SUBJECT_IN_NOTICE = 150  # characters of a subject quoted in a notice
 _NOTICE_LONGEST = 400  # the host's limit for one notice (POST /notify)
 _QUEUED = ("pending", "retry", "processing")  # a mail that has not begun to go out
 _UNKNOWN = ("uncertain", "partial")  # a mail whose sending began and whose outcome is unknown
+_INBOX_SPELLINGS = tuple(''.join(chars) for chars in product(*zip('INBOX', 'inbox')))
 
 
 def _delivery_state(state, error):
@@ -64,8 +67,14 @@ def _physical_source(message):
     if isinstance(ref, str) and ref:
         return ["ref", ref]
     where = ref if isinstance(ref, dict) else message
-    if where.get("uid") is not None and where.get("uidvalidity") is not None:
-        return ["imap", str(where.get("folder") or ""), str(where["uidvalidity"]), str(where["uid"])]
+    folder = where.get("folder", "INBOX")
+    if isinstance(folder, str) and where.get("uid") is not None and where.get("uidvalidity") is not None:
+        try:
+            uid, uidvalidity = normalize_imap_identity(where["uid"], where["uidvalidity"])
+        except ValueError:
+            pass  # Older stored records need not carry a usable IMAP identity.
+        else:
+            return ["imap", MailClient._canonical_folder(folder), str(uidvalidity), str(uid)]
     return ["provider", str(message["provider_id"])] if message.get("provider_id") else None
 
 
@@ -1151,11 +1160,17 @@ class EmailStore:
         if wanted is None:
             return []
         with self._connect() as db:
-            rows = db.execute('SELECT * FROM inbox WHERE folder=? AND uidvalidity=? AND uid=?',
-                              (selection.get('folder', 'INBOX'), selection.get('uidvalidity'), selection.get('uid'))).fetchall()
-            if selection.get('message_ref'):
+            rows = []
+            if wanted[0] == 'imap':
+                _, folder, validity, uid = wanted
+                # Legacy INBOX spellings can use the existing exact (folder, UIDVALIDITY, UID) index.
+                folders = _INBOX_SPELLINGS if folder == 'INBOX' else (folder,)
+                slots = ','.join('?' for _ in folders)
+                rows = db.execute(f'SELECT * FROM inbox WHERE folder IN ({slots}) AND uidvalidity=? AND uid=?',
+                                  (*folders, validity, uid)).fetchall()
+            elif wanted[0] == 'ref':
                 rows = db.execute("SELECT * FROM inbox WHERE json_extract(context_json,'$.message_ref')=?",
-                                  (selection['message_ref'],)).fetchall()
+                                  (wanted[1],)).fetchall()
             sources = [{**json.loads(row['context_json'] or '{}'), 'message_id': row['message_id'],
                         'references': json.loads(row['references_json']), 'in_reply_to': row['in_reply_to']}
                        for row in rows]
