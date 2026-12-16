@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.15.2
+
+- The separate bot now sends the display width and height of each supported MP4 video, alone or in an album.
+  It uploads the verified copy unchanged. If it cannot determine the dimensions, it omits both fields as before.
+  The owner's group-feed relay is unchanged.
+
 ## 0.15.1
 
 - `telegram_operation` with `method: editMessageCaption` changes or removes the caption of this bot's own media

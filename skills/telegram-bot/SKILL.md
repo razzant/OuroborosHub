@@ -2,7 +2,7 @@
 name: telegram-bot
 description: Durable Telegram transport for generic Ouroboros presences, with exact actor and conversation
   provenance, media staging, and provider receipts.
-version: 0.15.1
+version: 0.15.2
 type: extension
 plugin_api: '2.5'
 runtime: python3
@@ -224,6 +224,13 @@ Telegram answers ok, the album is never sent again: fewer or more messages than 
 `confirmed_messages`, as for any send not delivered. Each entry keeps its place in the answer, so a message is
 reported for its own item.
 
+Since 0.15.2 the separate bot automatically supplies display width and height for MP4 uploads (`kind: video`,
+alone or in an album). It reads the single enabled video track's display size and right-angle rotation from the
+verified queue copy without converting the file. It omits both fields if the metadata is missing, ambiguous,
+unsupported or exceeds Telegram's 10,000 pixels per side. The owner's group-feed relay is unchanged.
+To check the result, compare `video.width` and `video.height` on the message in `telegram_receipt` with the
+expected display size. Thumbnail and playback sizes can differ. A mismatch does not authorize a second send.
+
 `telegram_typing` records a request for "typing…" in the calling turn's own chat or forum topic, never a
 reply chain, when the model is actually preparing a reply there, and answers `typing: requested`. It is not
 speech: no outbox row, receipt or delivery report. The runtime renews `sendChatAction` about every 4.5 seconds,
@@ -287,9 +294,9 @@ only a path: [Earlier upgrades](#earlier-upgrades).
 A file or album send streams its multipart body from disk instead of reading it whole into memory.
 Framing and each file's open size fix the request's `Content-Length` before any connection, and the
 body is written in fixed-size pieces. The socket timeout applies to each body write and to inactivity
-while reading the reply, not to the whole upload or reply. The bytes on the
-wire are the same 0.12.1 joined in one write; a file that ends before its size stops the request mid-body
-and says nothing about what Telegram did.
+while reading the reply, not to the whole upload or reply. Streaming preserves the file bytes and
+multipart framing for a given set of fields. If a file ends before its declared size, the request
+stops mid-body. That alone says nothing about what Telegram did.
 
 While a file request runs, its row keeps this process's newest observation, shown as `transfer` in
 `telegram_receipt` and written only while this attempt holds the row: `attempt`, `request` (1, or 2
