@@ -294,9 +294,9 @@ only a path: [Earlier upgrades](#earlier-upgrades).
 A file or album send streams its multipart body from disk instead of reading it whole into memory.
 Framing and each file's open size fix the request's `Content-Length` before any connection, and the
 body is written in fixed-size pieces. The socket timeout applies to each body write and to inactivity
-while reading the reply, not to the whole upload or reply. The bytes on the
-wire are the same 0.12.1 joined in one write; a file that ends before its size stops the request mid-body
-and says nothing about what Telegram did.
+while reading the reply, not to the whole upload or reply. Streaming preserves the file bytes and
+multipart framing for a given set of fields. If a file ends before its declared size, the request
+stops mid-body. That alone says nothing about what Telegram did.
 
 While a file request runs, its row keeps this process's newest observation, shown as `transfer` in
 `telegram_receipt` and written only while this attempt holds the row: `attempt`, `request` (1, or 2

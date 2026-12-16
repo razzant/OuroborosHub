@@ -2,9 +2,9 @@
 
 ## 0.15.2
 
-- Standalone video uploads include the MP4 track's display width and height when they can be read reliably, in
-  single sends and albums. The verified copy is sent unchanged. If dimensions cannot be determined, the upload
-  proceeds without them as before. The owner's group-feed relay is unchanged.
+- The separate bot now sends the display width and height of each supported MP4 video, alone or in an album.
+  It uploads the verified copy unchanged. If it cannot determine the dimensions, it omits both fields as before.
+  The owner's group-feed relay is unchanged.
 
 ## 0.15.1
 
