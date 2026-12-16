@@ -1,4 +1,4 @@
-# Telegram Bot 0.15.1
+# Telegram Bot 0.15.2
 
 A public Telegram bot connector for private-chat, group and channel places,
 separate from the built-in owner-control Telegram bridge. It keeps incoming
@@ -46,6 +46,8 @@ Files up to Telegram's 20 MiB bot limit arrive staged, unchanged and never
 transcribed; others say why, and stickers, polls or places arrive described. The
 bot also sends video, audio, voice, GIFs and albums, and shows "typing…". See
 [Incoming content](SKILL.md#incoming-content-0120).
+The separate bot reads display dimensions from supported MP4 uploads, including videos in albums, without
+converting the file or needing extra arguments. See [Outgoing media](SKILL.md#outgoing-media-and-typing-0120).
 
 A send whose outcome is unknown, such as a lost answer or a restart during the
 call, ends `uncertain` and is never made again. A file is copied when queued and

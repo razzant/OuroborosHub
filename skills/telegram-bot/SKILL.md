@@ -2,7 +2,7 @@
 name: telegram-bot
 description: Durable Telegram transport for generic Ouroboros presences, with exact actor and conversation
   provenance, media staging, and provider receipts.
-version: 0.15.1
+version: 0.15.2
 type: extension
 plugin_api: '2.5'
 runtime: python3
@@ -223,6 +223,13 @@ Telegram answers ok, the album is never sent again: fewer or more messages than 
 `message_id`, or no list, ends the row `uncertain` with the messages returned in its receipt's
 `confirmed_messages`, as for any send not delivered. Each entry keeps its place in the answer, so a message is
 reported for its own item.
+
+Since 0.15.2 the separate bot automatically supplies display width and height for MP4 uploads (`kind: video`,
+alone or in an album). It reads the single enabled video track's display size and right-angle rotation from the
+verified queue copy without converting the file. It omits both fields if the metadata is missing, ambiguous,
+unsupported or exceeds Telegram's 10,000 pixels per side. The owner's group-feed relay is unchanged.
+To check the result, compare `video.width` and `video.height` on the message in `telegram_receipt` with the
+expected display size. Thumbnail and playback sizes can differ. A mismatch does not authorize a second send.
 
 `telegram_typing` records a request for "typing…" in the calling turn's own chat or forum topic, never a
 reply chain, when the model is actually preparing a reply there, and answers `typing: requested`. It is not

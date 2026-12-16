@@ -77,6 +77,7 @@ from .owner_feed import (
     token_bot_id_prefix,
 )
 from .settings import load_settings
+from .video_dimensions import video_display_size
 
 
 _MAX_OUTBOX_ATTEMPTS = 5
@@ -2711,6 +2712,15 @@ def _own_message(account_id: str, chat_id: str, topic_id: Any, result: Dict[str,
             time.time())
 
 
+async def _upload_video_size(
+    store: CustodyStore, payload: Dict[str, Any], kind: str, path: str,
+) -> Optional[Tuple[int, int]]:
+    # Read only a verified queue copy. The owner's group-feed relay does not accept these fields.
+    if kind == "video" and not store.owner_bot and any(r["path"] == path for r in outbox_files.records(payload)):
+        return await asyncio.to_thread(video_display_size, pathlib.Path(path))
+    return None
+
+
 async def _deliver(
     client: TelegramClient, lease: OutboxLease, store: CustodyStore, *, before_send=None, account_id: str = "",
     delivered: Callable[[str, Any], None] = lambda _chat, _topic: None, calls: Optional[_ProviderCalls] = None,
@@ -2882,15 +2892,18 @@ async def _deliver(
     if before_send:
         await before_send()
     # The row's file: a copy kept when it was queued, or, for a row queued before 0.12.1, the path it named.
+    path = str(payload.get("file_path") or "")
+    video_size = await _upload_video_size(store, payload, kind, path)
     upload = calls.upload()
     result = await calls.make(payload, 0, MEDIA_METHODS[kind], lambda: client.send_media(
         kind,
         chat_id,
-        pathlib.Path(str(payload.get("file_path") or "")),
+        pathlib.Path(path),
         prepared_caption=caption,
         topic_id=topic_id,
         reply_to_message_id=reply_id,
         progress=upload,
+        **({"video_size": video_size} if video_size else {}),
     ), upload=upload)
     if not names_message(result):
         raise UnconfirmedSend(MEDIA_METHODS[kind])  # its marker stays: the row ends uncertain
@@ -2929,10 +2942,16 @@ async def _deliver_album(
         calls.checkpoint(payload)
     if before_send:
         await before_send()
+    # Do not change the queued/rendered items: dimensions belong only to this provider request.
+    video_sizes = {}
+    for index, item in enumerate(items):
+        video_size = await _upload_video_size(store, payload, item["kind"], item["file_path"])
+        if video_size:
+            video_sizes[index] = video_size
     upload = calls.upload()
     results = await calls.make(payload, 0, "sendMediaGroup", lambda: client.send_media_group(
         chat_id, items, topic_id=topic_id, reply_to_message_id=_optional_int(payload.get("reply_to_message_id")),
-        progress=upload), upload=upload)
+        progress=upload, **({"video_sizes": video_sizes} if video_sizes else {})), upload=upload)
     messages, reports, rows = [], [], []
     for index, result in enumerate(results):
         if not names_message(result):

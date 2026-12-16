@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.15.2
+
+- Standalone video uploads include the MP4 track's display width and height when they can be read reliably, in
+  single sends and albums. The verified copy is sent unchanged. If dimensions cannot be determined, the upload
+  proceeds without them as before. The owner's group-feed relay is unchanged.
+
 ## 0.15.1
 
 - `telegram_operation` with `method: editMessageCaption` changes or removes the caption of this bot's own media

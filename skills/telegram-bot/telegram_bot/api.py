@@ -560,6 +560,7 @@ class TelegramClient:
         topic_id: Optional[int] = None,
         reply_to_message_id: Optional[int] = None,
         progress: Optional[UploadProgress] = None,
+        video_size: Optional[Tuple[int, int]] = None,
     ) -> Dict[str, Any]:
         """Send one file of a ``MEDIA_METHODS`` kind with a frozen caption and exact reply provenance.
 
@@ -569,6 +570,8 @@ class TelegramClient:
         if endpoint is None:
             raise ValueError(f"unsupported Telegram media kind: {kind}")
         fields = {"chat_id": str(chat_id)}
+        if kind == "video" and video_size is not None:
+            fields["width"], fields["height"] = map(str, video_size)
         caption = prepared_caption["text"]
         parse_mode = prepared_caption["parse_mode"]
         if caption:
@@ -616,6 +619,7 @@ class TelegramClient:
         topic_id: Optional[int] = None,
         reply_to_message_id: Optional[int] = None,
         progress: Optional[UploadProgress] = None,
+        video_sizes: Optional[Dict[int, Tuple[int, int]]] = None,
     ) -> List[Dict[str, Any]]:
         """One album: each item ``{kind, file_path, caption: {text, parse_mode}}`` attached as ``attach://fileN``.
 
@@ -627,6 +631,8 @@ class TelegramClient:
         files: List[Tuple[str, pathlib.Path]] = []
         for index, item in enumerate(items):
             entry: Dict[str, Any] = {"type": str(item["kind"]), "media": f"attach://file{index}"}
+            if entry["type"] == "video" and video_sizes and index in video_sizes:
+                entry["width"], entry["height"] = video_sizes[index]
             caption = item.get("caption") or {}
             if caption.get("text"):
                 entry["caption"] = caption["text"]
