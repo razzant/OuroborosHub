@@ -60,21 +60,30 @@ def _shown_whole(ref):
     return isinstance(ref, str) and bool(ref) and ref.isprintable() and not any(ch.isspace() for ch in ref)
 
 
-def _physical_source(message):
-    """The provider message a read came from: its Gmail/Exchange ref, else its IMAP folder, UIDVALIDITY and UID.
-    None when a stored read does not name one (e.g. one kept by an earlier version without those fields)."""
+def _physical_source(message, *, matching_imap_uid=None):
+    """Identify the provider message independently of its reply projection.
+
+    When matching a canonical IMAP key, an already integral, different UID cannot match.
+    Legacy non-IMAP coordinates (such as signed Gmail UIDs) keep their raw spelling.
+    """
     ref = message.get("message_ref")
     if isinstance(ref, str) and ref:
         return ["ref", ref]
     where = ref if isinstance(ref, dict) else message
-    folder = where.get("folder", "INBOX")
-    if isinstance(folder, str) and where.get("uid") is not None and where.get("uidvalidity") is not None:
-        try:
-            uid, uidvalidity = normalize_imap_identity(where["uid"], where["uidvalidity"])
-        except ValueError:
-            pass  # Older stored records need not carry a usable IMAP identity.
-        else:
-            return ["imap", MailClient._canonical_folder(folder), str(uidvalidity), str(uid)]
+    uid = where.get("uid")
+    if matching_imap_uid is not None and type(uid) is int and uid != matching_imap_uid:
+        return None
+    validity = where.get("uidvalidity")
+    if uid is not None and validity is not None:
+        folder = where.get("folder", "INBOX")
+        if isinstance(folder, str):
+            try:
+                normalized_uid, normalized_validity = normalize_imap_identity(uid, validity)
+            except ValueError:
+                pass
+            else:
+                return ["imap", MailClient._canonical_folder(folder), str(normalized_validity), str(normalized_uid)]
+        return ["raw", str(where.get("folder") or ""), str(validity), str(uid)]
     return ["provider", str(message["provider_id"])] if message.get("provider_id") else None
 
 
@@ -1161,10 +1170,15 @@ class EmailStore:
             return []
         with self._connect() as db:
             rows = []
-            if wanted[0] == 'imap':
+            if wanted[0] in ('imap', 'raw'):
                 _, folder, validity, uid = wanted
-                # Legacy INBOX spellings can use the existing exact (folder, UIDVALIDITY, UID) index.
-                folders = _INBOX_SPELLINGS if folder == 'INBOX' else (folder,)
+                if wanted[0] == 'raw':
+                    # Keep the legacy exact indexed lookup for coordinates which are not valid IMAP UIDs.
+                    ref = selection.get('message_ref')
+                    where = ref if isinstance(ref, dict) else selection
+                    folders = (where.get('folder', 'INBOX'),)
+                else:
+                    folders = _INBOX_SPELLINGS if folder == 'INBOX' else (folder,)
                 slots = ','.join('?' for _ in folders)
                 rows = db.execute(f'SELECT * FROM inbox WHERE folder IN ({slots}) AND uidvalidity=? AND uid=?',
                                   (*folders, validity, uid)).fetchall()
@@ -1174,9 +1188,10 @@ class EmailStore:
             sources = [{**json.loads(row['context_json'] or '{}'), 'message_id': row['message_id'],
                         'references': json.loads(row['references_json']), 'in_reply_to': row['in_reply_to']}
                        for row in rows]
+            matching_uid = int(wanted[3]) if wanted[0] == 'imap' else None
             sources.extend(m for row in db.execute(
                 "SELECT value FROM runtime_state WHERE key LIKE 'read_message:%' OR key LIKE 'read_source:%'")
-                for m in [json.loads(row[0])] if _physical_source(m) == wanted)
+                for m in [json.loads(row[0])] if _physical_source(m, matching_imap_uid=matching_uid) == wanted)
         from .retained import UndecidableThreadSyntax
         roots = []
         for source in sources:
@@ -1199,29 +1214,37 @@ class EmailStore:
         is kept too, under ``read_source:<digest>``: message_by_id then still sees both and refuses the ambiguous ID
         instead of silently answering whichever was read last. A later read of a kept source refreshes its entry."""
         from .mime import reply_authority
+        from .retained import legacy_ews_source
         keys = ("message_id", "sender", "sender_name", "headers", "address_names", "thread_headers", "raw_address_headers", "source_format", "recipients", "cc", "reply_to", "in_reply_to", "references",
                 "provider_id", "provider_thread_id", "message_ref", "folder", "uid", "uidvalidity", "source_artifact")
         record = {key: message[key] for key in keys if key in message}
         key = "read_message:" + str(message["message_id"])
+
+        def root(value):
+            return conversation_root(references=value.get('references'), in_reply_to=value.get('in_reply_to'),
+                                     message_id=value.get('message_id'))
+
+        def preserve_projection(db, old, old_source):
+            if (legacy_ews_source(old) or root(old) != root(record)
+                    or old.get('references') != record.get('references')):
+                # An independent key keeps the old interpretation when its ordinary cache slot is refreshed.
+                fingerprint = hashlib.sha256(json.dumps(old, sort_keys=True).encode()).hexdigest()
+                self._put(db, _read_source_key(old.get('message_id'), ['historical', old_source, fingerprint]), old)
+
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             previous, source = self._get(db, key), _physical_source(record)
+            earlier = _physical_source(previous) if isinstance(previous, dict) else None
             if isinstance(previous, dict):
-                earlier = _physical_source(previous)
-                from .retained import legacy_ews_source
-                from .mime import conversation_root
-                root = lambda m: conversation_root(references=m.get('references'), in_reply_to=m.get('in_reply_to'),
-                                                   message_id=m.get('message_id'))
-                if earlier == source and (legacy_ews_source(previous) or root(previous) != root(record)
-                                          or previous.get('references') != record.get('references')):
-                    # Keep the old interpretation as evidence even after a fresh read of the same provider item.
-                    # Its independent key cannot be refreshed away by the next read_source update below.
-                    self._put(db, _read_source_key(previous.get('message_id'), ['historical', earlier,
-                        hashlib.sha256(json.dumps(previous, sort_keys=True).encode()).hexdigest()]), previous)
+                if earlier == source:
+                    preserve_projection(db, previous, earlier)
                 if source and earlier and earlier != source and reply_authority(previous) != reply_authority(record):
                     self._put(db, _read_source_key(previous.get("message_id"), earlier), previous)
             own = _read_source_key(record.get("message_id"), source) if source else ""
-            if own and self._get(db, own) is not None:
+            stored = self._get(db, own) if own else None
+            if stored is not None:
+                if isinstance(stored, dict) and (earlier != source or stored != previous):
+                    preserve_projection(db, stored, source)
                 self._put(db, own, record)
             self._put(db, key, record)
 

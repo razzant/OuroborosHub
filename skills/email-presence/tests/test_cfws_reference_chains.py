@@ -211,14 +211,14 @@ def test_imap_cached_historical_scope_survives_default_and_casefolded_folder(tmp
     assert held['code'] == 'historical_source_held' and 'paused' in held['error']
 
 
-@pytest.mark.parametrize('form', ['float', 'digit-string', 'cached-inbox-ref', 'captured-inbox-ref'])
+@pytest.mark.parametrize('form', ['float', 'digit-string', 'cached-inbox-ref', 'captured-inbox-ref', 'reread'])
 @pytest.mark.parametrize('prepared', [False, True], ids=['direct', 'prepared'])
 @pytest.mark.parametrize('action', ['move', 'copy', 'flags', 'mark_read'])
 def test_imap_mutations_hold_the_same_physical_source(tmp_path, monkeypatch, core_host, action, prepared, form):
     class ThreadBox(RecordingBox):
         def uid(self, *args):
             if args[0] == 'FETCH':
-                return 'OK', [(args[1].encode(), raw_message()), b')']
+                return 'OK', [(args[1].encode() + b' (INTERNALDATE "02-Jan-2025 03:04:05 +0000"', raw_message()), b')']
             return super().uid(*args)
 
     box = ThreadBox()
@@ -227,12 +227,20 @@ def test_imap_mutations_hold_the_same_physical_source(tmp_path, monkeypatch, cor
     account, call = tools_for(tmp_path, 'imap', client)
     store = EmailStore(tmp_path / 'email')
     old = old_capture()
-    old.update(uidvalidity=7, folder='iNbOx' if form.endswith('-ref') else 'INBOX')
+    old.update(uidvalidity=7, folder='iNbOx' if form.endswith('-ref') or form == 'reread' else 'INBOX')
     if form == 'captured-inbox-ref':
         store.ingest(old)
     else:
         store.stage_inbound_attachments(old)
         store.remember_read(old)
+    if form == 'reread':
+        # Start with only a legacy cached projection of A. Reading the copy B displaces A from the latest slot.
+        for folder in ('Archive', 'inbox'):
+            result = call('email_read', dict(account_id=account, folder=folder, uid=1, uidvalidity=7))
+            assert result['message_id'] == MID and result['references'] == [ROOT]
+        assert box.sessions == [('Archive', True), ('inbox', True)] and not box.writes
+        box.sessions.clear()
+        assert store.historical_message_roots({'folder': 'Archive', 'uidvalidity': 7, 'uid': 1}) == []
     drive, _ = configure_host(monkeypatch, core_host, account, [(DECOY, 'paused'), (ROOT, 'active')])
     tool = 'email_mark_read' if action == 'mark_read' else 'email_mailbox'
     guard = host_guard(tmp_path, monkeypatch, tool, account, [], drive=drive)
@@ -272,3 +280,44 @@ def test_imap_mutations_hold_the_same_physical_source(tmp_path, monkeypatch, cor
     expected = (action.upper(), '2', '"Archive"') if action in ('move', 'copy') else (
         'STORE', '2', '+FLAGS.SILENT', r'(\Seen)')
     assert box.writes == [expected]
+    if form == 'reread':
+        box.writes.clear()
+        copy_args = dict(active_args, folder='Archive', uid=1, uidvalidity=7)
+        if 'folder_names' in copy_args:
+            copy_args['folder_names'] = ['Filed'] if action == 'copy' else ['Archive']
+        if action in ('move', 'copy'):
+            copy_args['destination'] = 'Filed'
+        assert not guard(copy_args)
+        assert call(tool, copy_args)['ok']
+        expected_copy = (action.upper(), '1', '"Filed"') if action in ('move', 'copy') else (
+            'STORE', '1', '+FLAGS.SILENT', r'(\Seen)')
+        assert box.writes == [expected_copy]
+
+
+@pytest.mark.parametrize('cached', [False, True], ids=['indexed-capture', 'legacy-read-cache'])
+def test_signed_gmail_uid_preserves_the_historical_hold(tmp_path, monkeypatch, core_host, cached):
+    from lib.gmail import GmailClient
+
+    account, call, store, client = service_for(tmp_path, 'gmail')
+    native = 'f000000000000001'
+    uid = GmailClient._uid(native)
+    assert uid < 0
+    old = old_capture()
+    old.update(folder='Gmail', uid=uid, provider_id=native, message_ref='gmail:' + native)
+    if cached:
+        old.pop('message_ref')  # a cached raw coordinate (no opaque provider ref)
+        store.stage_inbound_attachments(old)
+        store.remember_read(old)
+    else:
+        store.ingest(old)
+    _, adapter = configure_host(monkeypatch, core_host, account, [(DECOY, 'paused'), (ROOT, 'active')])
+    monkeypatch.setattr(MailService, '_presence_host', lambda _: nullcontext(adapter))
+    provider_calls = []
+
+    def provider(**options):
+        provider_calls.append(options)
+        return {'ok': False, 'code': 'fixture_provider_reached'}
+
+    client.mark_read = provider
+    held = call('email_mark_read', dict(account_id=account, folder='Gmail', uid=uid, uidvalidity=1))
+    assert (held.get('code'), len(provider_calls)) == ('historical_source_held', 0)
