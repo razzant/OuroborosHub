@@ -1,7 +1,7 @@
 ---
 name: claudexor_quotas
 description: "Claudexor quota dashboard and read-only quota_summary: measured reserve, reported resets, watched pace and dated resources. Eligible hosts may show a brief advisory snapshot. No automatic provider refresh or routing changes."
-version: 0.14.2
+version: 0.14.3
 type: extension
 runtime: python3
 entry: plugin.py
@@ -34,7 +34,7 @@ ui_tab:
     page: costs
 ---
 
-# Claudexor Quotas (v0.14.2)
+# Claudexor Quotas (v0.14.3)
 
 The composer quota chip opens this widget. `GET chip` uses the same passive
 cached read as `quotas?reuse=1&chart=0`; it never requests provider refresh.
@@ -84,6 +84,11 @@ it (`api.get_state_dir()`):
 - `quota_collector.lock` — an empty lease file, never removed while the skill
   runs. Its OS lock serializes collector cycles across unload/reload; it holds
   no account or quota data. SQLite may also keep its standard WAL/SHM files.
+
+## What changed in 0.14.3
+
+The browser test now checks date wrapping with a fixed long label. Short weekday names used to cause
+false failures. The widget and its permissions are unchanged.
 
 ## What changed in 0.14.2
 
