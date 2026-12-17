@@ -27,6 +27,7 @@ _SEARCH_NOTE = ("Newest UID first: the order this folder stored the messages, no
 _CURRENT_IDENTITY = "A current UID and UIDVALIDITY from search/read are required"
 _UIDVALIDITY_CODE = re.compile(rb"\[(uidvalidity)(?= |\])", re.IGNORECASE)
 _STATUS_WORD = re.compile(rb"\* (?P<type>(?i:OK|NO|BAD|PREAUTH|BYE))(?= |\r|$)")
+_ANNOUNCED_VALIDITY = re.compile(rb"\* +(?i:OK|NO|BAD) +\[ *uidvalidity *(?:: *)?(?P<value>\d+)", re.IGNORECASE)
 
 
 class _IMAPResponseCodes:
@@ -34,6 +35,12 @@ class _IMAPResponseCodes:
         # RFC 3501 spells status words and response codes without regard to case, but imaplib reads
         # only the uppercase forms: a mixed-case status line is filed under a meaningless type and
         # its response code is never read. Normalize just these names in status text, never literals.
+        if regex is imaplib.Untagged_response and (announced := _ANNOUNCED_VALIDITY.match(data)):
+            # Keep the code from the line itself: the library loses it from a mixed-case status
+            # line and from a line that ends in a literal.
+            if getattr(self, "_announced_validity", None) is None:
+                self._announced_validity = []
+            self._announced_validity.append(announced["value"])
         if regex is imaplib.Untagged_response and (word := _STATUS_WORD.match(data)) and word['type'] != word['type'].upper():
             data = b"* " + word['type'].upper() + data[word.end('type'):]
         if regex is imaplib.Response_code and (code := _UIDVALIDITY_CODE.match(data)) and code[1] != b"UIDVALIDITY":
@@ -261,7 +268,11 @@ class MailClient:
             if latest is None:
                 raise RuntimeError(f"IMAP server omitted {name}")
             return int(latest)
-        return integer("UIDVALIDITY"), integer("UIDNEXT")
+        values = integer("UIDVALIDITY"), integer("UIDNEXT")
+        # The codes announced during SELECT named the folder; a later command checks what it announces itself.
+        if getattr(box, "_announced_validity", None) is not None:
+            box._announced_validity.clear()
+        return values
 
     def uids(self, box, criteria):
         if any(not value.isascii() for value in criteria):
@@ -404,8 +415,13 @@ class MailClient:
         # SELECT metadata was consumed already. Check every new code from this
         # FETCH before using its data, so a changed folder cannot label another message.
         _, updates = box.response("UIDVALIDITY")
-        if any(value is not None and int(value) != validity for value in (updates or ())):
-            raise ValueError(_CURRENT_IDENTITY)
+        for value in [*(getattr(box, "_announced_validity", None) or ()), *(updates or ())]:
+            if value is None:
+                continue
+            # The library reads the code up to the last "]" of its line: only the leading number is the code.
+            code = re.match(r"\s*(\d+)", value.decode("ascii", "replace") if isinstance(value, bytes) else str(value))
+            if code is None or int(code[0]) != validity:
+                raise ValueError(_CURRENT_IDENTITY)
 
     def identity_root(self, box, folder, uid, uidvalidity):
         """The selected message's RFC conversation exactly as intake derives it from the full source.

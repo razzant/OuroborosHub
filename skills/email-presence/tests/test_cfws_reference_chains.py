@@ -157,6 +157,21 @@ def test_replacing_a_read_source_preserves_its_reference_projection(tmp_path, re
     assert store.historical_message_roots({**coordinates, 'folder': 'Archive'}) == []
 
 
+def test_reread_refreshes_a_source_slot_kept_under_an_older_spelling(tmp_path):
+    """A release before 0.11.1 keyed a read's source slot by the spellings its record carried."""
+    store = EmailStore(tmp_path)
+    stale = {'folder': 'iNbOx', 'uidvalidity': 7, 'uid': 1, 'message_id': MID, 'references': [DECOY, ROOT],
+             'headers': {'references': [f'(cfws {DECOY}) {ROOT}']}}  # the old parser kept the comment token
+    fresh = {**stale, 'references': [ROOT]}
+    old_slot = _read_source_key(MID, ["imap", 'iNbOx', '7', '1'])
+    store.put(old_slot, stale)
+
+    store.remember_read(fresh)
+
+    assert store.get(old_slot) == fresh
+    assert store.historical_message_roots({'folder': 'INBOX', 'uidvalidity': 7, 'uid': 1}) == [ROOT, DECOY]
+
+
 def test_copy_with_equal_reply_authority_keeps_the_displaced_hold(tmp_path):
     store = EmailStore(tmp_path)
     coordinates = {'folder': 'INBOX', 'uidvalidity': 7, 'uid': 1}
@@ -294,6 +309,56 @@ def test_mixed_case_status_line_announces_its_uidvalidity():
         assert (box.mo['type'], box.mo['data']) == (b'OK', b'[UidValidity 8] changed')
         data = box.mo['data']
         assert transport._match(box, imaplib.Response_code, data) and box.mo['type'] == b'UIDVALIDITY'
+
+
+def _wire_session(transport, bodies):
+    """A real imaplib session over an in-process socket pair; only the network open is substituted."""
+    from unittest.mock import patch
+    import socket
+    import threading
+    local, remote = socket.socketpair()
+
+    def serve():
+        with remote, remote.makefile('rb') as commands:
+            remote.sendall(b'* OK ready\r\n')
+            for body in bodies:
+                tag = commands.readline().split(b' ', 1)[0]
+                remote.sendall(body + tag + b' OK done\r\n')
+
+    def open(self, host='', port=None, timeout=None):
+        self.host, self.port = host, port
+        local.settimeout(5)
+        self.sock, self.file = local, local.makefile('rb')
+
+    threading.Thread(target=serve, daemon=True).start()
+    with patch.object(transport, 'open', open):
+        box = transport('localhost')
+    box.state = 'AUTH'  # authenticated for this dialogue; the library's own parser does the reading
+    return box
+
+
+@pytest.mark.parametrize('line, trailer, refused', [
+    (b'* OK [UIDVALIDITY 7] unchanged [server]', b'', False),
+    (b'* Ok [UidValidity 8] changed {0}', b'* 3 EXISTS\r\n', True),
+], ids=['bracketed-text-same-folder', 'literal-hides-a-new-code'])
+def test_validity_check_reads_the_code_from_the_status_line_itself(line, trailer, refused):
+    """The check may not depend on how imaplib files the line: text in brackets or a literal can hide the code."""
+    from lib import client
+    header = b'Subject: x\r\n\r\n'
+    fetch = (b'* 4 FETCH (BODY[HEADER] {' + str(len(header)).encode() + b'}\r\n' + header
+              + b')\r\n' + line + b'\r\n' + trailer)
+    bodies = [b'* CAPABILITY IMAP4rev1\r\n',
+              b'* 3 EXISTS\r\n* OK [UIDVALIDITY 7] selected\r\n* OK [UIDNEXT 9] ready\r\n', fetch, b'* BYE\r\n']
+    box = _wire_session(client._IMAP4, bodies)
+    box.select('INBOX')
+    validity, _ = client.MailClient.metadata(box)  # consumed, as a read or a change does
+    box.uid('FETCH', '4', '(BODY.PEEK[HEADER])')
+    if refused:
+        with pytest.raises(ValueError, match='current UID'):
+            client.MailClient._check_validity(box, validity)
+    else:
+        client.MailClient._check_validity(box, validity)
+    box.logout()
 
 
 def test_imap_change_checks_a_cached_old_projection_against_the_fresh_one():

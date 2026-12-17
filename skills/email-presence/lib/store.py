@@ -1313,6 +1313,17 @@ class EmailStore:
                 slot = _read_source_key(incoming.get('message_id'), physical)
                 stored = self._get(db, slot)
                 if refresh_only and stored is None:
+                    # A release before 0.11.1 keyed this slot by the folder and number spellings a
+                    # record carried; a reread refreshes that copy too, so no stale projection stays behind.
+                    legacy = ["imap", str(incoming.get("folder") or ""), str(incoming.get("uidvalidity")),
+                              str(incoming.get("uid"))]
+                    if (legacy != physical and incoming.get("uid") is not None
+                            and incoming.get("uidvalidity") is not None):
+                        stored = self._get(db, _read_source_key(incoming.get('message_id'), legacy))
+                        if isinstance(stored, dict):
+                            if stored != compared:
+                                preserve_projection(stored, incoming, physical)
+                            self._put(db, _read_source_key(incoming.get('message_id'), legacy), incoming)
                     return
                 if isinstance(stored, dict) and stored != compared:
                     preserve_projection(stored, incoming, physical)
