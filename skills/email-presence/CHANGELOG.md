@@ -20,7 +20,8 @@
   before a change; a reply or draft whose source is only cached keeps the earlier
   check. A legacy Exchange source stays visible for the hold of an
   envelope accepted against it. A reread also refreshes a copy of the read
-  that an earlier release kept under another spelling of the folder name.
+  that an earlier release kept under another spelling of the folder name or
+  its numbers, found by the stored mail itself even next to the current copy.
 
 ## 0.11.0
 

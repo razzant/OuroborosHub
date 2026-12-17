@@ -162,7 +162,8 @@ def test_reread_refreshes_a_source_slot_kept_under_an_older_spelling(tmp_path):
     store = EmailStore(tmp_path)
     stale = {'folder': 'iNbOx', 'uidvalidity': 7, 'uid': 1, 'message_id': MID, 'references': [DECOY, ROOT],
              'headers': {'references': [f'(cfws {DECOY}) {ROOT}']}}  # the old parser kept the comment token
-    fresh = {**stale, 'references': [ROOT]}
+    # The reread names the folder as the client spells it now: the old slot was written under another one.
+    fresh = {**stale, 'folder': 'INBOX', 'references': [ROOT]}
     old_slot = _read_source_key(MID, ["imap", 'iNbOx', '7', '1'])
     store.put(old_slot, stale)
 
@@ -170,6 +171,22 @@ def test_reread_refreshes_a_source_slot_kept_under_an_older_spelling(tmp_path):
 
     assert store.get(old_slot) == fresh
     assert store.historical_message_roots({'folder': 'INBOX', 'uidvalidity': 7, 'uid': 1}) == [ROOT, DECOY]
+
+
+def test_reread_refreshes_an_older_spelling_beside_the_current_slot(tmp_path):
+    """The same message may sit in two slots: one written under old number spellings and the current one."""
+    store = EmailStore(tmp_path)
+    stale = {'folder': 'INBOX', 'uidvalidity': '007', 'uid': 1, 'message_id': MID, 'references': [DECOY, ROOT],
+             'headers': {'references': [f'(cfws {DECOY}) {ROOT}']}}
+    current = {**stale, 'uidvalidity': 7, 'references': [ROOT]}
+    old_slot = _read_source_key(MID, ["imap", 'INBOX', '007', '1'])
+    store.put(old_slot, stale)
+    store.put(_read_source_key(MID, ["imap", 'INBOX', '7', '1']), current)
+
+    store.remember_read(current)
+
+    assert store.get(old_slot) == current
+    assert store.historical_message_roots({'folder': 'inbox', 'uidvalidity': 7, 'uid': 1}) == [ROOT, DECOY]
 
 
 def test_copy_with_equal_reply_authority_keeps_the_displaced_hold(tmp_path):
@@ -319,11 +336,14 @@ def _wire_session(transport, bodies):
     local, remote = socket.socketpair()
 
     def serve():
-        with remote, remote.makefile('rb') as commands:
-            remote.sendall(b'* OK ready\r\n')
-            for body in bodies:
-                tag = commands.readline().split(b' ', 1)[0]
-                remote.sendall(body + tag + b' OK done\r\n')
+        try:
+            with remote, remote.makefile('rb') as commands:
+                remote.sendall(b'* OK ready\r\n')
+                for body in bodies:
+                    tag = commands.readline().split(b' ', 1)[0]
+                    remote.sendall(body + tag + b' OK done\r\n')
+        except OSError:
+            pass  # the session closed before its last command
 
     def open(self, host='', port=None, timeout=None):
         self.host, self.port = host, port
@@ -334,13 +354,25 @@ def _wire_session(transport, bodies):
     with patch.object(transport, 'open', open):
         box = transport('localhost')
     box.state = 'AUTH'  # authenticated for this dialogue; the library's own parser does the reading
+    box._serving = [thread for thread in threading.enumerate() if thread.name.startswith('Thread')][-1]
     return box
+
+
+def _close_session(box):
+    """End the dialogue, so the serving thread exits before the interpreter does."""
+    try:
+        box.logout()
+    except Exception:
+        pass
+    box._serving.join(5)
 
 
 @pytest.mark.parametrize('line, trailer, refused', [
     (b'* OK [UIDVALIDITY 7] unchanged [server]', b'', False),
     (b'* Ok [UidValidity 8] changed {0}', b'* 3 EXISTS\r\n', True),
-], ids=['bracketed-text-same-folder', 'literal-hides-a-new-code'])
+    (b'* OK [UIDVALIDITY2] extension', b'', False),
+    (b'* OK [UIDVALIDITY 7x] damaged', b'', True),
+], ids=['bracketed-text-same-folder', 'literal-hides-a-new-code', 'another-code-name', 'damaged-code-value'])
 def test_validity_check_reads_the_code_from_the_status_line_itself(line, trailer, refused):
     """The check may not depend on how imaplib files the line: text in brackets or a literal can hide the code."""
     from lib import client
@@ -352,13 +384,15 @@ def test_validity_check_reads_the_code_from_the_status_line_itself(line, trailer
     box = _wire_session(client._IMAP4, bodies)
     box.select('INBOX')
     validity, _ = client.MailClient.metadata(box)  # consumed, as a read or a change does
-    box.uid('FETCH', '4', '(BODY.PEEK[HEADER])')
-    if refused:
-        with pytest.raises(ValueError, match='current UID'):
+    try:
+        box.uid('FETCH', '4', '(BODY.PEEK[HEADER])')
+        if refused:
+            with pytest.raises(ValueError, match='current UID'):
+                client.MailClient._check_validity(box, validity)
+        else:
             client.MailClient._check_validity(box, validity)
-    else:
-        client.MailClient._check_validity(box, validity)
-    box.logout()
+    finally:
+        _close_session(box)
 
 
 def test_imap_change_checks_a_cached_old_projection_against_the_fresh_one():

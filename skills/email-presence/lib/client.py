@@ -27,7 +27,7 @@ _SEARCH_NOTE = ("Newest UID first: the order this folder stored the messages, no
 _CURRENT_IDENTITY = "A current UID and UIDVALIDITY from search/read are required"
 _UIDVALIDITY_CODE = re.compile(rb"\[(uidvalidity)(?= |\])", re.IGNORECASE)
 _STATUS_WORD = re.compile(rb"\* (?P<type>(?i:OK|NO|BAD|PREAUTH|BYE))(?= |\r|$)")
-_ANNOUNCED_VALIDITY = re.compile(rb"\* +(?i:OK|NO|BAD) +\[ *uidvalidity *(?:: *)?(?P<value>\d+)", re.IGNORECASE)
+_ANNOUNCED_VALIDITY = re.compile(rb"\* +(?i:OK|NO|BAD) +\[ *uidvalidity(?= |\]) *(?P<value>\d+)", re.IGNORECASE)
 
 
 class _IMAPResponseCodes:
@@ -418,8 +418,9 @@ class MailClient:
         for value in [*(getattr(box, "_announced_validity", None) or ()), *(updates or ())]:
             if value is None:
                 continue
-            # The library reads the code up to the last "]" of its line: only the leading number is the code.
-            code = re.match(r"\s*(\d+)", value.decode("ascii", "replace") if isinstance(value, bytes) else str(value))
+            # The library reads the code up to the last "]" of its line. The leading number is the code only
+            # when "]" or the end of the value follows it; a damaged value like "7x" stops the operation.
+            code = re.match(r"\s*(\d+)(?=\]|$)", value.decode("ascii", "replace") if isinstance(value, bytes) else str(value))
             if code is None or int(code[0]) != validity:
                 raise ValueError(_CURRENT_IDENTITY)
 

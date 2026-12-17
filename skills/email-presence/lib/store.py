@@ -1309,25 +1309,39 @@ class EmailStore:
                                         or old.get('references') != incoming.get('references')):
                     keep_history(old, physical)
 
+            def refresh_older_spellings(incoming, physical, current):
+                # A release before 0.11.1 keyed a read's source slot by the folder and number spellings its
+                # record carried. A reread finds that copy by its content, under whichever spelling it was
+                # stored and whether or not the current slot exists, so no stale projection stays behind.
+                from .mime import canonical_message_id
+                token = canonical_message_id(incoming.get('message_id'))
+                for stale_key, value in db.execute(
+                        "SELECT key, value FROM runtime_state WHERE key LIKE 'read_source:%'").fetchall():
+                    stored = json.loads(value)
+                    if (stale_key in current or not isinstance(stored, dict)
+                            or canonical_message_id(stored.get('message_id')) != token
+                            or stored.get("uid") is None or stored.get("uidvalidity") is None):
+                        continue
+                    # Only a slot that the earlier release wrote from these very spellings is its copy; a
+                    # slot kept for a legacy Exchange source holds an accepted envelope and is never replaced.
+                    spelled = ["imap", str(stored.get("folder") or ""), str(stored.get("uidvalidity")),
+                               str(stored.get("uid"))]
+                    if (spelled == physical or _read_source_key(stored.get('message_id'), spelled) != stale_key
+                            or _physical_source(stored) != physical):
+                        continue
+                    if stored != incoming:
+                        preserve_projection(stored, incoming, physical)
+                    self._put(db, stale_key, incoming)
+
             def write_source(physical, incoming, *, refresh_only=False, compared=None):
                 slot = _read_source_key(incoming.get('message_id'), physical)
                 stored = self._get(db, slot)
-                if refresh_only and stored is None:
-                    # A release before 0.11.1 keyed this slot by the folder and number spellings a
-                    # record carried; a reread refreshes that copy too, so no stale projection stays behind.
-                    legacy = ["imap", str(incoming.get("folder") or ""), str(incoming.get("uidvalidity")),
-                              str(incoming.get("uid"))]
-                    if (legacy != physical and incoming.get("uid") is not None
-                            and incoming.get("uidvalidity") is not None):
-                        stored = self._get(db, _read_source_key(incoming.get('message_id'), legacy))
-                        if isinstance(stored, dict):
-                            if stored != compared:
-                                preserve_projection(stored, incoming, physical)
-                            self._put(db, _read_source_key(incoming.get('message_id'), legacy), incoming)
-                    return
-                if isinstance(stored, dict) and stored != compared:
-                    preserve_projection(stored, incoming, physical)
-                self._put(db, slot, incoming)
+                if not refresh_only or isinstance(stored, dict):
+                    if isinstance(stored, dict) and stored != compared:
+                        preserve_projection(stored, incoming, physical)
+                    self._put(db, slot, incoming)
+                if refresh_only:
+                    refresh_older_spellings(incoming, physical, {slot})
 
             previous, source = self._get(db, key), _physical_source(record)
             earlier = _physical_source(previous) if isinstance(previous, dict) else None
