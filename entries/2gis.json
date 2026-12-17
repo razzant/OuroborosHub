@@ -2,10 +2,10 @@
   "category": [
     "city"
   ],
-  "description": "2GIS (2ГИС) extension for maps in chat, geocoding, routes and isochrones. Connect the official cloud MCP without installing the extension for tools such as distance matrices. Cloud data tools require a 2GIS API key.",
-  "digest": "f4f3f493b992cf72bbbf1b5b066e1830d8b622f3bdaf92a4e166363b9d590394",
+  "description": "2GIS (2ГИС) maps in chat, local search, geocoding, routes and isochrones. The cloud MCP adds distance matrices. Both options require your 2GIS API key for data queries. The extension can draw a PNG map without a key.",
+  "digest": "c694d027cdc667ecb917d8df1641803878bf1d18e556b9f507e3c59b1ee57935",
   "name": "2gis",
-  "needs": "Your own 2GIS API key for cloud MCP data tools",
+  "needs": "Your 2GIS key for cloud data and extension search, geocoding and navigation. The extension's PNG map works without a key.",
   "owner": "kuznetsoffandrey",
   "schema_version": 2,
   "source": {
@@ -15,6 +15,6 @@
   "title": "2GIS: maps, routes and cloud MCP",
   "type": "extension",
   "version": "1.1.2",
-  "when_to_use": "Use the extension for reverse geocoding, travel-time areas and annotated maps in chat. Choose the official cloud MCP for place search, geocoding, routing, distance matrices and marker maps with a 2GIS API key.",
+  "when_to_use": "Use the installed extension for place search, geocoding, routing, travel-time areas, maps in chat and clickable 2GIS map links. Add the official cloud MCP for distance matrices, or to use 2GIS tools without installing the extension.",
   "withdrawn": null
 }

@@ -169,16 +169,17 @@ class TwoGisClient:
     def _require_maps_key(self) -> str:
         if not self.maps_key:
             raise TwoGisError(
-                "Не задан ключ 2ГИС для карт и поиска. Открой «Настройки» → "
-                "«Расширенные» → «2ГИС» и вставь ключ в поле «Ключ: карты и поиск»."
+                "Не задан ключ 2ГИС для карт и поиска. Открой Settings → "
+                "Skill settings → «2ГИС» и вставь ключ в поле «Ключ: карты "
+                "и поиск»."
             )
         return self.maps_key
 
     def _require_routing_key(self) -> str:
         if not self.routing_key:
             raise TwoGisError(
-                "Не задан ключ 2ГИС для навигации. Открой «Настройки» → "
-                "«Расширенные» → «2ГИС» и вставь ключ в поле «Ключ: навигация» "
+                "Не задан ключ 2ГИС для навигации. Открой Settings → Skill "
+                "settings → «2ГИС» и вставь ключ в поле «Ключ: навигация» "
                 "(если ключ один на все сервисы — вставь его в оба поля)."
             )
         return self.routing_key

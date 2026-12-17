@@ -26,12 +26,17 @@ The MCP server of VseInstrumenti.ru lets an assistant search the catalogue, comp
 2. Open **More: timeout, import, refresh**, press **Import** and paste:
 
    ```json
-   {"mcpServers": {"vseinstrumenti": {"type": "http", "url": "https://mcp.vseinstrumenti.ru/mcp"}}}
+   {"mcpServers": {
+     "vseinstrumenti": {
+       "type": "http",
+       "url": "https://mcp.vseinstrumenti.ru/mcp"
+     }
+   }}
    ```
 
-3. Click **Preview**. Look for **Add (off)**. If you see **Update**, give `vseinstrumenti` an unused name and preview again. An update keeps saved headers.
-4. Click **Apply 1**. Open the saved server, check its full **Address** and click **Test** to list the tools.
-5. Turn on **Use this server** and the page-wide **Use MCP servers**. Both switches save immediately.
+3. Click **Preview**. Choose **Add (off)**. If you see **Update**, reuse the existing connection if it already points to VseInstrumenti. Otherwise give `vseinstrumenti` an unused name and preview again. An update keeps saved headers.
+4. Click **Apply 1**. Open the saved server, check its full **Address** and click **Test** to see the tool count.
+5. Turn on **Use this server**. Return to **MCP servers** and turn on **Use MCP servers** if needed. Both switches save immediately.
 
 ## Tools
 
@@ -47,7 +52,7 @@ Send catalogue calls one at a time and avoid repeating a call. When the server r
 ## How the cart works
 
 - Use product `guid` values and the requested quantities to add items. Adding increases the count; setting a quantity specifies the final count. Confirm any changes to the requested amount first.
-- Keep `token` and `hash` private and separate for each cart. Refresh both from each response, even if empty. Omitting the token on an add starts a new cart.
+- Keep `token` private. Track `token` and the snapshot `hash` separately for each cart. Refresh both from each response, even if empty. Omitting the token on an add starts a new cart.
 - Show the `cart_url` from the latest response only, next to the contents it came with. An earlier link can show a saved snapshot of the cart.
 - `get_cart` reads the current contents by `token`; `items: []` confirms an empty cart.
 - `restore_cart` creates a new cart from the items of a snapshot that are still available, given its `hash` or `cart_url`, and lists the skipped items in `skipped`.

@@ -3,7 +3,7 @@
     "city"
   ],
   "description": "Connect VkusVill (ВкусВилл) directly for grocery search, recipes (рецепты), barcode lookup, store search and cart links. The public MCP needs no sign-in. Keep the extension for existing grocery search, product details and cart workflows.",
-  "digest": "25e53cb5f672129e84b9c3a2564900f28bc63547bff894dc546ec55368051b2d",
+  "digest": "ce30b4e0dfada6d0ae50c14f0d41fba1a3578217e2bd28685b5fcc973c98f52b",
   "name": "vkusvill",
   "owner": "kuznetsoffandrey",
   "schema_version": 2,

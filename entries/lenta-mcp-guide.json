@@ -3,7 +3,7 @@
     "city"
   ],
   "description": "Compare local prices and stock, then make a cart link. Import Lenta (Лента), Monetka (Монетка), Remi (Реми), Superlenta (Суперлента), Dom Lenta (Дом Лента, OBI / ОБИ) or Ulybka Radugi (Улыбка радуги).",
-  "digest": "da22a771384d6ae4306a95c6895d637f9c77182b4e577e49c375e0d22fd773aa",
+  "digest": "904dab8137687d8517d7228531c89ece10386e03497d2a1019122a4f5b17285b",
   "name": "lenta-mcp-guide",
   "owner": "ouroboros-agent",
   "schema_version": 2,

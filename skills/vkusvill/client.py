@@ -5,6 +5,7 @@
 """
 
 import json
+from http.client import HTTPException
 import urllib.request
 import urllib.error
 from typing import Any
@@ -26,6 +27,8 @@ _HEADERS = {
 }
 
 _next_id = 0
+_MAX_PRODUCT_ID = 999_999_999
+SEARCH_SORTS = ("popularity", "rating", "price_asc", "price_desc", "new")
 
 
 def _make_id() -> int:
@@ -56,6 +59,10 @@ def _post(payload: dict) -> dict:
         raise RuntimeError(f"HTTP {exc.code}: {body_text}") from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Сетевая ошибка: {exc.reason}") from exc
+    except (OSError, HTTPException) as exc:
+        raise RuntimeError(f"Сетевая ошибка: {exc}") from exc
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError("MCP вернул некорректный JSON") from exc
 
 
 def _parse_sse_json(raw: str) -> dict | None:
@@ -86,22 +93,57 @@ def _call_tool(tool_name: str, arguments: dict[str, Any]) -> dict:
         err = body["error"]
         message = err.get("message", err) if isinstance(err, dict) else err
         raise RuntimeError(f"MCP ошибка: {message}")
+    _raise_provider_error(body, tool_name)
     result = body.get("result")
     if not isinstance(result, dict):
         raise RuntimeError("MCP не вернул результат вызова")
+    _raise_provider_error(result, tool_name)
+    _raise_provider_error(result.get("structuredContent"), tool_name)
     if result.get("isError"):
         raise RuntimeError(f"MCP отклонил вызов {tool_name}: {_extract_text(result)}")
+    for text in _text_parts(result):
+        if not text.lstrip().startswith("{"):
+            continue
+        try:
+            payload = json.loads(text)
+        except (ValueError, RecursionError):
+            continue  # Ordinary text is also a valid MCP result.
+        _raise_provider_error(payload, tool_name)
     return result
+
+
+def _raise_provider_error(payload: Any, tool_name: str) -> None:
+    if isinstance(payload, dict) and payload.get("ok") is False:
+        error = payload.get("error") or payload.get("message")
+        if isinstance(error, dict):
+            error = error.get("message") or error.get("code")
+        detail = error if isinstance(error, (str, int)) and str(error).strip() else "сервер вернул ok:false"
+        raise RuntimeError(f"ВкусВилл отклонил вызов {tool_name}: {detail}")
+
+
+def _text_parts(result: dict) -> list[str]:
+    content = result.get("content")
+    if not isinstance(content, list):
+        return []
+    return [item["text"] for item in content if isinstance(item, dict)
+            and item.get("type") == "text" and isinstance(item.get("text"), str)]
 
 
 def _extract_text(result: dict) -> str:
     """Извлечь текст из MCP result.content."""
-    content = result.get("content", [])
-    parts = []
-    for item in content:
-        if isinstance(item, dict) and item.get("type") == "text":
-            parts.append(item["text"])
+    parts = _text_parts(result)
     return "\n".join(parts) if parts else json.dumps(result, ensure_ascii=False, indent=2)
+
+
+def _bounded_integer(value: Any, name: str, maximum: int) -> int:
+    if isinstance(value, str) and value.strip().isdecimal():
+        try:
+            value = int(value)
+        except ValueError as exc:
+            raise ValueError(f"{name}: укажите целое число от 1 до {maximum}") from exc
+    if type(value) is not int or not 1 <= value <= maximum:
+        raise ValueError(f"{name}: укажите целое число от 1 до {maximum}")
+    return value
 
 
 # ------------------------------------------------------------------
@@ -117,9 +159,13 @@ def check() -> str:
 
 def search(query: str, page: int = 1, per_page: int = 10, sort: str = "popularity") -> str:
     """Поиск товаров."""
+    if not isinstance(query, str) or not query.strip() or len(query) > 255:
+        raise ValueError("query: укажите поисковый запрос до 255 символов")
+    if sort not in SEARCH_SORTS:
+        raise ValueError(f"sort: выберите одно из значений: {', '.join(SEARCH_SORTS)}")
     result = _call_tool("vkusvill_products_search", {
         "q": query,
-        "page": page,
+        "page": _bounded_integer(page, "page", 99_999),
         "sort": sort,
     })
     return _extract_text(result)
@@ -128,7 +174,7 @@ def search(query: str, page: int = 1, per_page: int = 10, sort: str = "popularit
 def product_details(product_id: str) -> str:
     """Детали товара по ID."""
     result = _call_tool("vkusvill_product_details", {
-        "id": int(product_id),
+        "id": _bounded_integer(product_id, "product_id из поиска", _MAX_PRODUCT_ID),
     })
     return _extract_text(result)
 
@@ -141,20 +187,13 @@ def create_cart(items: list[dict]) -> str:
     for index, item in enumerate(items, 1):
         if not isinstance(item, dict) or "xml_id" not in item:
             raise ValueError(f"Позиция {index}: укажите xml_id из поиска товаров")
-        raw_id = str(item["xml_id"]).strip()
-        if not raw_id.isdecimal():
-            raise ValueError(f"Позиция {index}: xml_id должен быть числовым ID из поиска")
-        product_id = int(raw_id)
-        if not 1 <= product_id <= 999_999_999:
-            raise ValueError(f"Позиция {index}: xml_id вне диапазона 1–999999999")
+        product_id = _bounded_integer(item["xml_id"], f"Позиция {index}: xml_id из поиска", _MAX_PRODUCT_ID)
         quantity = item.get("quantity", 1)
-        # Keep whole quantities accepted by older callers without rounding a weight.
+        # Preserve legacy whole-number strings and pass numeric weights unchanged.
         if isinstance(quantity, str) and quantity.strip().isdecimal():
-            quantity = int(quantity)
-        elif isinstance(quantity, float) and quantity.is_integer():
-            quantity = int(quantity)
-        if type(quantity) is not int or not 1 <= quantity <= 40:
-            raise ValueError(f"Позиция {index}: quantity должно быть целым числом от 1 до 40")
+            quantity = _bounded_integer(quantity, f"Позиция {index}: quantity", 40)
+        if type(quantity) not in (int, float) or not 0.01 <= quantity <= 40:
+            raise ValueError(f"Позиция {index}: quantity должно быть числом от 0.01 до 40 в единице товара")
         products.append({"id": product_id, "q": float(quantity)})
     result = _call_tool("vkusvill_cart_link_create", {
         "products": products,

@@ -45,17 +45,25 @@ class VkusVillTests(unittest.TestCase):
         self.urlopen.reset_mock(side_effect=True)
         self.urlopen.side_effect = open_request
 
+    def assert_tool_error(self, answer, expected):
+        self.assertIsInstance(answer, str)
+        decoded = json.loads(answer)
+        self.assertIs(decoded["ok"], False)
+        self.assertIsInstance(decoded["error"], str)
+        self.assertIn(expected, decoded["error"])
+
     def test_registered_tools_send_public_mcp_requests(self):
         self.assertCountEqual(self.tools, [name for name, *_ in CALLS])
         line = self.tools["vkusvill_cart"]["schema"]["properties"]["items"]["items"]
         self.assertEqual(line["required"], ["xml_id"])
         self.assertEqual(line["properties"]["xml_id"]["type"], "string")
-        self.assertEqual(line["properties"]["quantity"]["type"], "integer")
+        quantity = line["properties"]["quantity"]
+        self.assertEqual((quantity["type"], quantity["minimum"], quantity["maximum"]), ("number", 0.01, 40))
         for name, args, upstream, arguments, text in CALLS:
             with self.subTest(tool=name):
                 self.respond({"result": {"isError": False, "content": [{"type": "text", "text": text}]}},
                              sse=name == "vkusvill_cart")
-                answer = self.tools[name]["handler"](args)
+                answer = self.tools[name]["handler"](**args)
                 expected = text
                 if name == "vkusvill_check":
                     expected = f"✅ Подключение к MCP API ВкусВилл работает.\n{text}"
@@ -79,47 +87,90 @@ class VkusVillTests(unittest.TestCase):
 
     def test_errors_reach_all_registered_tools(self):
         message = "Synthetic server refusal"
+        provider_error = {"ok": False, "error": {"message": message}}
         envelopes = (
             ({"result": {"isError": True, "content": [{"type": "text", "text": message}]}}, True, message),
             ({"error": {"code": -32602, "message": message}}, False, message),
+            ({"result": {"isError": False, "structuredContent": provider_error}}, False, message),
+            ({"result": {"isError": False, "content": [{"type": "text", "text": json.dumps(provider_error)}]}},
+             True, message),
             ({}, False, "MCP не вернул результат"),
         )
         for name, args, *_ in CALLS:
             for envelope, sse, expected in envelopes:
                 with self.subTest(tool=name, reply=envelope):
                     self.respond(envelope, sse=sse)
-                    answer = self.tools[name]["handler"](args)
-                    self.assertTrue(answer.startswith("❌"), answer)
-                    self.assertIn(expected, answer)
-                    self.assertNotIn("работает", answer)
+                    answer = self.tools[name]["handler"](**args)
+                    self.assert_tool_error(answer, expected)
                     self.urlopen.assert_called_once()
 
-    def test_http_rejection_fails_check(self):
-        self.urlopen.side_effect = HTTPError(client.MCP_URL, 400, "Bad Request", None, BytesIO(b"Header mismatch"))
-        answer = self.tools["vkusvill_check"]["handler"]({})
-        self.assertTrue(answer.startswith("❌"), answer)
-        self.assertIn("HTTP 400: Header mismatch", answer)
-        self.urlopen.assert_called_once()
+    def test_transport_errors_reach_all_registered_tools(self):
+        for name, args, *_ in CALLS:
+            errors = (
+                (HTTPError(client.MCP_URL, 400, "Bad Request", None, BytesIO(b"Header mismatch")),
+                 "HTTP 400: Header mismatch"),
+                (TimeoutError("Timed out"), "Timed out"),
+            )
+            for error, expected in errors:
+                with self.subTest(tool=name, error=expected):
+                    self.urlopen.reset_mock()
+                    self.urlopen.side_effect = error
+                    answer = self.tools[name]["handler"](**args)
+                    self.assert_tool_error(answer, expected)
+                    self.urlopen.assert_called_once()
 
     def test_whole_quantities_from_older_callers(self):
         self.respond({"result": {"content": [{"type": "text", "text": "synthetic cart link"}]}})
-        answer = self.tools["vkusvill_cart"]["handler"]({"items": [
+        answer = self.tools["vkusvill_cart"]["handler"](items=[
             {"xml_id": "12345", "quantity": "2"}, {"xml_id": "54321", "quantity": 3.0},
-        ]})
+        ])
         self.assertEqual(answer, "synthetic cart link")
         payload = json.loads(self.urlopen.call_args.args[0].data)
         self.assertEqual(payload["params"]["arguments"]["products"], [{"id": 12345, "q": 2}, {"id": 54321, "q": 3}])
 
+    def test_weighted_cart_preserves_exact_kg_quantities_on_the_wire(self):
+        text = json.dumps({"ok": True, "data": {"url": "https://vkusvill.ru/cart/synthetic"}})
+        self.respond({"result": {"content": [{"type": "text", "text": text}]}})
+        answer = self.tools["vkusvill_cart"]["handler"](items=[
+            {"xml_id": "12345", "quantity": 0.35},
+            {"xml_id": "54321", "quantity": 0.012345},
+            {"xml_id": "999999999", "quantity": 0.01},
+        ])
+        self.assertEqual(answer, text)
+        self.urlopen.assert_called_once()
+        payload = json.loads(self.urlopen.call_args.args[0].data)
+        self.assertEqual(payload["params"]["arguments"]["products"], [
+            {"id": 12345, "q": 0.35}, {"id": 54321, "q": 0.012345}, {"id": 999999999, "q": 0.01},
+        ])
+
     def test_invalid_cart_fails_before_any_request(self):
         valid = {"xml_id": "12345", "quantity": 2}
         handler = self.tools["vkusvill_cart"]["handler"]
-        for quantity in (0, -1, 41, 1.5, "1.5", None, True):
+        for quantity in (0, -1, 0.001, 40.0001, 41, "1.5", None, True, False, float("nan"),
+                         float("inf"), float("-inf"), {}, "many"):
             with self.subTest(quantity=quantity):
-                answer = handler({"items": [valid, {"xml_id": "54321", "quantity": quantity}]})
-                self.assertTrue(answer.startswith("❌"), answer)
-                self.assertIn("quantity", answer)
-        for items in ([], [valid] * 101, [valid, {"id": "54321"}], [valid, {"xml_id": "bad"}]):
-            with self.subTest(count=len(items), last=items[-1:]):
-                answer = handler({"items": items})
-                self.assertTrue(answer.startswith("❌"), answer)
+                self.assert_tool_error(handler(items=[valid, {"xml_id": "54321", "quantity": quantity}]), "quantity")
+        for items in (None, [], [valid] * 101, {"xml_id": "12345"}):
+            with self.subTest(items_type=type(items).__name__):
+                self.assert_tool_error(handler(items=items), "items")
+        self.assert_tool_error(handler(), "items")
+        self.assert_tool_error(handler(items=[valid, {"id": "54321"}]), "xml_id")
+        for product_id in (True, 0, 1.5, "1000000000", "bad"):
+            with self.subTest(product_id=product_id):
+                self.assert_tool_error(handler(items=[valid, {"xml_id": product_id}]), "xml_id")
+        self.urlopen.assert_not_called()
+
+    def test_invalid_search_and_product_fail_before_any_request(self):
+        search = self.tools["vkusvill_search"]["handler"]
+        for args, field in (({}, "query"), ({"query": 2}, "query"), ({"query": " "}, "query"),
+                            ({"query": "a" * 256}, "query"), ({"query": "сыр", "page": 0}, "page"),
+                            ({"query": "сыр", "page": 1.5}, "page"), ({"query": "сыр", "page": True}, "page"),
+                            ({"query": "сыр", "page": 100000}, "page"), ({"query": "сыр", "sort": "other"}, "sort")):
+            with self.subTest(field=field, args=args):
+                self.assert_tool_error(search(**args), field)
+        product = self.tools["vkusvill_product"]["handler"]
+        self.assert_tool_error(product(), "product_id")
+        for product_id in (None, True, 0, "-1", "1000000000", "bad"):
+            with self.subTest(product_id=product_id):
+                self.assert_tool_error(product(product_id=product_id), "product_id")
         self.urlopen.assert_not_called()

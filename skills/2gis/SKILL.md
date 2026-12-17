@@ -2,9 +2,9 @@
 name: 2gis
 title: "2GIS: maps, routes and cloud MCP"
 description: >-
-  2GIS (2ГИС) extension for maps in chat, geocoding, routes and isochrones.
-  Connect the official cloud MCP without installing the extension for tools
-  such as distance matrices. Cloud data tools require a 2GIS API key.
+  2GIS (2ГИС) maps in chat, local search, geocoding, routes and isochrones.
+  The cloud MCP adds distance matrices. Both options require your 2GIS API
+  key for data queries. The extension can draw a PNG map without a key.
 version: 1.1.2
 type: extension
 runtime: python3
@@ -39,19 +39,33 @@ trigger: >-
   пешком), нарисовать карту с отметками или дать ссылку на карту 2ГИС, чтобы
   открыть её в деталях — по России и СНГ, где работает 2ГИС.
 when_to_use: >-
-  Use the extension for reverse geocoding, travel-time areas and annotated maps
-  in chat. Choose the official cloud MCP for place search, geocoding, routing,
-  distance matrices and marker maps with a 2GIS API key.
+  Use the installed extension for place search, geocoding, routing,
+  travel-time areas, maps in chat and clickable 2GIS map links. Add the
+  official cloud MCP for distance matrices, or to use 2GIS tools without
+  installing the extension.
 ---
 
 # 2GIS: maps, routes and cloud MCP
 
-- **Choose the extension** for maps with lines and polygons shown in chat, clickable 2GIS links, reverse geocoding and travel-time areas (isochrones). It calls the 2GIS APIs directly. Its PNG map tool works without a key; search, geocoding and navigation use your API keys.
-- **Choose the official cloud MCP** for the provider's place search, geocoding, routing and PNG maps with markers. Its distance matrix compares travel times and distances between several locations in one request. Connect it in Settings without installing this extension.
+- **Use the extension** for place search, geocoding, routes with maneuvers, travel-time areas (isochrones), maps in chat and clickable 2GIS map links. It calls the 2GIS APIs directly. Search, geocoding and navigation use your API keys; only the PNG map tool works without a key.
+- **Connect the official cloud MCP** for a distance matrix, or to use 2GIS without installing the extension. A matrix compares travel times and distances between several locations in one request. The cloud server also offers place search, geocoding, routing and maps with markers.
 
-## Connect 2GIS cloud MCP without installing the extension
+## Extension keys
 
-Get a key for the APIs you need in [2GIS Platform Manager](https://platform.2gis.ru/). 2GIS offers a 30-day demo key with request limits. The [cloud MCP documentation](https://docs.2gis.com/api/ai/mcp-server/cloud) lists which API each tool uses.
+The extension keeps two separate keys in **Settings → Skill settings → 2ГИС** (find “Skill settings” by search in Settings):
+
+| Field | What it covers |
+|---|---|
+| **Ключ: карты и поиск** | Geocoder API, Places/Catalog API |
+| **Ключ: навигация** | Routing API, Isochrone API |
+
+If one key covers all services, paste it into both fields. After saving, a blank field keeps the saved key. Until a key is saved, the extension checks `TWOGIS_MAP_API_KEY` or `TWOGIS_ROUTING_API_KEY`. The PNG map uses Static API 1.0 without a key.
+
+Get a key in [2GIS Platform Manager](https://platform.2gis.ru/): a 30-day demo key with request limits, or a paid subscription.
+
+## Connect the 2GIS cloud MCP in Ouroboros 7.12+
+
+If a 2GIS cloud server is already connected in Settings, use it as is. The [cloud MCP documentation](https://docs.2gis.com/api/ai/mcp-server/cloud) lists which API each tool uses.
 
 ```json
 {
@@ -65,9 +79,9 @@ Get a key for the APIs you need in [2GIS Platform Manager](https://platform.2gis
 ```
 
 1. In **Settings → Extensions → MCP servers**, open **More: timeout, import, refresh**. Under **Import MCP servers**, click **Import**, paste the JSON and click **Preview**.
-2. If Preview shows **Update**, rename `2gis-cloud` in the JSON to an unused server ID and preview again. An update keeps saved headers. Select **Add (off)** and click **Apply 1**.
-3. Open the new server. Check that **Address** is `https://mcp-2gis.api.2gis.com/mcp` and **Transport** is **Streamable HTTP**. Open **More: headers, tools, schemas → HTTP headers → Add header**, set **Header name** to `X-2GIS-API-Key` and paste your key into **Header value**. Click **Save**. Keep the key in this field, out of the URL and import JSON.
-4. Click **Test** to list tools. If you see only `server_info`, `list_resources` and `read_resource`, check the key header. Turn on **Use this server** and the page-wide **Use MCP servers** switch. Both switches save immediately.
+2. If Preview shows **Update**, rename `2gis-cloud` in the JSON to an unused ID and preview again. An update keeps saved headers. Select **Add (off)** and click **Apply 1**.
+3. Open the new server. Check that **Address** is `https://mcp-2gis.api.2gis.com/mcp` and **Transport** is **Streamable HTTP**. Open **More: headers, tools, schemas → HTTP headers → Add header**, set **Header name** to `X-2GIS-API-Key` and paste your key into **Header value**. Click **Save**. Keep the key out of the URL and import JSON.
+4. Click **Test** to see the tool count. With no key, 2GIS exposes three service tools (`server_info`, `list_resources`, `read_resource`). If the count is three, check your header. Turn on **Use this server**, return to **MCP servers** and turn on **Use MCP servers** if needed. Reopen the server and click **Refresh** under **Tools it offers** to see the names.
 5. Ask: “Use the 2GIS cloud server's `auth_probe` to check my key and tell me which APIs it can use.” `auth_probe` checks which key header reached 2GIS and the access available to that key. Then try: “Find three coffee shops near Red Square in Moscow and give me walking directions to the closest.”
 
 ## Настройка расширения 2ГИС
@@ -92,7 +106,7 @@ Get a key for the APIs you need in [2GIS Platform Manager](https://platform.2gis
 
 В [Менеджере Платформы 2ГИС](https://platform.2gis.ru/) можно оформить бесплатный
 демо-ключ на 30 дней с лимитом запросов или подписку. Проверьте доступ к API
-из таблицы. Для `map` расширение обращается к Static API без ключа.
+из таблицы. Для `map` расширение обращается к Static API 1.0 без ключа.
 
 ## Инструменты
 

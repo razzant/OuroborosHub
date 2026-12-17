@@ -21,12 +21,17 @@ Ask Afisha (Афиша) to plan a night out: “Find a play in Moscow on Friday 
 2. Open **More: timeout, import, refresh → Import MCP servers → Import** and paste:
 
    ```json
-   {"mcpServers": {"afisha": {"type": "http", "url": "https://mcp.afisha.ru/v1/mcp"}}}
+   {"mcpServers": {
+     "afisha": {
+       "type": "http",
+       "url": "https://mcp.afisha.ru/v1/mcp"
+     }
+   }}
    ```
 
-3. Click **Preview**. Look for **Add (off)**. If you see **Update**, rename `afisha` in the JSON and preview again. An update keeps saved headers.
-4. Click **Apply 1**. Open the saved server, check **Streamable HTTP** and the full **Address** `https://mcp.afisha.ru/v1/mcp`, then click **Test**.
-5. Turn on **Use this server** and the page-wide **Use MCP servers**. Both switches save immediately.
+3. Click **Preview**. Choose **Add (off)**. If you see **Update**, reuse the existing connection if it already points to Afisha. Otherwise rename `afisha` in the JSON and preview again. An update keeps saved headers.
+4. Click **Apply 1**. Open the saved server, check **Streamable HTTP** and the full **Address** `https://mcp.afisha.ru/v1/mcp`, then click **Test** to see the tool count.
+5. Turn on **Use this server**. Return to **MCP servers** and turn on **Use MCP servers** if needed. Both switches save immediately.
 
 ## Theatre and dinner
 
@@ -38,6 +43,7 @@ Ask Afisha (Афиша) to plan a night out: “Find a play in Moscow on Friday 
 ## Rules
 
 - **City.** The default is Moscow; pass the city the person means and verify the venue's city before recommending.
+- **Search.** Use the text filter in `searchEventsAndRestaurants` for titles. For free-text discovery, people, articles and collections, start with `searchAfishaContent` and look up schedules separately.
 - **Started sessions.** Skip sessions marked `isStarted` in the schedule. Compare `utcDateTime` with now and show `dateTime` in the venue's local time.
 - **Links and photos.** Use `sourceUrlEmbed` (named link) and `photo.embed` (image with copyright caption) verbatim when present. Preserve every query parameter in `sourceUrl` and keep the attribution with the image.
 - **Empty results** come with a reason; widen the dates or query instead of repeating the call.

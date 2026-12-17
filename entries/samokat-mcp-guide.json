@@ -3,7 +3,7 @@
     "city"
   ],
   "description": "Samokat (Самокат) grocery delivery: set up a supported client, manage a shared cart and confirm purchases. Samokat currently requires a different client to sign in.",
-  "digest": "419722c31bf7063fc9c5cbcd197f085839d4b825a1b8a05e531193eb90e85508",
+  "digest": "5864968f746fe9cfec90b92bf585a36f13ed5d53b01ee497b3617e3ba3d30f93",
   "name": "samokat-mcp-guide",
   "needs": "A client on Samokat’s list and a Russian phone number",
   "owner": "ouroboros-agent",

@@ -17,10 +17,12 @@ Samokat (Самокат) is a Russian quick-grocery service. Its MCP server lets
 
 ## Where it works
 
-Choose a client on [Samokat's setup page](https://ai.samokat.ru/). The list of nine includes Cursor, Grok, Google Antigravity and Perplexity. Ouroboros is currently missing from that list. Two examples:
+Choose a client on [Samokat's setup page](https://ai.samokat.ru/). It lists nine supported clients, including Cursor, Grok, Google Antigravity and Perplexity. Ouroboros is currently missing from that list. If your client's plugin catalog includes **Самокат**, choose **Подключить**, sign in and review the permissions. For manual setup:
 
 - Claude Code: `claude mcp add --transport http samokat https://ai.samokat.ru/mcp`, then `claude` → `/mcp` → `samokat` → sign in.
 - Codex: `codex mcp add samokat --url https://ai.samokat.ru/mcp`, then `codex mcp login samokat`.
+- OpenCode: `opencode mcp add samokat --url https://ai.samokat.ru/mcp`, then `opencode mcp auth samokat`.
+- [ChatGPT on the web](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt): Samokat lists Business and Enterprise. A workspace admin or owner (or an authorized Enterprise developer) opens **Plugins → + → Add custom MCP server**, enters the address below, selects OAuth, reviews the warning and creates the plugin. Install it and select it with `@` in a new chat. Mention it again for each new action, including order confirmation.
 
 Address `https://ai.samokat.ru/mcp`; OAuth 2.1 (PKCE S256), Streamable HTTP, POST only, no API key. Sign-in opens Samokat's page; the person signs in and chooses what to allow. The assistant sees the card only as a bank and masked number; login, SMS code and full card data stay on Samokat's pages.
 

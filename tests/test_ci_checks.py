@@ -111,7 +111,7 @@ class SelectionTests(unittest.TestCase):
             'anime_studio': {'anime-studio'}, 'provider_keys': {'provider-keys'}, 'whisper-voice': {'whisper-voice'},
             'amberkeep': {'amberkeep'}, 'a2a': {'a2a'},
             'table_tools': {'table-tools'}, 'confluence': {'confluence'},
-            'telephony': {'telephony'}, 'slides': {'widgets'},
+            'telephony': {'telephony'}, 'slides': {'widgets'}, 'vkusvill': {'vkusvill'},
         }
         for skill, expected in consumers.items():
             with self.subTest(skill=skill):
