@@ -76,12 +76,17 @@ def register(api: Any) -> None:
             "properties": {
                 "items": {
                     "type": "array",
-                    "description": "Список товаров: [{\"xml_id\": \"...\", \"quantity\": 1}, ...]",
+                    "description": "Позиции корзины: [{\"xml_id\": \"12345\", \"quantity\": 2}]",
+                    "minItems": 1,
+                    "maxItems": 100,
                     "items": {
                         "type": "object",
                         "properties": {
-                            "xml_id": {"type": "string", "description": "XML ID товара"},
-                            "quantity": {"type": "integer", "description": "Количество (по умолчанию 1)"},
+                            "xml_id": {"type": "string", "description": "Числовой id товара из результатов поиска"},
+                            "quantity": {
+                                "type": "integer", "minimum": 1, "maximum": 40,
+                                "description": "Количество штук (по умолчанию 1)",
+                            },
                         },
                         "required": ["xml_id"],
                     },
@@ -99,7 +104,7 @@ def tool_check(args: dict[str, Any] | None = None, **kwargs: Any) -> str:
         text = _client.check()
         return f"✅ Подключение к MCP API ВкусВилл работает.\n{text[:300]}"
     except Exception as exc:
-        return f"❌ MCP API недоступен: {exc}"
+        return f"❌ Проверка MCP API ВкусВилл не прошла: {exc}"
 
 
 def tool_search(args: dict[str, Any] | None = None, **kwargs: Any) -> str:
@@ -134,17 +139,6 @@ def tool_cart(args: dict[str, Any] | None = None, **kwargs: Any) -> str:
     if args is None:
         args = kwargs
     try:
-        items = args.get("items", [])
-        if not items:
-            return "❌ Ошибка: укажите массив items с xml_id товаров"
-        normalized = []
-        for item in items:
-            xml_id = str(item.get("xml_id", ""))
-            qty = max(1, int(item.get("quantity", 1)))
-            if xml_id:
-                normalized.append({"xml_id": xml_id, "quantity": qty})
-        if not normalized:
-            return "❌ Ошибка: ни один товар не содержит корректный xml_id"
-        return _client.create_cart(normalized)
+        return _client.create_cart(args.get("items", []))
     except (ValueError, TypeError, RuntimeError, AttributeError) as exc:
         return f"❌ Ошибка: {exc}"

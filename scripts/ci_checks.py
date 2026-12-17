@@ -146,6 +146,7 @@ SUITES = {
                   'dependencies': ['starlette', 'uvicorn', 'websockets'],
                   'core_env': 'TELEPHONY_CORE_REPO', 'env': {'TELEPHONY_REQUIRE_CORE': '1'}},
     '2gis': {'skills': ['2gis'], 'tests': ['tests/test_2gis.py']},
+    'vkusvill': {'skills': ['vkusvill'], 'tests': ['tests/test_vkusvill.py']},
     'keenable': {'skills': ['keenable'], 'tests': ['tests/test_keenable_transport.py', 'tests/test_keenable_widget.py'],
                  'shared': ['tests/fixtures/keenable/']},
     'whoop-health': {'skills': ['whoop-health'], 'tests': ['tests/test_whoop_recovery.py']},

@@ -16,6 +16,7 @@ _TIMEOUT = 15  # seconds per HTTP call
 _HEADERS = {
     "Content-Type": "application/json",
     "Accept": "application/json, text/event-stream",
+    "MCP-Protocol-Version": "2025-11-25",
     "User-Agent": (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -79,10 +80,18 @@ def _call_tool(tool_name: str, arguments: dict[str, Any]) -> dict:
         "method": "tools/call",
         "params": {"name": tool_name, "arguments": arguments},
     })
+    if not isinstance(body, dict):
+        raise RuntimeError("MCP вернул некорректный ответ")
     if "error" in body:
         err = body["error"]
-        raise RuntimeError(f"MCP ошибка: {err.get('message', err)}")
-    return body.get("result", body)
+        message = err.get("message", err) if isinstance(err, dict) else err
+        raise RuntimeError(f"MCP ошибка: {message}")
+    result = body.get("result")
+    if not isinstance(result, dict):
+        raise RuntimeError("MCP не вернул результат вызова")
+    if result.get("isError"):
+        raise RuntimeError(f"MCP отклонил вызов {tool_name}: {_extract_text(result)}")
+    return result
 
 
 def _extract_text(result: dict) -> str:
@@ -106,7 +115,7 @@ def check() -> str:
     return _extract_text(result)
 
 
-def search(query: str, page: int = 1, per_page: int = 10, sort: str = "popular") -> str:
+def search(query: str, page: int = 1, per_page: int = 10, sort: str = "popularity") -> str:
     """Поиск товаров."""
     result = _call_tool("vkusvill_products_search", {
         "q": query,
@@ -125,14 +134,28 @@ def product_details(product_id: str) -> str:
 
 
 def create_cart(items: list[dict]) -> str:
-    """Создать ссылку на корзину. items: [{"xml_id": "...", "quantity": N}, ...]"""
-    # MCP сервер ожидает xml_id как integer, q как float (не quantity!)
+    """Создать ссылку на корзину. xml_id содержит числовой ID из поиска."""
+    if not isinstance(items, list) or not 1 <= len(items) <= 100:
+        raise ValueError("items должен содержать от 1 до 100 позиций")
     products = []
-    for item in items:
-        products.append({
-            "xml_id": int(item["xml_id"]),
-            "q": float(item.get("quantity", 1)),
-        })
+    for index, item in enumerate(items, 1):
+        if not isinstance(item, dict) or "xml_id" not in item:
+            raise ValueError(f"Позиция {index}: укажите xml_id из поиска товаров")
+        raw_id = str(item["xml_id"]).strip()
+        if not raw_id.isdecimal():
+            raise ValueError(f"Позиция {index}: xml_id должен быть числовым ID из поиска")
+        product_id = int(raw_id)
+        if not 1 <= product_id <= 999_999_999:
+            raise ValueError(f"Позиция {index}: xml_id вне диапазона 1–999999999")
+        quantity = item.get("quantity", 1)
+        # Keep whole quantities accepted by older callers without rounding a weight.
+        if isinstance(quantity, str) and quantity.strip().isdecimal():
+            quantity = int(quantity)
+        elif isinstance(quantity, float) and quantity.is_integer():
+            quantity = int(quantity)
+        if type(quantity) is not int or not 1 <= quantity <= 40:
+            raise ValueError(f"Позиция {index}: quantity должно быть целым числом от 1 до 40")
+        products.append({"id": product_id, "q": float(quantity)})
     result = _call_tool("vkusvill_cart_link_create", {
         "products": products,
     })
