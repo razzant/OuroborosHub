@@ -1331,7 +1331,9 @@ class EmailStore:
                         continue
                     if stored != incoming:
                         preserve_projection(stored, incoming, physical)
-                    self._put(db, stale_key, incoming)
+                    # The copy keeps the spellings its key was written from, so a later reread finds it again.
+                    projection = {**incoming, **{k: stored[k] for k in ("folder", "uid", "uidvalidity") if k in stored}}
+                    self._put(db, stale_key, projection)
 
             def write_source(physical, incoming, *, refresh_only=False, compared=None):
                 slot = _read_source_key(incoming.get('message_id'), physical)
@@ -1340,7 +1342,7 @@ class EmailStore:
                     if isinstance(stored, dict) and stored != compared:
                         preserve_projection(stored, incoming, physical)
                     self._put(db, slot, incoming)
-                if refresh_only:
+                if refresh_only and physical[0] == "imap":  # only IMAP slots were ever keyed by spellings
                     refresh_older_spellings(incoming, physical, {slot})
 
             previous, source = self._get(db, key), _physical_source(record)

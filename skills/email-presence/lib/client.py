@@ -27,7 +27,7 @@ _SEARCH_NOTE = ("Newest UID first: the order this folder stored the messages, no
 _CURRENT_IDENTITY = "A current UID and UIDVALIDITY from search/read are required"
 _UIDVALIDITY_CODE = re.compile(rb"\[(uidvalidity)(?= |\])", re.IGNORECASE)
 _STATUS_WORD = re.compile(rb"\* (?P<type>(?i:OK|NO|BAD|PREAUTH|BYE))(?= |\r|$)")
-_ANNOUNCED_VALIDITY = re.compile(rb"\* +(?i:OK|NO|BAD) +\[ *uidvalidity(?= |\]) *(?P<value>\d+)", re.IGNORECASE)
+_ANNOUNCED_VALIDITY = re.compile(rb"\* +(?i:OK|NO|BAD) +\[ *uidvalidity(?= |\]) *(?P<value>[^\]]*)", re.IGNORECASE)
 
 
 class _IMAPResponseCodes:

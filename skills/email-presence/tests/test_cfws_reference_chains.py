@@ -169,7 +169,7 @@ def test_reread_refreshes_a_source_slot_kept_under_an_older_spelling(tmp_path):
 
     store.remember_read(fresh)
 
-    assert store.get(old_slot) == fresh
+    assert store.get(old_slot) == {**fresh, 'folder': 'iNbOx'}  # the copy keeps the spelling of its key
     assert store.historical_message_roots({'folder': 'INBOX', 'uidvalidity': 7, 'uid': 1}) == [ROOT, DECOY]
 
 
@@ -185,8 +185,23 @@ def test_reread_refreshes_an_older_spelling_beside_the_current_slot(tmp_path):
 
     store.remember_read(current)
 
-    assert store.get(old_slot) == current
+    assert store.get(old_slot) == {**current, 'uidvalidity': '007'}  # the copy keeps the spelling of its key
     assert store.historical_message_roots({'folder': 'inbox', 'uidvalidity': 7, 'uid': 1}) == [ROOT, DECOY]
+
+
+def test_reread_keeps_refreshing_a_slot_kept_under_an_older_spelling(tmp_path):
+    """After its first refresh the old slot must still be found by the spelling of its key."""
+    store = EmailStore(tmp_path)
+    stale = {'folder': 'iNbOx', 'uidvalidity': 7, 'uid': 1, 'message_id': MID, 'references': [DECOY, ROOT],
+             'headers': {'references': [f'(cfws {DECOY}) {ROOT}']}}
+    old_slot = _read_source_key(MID, ["imap", 'iNbOx', '7', '1'])
+    store.put(old_slot, stale)
+
+    store.remember_read({**stale, 'folder': 'INBOX', 'references': [ROOT]})
+    later = {**stale, 'folder': 'INBOX', 'references': [ROOT], 'reply_to': ['moved@example.invalid']}
+    store.remember_read(later)
+
+    assert store.get(old_slot) == {**later, 'folder': 'iNbOx'}
 
 
 def test_copy_with_equal_reply_authority_keeps_the_displaced_hold(tmp_path):
@@ -350,11 +365,12 @@ def _wire_session(transport, bodies):
         local.settimeout(5)
         self.sock, self.file = local, local.makefile('rb')
 
-    threading.Thread(target=serve, daemon=True).start()
+    serving = threading.Thread(target=serve, daemon=True)
+    serving.start()
     with patch.object(transport, 'open', open):
         box = transport('localhost')
     box.state = 'AUTH'  # authenticated for this dialogue; the library's own parser does the reading
-    box._serving = [thread for thread in threading.enumerate() if thread.name.startswith('Thread')][-1]
+    box._serving = serving
     return box
 
 
@@ -372,7 +388,9 @@ def _close_session(box):
     (b'* Ok [UidValidity 8] changed {0}', b'* 3 EXISTS\r\n', True),
     (b'* OK [UIDVALIDITY2] extension', b'', False),
     (b'* OK [UIDVALIDITY 7x] damaged', b'', True),
-], ids=['bracketed-text-same-folder', 'literal-hides-a-new-code', 'another-code-name', 'damaged-code-value'])
+    (b'* OK [UIDVALIDITY 7x] damaged {0}', b'* 3 EXISTS\r\n', True),
+], ids=['bracketed-text-same-folder', 'literal-hides-a-new-code', 'another-code-name', 'damaged-code-value',
+        'damaged-code-value-before-a-literal'])
 def test_validity_check_reads_the_code_from_the_status_line_itself(line, trailer, refused):
     """The check may not depend on how imaplib files the line: text in brackets or a literal can hide the code."""
     from lib import client

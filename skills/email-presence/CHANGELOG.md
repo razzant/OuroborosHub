@@ -21,7 +21,8 @@
   check. A legacy Exchange source stays visible for the hold of an
   envelope accepted against it. A reread also refreshes a copy of the read
   that an earlier release kept under another spelling of the folder name or
-  its numbers, found by the stored mail itself even next to the current copy.
+  its numbers, found by the stored mail itself even next to the current copy,
+  and keeps refreshing that copy on every later reread.
 
 ## 0.11.0
 
