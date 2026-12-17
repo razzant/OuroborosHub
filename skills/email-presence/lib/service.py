@@ -390,7 +390,13 @@ class MailService:
         original = reply_source(original)
         chain = reply_chain(original)
         root = conversation_fields(original).get('conversation_id', '')
-        historical = store.historical_message_roots(original, fresh=original)
+        from .retained import UndecidableThreadSyntax, source_thread_fields
+        try:
+            syntax_kept = source_thread_fields(original) is not None
+        except UndecidableThreadSyntax:
+            syntax_kept = True
+        # A cached source that kept no syntax of its own is no fresh projection: it proves nothing about older records.
+        historical = store.historical_message_roots(original, fresh=original if syntax_kept else None)
         if len(historical) > 1:
             raise ValueError('Retained source has conflicting historical conversation scopes; nothing was queued or saved')
         if historical:

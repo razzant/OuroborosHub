@@ -26,12 +26,16 @@ _SEARCH_NOTE = ("Newest UID first: the order this folder stored the messages, no
                 "An empty result is not proof that a message never arrived: server-side search can miss matches.")
 _CURRENT_IDENTITY = "A current UID and UIDVALIDITY from search/read are required"
 _UIDVALIDITY_CODE = re.compile(rb"\[(uidvalidity)(?= |\])", re.IGNORECASE)
+_STATUS_WORD = re.compile(rb"\* (?P<type>(?i:OK|NO|BAD|PREAUTH|BYE))(?= |\r|$)")
 
 
 class _IMAPResponseCodes:
     def _match(self, regex, data):
-        # Older imaplib versions match only uppercase response code names. Normalize just
-        # this name where the parser handles tagged and untagged status text, never literals.
+        # RFC 3501 spells status words and response codes without regard to case, but imaplib reads
+        # only the uppercase forms: a mixed-case status line is filed under a meaningless type and
+        # its response code is never read. Normalize just these names in status text, never literals.
+        if regex is imaplib.Untagged_response and (word := _STATUS_WORD.match(data)) and word['type'] != word['type'].upper():
+            data = b"* " + word['type'].upper() + data[word.end('type'):]
         if regex is imaplib.Response_code and (code := _UIDVALIDITY_CODE.match(data)) and code[1] != b"UIDVALIDITY":
             data = b"[UIDVALIDITY" + data[code.end():]
         return super()._match(regex, data)

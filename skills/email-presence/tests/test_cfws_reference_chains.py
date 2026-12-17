@@ -239,21 +239,61 @@ def test_record_without_retained_syntax_is_checked_against_the_fresh_projection(
     assert service._historical_mutation_hold(held_account, store, selection, fresh=fresh)['code'] == 'historical_source_held'
 
 
-def test_lowercase_status_line_still_announces_its_uidvalidity():
+def test_mixed_case_status_line_announces_its_uidvalidity():
+    """Real imaplib sessions over an in-process socket pair: the library's own parser, nothing substituted."""
+    from unittest.mock import patch
     from lib import client
     import imaplib
-    import re
+    import socket
+    import threading
+    header = b'Subject: x\r\n\r\n'
+    fetch = (b'* 4 FETCH (BODY[HEADER] {' + str(len(header)).encode() + b'}\r\n' + header
+              + b')\r\n* Ok [UidValidity 8] changed\r\n')
+    bodies = [b'* CAPABILITY IMAP4rev1\r\n', b'* 3 EXISTS\r\n* OK [UIDVALIDITY 7] selected\r\n', fetch, b'* BYE\r\n']
+
+    def session(transport):
+        local, remote = socket.socketpair()
+
+        def serve():
+            with remote, remote.makefile('rb') as commands:
+                remote.sendall(b'* OK ready\r\n')
+                for body in bodies:
+                    tag = commands.readline().split(b' ', 1)[0]
+                    remote.sendall(body + tag + b' OK done\r\n')
+
+        def open(self, host='', port=None, timeout=None):
+            self.host, self.port = host, port
+            self.sock, self.file = local, local.makefile('rb')
+
+        threading.Thread(target=serve, daemon=True).start()
+        with patch.object(transport, 'open', open):
+            box = transport('localhost')
+        box.state = 'AUTH'  # the session is authenticated for this dialogue; the parser is untouched
+        return box
+
+    # The library alone drops the code of a mixed-case status line: that is why the transport below reads it.
+    plain = session(imaplib.IMAP4)
+    plain.select('INBOX')
+    plain.uid('FETCH', '4', '(BODY.PEEK[HEADER])')
+    assert [v for v in plain.response('UIDVALIDITY')[1] if v] == [b'7']
+    plain.logout()
+
+    box = session(client._IMAP4)
+    box.select('INBOX')
+    assert [v for v in box.response('UIDVALIDITY')[1] if v] == [b'7']
+    box.uid('FETCH', '4', '(BODY.PEEK[HEADER])')
+    # Read back before any command: the folder was reannounced while this message was fetched.
+    assert [v for v in box.response('UIDVALIDITY')[1] if v] == [b'8']
+    box.logout()
+
+    # The TLS transport normalizes the status word on the library's own pattern, as the plaintext one does on the wire.
     for transport in (client._IMAP4, client._IMAP4_SSL):
         box = transport.__new__(transport)
-        lines = [b'* Ok [UidValidity 8] changed']
-        box.untagged_responses, box.tagged_commands, box.debug = {}, {'a1': None}, 0
-        box.tagre = re.compile(br'(?P<tag>.*?)\s+(?P<type>[A-Z]+)\s*(?P<data>.*)', re.ASCII)  # as imaplib.__init__
-        box._get_line = lambda: lines.pop(0) if lines else b'a1 OK done'
-        # imaplib reads the line's leading "* Ok" as a tagged response with an unknown tag: the session aborts
-        # before any command, so a lowercase status word can never carry a UIDVALIDITY code past the check.
-        with pytest.raises(imaplib.IMAP4.abort):
-            box._get_response()
-        assert 'UIDVALIDITY' not in box.untagged_responses
+        box.debug, box.mo = 0, None
+        assert transport._match(box, imaplib.Untagged_response, b'* Ok [UidValidity 8] changed')
+        assert (box.mo['type'], box.mo['data']) == (b'OK', b'[UidValidity 8] changed')
+        data = box.mo['data']
+        assert transport._match(box, imaplib.Response_code, data) and box.mo['type'] == b'UIDVALIDITY'
 
 
 def test_imap_change_checks_a_cached_old_projection_against_the_fresh_one():
