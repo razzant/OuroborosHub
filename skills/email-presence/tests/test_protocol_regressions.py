@@ -10,6 +10,14 @@ from lib.client import MailClient
 from lib import client as imap_client
 
 
+class _SelectedFolder:
+    """The selected folder as imaplib exposes it: an unread response code is returned once, then consumed."""
+
+    def response(self, code):
+        assert code == "UIDVALIDITY"
+        return code, [None]
+
+
 def test_fetch_reads_flags_and_internaldate_after_the_body_literal():
     message = EmailMessage()
     message["From"] = "sender@example.invalid"
@@ -17,7 +25,7 @@ def test_fetch_reads_flags_and_internaldate_after_the_body_literal():
     message["Subject"] = "Trailing metadata"
     message.set_content("Body")
     raw = message.as_bytes()
-    class Box:
+    class Box(_SelectedFolder):
         def uid(self, command, *args):
             assert command == "FETCH"
             return "OK", [(b"1 (BODY[] {" + str(len(raw)).encode() + b"}", raw),
@@ -30,7 +38,7 @@ def test_fetch_reads_flags_and_internaldate_after_the_body_literal():
 
 def test_metadata_fetch_does_not_request_or_retain_message_body():
     commands = []
-    class Box:
+    class Box(_SelectedFolder):
         def uid(self, command, *args):
             commands.append(args)
             assert "BODY.PEEK[HEADER]" in args[1] and "BODY.PEEK[]" not in args[1]

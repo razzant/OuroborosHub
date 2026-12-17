@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import decimal
 import hashlib
 import inspect
 import json
@@ -176,7 +177,8 @@ class MailService:
             if not str(reference).startswith("mail:"):
                 raise ValueError
             encoded = reference[5:]
-            value = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+            # A link written by hand must not round a fractional number into an integer identity.
+            value = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)), parse_float=decimal.Decimal)
             if value["account_id"] != account["id"]:
                 raise AccountError("This message_ref belongs to another account")
             result = value["ref"]

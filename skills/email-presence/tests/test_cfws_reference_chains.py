@@ -6,7 +6,7 @@ from dataclasses import replace
 import pytest
 
 from lib.client import MailClient
-from lib.mime import _message_ids, conversation_root, emitted_conversation, parse_message, reply_chain
+from lib.mime import _message_ids, conversation_root, emitted_conversation, parse_message, reply_authority, reply_chain
 from lib.runtime import EmailRuntime
 from lib.service import MailService
 from lib.store import EmailStore, _physical_source, _read_source_key
@@ -155,6 +155,35 @@ def test_replacing_a_read_source_preserves_its_reference_projection(tmp_path, re
     assert store.get(slot) == current
     assert store.historical_message_roots(coordinates) == [DECOY]
     assert store.historical_message_roots({**coordinates, 'folder': 'Archive'}) == []
+
+
+def test_copy_with_equal_reply_authority_keeps_the_displaced_hold(tmp_path):
+    store = EmailStore(tmp_path)
+    coordinates = {'folder': 'INBOX', 'uidvalidity': 7, 'uid': 1}
+    displaced = {**coordinates, 'message_id': MID, 'references': [DECOY, ROOT],
+                  'headers': {'references': [f'(cfws {DECOY}) {ROOT}']}}  # the old parser kept the comment token
+    copy = {**displaced, 'folder': 'Archive', 'uid': 2}
+    assert reply_authority(displaced) == reply_authority(copy)
+    store.remember_read(displaced)
+
+    store.remember_read(copy)
+
+    assert store.historical_message_roots(coordinates) == [DECOY]
+    assert store.historical_message_roots({'folder': 'Archive', 'uidvalidity': 7, 'uid': 2}) == [DECOY]
+    assert store.message_by_id(MID) is not None  # equal authority: interchangeable for a reply
+
+
+def test_unsigned_gmail_id_cannot_skip_a_signed_record(tmp_path):
+    store = EmailStore(tmp_path)
+    signed = 17293822569102704641 - 2 ** 64
+    legacy = {'message_id': MID, 'references': [DECOY, ROOT], 'headers': {'references': [f'(cfws {DECOY}) {ROOT}']},
+              'folder': 'Gmail', 'uid': signed, 'uidvalidity': 1, 'provider_id': 'gmail:fixture',
+              'message_ref': {'folder': 'Gmail', 'uid': signed, 'uidvalidity': 1}}
+    store.remember_read(legacy)
+    unsigned = {'folder': 'Gmail', 'uid': signed + 2 ** 64, 'uidvalidity': 1}  # the spelling Gmail's own API prints
+    for selection in ({'message_ref': legacy['message_ref']}, {'folder': 'Gmail', 'uid': signed, 'uidvalidity': 1}, unsigned):
+        assert store.historical_message_roots(selection) == [DECOY]
+    assert store.message_by_id(MID) is not None  # one record: the hold is found without an ambiguous reply
 
 
 @pytest.mark.parametrize('action', ['flags', 'delete_draft', 'replace_draft'])

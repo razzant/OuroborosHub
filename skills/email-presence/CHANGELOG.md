@@ -3,12 +3,17 @@
 ## 0.11.1
 
 - Fix IMAP move, copy and flag changes (including mark read) after target
-  preparation. Read the selected folder's UIDVALIDITY once and reuse it in the
-  result. Reject non-integer or non-positive UID and UIDVALIDITY values, and
-  refuse writes if the target lookup reports a changed UIDVALIDITY, regardless of the response code's case.
+  preparation: the selected folder's UIDVALIDITY is read once and reused. If the
+  server reports another UIDVALIDITY while a message is fetched, the operation is
+  refused before any change is made; the same check covers reading and searching.
+- A UID or UIDVALIDITY must be a positive 32-bit integer. A fractional or oversized
+  value in a message link is refused, never rounded or silently skipped. The unsigned
+  spelling of a 64-bit Gmail identifier names the same retained mail as its signed one.
 - A paused conversation still protects its retained mail when you use a whole-number
   float, a string UID, or a different case for `INBOX`, and when a reread or a
-  duplicate Message-ID replaces a cached conversation projection.
+  duplicate Message-ID replaces a cached conversation projection. The replaced
+  projection is kept as history, so it never makes a reply ambiguous. A legacy
+  Exchange source stays visible for the hold of an envelope accepted against it.
 
 ## 0.11.0
 

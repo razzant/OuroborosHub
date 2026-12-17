@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import imaplib
 import base64
+import decimal
 import hashlib
 import json
 import os
@@ -44,15 +45,26 @@ class _IMAP4_SSL(_IMAPResponseCodes, imaplib.IMAP4_SSL):
     pass
 
 
+_IMAP_UINT32_MAX = 0xFFFFFFFF  # RFC 3501: UID and UIDVALIDITY are 32-bit unsigned numbers
+
+
 def normalize_imap_identity(uid, uidvalidity):
-    """Accept exact positive integers from JSON, never truncate an identifier."""
+    """Accept exact positive 32-bit integers from JSON, never truncate, round or widen an identifier."""
     def positive_integer(value):
-        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        if isinstance(value, decimal.Decimal):
+            # A decimal read from a link keeps every written digit: 4.0000000000000001 is not 4.
+            try:
+                if not (value == value.to_integral_value() and 0 < value <= _IMAP_UINT32_MAX):
+                    raise ValueError(_CURRENT_IDENTITY)
+            except decimal.InvalidOperation:
+                raise ValueError(_CURRENT_IDENTITY) from None
             return int(value)
-        if isinstance(value, float) and value > 0 and value.is_integer():
+        if isinstance(value, int) and not isinstance(value, bool) and 0 < value <= _IMAP_UINT32_MAX:
             return int(value)
-        if isinstance(value, str) and re.fullmatch(r"[0-9]+", value) and (number := int(value)) > 0:
-            return number
+        if isinstance(value, float) and 0 < value <= _IMAP_UINT32_MAX and value.is_integer():
+            return int(value)
+        if isinstance(value, str) and re.fullmatch(r"[0-9]+", value) and 0 < int(value) <= _IMAP_UINT32_MAX:
+            return int(value)
         raise ValueError(_CURRENT_IDENTITY)
 
     return positive_integer(uid), positive_integer(uidvalidity)
@@ -240,9 +252,11 @@ class MailClient:
     def metadata(box):
         def integer(name):
             _, values = box.response(name)
-            if not values or not values[0]:
+            # A server may announce a newer value during SELECT; the last one names the folder now.
+            latest = next((value for value in reversed(values or ()) if value), None)
+            if latest is None:
                 raise RuntimeError(f"IMAP server omitted {name}")
-            return int(values[0])
+            return int(latest)
         return integer("UIDVALIDITY"), integer("UIDNEXT")
 
     def uids(self, box, criteria):
@@ -283,6 +297,7 @@ class MailClient:
     def fetch(self, box, folder, uid, validity, *, include_attachment_data=False, headers_only=False):
         body = "BODY.PEEK[HEADER]" if headers_only else "BODY.PEEK[]"
         data = self._ok(box.uid("FETCH", str(int(uid)), f"({body} INTERNALDATE FLAGS)"), "fetch")
+        self._check_validity(box, validity)
         part = next((p for p in data if isinstance(p, tuple) and isinstance(p[1], bytes)), None)
         if part is None:
             raise RuntimeError(f"IMAP UID {uid} disappeared before it could be read")
@@ -380,6 +395,14 @@ class MailClient:
             if not page:
                 return unique_reply_source(matches, token)
 
+    @staticmethod
+    def _check_validity(box, validity):
+        # SELECT metadata was consumed already. Check every new code from this
+        # FETCH before using its data, so a changed folder cannot label another message.
+        _, updates = box.response("UIDVALIDITY")
+        if any(value is not None and int(value) != validity for value in (updates or ())):
+            raise ValueError(_CURRENT_IDENTITY)
+
     def identity_root(self, box, folder, uid, uidvalidity):
         """The selected message's RFC conversation exactly as intake derives it from the full source.
 
@@ -390,9 +413,7 @@ class MailClient:
             data = self._ok(box.uid("FETCH", str(uid), f"({section})"), "fetch")
             # SELECT metadata was consumed already. Check every new code from
             # this FETCH before looking up more data or preparing a write.
-            _, updates = box.response("UIDVALIDITY")
-            if any(value is not None and int(value) != uidvalidity for value in (updates or ())):
-                raise ValueError(_CURRENT_IDENTITY)
+            self._check_validity(box, uidvalidity)
             part = next((p for p in data if isinstance(p, tuple) and isinstance(p[1], bytes)), None)
             if part is None:
                 raise RuntimeError(f"IMAP UID {uid} disappeared before its conversation could be read")

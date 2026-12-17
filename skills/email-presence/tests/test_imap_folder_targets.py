@@ -1,4 +1,5 @@
 """Check each registered IMAP operation through the Host guard before dispatch and retry."""
+import base64
 import imaplib
 import re
 from contextlib import contextmanager
@@ -74,6 +75,71 @@ def test_mailbox_write_consumes_selected_metadata_once(action, options, command,
     assert box.untagged_responses == {}
     assert len(targets) == int(prepared)
     assert box.writes == [command]
+
+
+class _ReadBox(RecordingBox):
+    """SELECT announces two UIDVALIDITY values; FETCH returns a full message."""
+    raw = b"Subject: Fixture\r\nMessage-ID: <imap-fixture@example.invalid>\r\n\r\nBody"
+
+    @contextmanager
+    def open(self, folder=None, *, readonly=True):
+        with super().open(folder, readonly=readonly):
+            if folder:
+                self.untagged_responses["UIDVALIDITY"] = [b"7", b"8"]
+            yield self
+
+    def uid(self, *args):
+        if args[0] == "FETCH":
+            return "OK", [(args[1].encode() + b' (INTERNALDATE "02-Jan-2025 03:04:05 +0000" BODY.PEEK[] {%d}'
+                           % len(self.raw), self.raw), b")"]
+        if args[0] == "SEARCH":
+            return "OK", [b"4"]
+        return super().uid(*args)
+
+
+def test_selection_metadata_takes_the_latest_reported_uidvalidity():
+    box, client = _ReadBox(), MailClient({})
+    client.imap = box.open
+    with pytest.raises(ValueError, match="UIDVALIDITY 8"):
+        client.read(uid=4, uidvalidity=7)
+    assert client.read(uid=4, uidvalidity=8)["uidvalidity"] == 8
+    assert not box.writes
+
+
+@pytest.mark.parametrize("call", ["read", "search"])
+@pytest.mark.parametrize(("announced", "allowed"), [(b"8", True), (b"9", False)], ids=["unchanged", "changed"])
+def test_reads_refuse_a_folder_reannounced_during_fetch(call, announced, allowed):
+    class Box(_ReadBox):
+        def uid(self, *args):
+            if args[0] == "FETCH":  # what the parser records after SELECT metadata was consumed
+                self.untagged_responses["UIDVALIDITY"] = [announced]
+            return super().uid(*args)
+
+    def run(client):
+        return client.read(uid=4, uidvalidity=8) if call == "read" else client.search(limit=1)
+
+    box, client = Box(), MailClient({})
+    client.imap = box.open
+    if allowed:
+        assert run(client)["uidvalidity"] == 8
+    else:
+        with pytest.raises(ValueError, match="UIDVALIDITY"):
+            run(client)
+    assert not [write for write in box.writes if write[0] != "SEARCH"]
+
+
+def test_message_link_never_rounds_a_fraction_into_an_identity():
+    account = {"id": "imap:fixture", "provider": "imap"}
+
+    def link(uid):
+        body = '{"account_id": "imap:fixture", "ref": {"uid": %s, "uidvalidity": 7, "folder": "INBOX"}}' % uid
+        return "mail:" + base64.urlsafe_b64encode(body.encode()).decode().rstrip("=")
+
+    assert MailService.unwrap_ref(account, link("4")) == {"uid": 4, "uidvalidity": 7, "folder": "INBOX"}
+    assert MailService.unwrap_ref(account, link("4.0")) == {"uid": 4, "uidvalidity": 7, "folder": "INBOX"}
+    for uid in ("4.0000000000000001", "4.5"):
+        with pytest.raises(ValueError):
+            MailService.unwrap_ref(account, link(uid))
 
 
 class FetchValidityBox(RecordingBox, _IMAP4):
@@ -158,6 +224,7 @@ def test_identity_read_checks_case_insensitive_response_code(code, tagged, repor
 @pytest.mark.parametrize(("uid", "uidvalidity"), [
     (4, 6), (None, 7), (0, 7), (-1, 7), ("bad", 7), (4.5, 7), (4, 7.5),
     (True, 7), (4, False), ("4.0", 7), (4, " 7"), (float("inf"), 7), (4, float("nan")),
+    (2 ** 32, 7), (4, 2 ** 32),
 ])
 def test_mailbox_refuses_invalid_message_identity_before_preparation_or_write(uid, uidvalidity, prepared):
     box = RecordingBox()

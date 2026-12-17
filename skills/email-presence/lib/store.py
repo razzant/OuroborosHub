@@ -71,6 +71,9 @@ def _physical_source(message, *, matching_imap_uid=None):
         return ["ref", ref]
     where = ref if isinstance(ref, dict) else message
     uid = where.get("uid")
+    if type(uid) is int and 2 ** 63 <= uid < 2 ** 64:
+        # Gmail's API prints its 64-bit identifier unsigned; the store keeps its signed spelling.
+        uid -= 2 ** 64
     if matching_imap_uid is not None and type(uid) is int and uid != matching_imap_uid:
         return None
     validity = where.get("uidvalidity")
@@ -90,6 +93,11 @@ def _physical_source(message, *, matching_imap_uid=None):
 def _read_source_key(message_id, source):
     data = json.dumps([str(message_id or ""), source], separators=(",", ":"), ensure_ascii=True)
     return "read_source:" + hashlib.sha256(data.encode("ascii")).hexdigest()
+
+
+def _read_history_key(message_id, label):
+    data = json.dumps([str(message_id or ""), label], separators=(",", ":"), ensure_ascii=True)
+    return "read_history:" + hashlib.sha256(data.encode("ascii")).hexdigest()
 
 
 def _notice(template, subject, address, ref=""):
@@ -1190,7 +1198,8 @@ class EmailStore:
                        for row in rows]
             matching_uid = int(wanted[3]) if wanted[0] == 'imap' else None
             sources.extend(m for row in db.execute(
-                "SELECT value FROM runtime_state WHERE key LIKE 'read_message:%' OR key LIKE 'read_source:%'")
+                "SELECT value FROM runtime_state WHERE key LIKE 'read_message:%' OR key LIKE 'read_source:%' "
+                "OR key LIKE 'read_history:%'")
                 for m in [json.loads(row[0])] if _physical_source(m, matching_imap_uid=matching_uid) == wanted)
         from .retained import UndecidableThreadSyntax
         roots = []
@@ -1212,7 +1221,12 @@ class EmailStore:
         ``read_message:<Message-ID>`` keeps the latest read, as before. When the read it replaces came from another
         physical message (provider ref, or IMAP folder/UIDVALIDITY/UID) with a different reply authority, that read
         is kept too, under ``read_source:<digest>``: message_by_id then still sees both and refuses the ambiguous ID
-        instead of silently answering whichever was read last. A later read of a kept source refreshes its entry."""
+        instead of silently answering whichever was read last. A later read of a kept source refreshes its entry.
+
+        A projection that is displaced (an interchangeable copy of another physical message, or a refreshed read of
+        the same one) is history, not a reply source: it is kept under ``read_history:<digest>`` for the hold keyed by
+        its coordinates, and message_by_id does not see it. A legacy Exchange source is kept under
+        ``read_source:<digest>`` instead: the hold of an envelope accepted against it is proven through reply_sources."""
         from .mime import reply_authority
         from .retained import legacy_ews_source
         keys = ("message_id", "sender", "sender_name", "headers", "address_names", "thread_headers", "raw_address_headers", "source_format", "recipients", "cc", "reply_to", "in_reply_to", "references",
@@ -1227,15 +1241,20 @@ class EmailStore:
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
 
+            def keep_history(old, physical):
+                # Content-addressed history is insert-only; a refresh can never replace it.
+                payload = json.dumps(old, sort_keys=True)
+                fingerprint = hashlib.sha256(payload.encode()).hexdigest()
+                label = ["historical", physical, fingerprint]
+                key = (_read_source_key(old.get('message_id'), label) if legacy_ews_source(old)
+                       else _read_history_key(old.get('message_id'), label))
+                db.execute("INSERT INTO runtime_state VALUES(?,?,?) ON CONFLICT(key) DO NOTHING",
+                           (key, payload, time.time()))
+
             def preserve_projection(old, incoming, physical):
                 if old != incoming and (legacy_ews_source(old) or root(old) != root(incoming)
                                         or old.get('references') != incoming.get('references')):
-                    # Content-addressed history is insert-only; a refresh can never replace it.
-                    payload = json.dumps(old, sort_keys=True)
-                    fingerprint = hashlib.sha256(payload.encode()).hexdigest()
-                    history = _read_source_key(old.get('message_id'), ['historical', physical, fingerprint])
-                    db.execute("INSERT INTO runtime_state VALUES(?,?,?) ON CONFLICT(key) DO NOTHING",
-                               (history, payload, time.time()))
+                    keep_history(old, physical)
 
             def write_source(physical, incoming, *, refresh_only=False, compared=None):
                 slot = _read_source_key(incoming.get('message_id'), physical)
@@ -1251,8 +1270,12 @@ class EmailStore:
             if isinstance(previous, dict):
                 if earlier == source:
                     preserve_projection(previous, record, earlier)
-                elif source and earlier and reply_authority(previous) != reply_authority(record):
-                    write_source(earlier, previous)
+                elif source and earlier:
+                    if reply_authority(previous) != reply_authority(record):
+                        write_source(earlier, previous)
+                    else:
+                        # Interchangeable for a reply, yet not for the hold keyed by these coordinates.
+                        keep_history(previous, earlier)
             if source:
                 write_source(source, record, refresh_only=True, compared=previous if earlier == source else None)
             self._put(db, key, record)
