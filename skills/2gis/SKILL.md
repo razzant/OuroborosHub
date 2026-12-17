@@ -1,12 +1,11 @@
 ---
 name: 2gis
+title: "2GIS: maps, routes and cloud MCP"
 description: >-
-  Геоданные 2ГИС: поиск мест и организаций, геокодирование адресов и обратное
-  геокодирование координат, построение маршрутов (авто, пешком, вело, самокат,
-  мото, грузовик, такси), расчёт изохрон (зоны достижимости), создание
-  статической карты PNG с маркерами, линиями и полигонами и кликабельные ссылки
-  на интерактивную карту 2ГИС. Требует API-ключ 2ГИС.
-version: 1.1.1
+  2GIS (2ГИС) maps in chat, local search, geocoding, routes and isochrones.
+  The cloud MCP adds distance matrices. Both options require your 2GIS API
+  key for data queries. The extension can draw a PNG map without a key.
+version: 1.1.2
 type: extension
 runtime: python3
 entry: plugin.py
@@ -40,31 +39,58 @@ trigger: >-
   пешком), нарисовать карту с отметками или дать ссылку на карту 2ГИС, чтобы
   открыть её в деталях — по России и СНГ, где работает 2ГИС.
 when_to_use: >-
-  Геозадачи через 2ГИС: поиск организаций и мест, адрес↔координаты, маршруты,
-  изохроны, статические карты. НЕ для: поиска готовых изображений в интернете,
-  GPS-трекинга, бронирования, отзывов о местах (2ГИС не отдаёт отзывы через эти
-  API). Для поиска по миру вне зоны покрытия 2ГИС используй другие инструменты.
+  Use the installed extension for place search, geocoding, routing,
+  travel-time areas, maps in chat and clickable 2GIS map links. Add the
+  official cloud MCP for distance matrices, or to use 2GIS tools without
+  installing the extension.
 ---
 
-# 2ГИС — геоданные для агента
+# 2GIS: maps, routes and cloud MCP
 
-Extension-навык поверх официальных API 2ГИС. Повторяет набор инструментов
-официального MCP-сервера 2ГИС (`github.com/2gis/2gis-mcp`), но работает как
-нативный extension Ouroboros — без Node.js, без `npm install`, без сборки.
+- **Use the extension** for place search, geocoding, routes with maneuvers, travel-time areas (isochrones), maps in chat and clickable 2GIS map links. It calls the 2GIS APIs directly. Search, geocoding and navigation use your API keys; only the PNG map tool works without a key.
+- **Connect the official cloud MCP** for a distance matrix, or to use 2GIS without installing the extension. A matrix compares travel times and distances between several locations in one request. The cloud server also offers place search, geocoding, routing and maps with markers.
 
-Источники:
+## Extension keys
 
-- документация MCP-сервера: https://docs.2gis.com/api/ai/mcp-server
-- код-референс: https://github.com/2gis/2gis-mcp
+The extension keeps two separate keys in **Settings → Skill settings → 2ГИС** (find “Skill settings” by search in Settings):
 
-## Setup
+| Field | What it covers |
+|---|---|
+| **Ключ: карты и поиск** | Geocoder API, Places/Catalog API |
+| **Ключ: навигация** | Routing API, Isochrone API |
 
-Навык использует **два API-ключа** 2ГИС (как рекомендует сама 2ГИС — так
-раздельно контролируется расход карт/поиска и навигации):
+If one key covers all services, paste it into both fields. After saving, a blank field keeps the saved key. Until a key is saved, the extension checks `TWOGIS_MAP_API_KEY` or `TWOGIS_ROUTING_API_KEY`. The PNG map uses Static API 1.0 without a key.
+
+Get a key in [2GIS Platform Manager](https://platform.2gis.ru/): a 30-day demo key with request limits, or a paid subscription.
+
+## Connect the 2GIS cloud MCP in Ouroboros 7.12+
+
+If a 2GIS cloud server is already connected in Settings, use it as is. The [cloud MCP documentation](https://docs.2gis.com/api/ai/mcp-server/cloud) lists which API each tool uses.
+
+```json
+{
+  "mcpServers": {
+    "2gis-cloud": {
+      "type": "http",
+      "url": "https://mcp-2gis.api.2gis.com/mcp"
+    }
+  }
+}
+```
+
+1. In **Settings → Extensions → MCP servers**, open **More: timeout, import, refresh**. Under **Import MCP servers**, click **Import**, paste the JSON and click **Preview**.
+2. If Preview shows **Update**, rename `2gis-cloud` in the JSON to an unused ID and preview again. An update keeps saved headers. Select **Add (off)** and click **Apply 1**.
+3. Open the new server. Check that **Address** is `https://mcp-2gis.api.2gis.com/mcp` and **Transport** is **Streamable HTTP**. Open **More: headers, tools, schemas → HTTP headers → Add header**, set **Header name** to `X-2GIS-API-Key` and paste your key into **Header value**. Click **Save**. Keep the key out of the URL and import JSON.
+4. Click **Test** to see the tool count. With no key, 2GIS exposes three service tools (`server_info`, `list_resources`, `read_resource`). If the count is three, check your header. Turn on **Use this server**, return to **MCP servers** and turn on **Use MCP servers** if needed. Reopen the server and click **Refresh** under **Tools it offers** to see the names.
+5. Ask: “Use the 2GIS cloud server's `auth_probe` to check my key and tell me which APIs it can use.” `auth_probe` checks which key header reached 2GIS and the access available to that key. Then try: “Find three coffee shops near Red Square in Moscow and give me walking directions to the closest.”
+
+## Настройка расширения 2ГИС
+
+Расширение раздельно хранит ключи поиска и навигации:
 
 | Поле в настройках | Что покрывает |
 |---|---|
-| **Ключ: карты и поиск** | Static API, Geocoder API, Places/Catalog API |
+| **Ключ: карты и поиск** | Geocoder API, Places/Catalog API |
 | **Ключ: навигация** | Routing API, Isochrone API |
 
 Если у вас один ключ на все сервисы — вставьте его в оба поля.
@@ -73,21 +99,20 @@ Extension-навык поверх официальных API 2ГИС. Повто
 введите новое значение; пустое поле сохраняет прежний ключ. Каждый ключ
 можно обновить отдельно.
 
-Ключи берутся из **«Настройки» → «Расширенные» → «2ГИС»**. Если ключ ещё не
-сохранён, навык попробует переменные окружения `TWOGIS_MAP_API_KEY` /
+Чтобы открыть форму, найдите **Skill settings** через поиск в Settings и
+выберите **2ГИС**. Если ключ ещё не сохранён, расширение попробует переменные
+окружения `TWOGIS_MAP_API_KEY` /
 `TWOGIS_ROUTING_API_KEY`.
 
-Где взять ключ: зарегистрируйтесь в
-[Менеджере Платформы 2ГИС](https://platform.2gis.ru/) и оформите бесплатный
-**демо-ключ** (действует 30 дней, все нужные API подключены автоматически) или
-платную подписку. Ключи хранятся только в приватном состоянии навыка и в чат
-не попадают.
+В [Менеджере Платформы 2ГИС](https://platform.2gis.ru/) можно оформить бесплатный
+демо-ключ на 30 дней с лимитом запросов или подписку. Проверьте доступ к API
+из таблицы. Для `map` расширение обращается к Static API 1.0 без ключа.
 
 ## Инструменты
 
 ### `check`
-Префлайт: какие ключи заданы, доступны ли Catalog и Routing API. Дёшево, без
-побочных эффектов. Зови перед первой задачей или при непонятной ошибке.
+Показывает, какие ключи заданы, и делает пробные запросы геокодирования и
+расчёта изохроны. Используйте при первом подключении или при ошибке ключа.
 
 ### `geocode(query)`
 Адрес → координаты. Поддерживает российские адреса и названия организаций.
@@ -131,24 +156,23 @@ Extension-навык поверх официальных API 2ГИС. Повто
 - `polygons` — `[{"points":[…], "strokeColor":"ff0000", "fillColor":"ff000080"}]`.
 - `width` / `height` — размер в пикселях (120–1280 / 90–1280).
 
-Карта показывается в чате автоматически, и рядом ставится **кликабельная
-ссылка** на интерактивную карту 2ГИС (поле `map_url`). Отдельно отправлять
-карту не нужно.
+В чате расширение показывает карту и по возможности добавляет **кликабельную
+ссылку** на интерактивную карту 2ГИС (поле `map_url`). Если встроенный показ
+недоступен, инструмент возвращает путь к PNG.
 
 ## Ссылки на интерактивную карту
 
-Статический PNG — это снимок; у него самого ссылки нет. Поэтому инструменты
-дополнительно возвращают веб-ссылки (и ставят их кнопкой в чат):
+Откройте в браузере веб-ссылку из результата, чтобы приблизить карту и
+посмотреть объекты. `map` и `route` по возможности добавляют кнопки в чат:
 
 - `map` → `map_url` — карта `https://2gis.ru/?m=<lon>,<lat>/<zoom>`.
 - `geocode` → `map_url` — найденная точка на карте (zoom 16).
 - `search_poi` → `map_url` — центр поиска на карте.
 - `route` → `route_url` — маршрут
-  `https://2gis.ru/directions/points/<lon>,<lat>|<lon>,<lat>|<…>`
+  `https://2gis.ru/directions/points/<lon>,<lat>%7C<lon>,<lat>%7C<…>`
   (старт → промежуточные точки `via` → финиш).
 
-Формат ссылок проверен живыми запросами; долгота идёт первой, точки
-соединяются `|`.
+В ссылках долгота идёт первой, точки разделяет `%7C` (код символа `|`).
 
 ## Примеры
 
@@ -169,17 +193,17 @@ map(lat=55.7558, lon=37.6173, zoom=16,
 
 ## Ограничения
 
-- 2ГИС покрывает Россию и СНГ, а лучше всего — крупные города. Адрес вне зоны
-  покрытия вернёт пустой результат, это не ошибка навыка.
+- Покрытие 2ГИС зависит от города. Если поиск пуст, уточните город или регион.
 - Тарифы и лимиты те же, что при прямых запросах к API 2ГИС: демо-ключ ограничен
   по числу запросов.
-- Навык только читает геоданные: он ничего не бронирует и не меняет.
+- Навык читает геоданные. Для отзывов, бронирования и GPS-трекинга используйте
+  профильные сервисы.
 - Требуется сетевой доступ (`permissions: net`).
 
 ## Вопросы и быстрый чеклист
 
-- **«Ключ не задан»** — открой «Настройки» → «Расширенные» → «2ГИС» и вставь
-  ключ. `check` покажет, какой именно ключ отсутствует.
+- **«Ключ не задан»** — откройте настройки расширения 2ГИС и вставьте ключ.
+  `check` покажет, какой ключ отсутствует.
 - **Адрес не найден** — попробуй добавить город/регион или передай координаты
   напрямую (их можно взять из `geocode`).
 - **Маршрут не строится** — проверь, что задан ключ навигации (Routing API).

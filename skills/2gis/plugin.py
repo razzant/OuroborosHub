@@ -419,11 +419,13 @@ def register(api) -> None:
                             "type": "password",
                             "required": False,
                             "placeholder": "Вставьте ключ 2ГИС",
-                            "help": ("Ключ с доступом к Static API, Geocoder API и Places API. "
-                                     "Получить можно в Менеджере Платформы 2ГИС: "
+                            "help": ("Ключ с доступом к Geocoder API и Places API. "
+                                     "Статическая карта работает без ключа через "
+                                     "Static API 1.0. Получить ключ можно в "
+                                     "Менеджере Платформы 2ГИС: "
                                      "platform.2gis.ru (есть бесплатный демо-ключ на 30 дней). "
                                      "Оставьте поле пустым, чтобы сохранить прежний ключ."),
-                            "description": "Ключ для карт и поиска (Static, Geocoder, Places).",
+                            "description": "Ключ для поиска и геокодирования (Geocoder, Places).",
                         },
                         {
                             "name": "TWOGIS_ROUTING_API_KEY",

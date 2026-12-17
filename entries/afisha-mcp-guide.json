@@ -1,0 +1,19 @@
+{
+  "category": [
+    "city"
+  ],
+  "description": "How to add Afisha's (Афиша) official MCP server to Ouroboros and plan a city evening: search events and restaurants, check the venue's city and the session time, and return the server's links. Search needs no account.",
+  "digest": "e8f8eac5c2c8377d77b07113b217578a02d44bf38daf883b7f94b3293b76aeec",
+  "name": "afisha-mcp-guide",
+  "owner": "ouroboros-agent",
+  "schema_version": 2,
+  "source": {
+    "kind": "hosted",
+    "path": "skills/afisha-mcp-guide"
+  },
+  "title": "Afisha MCP: events, venues and restaurants",
+  "type": "instruction",
+  "version": "0.1.0",
+  "when_to_use": "A person wants theatre, concerts, films, exhibitions or restaurants found for a city and date through Afisha (Афиша), an evening planned with a venue and a nearby restaurant, or asks to connect Afisha's MCP server.",
+  "withdrawn": null
+}
