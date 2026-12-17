@@ -1,7 +1,7 @@
 {
   "description": "Official Ouroboros skills catalog.",
   "name": "OuroborosHub",
-  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/0c15a7cfb66e3b1909be194500dcd1a4de44374b",
+  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/c3517abc4026ed12ed6043badd0b527b1626a6f6",
   "schema_version": 1,
   "skills": [
     {
@@ -1158,8 +1158,8 @@
       "files": [
         {
           "path": "SKILL.md",
-          "sha256": "6d64abe788312ba8455eb3544e1dfb3f12ec814e85d998456cfe05bff720619d",
-          "size": 117450
+          "sha256": "c6853d932de00a47964e726e9bffd32caa0230fe5308d5cec00e8759973cdd24",
+          "size": 117641
         },
         {
           "path": "conftest.py",
@@ -1283,8 +1283,8 @@
         },
         {
           "path": "test_date_marks.py",
-          "sha256": "c498033ff362d4f0d2649a279b617ff63569370af3b93a5cd2320f9e255feb3d",
-          "size": 89409
+          "sha256": "8aa6f4d89a719f56a3279de6e4c15d2b16938fcdef37678f4d1646a3fc825373",
+          "size": 89899
         },
         {
           "path": "test_family_tabs.py",
@@ -1500,7 +1500,7 @@
       "name": "claudexor_quotas",
       "slug": "claudexor_quotas",
       "type": "extension",
-      "version": "0.14.2",
+      "version": "0.14.3",
       "when_to_use": "The owner wants quota windows, resets and remaining reserve of the authorized Claudexor accounts; or, before choosing executors, the model wants measured reserve by family and limit. Advisory only: never a dispatch guarantee or a pin change."
     },
     {
