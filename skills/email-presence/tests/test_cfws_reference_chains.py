@@ -186,6 +186,102 @@ def test_unsigned_gmail_id_cannot_skip_a_signed_record(tmp_path):
     assert store.message_by_id(MID) is not None  # one record: the hold is found without an ambiguous reply
 
 
+def test_gmail_id_is_matched_in_its_whole_range_and_without_a_folder(tmp_path):
+    store = EmailStore(tmp_path)
+    signed = 17293822569102704641 - 2 ** 64
+    record = {'message_id': MID, 'references': [DECOY, ROOT], 'headers': {'references': [f'(cfws {DECOY}) {ROOT}']},
+              'folder': 'Gmail', 'uid': signed, 'uidvalidity': 1, 'provider_id': 'deadbeef', 'message_ref': 'gmail:deadbeef'}
+    store.remember_read(record)
+    # Gmail's own spelling, a caller who adds the identifier's range, and a caller who names no folder.
+    for selection in ({'uid': signed + 2 ** 64, 'uidvalidity': 1}, {'uid': signed + 3 * 2 ** 64, 'uidvalidity': 1},
+                      {'uid': signed + 2 ** 64, 'uidvalidity': 1, 'folder': 'INBOX'}):
+        assert store.historical_message_roots(selection) == [DECOY]
+
+
+def test_reread_keeps_the_hold_of_an_envelope_accepted_against_the_old_projection(tmp_path):
+    store = EmailStore(tmp_path)
+    old = parse_message(raw_message(), folder='INBOX', uid=1, include_attachment_data=True)
+    old.update(uidvalidity=1, references=[DECOY, ROOT])  # retained syntax, the old comment-derived projection
+    fresh = parse_message(raw_message(), folder='INBOX', uid=1, include_attachment_data=True)
+    fresh.update(uidvalidity=1)
+    assert reply_chain(old) == [ROOT]
+    store.remember_read(old)
+    store.enqueue_outbox(request_id='accepted', recipients=['peer@example.invalid'], subject='Re: Source',
+                         body='Answer', in_reply_to=MID, references=[DECOY, ROOT])
+    item = store.queued_message('accepted')
+    assert store.retained_outbox_hold(item).startswith('Held:')
+
+    store.remember_read(fresh)
+
+    assert store.retained_outbox_hold(item).startswith('Held: Accepted reply used comment-derived ancestry')
+    assert store.message_by_id(MID) is not None
+
+
+def test_record_without_retained_syntax_is_checked_against_the_fresh_projection(tmp_path, monkeypatch, core_host):
+    account, _, store, _ = service_for(tmp_path, 'imap')
+    fresh = parse_message(raw_message(), folder='INBOX', uid=1, include_attachment_data=True)
+    fresh.update(uidvalidity=1)
+    selection = {'folder': 'INBOX', 'uidvalidity': 1, 'uid': 1}
+    legacy = old_capture()
+    legacy.pop('source_artifact', None)  # a cache from before the syntax was retained or staged
+    store.remember_read(legacy)
+    assert store.historical_message_roots(selection) == []  # alone, its projection may be the real chain
+    assert store.historical_message_roots(selection, fresh=fresh) == [DECOY]
+
+    store.remember_read(fresh)
+
+    assert store.historical_message_roots(selection, fresh=fresh) == [DECOY]  # the reread kept it as history
+    _, adapter = configure_host(monkeypatch, core_host, account, [(DECOY, 'paused'), (ROOT, 'active')])
+    service = MailService.__new__(MailService)
+    service._presence_host = lambda: nullcontext(adapter)
+    held_account = {'id': account, 'provider': 'imap'}
+    assert service._historical_mutation_hold(held_account, store, selection) is None
+    assert service._historical_mutation_hold(held_account, store, selection, fresh=fresh)['code'] == 'historical_source_held'
+
+
+def test_lowercase_status_line_still_announces_its_uidvalidity():
+    from lib import client
+    import imaplib
+    import re
+    for transport in (client._IMAP4, client._IMAP4_SSL):
+        box = transport.__new__(transport)
+        lines = [b'* Ok [UidValidity 8] changed']
+        box.untagged_responses, box.tagged_commands, box.debug = {}, {'a1': None}, 0
+        box.tagre = re.compile(br'(?P<tag>.*?)\s+(?P<type>[A-Z]+)\s*(?P<data>.*)', re.ASCII)  # as imaplib.__init__
+        box._get_line = lambda: lines.pop(0) if lines else b'a1 OK done'
+        # imaplib reads the line's leading "* Ok" as a tagged response with an unknown tag: the session aborts
+        # before any command, so a lowercase status word can never carry a UIDVALIDITY code past the check.
+        with pytest.raises(imaplib.IMAP4.abort):
+            box._get_response()
+        assert 'UIDVALIDITY' not in box.untagged_responses
+
+
+def test_imap_change_checks_a_cached_old_projection_against_the_fresh_one():
+    seen = []
+
+    class Box:
+        def uid(self, command, *args):
+            seen.append(command)
+            return 'OK', [(b'1 (BODY.PEEK[HEADER] {123}', raw_message()), b')']
+
+        def response(self, name):
+            return 'OK', []
+
+    client = MailClient()
+    client.retained_source_check = lambda message: seen.append(message['references'])
+    assert client.identity_root(Box(), 'INBOX', 1, 7) == ROOT
+    assert seen == ['FETCH', [ROOT]]  # the fresh projection is checked as soon as it is read
+
+
+def test_link_with_an_unreadable_number_is_refused_like_any_other_bad_link():
+    import base64
+    from lib.service import MailService
+    encoded = base64.urlsafe_b64encode(
+        b'{"account_id":"a","ref":{"uid":4e1000000000000000000,"uidvalidity":1,"folder":"INBOX"}}').decode()
+    with pytest.raises(ValueError, match='complete message_ref'):
+        MailService.unwrap_ref({'id': 'a', 'provider': 'imap'}, 'mail:' + encoded)
+
+
 @pytest.mark.parametrize('action', ['flags', 'delete_draft', 'replace_draft'])
 def test_gmail_mutations_check_old_and_actual_sources(tmp_path, monkeypatch, core_host, action):
     from types import SimpleNamespace

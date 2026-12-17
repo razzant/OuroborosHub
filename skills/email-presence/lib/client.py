@@ -420,6 +420,9 @@ class MailClient:
             return part[1]
         headers = parse_message(peek("BODY.PEEK[HEADER]"),
                                 folder=folder, uid=uid, missing_id="")
+        if check := getattr(self, 'retained_source_check', None):
+            # The fresh projection tells a cached old projection from the real chain; checked before any change.
+            check({**headers, 'uidvalidity': uidvalidity})
         root = conversation_root(references=headers["references"], in_reply_to=headers["in_reply_to"],
                                  message_id=headers["message_id"])
         if root:

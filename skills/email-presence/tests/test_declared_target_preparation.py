@@ -75,7 +75,7 @@ def harness(provider='gmail'):
     def target(account_id=''):
         assert account_id==account['id']
         # This preparation-only fixture has no retained mail; real-store historical scopes have separate tests.
-        yield account,SimpleNamespace(historical_message_roots=lambda _: []),client
+        yield account,SimpleNamespace(historical_message_roots=lambda selection, **_: []),client
     service.target=target
     registered={}
     schemas={}

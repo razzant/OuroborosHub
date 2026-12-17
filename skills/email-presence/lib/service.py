@@ -126,7 +126,14 @@ class MailService:
             # drafts.get reveals the underlying physical message only inside the provider. Check retained
             # authority there too, before a replacement/deletion can erase an old comment-derived Place.
             def retained_source_check(message):
-                if held := self._historical_mutation_hold(account, store, message):
+                if held := self._historical_mutation_hold(account, store, message, fresh=message):
+                    raise ValueError(held['error'])
+            client.retained_source_check = retained_source_check
+        elif account['provider'] == 'imap':
+            # The provider reads the message's fresh projection before a prepared change; an old cached
+            # projection without syntax is checked against it there (see MailClient.identity_root).
+            def retained_source_check(message):
+                if held := self._historical_mutation_hold(account, store, message, fresh=message):
                     raise ValueError(held['error'])
             client.retained_source_check = retained_source_check
         try:
@@ -189,7 +196,7 @@ class MailService:
                 return {**result, "uid": uid, "uidvalidity": uidvalidity}
         except AccountError:
             raise
-        except (ValueError, TypeError, KeyError):
+        except (ValueError, TypeError, KeyError, decimal.InvalidOperation):
             pass
         raise ValueError("Use the complete message_ref returned by email_search or email_read")
 
@@ -332,13 +339,13 @@ class MailService:
                 'message': f'Retry with the actual {argument} below; no provider change was made.',
                 'retry_arguments': {**retry_arguments, argument: value}}
 
-    def _historical_mutation_hold(self, account, store, selection):
+    def _historical_mutation_hold(self, account, store, selection, fresh=None):
         # The provider's fresh parser checks actual ancestry. A retained old projection may also have a Place;
         # neither a new read nor a parser upgrade releases restrictions attached to that historical scope.
         if account.get('provider') == 'imap':
             uid, uidvalidity = normalize_imap_identity(selection.get('uid'), selection.get('uidvalidity'))
             selection = {**selection, 'uid': uid, 'uidvalidity': uidvalidity}
-        scopes = store.historical_message_roots(selection)
+        scopes = store.historical_message_roots(selection, fresh=fresh)
         if scopes:
             with self._presence_host() as host:
                 if host:
@@ -383,7 +390,7 @@ class MailService:
         original = reply_source(original)
         chain = reply_chain(original)
         root = conversation_fields(original).get('conversation_id', '')
-        historical = store.historical_message_roots(original)
+        historical = store.historical_message_roots(original, fresh=original)
         if len(historical) > 1:
             raise ValueError('Retained source has conflicting historical conversation scopes; nothing was queued or saved')
         if historical:

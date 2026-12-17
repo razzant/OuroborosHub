@@ -71,9 +71,11 @@ def _physical_source(message, *, matching_imap_uid=None):
         return ["ref", ref]
     where = ref if isinstance(ref, dict) else message
     uid = where.get("uid")
-    if type(uid) is int and 2 ** 63 <= uid < 2 ** 64:
-        # Gmail's API prints its 64-bit identifier unsigned; the store keeps its signed spelling.
-        uid -= 2 ** 64
+    if type(uid) is int and not 0 <= uid < 2 ** 63:
+        # Gmail's API prints its 64-bit identifier unsigned and reads it modulo 2**64; the store keeps its signed spelling.
+        uid %= 2 ** 64
+        if uid >= 2 ** 63:
+            uid -= 2 ** 64
     if matching_imap_uid is not None and type(uid) is int and uid != matching_imap_uid:
         return None
     validity = where.get("uidvalidity")
@@ -88,6 +90,18 @@ def _physical_source(message, *, matching_imap_uid=None):
                 return ["imap", MailClient._canonical_folder(folder), str(normalized_validity), str(normalized_uid)]
         return ["raw", str(where.get("folder") or ""), str(validity), str(uid)]
     return ["provider", str(message["provider_id"])] if message.get("provider_id") else None
+
+
+def _same_physical_message(record, wanted, matching_imap_uid=None):
+    """Whether a stored record names the message the caller selected."""
+    if _physical_source(record, matching_imap_uid=matching_imap_uid) == wanted:
+        return True
+    ref = record.get("message_ref")
+    if wanted[0] in ("imap", "raw") and isinstance(ref, str) and ref.startswith("gmail:"):
+        # Gmail's numeric id names the message alone: no folder spelling of the caller narrows it.
+        numeric = _physical_source({**record, "message_ref": None}, matching_imap_uid=matching_imap_uid)
+        return numeric is not None and numeric[2:] == wanted[2:]
+    return False
 
 
 def _read_source_key(message_id, source):
@@ -1149,6 +1163,15 @@ class EmailStore:
                 if canonical_message_id(json.loads(row[0]).get('message_id')) == token)
         return messages
 
+    def read_history(self, message_id):
+        """Displaced read projections of one Message-ID, kept for the hold of the mail they came from."""
+        from .mime import canonical_message_id
+        token = canonical_message_id(message_id)
+        with self._connect() as db:
+            return [message for row in db.execute("SELECT value FROM runtime_state WHERE key LIKE 'read_history:%'")
+                    for message in [json.loads(row[0])]
+                    if canonical_message_id(message.get('message_id')) == token]
+
     def message_by_id(self, message_id):
         from .mime import unique_reply_source
         return unique_reply_source(self.reply_sources(message_id), message_id)
@@ -1161,7 +1184,8 @@ class EmailStore:
         # retrospective source inspection; ordinary delivery/anchor lookup must not scan the whole inbox.
         if not item.in_reply_to or item.reporting.get('reply_source_syntax') == 1:
             return ''
-        for source in self.reply_sources(item.in_reply_to):
+        # A projection displaced by a later read stays proof of what was accepted against this mail.
+        for source in [*self.reply_sources(item.in_reply_to), *self.read_history(item.in_reply_to)]:
             if legacy_ews_source(source):
                 return 'Held: Legacy Exchange reply source lost address syntax; accepted envelope needs reconciliation'
             before = list(source.get('references') or ([source['in_reply_to']] if source.get('in_reply_to') else []))
@@ -1170,8 +1194,9 @@ class EmailStore:
                 return 'Held: Accepted reply used comment-derived ancestry; original headers and queue are preserved'
         return ''
 
-    def historical_message_roots(self, selection):
-        """Stored scopes of this physical message whose old reference projection differs from raw syntax."""
+    def historical_message_roots(self, selection, fresh=None):
+        """Stored scopes of this physical message whose old reference projection differs from raw syntax, or from
+        the fresh projection ``fresh`` when a record kept no syntax of its own."""
         from .mime import reply_chain
         wanted = _physical_source(selection)
         if wanted is None:
@@ -1188,8 +1213,11 @@ class EmailStore:
                 else:
                     folders = _INBOX_SPELLINGS if folder == 'INBOX' else (folder,)
                 slots = ','.join('?' for _ in folders)
-                rows = db.execute(f'SELECT * FROM inbox WHERE folder IN ({slots}) AND uidvalidity=? AND uid=?',
-                                  (*folders, validity, uid)).fetchall()
+                # A Gmail record is named by its numeric id alone: no folder spelling of the caller narrows it.
+                rows = db.execute(
+                    f"SELECT * FROM inbox WHERE uidvalidity=? AND uid=? AND (folder IN ({slots}) "
+                    "OR json_extract(context_json,'$.message_ref') LIKE 'gmail:%')",
+                    (validity, uid, *folders)).fetchall()
             elif wanted[0] == 'ref':
                 rows = db.execute("SELECT * FROM inbox WHERE json_extract(context_json,'$.message_ref')=?",
                                   (wanted[1],)).fetchall()
@@ -1200,12 +1228,37 @@ class EmailStore:
             sources.extend(m for row in db.execute(
                 "SELECT value FROM runtime_state WHERE key LIKE 'read_message:%' OR key LIKE 'read_source:%' "
                 "OR key LIKE 'read_history:%'")
-                for m in [json.loads(row[0])] if _physical_source(m, matching_imap_uid=matching_uid) == wanted)
-        from .retained import UndecidableThreadSyntax
+                for m in [json.loads(row[0])] if _same_physical_message(m, wanted, matching_imap_uid=matching_uid))
+        from .retained import UndecidableThreadSyntax, source_thread_fields
+
+        def root_of(source, references):
+            return conversation_root(references=references, in_reply_to=source.get('in_reply_to'),
+                                    message_id=source.get('message_id'))
+
+        def retained_syntax(source):
+            """Whether the source kept its threading syntax; ancestry that cannot be read counts as kept."""
+            try:
+                return source_thread_fields(source) is not None
+            except UndecidableThreadSyntax:
+                return True
+
+        fresh_root = None
+        if fresh is not None and retained_syntax(fresh):
+            try:
+                fresh_root = root_of(fresh, reply_chain(fresh))
+            except UndecidableThreadSyntax:
+                fresh_root = None
         roots = []
         for source in sources:
-            old = conversation_root(references=source.get('references'), in_reply_to=source.get('in_reply_to'),
-                                    message_id=source.get('message_id'))
+            old = root_of(source, source.get('references'))
+            if not old:
+                continue
+            if not retained_syntax(source):
+                # A record kept before syntax was retained may carry a comment-derived projection. Only the
+                # message's fresh projection tells that projection from the real chain; alone it proves nothing.
+                if fresh_root is not None and old != fresh_root:
+                    roots.append(old)
+                continue
             try:
                 actual = reply_chain(source)
             except UndecidableThreadSyntax:
