@@ -569,12 +569,13 @@ def test_node_exact_instants_a_counted_share_with_a_date_apart_and_a_kept_screen
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-RAIL = """() => {
+RAIL = """(longDate) => {
+  if (longDate) document.querySelector('.q-step.cal .q-step-when').textContent = longDate;
   const rail = document.querySelector('.q-rail') || document.querySelector('.q-ladder').parentElement;
   const r = rail.getBoundingClientRect();
   const steps = [...document.querySelectorAll('.q-step.cal')].map((n) => {
     const b = n.getBoundingClientRect(), w = n.querySelector('.q-step-when');
-    return { left: b.left, right: b.right, inner: b.right - parseFloat(getComputedStyle(n).paddingRight), scroll: n.scrollWidth, client: n.clientWidth,
+    return { left: b.left, right: b.right, inner: b.right - parseFloat(getComputedStyle(n).paddingRight), scroll: n.scrollWidth, client: n.clientWidth, text: w.textContent,
              whenRight: (() => { const r = document.createRange(); r.selectNodeContents(w); return r.getBoundingClientRect().right; })(), lines: Math.round(w.getBoundingClientRect().height / parseFloat(getComputedStyle(w).lineHeight)) };
   });
   return { width: r.width, left: r.left, right: r.right, steps, ladder: document.querySelector('.q-ladder').scrollWidth <= document.querySelector('.q-ladder').clientWidth,
@@ -583,20 +584,25 @@ RAIL = """() => {
 
 
 def test_browser_the_96px_rail_wraps_the_dates_of_the_calendar(browser, tmp_path):
-    """On a desktop width the ladder stands in the 96px rail: a date of the calendar is longer than a countdown, and wraps there
-    inside its step, as it does on a narrow screen."""
+    """Real dates must fit each step. A long label must wrap inside the same 96px rail."""
     from test_typical_events_browser import STUB, _open
     views, _now, _base = _dates_view(tmp_path / "history", ("7d", "24h"))
     page, errors = _open(browser, views, STUB, width=1120)
     try:
         page.wait_for_selector(".q-step.cal")
-        got = page.evaluate(RAIL)
-        assert 90 <= got["width"] <= 100, got
-        assert got["steps"] and got["ladder"] and got["page"], got
-        for step in got["steps"]:
-            assert step["scroll"] <= step["client"] + 1 and step["right"] <= got["right"] + .5, got
-            assert step["whenRight"] <= step["inner"] + .5, ("the date's own text stays inside its step", got)
-        assert any(step["lines"] >= 2 for step in got["steps"]), ("a date wraps", got)
+        # Short labels such as “Fri 01:59” can fit on one line. Exercise wrapping on the first rendered step
+        # with a fixed long date, independent of the weekday and time zone. Measure it in the same JS turn.
+        for long_date in (None, "Wednesday 31 December 23:59:59.999999Z"):
+            got = page.evaluate(RAIL, long_date)
+            assert 90 <= got["width"] <= 100, got
+            assert got["steps"] and got["ladder"] and got["page"], got
+            for step in got["steps"]:
+                assert step["text"].strip(), got
+                assert step["scroll"] <= step["client"] + 1 and step["right"] <= got["right"] + .5, got
+                assert step["whenRight"] <= step["inner"] + .5, ("the date's own text stays inside its step", got)
+            if long_date:
+                first = got["steps"][0]
+                assert first["text"] == long_date and first["lines"] >= 2, ("the long date wraps", got)
         assert not errors, errors
     finally:
         page.close()
