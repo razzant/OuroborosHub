@@ -1,33 +1,34 @@
 {
   "description": "Official Ouroboros skills catalog.",
   "name": "OuroborosHub",
-  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/c3517abc4026ed12ed6043badd0b527b1626a6f6",
+  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/4dea6a19620390948bb6f85cc9adcdc04324479e",
   "schema_version": 1,
   "skills": [
     {
-      "description": "Геоданные 2ГИС: поиск мест и организаций, геокодирование адресов и обратное геокодирование координат, построение маршрутов (авто, пешком, вело, самокат, мото, грузовик, такси), расчёт изохрон (зоны достижимости), создание статической карты PNG с маркерами, линиями и полигонами и кликабельные ссылки на интерактивную карту 2ГИС. Требует API-ключ 2ГИС.",
+      "description": "2GIS (2ГИС) maps in chat, local search, geocoding, routes and isochrones. The cloud MCP adds distance matrices. Both options require your 2GIS API key for data queries. The extension can draw a PNG map without a key.",
       "files": [
         {
           "path": "SKILL.md",
-          "sha256": "6465339a3d6428bf66649d027cbcea646f2c7c43478ef5dc82c2d9be96f378c5",
-          "size": 11655
+          "sha256": "b673249af256e98c5117961aff29cebb62d0b3714afd429801e80b2d7ba6bab7",
+          "size": 13268
         },
         {
           "path": "client.py",
-          "sha256": "5d12a992654284967ca6dd498f7dd3e3f0748063d5db7f10a348e9b8ac294de5",
-          "size": 26232
+          "sha256": "1cb03263014eaca2baa1c9ea7a60ad5dd5fc879274874c967e2682c78a9e01be",
+          "size": 26199
         },
         {
           "path": "plugin.py",
-          "sha256": "736f4fa5b82fa7f402a4d53b2ee7ae94b3e3af4ce3a0312f3828f4bf10247b8c",
-          "size": 24117
+          "sha256": "d892d9bec13747aeebdd81b7b1802c9535b979658794cbc7c9d6c694239420ac",
+          "size": 24302
         }
       ],
       "name": "2gis",
       "slug": "2gis",
+      "title": "2GIS: maps, routes and cloud MCP",
       "type": "extension",
-      "version": "1.1.1",
-      "when_to_use": "Геозадачи через 2ГИС: поиск организаций и мест, адрес↔координаты, маршруты, изохроны, статические карты. НЕ для: поиска готовых изображений в интернете, GPS-трекинга, бронирования, отзывов о местах (2ГИС не отдаёт отзывы через эти API). Для поиска по миру вне зоны покрытия 2ГИС используй другие инструменты."
+      "version": "1.1.2",
+      "when_to_use": "Use the installed extension for place search, geocoding, routing, travel-time areas, maps in chat and clickable 2GIS map links. Add the official cloud MCP for distance matrices, or to use 2GIS tools without installing the extension."
     },
     {
       "connects": [
@@ -172,6 +173,22 @@
       "type": "instruction",
       "version": "0.1.0",
       "when_to_use": "Review external code changes, assess a project or library for adoption, or check research and analysis code, including folders without Git."
+    },
+    {
+      "description": "How to add Afisha's (Афиша) official MCP server to Ouroboros and plan a city evening: search events and restaurants, check the venue's city and the session time, and return the server's links. Search needs no account.",
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "4f5dc73cd503f77f1a315668d4867ec14aa6a7faa7779e5cec7d251b7fe1a147",
+          "size": 3850
+        }
+      ],
+      "name": "afisha-mcp-guide",
+      "slug": "afisha-mcp-guide",
+      "title": "Afisha MCP: events, venues and restaurants",
+      "type": "instruction",
+      "version": "0.1.0",
+      "when_to_use": "A person wants theatre, concerts, films, exhibitions or restaurants found for a city and date through Afisha (Афиша), an evening planned with a venue and a nearby restaurant, or asks to connect Afisha's MCP server."
     },
     {
       "description": "How to add AgentMail's official MCP server to Ouroboros: give the agent its own email inboxes to send, receive, reply and forward mail, keep drafts, a calendar and files, and sign up to apps with an inbox. For anyone who wants the agent to have its own address; a free plan with 3 inboxes, sign-in or API key.",
@@ -2935,20 +2952,20 @@
       "when_to_use": "Focused fact checks, finding primary sources, documentation lookup, reading a known URL, site/date-filtered retrieval, or supplying sources for Ouroboros's own research. Use live fetch for current pages and a focused extraction question for a section beyond the excerpt. Choose a broader research workflow when the task needs many searches and a synthesized report."
     },
     {
-      "description": "How to add Lenta's official MCP server to Ouroboros: search the Lenta storefront for a delivery address or a store, read product cards and categories, list stores, and create a cart link to order on lenta.com. For shoppers at Lenta in Russia; no account for these, and Lenta names no fee.",
+      "description": "Compare local prices and stock, then make a cart link. Import Lenta (Лента), Monetka (Монетка), Remi (Реми), Superlenta (Суперлента), Dom Lenta (Дом Лента, OBI / ОБИ) or Ulybka Radugi (Улыбка радуги).",
       "files": [
         {
           "path": "SKILL.md",
-          "sha256": "0b36708aecd8380832c1c23752626ef465f0d05214651368163f33a6edf48de9",
-          "size": 4794
+          "sha256": "43ccba4f658128a95b8e5b2648d06149715ea56ee9cbd29554aecc62983c12f2",
+          "size": 5571
         }
       ],
       "name": "lenta-mcp-guide",
       "slug": "lenta-mcp-guide",
-      "title": "Lenta MCP: groceries, stores and cart links",
+      "title": "Lenta MCP: six storefronts",
       "type": "instruction",
-      "version": "0.1.0",
-      "when_to_use": "A person wants groceries or household goods found and compared at Lenta, a Russian retail chain, a nearby store found, or a cart prepared for ordering on lenta.com, or asks to connect Lenta's MCP server."
+      "version": "0.2.0",
+      "when_to_use": "A person wants groceries or household goods found at Lenta, Monetka, Remi, Superlenta, Dom Lenta (OBI) or Ulybka Radugi, wants a nearby store found or a cart prepared for checkout on the storefront's site, or asks to connect one of these MCP servers."
     },
     {
       "description": "Структурирует OCR-текст лабораторных анализов и объясняет отклонения; не заменяет врача или экстренную помощь.",
@@ -3431,20 +3448,20 @@
       "when_to_use": "A person runs email newsletters or transactional email with RuSender, a Russian email service, and wants Ouroboros to manage campaigns, contacts or statistics or to send email, or asks how to connect RuSender's MCP server. Needs the person's RuSender account and sign-in."
     },
     {
-      "description": "Инструкция по публичному MCP-серверу Самоката: подключение в одном из пяти поддерживаемых клиентов, минимальные права, работа с общей корзиной и оформление заказа только после явного подтверждения.",
+      "description": "Samokat (Самокат) grocery delivery: set up a supported client, manage a shared cart and confirm purchases. Samokat currently requires a different client to sign in.",
       "files": [
         {
           "path": "SKILL.md",
-          "sha256": "2b6fe41b39b58875f7aa5fa6075c7bd3beb9687890c696e173b7454b9f26d3b6",
-          "size": 28156
+          "sha256": "d9bcbf7e395a06ade302455d3f32ac4c5f28fb164c33f1b987142ed66391b507",
+          "size": 5564
         }
       ],
       "name": "samokat-mcp-guide",
       "slug": "samokat-mcp-guide",
-      "title": "Самокат MCP: подключение и безопасная работа",
+      "title": "Samokat MCP: groceries through a supported assistant",
       "type": "instruction",
-      "version": "0.3.1",
-      "when_to_use": "Человек хочет подключить официальный MCP-сервер Самоката в поддерживаемом клиенте (ГигаАгент, Claude Code, ChatGPT в браузере, Codex или Opencode) или безопасно найти товары, изменить общую корзину и оформить заказ. Не для встроенной интеграции с Самокатом в Ouroboros: сервис пока не называет Ouroboros поддерживаемым клиентом."
+      "version": "0.4.0",
+      "when_to_use": "A person uses one of Samokat's (Самокат) supported clients and wants to find groceries, change the shared cart or place an order, asks to connect Samokat's MCP server, or asks whether Ouroboros can order from Samokat."
     },
     {
       "description": "Generate 3D scenes from satellite imagery using Sat3DGen (ICLR 2026). Sends a satellite image to the HuggingFace Space API and returns a textured 3D mesh (.obj) plus an interactive Three.js viewer.",
@@ -5339,44 +5356,46 @@
       "when_to_use": "A person whose organization uses VK WorkSpace wants Ouroboros to read, send or manage company messages, mail, files or calendar events, or asks how to connect VK WorkSpace's MCP server. Needs a company account and the Assistant option enabled by the organization's administrator."
     },
     {
-      "description": "Поиск товаров ВкусВилл, просмотр деталей (состав, КБЖУ, цена, рейтинг) и создание ссылки на корзину через официальный MCP API ВкусВилл.",
+      "description": "Connect VkusVill (ВкусВилл) directly for grocery search, recipes (рецепты), barcode lookup, store search and cart links. The public MCP needs no sign-in. Keep the extension for existing grocery search, product details and cart workflows.",
       "files": [
         {
           "path": "SKILL.md",
-          "sha256": "0e34ec8366f5eba4680031d195fe3bf791e0829a94df32bb911afae2e36422c0",
-          "size": 2254
+          "sha256": "017581d28a18b80e027646ed1a91b92899bd6878e33328b83948048daa431637",
+          "size": 4398
         },
         {
           "path": "client.py",
-          "sha256": "4fb24e613621ed4ba8e4658cffebee566e683522af08e8f1ddeb41fd7c96a49c",
-          "size": 4727
+          "sha256": "2c23000f944897d6e554ec955888e02f91d3145dc85aa1b52050d62843343c2b",
+          "size": 8513
         },
         {
           "path": "plugin.py",
-          "sha256": "8a1a05ad5b8613d8f994cbd43b78b307c1b13fd8d0777ebcd4a1fcc1e7d3d277",
-          "size": 5945
+          "sha256": "dfeab2a3a2d0730c6f1d84256fbed905f7dfa93055b1317111ceef6b49cebb56",
+          "size": 5794
         }
       ],
       "name": "vkusvill",
       "slug": "vkusvill",
+      "title": "VkusVill: grocery search, recipes and direct MCP",
       "type": "extension",
-      "version": "1.0.1"
+      "version": "1.0.2",
+      "when_to_use": "Choose the direct MCP for new connections, recipes, barcode lookup and store search. Keep the extension for existing product and cart workflows."
     },
     {
-      "description": "How to add VseInstrumenti.ru's official MCP server to Ouroboros: search, compare and find alternatives among tools, machines and supplies for building, repair and DIY, with reviews, prices and availability for Moscow (city). For buyers of tools and building supplies; no account, the vendor names no fee, and no ordering.",
+      "description": "Connect VseInstrumenti.ru (ВсеИнструменты.ру) to compare tools and building supplies, read reviews and prepare a cart for checkout on the retailer's site.",
       "files": [
         {
           "path": "SKILL.md",
-          "sha256": "99998a75c9fccf74fbbb595722cd604908a8da82f68d0deb35aafe9ad3128a8c",
-          "size": 4077
+          "sha256": "e1074a3bc73edeb8cfecd18f854ebfb490ee56ae6f49358235b4bd1f22f55b1f",
+          "size": 5294
         }
       ],
       "name": "vseinstrumenti-mcp-guide",
       "slug": "vseinstrumenti-mcp-guide",
-      "title": "VseInstrumenti MCP: tools and building supplies",
+      "title": "VseInstrumenti (ВсеИнструменты.ру) MCP: tool selection and cart links",
       "type": "instruction",
-      "version": "0.1.0",
-      "when_to_use": "A person wants tools, machines, consumables or building materials found, compared or replaced with alternatives at VseInstrumenti.ru, a Russian retailer, or asks to connect its MCP server. Not for ordering or payment, and not for goods outside building, repair and DIY."
+      "version": "0.2.0",
+      "when_to_use": "A person wants tools, machines, consumables or building materials found, compared or replaced with alternatives at VseInstrumenti.ru (ВсеИнструменты.ру), wants a cart of chosen goods prepared for checkout on the site, or asks to connect its MCP server."
     },
     {
       "description": "Wide polished weather widget — current conditions, compact forecast, astronomy, and resilient wttr.in cache (no API key).",
