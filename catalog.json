@@ -1,7 +1,7 @@
 {
   "description": "Official Ouroboros skills catalog.",
   "name": "OuroborosHub",
-  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/bd0a0a5d2db680711f72f5bf790fe8d9c66b6eca",
+  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/0c15a7cfb66e3b1909be194500dcd1a4de44374b",
   "schema_version": 1,
   "skills": [
     {
@@ -1733,17 +1733,17 @@
       "files": [
         {
           "path": "CHANGELOG.md",
-          "sha256": "827dde425a5308a9d92a10993ac42392edd5cfc2edefc9cb7c4a2f2f8abd35b3",
-          "size": 34522
+          "sha256": "9d54488d6ddf67982ae4b24ac0f77efa62b65db4b6741486ebf9817a914eda0b",
+          "size": 36124
         },
         {
           "path": "README.md",
-          "sha256": "be27175bf6cd0d6f8fd06c87a024e29b5232bfa7c562d15059afa335df6e1d8a",
+          "sha256": "70b14daf9fc335cb03fd4a3d52df0a39c6b324398fcb95c0b7d2b11826b5d93d",
           "size": 2936
         },
         {
           "path": "SKILL.md",
-          "sha256": "3a35d380ab7dc99b6cc7de77dc1ad97a5927f8138e5ac23be41ec9dccc3e040a",
+          "sha256": "17aa806327954ba05ba28a10c23e4f1a0aef9d770c2a86d6e9b33f70b5d9760b",
           "size": 61724
         },
         {
@@ -1753,8 +1753,8 @@
         },
         {
           "path": "lib/client.py",
-          "sha256": "f175ce17f11c58047746cb43e7f5870b59e0aca51c220f8713d921572874fc6d",
-          "size": 33382
+          "sha256": "b704901f2629e1cb9771ad7c38c5fe8dc0b31875e566c4c679e9b3afac1472ad",
+          "size": 38010
         },
         {
           "path": "lib/delivery.py",
@@ -1823,8 +1823,8 @@
         },
         {
           "path": "lib/service.py",
-          "sha256": "4888871de179a42f5554c64fb4e56b072f01fd1b318847696bf2e7c8371a00f8",
-          "size": 74389
+          "sha256": "625aca25eab37c57148a6756c1160de5b2dc8f045b1f118f31dcfb7f3f5c1655",
+          "size": 75603
         },
         {
           "path": "lib/settings.py",
@@ -1833,8 +1833,8 @@
         },
         {
           "path": "lib/store.py",
-          "sha256": "2244e30d5252c7d7c24e0c8b70028ffe654f9b55b79e513d1e488496f7942da8",
-          "size": 79629
+          "sha256": "9a822270c97549a6547ee5353626c1924d8f7d7c9df5ebd3b545a525ff3006f8",
+          "size": 87907
         },
         {
           "path": "plugin.py",
@@ -1908,8 +1908,8 @@
         },
         {
           "path": "tests/test_cfws_reference_chains.py",
-          "sha256": "28292f771eb2ce630e7e55118108d84ae80ebbf7162dfebe3e7f3c6e66253d6a",
-          "size": 11901
+          "sha256": "e00e00f0f6f9563bf2d291e38f2dea33601ecf41b7c9b8cc9c313d331dfb0e92",
+          "size": 32490
         },
         {
           "path": "tests/test_comment_reply_ancestry.py",
@@ -1928,8 +1928,8 @@
         },
         {
           "path": "tests/test_declared_target_preparation.py",
-          "sha256": "b993d22cb9c537e9c68a2089330f0236fafff801eb9fb1bbdb84bddd8cbc8a52",
-          "size": 15054
+          "sha256": "4ee58ccdce5b2a4efadab1a1e495b6c63d9b413f9179ab6e6f9484652892b0b6",
+          "size": 15257
         },
         {
           "path": "tests/test_deferred_observation_custody.py",
@@ -2008,7 +2008,7 @@
         },
         {
           "path": "tests/test_foundation.py",
-          "sha256": "e041bf1cf784274f758471f5785e30cae3a73a7156c8706b2368caa40fa3de79",
+          "sha256": "4323feba631b7bee3b7dc9153127dfb7d917ca3ac7d2bd292280c9e15dc26ab8",
           "size": 15131
         },
         {
@@ -2063,18 +2063,18 @@
         },
         {
           "path": "tests/test_imap_folder_targets.py",
-          "sha256": "0be068179d6b0e15a1257b61ab00f65f5653d033214b5b5863ee0955702b7d7e",
-          "size": 19457
+          "sha256": "4e3b2dabbde0ae74ccae7f09a4f75de640eff9b31e25e650abf8a9702406e64f",
+          "size": 29858
         },
         {
           "path": "tests/test_imap_list_literals.py",
-          "sha256": "eb728ed951eb0d8ad376736355cdc9d6aed36b7aee3be200af9accaf312b4690",
-          "size": 4834
+          "sha256": "0260714de8059cb309243b51f19e171989bc8653feb720d5d69e221101c108a0",
+          "size": 4882
         },
         {
           "path": "tests/test_imap_search_pages.py",
-          "sha256": "09a0147c14544337ae85621be40c03fbcde14db4e58e5e1389872a9814e01b50",
-          "size": 24432
+          "sha256": "a44d50070505e898d977b5a37576ac286a29821009597788e83a0d76cdc5fecc",
+          "size": 24436
         },
         {
           "path": "tests/test_inbound_address_headers.py",
@@ -2158,8 +2158,8 @@
         },
         {
           "path": "tests/test_protocol_regressions.py",
-          "sha256": "dfeb2723f30b011d38577bd171b95550db98ed15ede3cb63d3ca0e1055a74d53",
-          "size": 5411
+          "sha256": "d2c0fc7e91313032f837bf12d2a6ec6decd633663f5af887eb513d15c0042d39",
+          "size": 5719
         },
         {
           "path": "tests/test_read_source_conflicts.py",
@@ -2208,8 +2208,8 @@
         },
         {
           "path": "tests/test_route_diagnostics.py",
-          "sha256": "61ac828b06562b583fc7a1b34c3803e5bd912eedef9540a41e6e60a5c4722437",
-          "size": 4856
+          "sha256": "156a897d3c604e6e83455ed7dd2caa59ac5df945f57e7913611a231a43460d5f",
+          "size": 4887
         },
         {
           "path": "tests/test_search_utf8_procedure.py",
@@ -2283,7 +2283,7 @@
       "name": "email-presence",
       "slug": "email-presence",
       "type": "extension",
-      "version": "0.11.0",
+      "version": "0.11.1",
       "when_to_use": "User wants to read, compose, organize or configure mailboxes, or receive and reply to incoming mail through a Place."
     },
     {
