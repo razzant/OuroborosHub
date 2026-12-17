@@ -3,7 +3,7 @@
     "ouroboros"
   ],
   "description": "Claudexor quota dashboard and read-only quota_summary: measured reserve, reported resets, watched pace and dated resources. Eligible hosts may show a brief advisory snapshot. No automatic provider refresh or routing changes.",
-  "digest": "9d7681a7d52b17b21719bf44a749082ce989f1a3925ecae0c41ca4346aae07fc",
+  "digest": "b65f3647912952dbe7cb651d1766d5b61359494aa02990c3bcd8835286522a79",
   "mark": "linked account",
   "name": "claudexor_quotas",
   "needs": "needs an account already connected to Claudexor",
@@ -16,7 +16,7 @@
   },
   "title": "Claudexor Quotas",
   "type": "extension",
-  "version": "0.14.2",
+  "version": "0.14.3",
   "when_to_use": "The owner wants quota windows, resets and remaining reserve of the authorized Claudexor accounts; or, before choosing executors, the model wants measured reserve by family and limit. Advisory only: never a dispatch guarantee or a pin change.",
   "withdrawn": null
 }
