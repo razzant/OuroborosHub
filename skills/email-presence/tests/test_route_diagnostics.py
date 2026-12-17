@@ -1,5 +1,4 @@
 """Widget routes answer structured, redacted JSON for connection failures and malformed bodies."""
-import imaplib
 import json
 import smtplib
 import ssl
@@ -80,9 +79,9 @@ def test_account_test_reports_stage_and_remedy_without_secrets(tmp_path, monkeyp
         if failure == "certificate":
             raise ssl.SSLCertVerificationError("certificate verify failed")
         return WireIMAP(LoginServer(accept=failure == "smtp_login"), host, port)
-    monkeypatch.setattr(imaplib, "IMAP4_SSL", imap_ssl)
     monkeypatch.setattr(smtplib, "SMTP", SMTPDenied)
     with TestClient(_settings_app(tmp_path)) as http:
+        monkeypatch.setattr(sys.modules["email_settings_fixture.lib.client"], "_IMAP4_SSL", imap_ssl)
         account_id = saved(http)
         body = assert_redacted(http.post("/accounts/test", json={"account_id": account_id}))
     assert body["code"] == "connection_failed" and body["stage"] == stage

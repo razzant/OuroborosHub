@@ -7,6 +7,15 @@ from email.message import EmailMessage
 import pytest
 
 from lib.client import MailClient
+from lib import client as imap_client
+
+
+class _SelectedFolder:
+    """The selected folder as imaplib exposes it: an unread response code is returned once, then consumed."""
+
+    def response(self, code):
+        assert code == "UIDVALIDITY"
+        return code, [None]
 
 
 def test_fetch_reads_flags_and_internaldate_after_the_body_literal():
@@ -16,7 +25,7 @@ def test_fetch_reads_flags_and_internaldate_after_the_body_literal():
     message["Subject"] = "Trailing metadata"
     message.set_content("Body")
     raw = message.as_bytes()
-    class Box:
+    class Box(_SelectedFolder):
         def uid(self, command, *args):
             assert command == "FETCH"
             return "OK", [(b"1 (BODY[] {" + str(len(raw)).encode() + b"}", raw),
@@ -29,7 +38,7 @@ def test_fetch_reads_flags_and_internaldate_after_the_body_literal():
 
 def test_metadata_fetch_does_not_request_or_retain_message_body():
     commands = []
-    class Box:
+    class Box(_SelectedFolder):
         def uid(self, command, *args):
             commands.append(args)
             assert "BODY.PEEK[HEADER]" in args[1] and "BODY.PEEK[]" not in args[1]
@@ -96,7 +105,7 @@ def test_bridge_starttls_and_exact_pin_are_checked_before_imap_and_smtp_auth(mon
         def starttls(self, *, context): events.append("smtp_tls")
         def login(self, user, password): events.append("smtp_auth")
         def close(self): events.append("close")
-    monkeypatch.setattr(imaplib, "IMAP4", IMAP)
+    monkeypatch.setattr(imap_client, "_IMAP4", IMAP)
     monkeypatch.setattr(smtplib, "SMTP", SMTP)
     client = MailClient({"EMAIL_USER": "fixture", "EMAIL_PASSWORD": "fixture-password", "EMAIL_IMAP_HOST": "127.0.0.1",
                          "EMAIL_SMTP_HOST": "127.0.0.1", "EMAIL_IMAP_PORT": 1143, "EMAIL_SMTP_PORT": 1025,

@@ -15,8 +15,10 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from email.utils import parseaddr
+from itertools import product
 from pathlib import Path
 
+from .client import MailClient, normalize_imap_identity
 from .delivery import email_report
 from .mime import conversation_root, mailbox_addresses, prior_imap_capture, recipient_groups
 
@@ -36,6 +38,7 @@ _SUBJECT_IN_NOTICE = 150  # characters of a subject quoted in a notice
 _NOTICE_LONGEST = 400  # the host's limit for one notice (POST /notify)
 _QUEUED = ("pending", "retry", "processing")  # a mail that has not begun to go out
 _UNKNOWN = ("uncertain", "partial")  # a mail whose sending began and whose outcome is unknown
+_INBOX_SPELLINGS = tuple(''.join(chars) for chars in product(*zip('INBOX', 'inbox')))
 
 
 def _delivery_state(state, error):
@@ -57,21 +60,58 @@ def _shown_whole(ref):
     return isinstance(ref, str) and bool(ref) and ref.isprintable() and not any(ch.isspace() for ch in ref)
 
 
-def _physical_source(message):
-    """The provider message a read came from: its Gmail/Exchange ref, else its IMAP folder, UIDVALIDITY and UID.
-    None when a stored read does not name one (e.g. one kept by an earlier version without those fields)."""
+def _physical_source(message, *, matching_imap_uid=None):
+    """Identify the provider message independently of its reply projection.
+
+    When matching a canonical IMAP key, an already integral, different UID cannot match.
+    Legacy non-IMAP coordinates (such as signed Gmail UIDs) keep their raw spelling.
+    """
     ref = message.get("message_ref")
     if isinstance(ref, str) and ref:
         return ["ref", ref]
     where = ref if isinstance(ref, dict) else message
-    if where.get("uid") is not None and where.get("uidvalidity") is not None:
-        return ["imap", str(where.get("folder") or ""), str(where["uidvalidity"]), str(where["uid"])]
+    uid = where.get("uid")
+    if type(uid) is int and not 0 <= uid < 2 ** 63:
+        # Gmail's API prints its 64-bit identifier unsigned and reads it modulo 2**64; the store keeps its signed spelling.
+        uid %= 2 ** 64
+        if uid >= 2 ** 63:
+            uid -= 2 ** 64
+    if matching_imap_uid is not None and type(uid) is int and uid != matching_imap_uid:
+        return None
+    validity = where.get("uidvalidity")
+    if uid is not None and validity is not None:
+        folder = where.get("folder", "INBOX")
+        if isinstance(folder, str):
+            try:
+                normalized_uid, normalized_validity = normalize_imap_identity(uid, validity)
+            except ValueError:
+                pass
+            else:
+                return ["imap", MailClient._canonical_folder(folder), str(normalized_validity), str(normalized_uid)]
+        return ["raw", str(where.get("folder") or ""), str(validity), str(uid)]
     return ["provider", str(message["provider_id"])] if message.get("provider_id") else None
+
+
+def _same_physical_message(record, wanted, matching_imap_uid=None):
+    """Whether a stored record names the message the caller selected."""
+    if _physical_source(record, matching_imap_uid=matching_imap_uid) == wanted:
+        return True
+    ref = record.get("message_ref")
+    if wanted[0] in ("imap", "raw") and isinstance(ref, str) and ref.startswith("gmail:"):
+        # Gmail's numeric id names the message alone: no folder spelling of the caller narrows it.
+        numeric = _physical_source({**record, "message_ref": None}, matching_imap_uid=matching_imap_uid)
+        return numeric is not None and numeric[2:] == wanted[2:]
+    return False
 
 
 def _read_source_key(message_id, source):
     data = json.dumps([str(message_id or ""), source], separators=(",", ":"), ensure_ascii=True)
     return "read_source:" + hashlib.sha256(data.encode("ascii")).hexdigest()
+
+
+def _read_history_key(message_id, label):
+    data = json.dumps([str(message_id or ""), label], separators=(",", ":"), ensure_ascii=True)
+    return "read_history:" + hashlib.sha256(data.encode("ascii")).hexdigest()
 
 
 def _notice(template, subject, address, ref=""):
@@ -1123,6 +1163,15 @@ class EmailStore:
                 if canonical_message_id(json.loads(row[0]).get('message_id')) == token)
         return messages
 
+    def read_history(self, message_id):
+        """Displaced read projections of one Message-ID, kept for the hold of the mail they came from."""
+        from .mime import canonical_message_id
+        token = canonical_message_id(message_id)
+        with self._connect() as db:
+            return [message for row in db.execute("SELECT value FROM runtime_state WHERE key LIKE 'read_history:%'")
+                    for message in [json.loads(row[0])]
+                    if canonical_message_id(message.get('message_id')) == token]
+
     def message_by_id(self, message_id):
         from .mime import unique_reply_source
         return unique_reply_source(self.reply_sources(message_id), message_id)
@@ -1135,7 +1184,8 @@ class EmailStore:
         # retrospective source inspection; ordinary delivery/anchor lookup must not scan the whole inbox.
         if not item.in_reply_to or item.reporting.get('reply_source_syntax') == 1:
             return ''
-        for source in self.reply_sources(item.in_reply_to):
+        # A projection displaced by a later read stays proof of what was accepted against this mail.
+        for source in [*self.reply_sources(item.in_reply_to), *self.read_history(item.in_reply_to)]:
             if legacy_ews_source(source):
                 return 'Held: Legacy Exchange reply source lost address syntax; accepted envelope needs reconciliation'
             before = list(source.get('references') or ([source['in_reply_to']] if source.get('in_reply_to') else []))
@@ -1144,29 +1194,71 @@ class EmailStore:
                 return 'Held: Accepted reply used comment-derived ancestry; original headers and queue are preserved'
         return ''
 
-    def historical_message_roots(self, selection):
-        """Stored scopes of this physical message whose old reference projection differs from raw syntax."""
+    def historical_message_roots(self, selection, fresh=None):
+        """Stored scopes of this physical message whose old reference projection differs from raw syntax, or from
+        the fresh projection ``fresh`` when a record kept no syntax of its own."""
         from .mime import reply_chain
         wanted = _physical_source(selection)
         if wanted is None:
             return []
         with self._connect() as db:
-            rows = db.execute('SELECT * FROM inbox WHERE folder=? AND uidvalidity=? AND uid=?',
-                              (selection.get('folder', 'INBOX'), selection.get('uidvalidity'), selection.get('uid'))).fetchall()
-            if selection.get('message_ref'):
+            rows = []
+            if wanted[0] in ('imap', 'raw'):
+                _, folder, validity, uid = wanted
+                if wanted[0] == 'raw':
+                    # Keep the legacy exact indexed lookup for coordinates which are not valid IMAP UIDs.
+                    ref = selection.get('message_ref')
+                    where = ref if isinstance(ref, dict) else selection
+                    folders = (where.get('folder', 'INBOX'),)
+                else:
+                    folders = _INBOX_SPELLINGS if folder == 'INBOX' else (folder,)
+                slots = ','.join('?' for _ in folders)
+                # A Gmail record is named by its numeric id alone: no folder spelling of the caller narrows it.
+                rows = db.execute(
+                    f"SELECT * FROM inbox WHERE uidvalidity=? AND uid=? AND (folder IN ({slots}) "
+                    "OR json_extract(context_json,'$.message_ref') LIKE 'gmail:%')",
+                    (validity, uid, *folders)).fetchall()
+            elif wanted[0] == 'ref':
                 rows = db.execute("SELECT * FROM inbox WHERE json_extract(context_json,'$.message_ref')=?",
-                                  (selection['message_ref'],)).fetchall()
+                                  (wanted[1],)).fetchall()
             sources = [{**json.loads(row['context_json'] or '{}'), 'message_id': row['message_id'],
                         'references': json.loads(row['references_json']), 'in_reply_to': row['in_reply_to']}
                        for row in rows]
+            matching_uid = int(wanted[3]) if wanted[0] == 'imap' else None
             sources.extend(m for row in db.execute(
-                "SELECT value FROM runtime_state WHERE key LIKE 'read_message:%' OR key LIKE 'read_source:%'")
-                for m in [json.loads(row[0])] if _physical_source(m) == wanted)
-        from .retained import UndecidableThreadSyntax
+                "SELECT value FROM runtime_state WHERE key LIKE 'read_message:%' OR key LIKE 'read_source:%' "
+                "OR key LIKE 'read_history:%'")
+                for m in [json.loads(row[0])] if _same_physical_message(m, wanted, matching_imap_uid=matching_uid))
+        from .retained import UndecidableThreadSyntax, source_thread_fields
+
+        def root_of(source, references):
+            return conversation_root(references=references, in_reply_to=source.get('in_reply_to'),
+                                    message_id=source.get('message_id'))
+
+        def retained_syntax(source):
+            """Whether the source kept its threading syntax; ancestry that cannot be read counts as kept."""
+            try:
+                return source_thread_fields(source) is not None
+            except UndecidableThreadSyntax:
+                return True
+
+        fresh_root = None
+        if fresh is not None and retained_syntax(fresh):
+            try:
+                fresh_root = root_of(fresh, reply_chain(fresh))
+            except UndecidableThreadSyntax:
+                fresh_root = None
         roots = []
         for source in sources:
-            old = conversation_root(references=source.get('references'), in_reply_to=source.get('in_reply_to'),
-                                    message_id=source.get('message_id'))
+            old = root_of(source, source.get('references'))
+            if not old:
+                continue
+            if not retained_syntax(source):
+                # A record kept before syntax was retained may carry a comment-derived projection. Only the
+                # message's fresh projection tells that projection from the real chain; alone it proves nothing.
+                if fresh_root is not None and old != fresh_root:
+                    roots.append(old)
+                continue
             try:
                 actual = reply_chain(source)
             except UndecidableThreadSyntax:
@@ -1182,32 +1274,90 @@ class EmailStore:
         ``read_message:<Message-ID>`` keeps the latest read, as before. When the read it replaces came from another
         physical message (provider ref, or IMAP folder/UIDVALIDITY/UID) with a different reply authority, that read
         is kept too, under ``read_source:<digest>``: message_by_id then still sees both and refuses the ambiguous ID
-        instead of silently answering whichever was read last. A later read of a kept source refreshes its entry."""
+        instead of silently answering whichever was read last. A later read of a kept source refreshes its entry.
+
+        A projection that is displaced (an interchangeable copy of another physical message, or a refreshed read of
+        the same one) is history, not a reply source: it is kept under ``read_history:<digest>`` for the hold keyed by
+        its coordinates, and message_by_id does not see it. A legacy Exchange source is kept under
+        ``read_source:<digest>`` instead: the hold of an envelope accepted against it is proven through reply_sources."""
         from .mime import reply_authority
+        from .retained import legacy_ews_source
         keys = ("message_id", "sender", "sender_name", "headers", "address_names", "thread_headers", "raw_address_headers", "source_format", "recipients", "cc", "reply_to", "in_reply_to", "references",
                 "provider_id", "provider_thread_id", "message_ref", "folder", "uid", "uidvalidity", "source_artifact")
         record = {key: message[key] for key in keys if key in message}
         key = "read_message:" + str(message["message_id"])
+
+        def root(value):
+            return conversation_root(references=value.get('references'), in_reply_to=value.get('in_reply_to'),
+                                     message_id=value.get('message_id'))
+
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
+
+            def keep_history(old, physical):
+                # Content-addressed history is insert-only; a refresh can never replace it.
+                payload = json.dumps(old, sort_keys=True)
+                fingerprint = hashlib.sha256(payload.encode()).hexdigest()
+                label = ["historical", physical, fingerprint]
+                key = (_read_source_key(old.get('message_id'), label) if legacy_ews_source(old)
+                       else _read_history_key(old.get('message_id'), label))
+                db.execute("INSERT INTO runtime_state VALUES(?,?,?) ON CONFLICT(key) DO NOTHING",
+                           (key, payload, time.time()))
+
+            def preserve_projection(old, incoming, physical):
+                if old != incoming and (legacy_ews_source(old) or root(old) != root(incoming)
+                                        or old.get('references') != incoming.get('references')):
+                    keep_history(old, physical)
+
+            def refresh_older_spellings(incoming, physical, current):
+                # A release before 0.11.1 keyed a read's source slot by the folder and number spellings its
+                # record carried. A reread finds that copy by its content, under whichever spelling it was
+                # stored and whether or not the current slot exists, so no stale projection stays behind.
+                from .mime import canonical_message_id
+                token = canonical_message_id(incoming.get('message_id'))
+                for stale_key, value in db.execute(
+                        "SELECT key, value FROM runtime_state WHERE key LIKE 'read_source:%'").fetchall():
+                    stored = json.loads(value)
+                    if (stale_key in current or not isinstance(stored, dict)
+                            or canonical_message_id(stored.get('message_id')) != token
+                            or stored.get("uid") is None or stored.get("uidvalidity") is None):
+                        continue
+                    # Only a slot that the earlier release wrote from these very spellings is its copy; a
+                    # slot kept for a legacy Exchange source holds an accepted envelope and is never replaced.
+                    spelled = ["imap", str(stored.get("folder") or ""), str(stored.get("uidvalidity")),
+                               str(stored.get("uid"))]
+                    if (spelled == physical or _read_source_key(stored.get('message_id'), spelled) != stale_key
+                            or _physical_source(stored) != physical):
+                        continue
+                    if stored != incoming:
+                        preserve_projection(stored, incoming, physical)
+                    # The copy keeps the spellings its key was written from, so a later reread finds it again.
+                    projection = {**incoming, **{k: stored[k] for k in ("folder", "uid", "uidvalidity") if k in stored}}
+                    self._put(db, stale_key, projection)
+
+            def write_source(physical, incoming, *, refresh_only=False, compared=None):
+                slot = _read_source_key(incoming.get('message_id'), physical)
+                stored = self._get(db, slot)
+                if not refresh_only or isinstance(stored, dict):
+                    if isinstance(stored, dict) and stored != compared:
+                        preserve_projection(stored, incoming, physical)
+                    self._put(db, slot, incoming)
+                if refresh_only and physical[0] == "imap":  # only IMAP slots were ever keyed by spellings
+                    refresh_older_spellings(incoming, physical, {slot})
+
             previous, source = self._get(db, key), _physical_source(record)
+            earlier = _physical_source(previous) if isinstance(previous, dict) else None
             if isinstance(previous, dict):
-                earlier = _physical_source(previous)
-                from .retained import legacy_ews_source
-                from .mime import conversation_root
-                root = lambda m: conversation_root(references=m.get('references'), in_reply_to=m.get('in_reply_to'),
-                                                   message_id=m.get('message_id'))
-                if earlier == source and (legacy_ews_source(previous) or root(previous) != root(record)
-                                          or previous.get('references') != record.get('references')):
-                    # Keep the old interpretation as evidence even after a fresh read of the same provider item.
-                    # Its independent key cannot be refreshed away by the next read_source update below.
-                    self._put(db, _read_source_key(previous.get('message_id'), ['historical', earlier,
-                        hashlib.sha256(json.dumps(previous, sort_keys=True).encode()).hexdigest()]), previous)
-                if source and earlier and earlier != source and reply_authority(previous) != reply_authority(record):
-                    self._put(db, _read_source_key(previous.get("message_id"), earlier), previous)
-            own = _read_source_key(record.get("message_id"), source) if source else ""
-            if own and self._get(db, own) is not None:
-                self._put(db, own, record)
+                if earlier == source:
+                    preserve_projection(previous, record, earlier)
+                elif source and earlier:
+                    if reply_authority(previous) != reply_authority(record):
+                        write_source(earlier, previous)
+                    else:
+                        # Interchangeable for a reply, yet not for the hold keyed by these coordinates.
+                        keep_history(previous, earlier)
+            if source:
+                write_source(source, record, refresh_only=True, compared=previous if earlier == source else None)
             self._put(db, key, record)
 
     def receipt(self, request_id, *, with_letter=False):

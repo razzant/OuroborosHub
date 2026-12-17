@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import imaplib
 import base64
+import decimal
 import hashlib
 import json
 import os
@@ -23,6 +24,61 @@ _PAGE_PREFIX = "imap-page:"
 _PAGE_FIELDS = {"scope", "folder", "uidvalidity", "criteria", "top", "below"}
 _SEARCH_NOTE = ("Newest UID first: the order this folder stored the messages, not necessarily their date. "
                 "An empty result is not proof that a message never arrived: server-side search can miss matches.")
+_CURRENT_IDENTITY = "A current UID and UIDVALIDITY from search/read are required"
+_UIDVALIDITY_CODE = re.compile(rb"\[(uidvalidity)(?= |\])", re.IGNORECASE)
+_STATUS_WORD = re.compile(rb"\* (?P<type>(?i:OK|NO|BAD|PREAUTH|BYE))(?= |\r|$)")
+_ANNOUNCED_VALIDITY = re.compile(rb"\* +(?i:OK|NO|BAD) +\[ *uidvalidity(?= |\]) *(?P<value>[^\]]*)", re.IGNORECASE)
+
+
+class _IMAPResponseCodes:
+    def _match(self, regex, data):
+        # RFC 3501 spells status words and response codes without regard to case, but imaplib reads
+        # only the uppercase forms: a mixed-case status line is filed under a meaningless type and
+        # its response code is never read. Normalize just these names in status text, never literals.
+        if regex is imaplib.Untagged_response and (announced := _ANNOUNCED_VALIDITY.match(data)):
+            # Keep the code from the line itself: the library loses it from a mixed-case status
+            # line and from a line that ends in a literal.
+            if getattr(self, "_announced_validity", None) is None:
+                self._announced_validity = []
+            self._announced_validity.append(announced["value"])
+        if regex is imaplib.Untagged_response and (word := _STATUS_WORD.match(data)) and word['type'] != word['type'].upper():
+            data = b"* " + word['type'].upper() + data[word.end('type'):]
+        if regex is imaplib.Response_code and (code := _UIDVALIDITY_CODE.match(data)) and code[1] != b"UIDVALIDITY":
+            data = b"[UIDVALIDITY" + data[code.end():]
+        return super()._match(regex, data)
+
+
+class _IMAP4(_IMAPResponseCodes, imaplib.IMAP4):
+    pass
+
+
+class _IMAP4_SSL(_IMAPResponseCodes, imaplib.IMAP4_SSL):
+    pass
+
+
+_IMAP_UINT32_MAX = 0xFFFFFFFF  # RFC 3501: UID and UIDVALIDITY are 32-bit unsigned numbers
+
+
+def normalize_imap_identity(uid, uidvalidity):
+    """Accept exact positive 32-bit integers from JSON, never truncate, round or widen an identifier."""
+    def positive_integer(value):
+        if isinstance(value, decimal.Decimal):
+            # A decimal read from a link keeps every written digit: 4.0000000000000001 is not 4.
+            try:
+                if not (value == value.to_integral_value() and 0 < value <= _IMAP_UINT32_MAX):
+                    raise ValueError(_CURRENT_IDENTITY)
+            except decimal.InvalidOperation:
+                raise ValueError(_CURRENT_IDENTITY) from None
+            return int(value)
+        if isinstance(value, int) and not isinstance(value, bool) and 0 < value <= _IMAP_UINT32_MAX:
+            return int(value)
+        if isinstance(value, float) and 0 < value <= _IMAP_UINT32_MAX and value.is_integer():
+            return int(value)
+        if isinstance(value, str) and re.fullmatch(r"[0-9]+", value) and 0 < int(value) <= _IMAP_UINT32_MAX:
+            return int(value)
+        raise ValueError(_CURRENT_IDENTITY)
+
+    return positive_integer(uid), positive_integer(uidvalidity)
 
 
 _STAGE_REMEDIES = {
@@ -131,8 +187,8 @@ class MailClient:
         with _stage("tls"):
             context = self._tls_context()
         with _stage("connect"):
-            box = (imaplib.IMAP4_SSL(host, port, ssl_context=context, timeout=30) if security == "ssl"
-                   else imaplib.IMAP4(host, port, timeout=30))
+            box = (_IMAP4_SSL(host, port, ssl_context=context, timeout=30) if security == "ssl"
+                   else _IMAP4(host, port, timeout=30))
         try:
             with _stage("tls"):
                 if security == "starttls":
@@ -207,10 +263,16 @@ class MailClient:
     def metadata(box):
         def integer(name):
             _, values = box.response(name)
-            if not values or not values[0]:
+            # A server may announce a newer value during SELECT; the last one names the folder now.
+            latest = next((value for value in reversed(values or ()) if value), None)
+            if latest is None:
                 raise RuntimeError(f"IMAP server omitted {name}")
-            return int(values[0])
-        return integer("UIDVALIDITY"), integer("UIDNEXT")
+            return int(latest)
+        values = integer("UIDVALIDITY"), integer("UIDNEXT")
+        # The codes announced during SELECT named the folder; a later command checks what it announces itself.
+        if getattr(box, "_announced_validity", None) is not None:
+            box._announced_validity.clear()
+        return values
 
     def uids(self, box, criteria):
         if any(not value.isascii() for value in criteria):
@@ -250,6 +312,7 @@ class MailClient:
     def fetch(self, box, folder, uid, validity, *, include_attachment_data=False, headers_only=False):
         body = "BODY.PEEK[HEADER]" if headers_only else "BODY.PEEK[]"
         data = self._ok(box.uid("FETCH", str(int(uid)), f"({body} INTERNALDATE FLAGS)"), "fetch")
+        self._check_validity(box, validity)
         part = next((p for p in data if isinstance(p, tuple) and isinstance(p[1], bytes)), None)
         if part is None:
             raise RuntimeError(f"IMAP UID {uid} disappeared before it could be read")
@@ -347,20 +410,40 @@ class MailClient:
             if not page:
                 return unique_reply_source(matches, token)
 
-    def identity_root(self, box, folder, uid):
+    @staticmethod
+    def _check_validity(box, validity):
+        # SELECT metadata was consumed already. Check every new code from this
+        # FETCH before using its data, so a changed folder cannot label another message.
+        _, updates = box.response("UIDVALIDITY")
+        for value in [*(getattr(box, "_announced_validity", None) or ()), *(updates or ())]:
+            if value is None:
+                continue
+            # The library reads the code up to the last "]" of its line. The leading number is the code only
+            # when "]" or the end of the value follows it; a damaged value like "7x" stops the operation.
+            code = re.match(r"\s*(\d+)(?=\]|$)", value.decode("ascii", "replace") if isinstance(value, bytes) else str(value))
+            if code is None or int(code[0]) != validity:
+                raise ValueError(_CURRENT_IDENTITY)
+
+    def identity_root(self, box, folder, uid, uidvalidity):
         """The selected message's RFC conversation exactly as intake derives it from the full source.
 
         The whole header section is parsed first, preserving malformed lines and parser boundaries. Only
         when they give no identity (absent or damaged Message-ID and no reply headers) is the full source read, as
         intake hashes it."""
         def peek(section):
-            data = self._ok(box.uid("FETCH", str(int(uid)), f"({section})"), "fetch")
+            data = self._ok(box.uid("FETCH", str(uid), f"({section})"), "fetch")
+            # SELECT metadata was consumed already. Check every new code from
+            # this FETCH before looking up more data or preparing a write.
+            self._check_validity(box, uidvalidity)
             part = next((p for p in data if isinstance(p, tuple) and isinstance(p[1], bytes)), None)
             if part is None:
                 raise RuntimeError(f"IMAP UID {uid} disappeared before its conversation could be read")
             return part[1]
         headers = parse_message(peek("BODY.PEEK[HEADER]"),
                                 folder=folder, uid=uid, missing_id="")
+        if check := getattr(self, 'retained_source_check', None):
+            # The fresh projection tells a cached old projection from the real chain; checked before any change.
+            check({**headers, 'uidvalidity': uidvalidity})
         root = conversation_root(references=headers["references"], in_reply_to=headers["in_reply_to"],
                                  message_id=headers["message_id"])
         if root:
@@ -371,10 +454,11 @@ class MailClient:
 
     def read(self, *, uid, uidvalidity, folder="INBOX", include_attachment_data=False):
         """Peek only: a read-only session and BODY.PEEK leave every flag unchanged."""
+        uid, uidvalidity = normalize_imap_identity(uid, uidvalidity)
         with self.imap(folder, readonly=True) as box:
             validity, _ = self.metadata(box)
-            if validity != int(uidvalidity):
-                raise ValueError(f"Folder {folder!r} reports UIDVALIDITY {validity}, but this request names {int(uidvalidity)}; "
+            if validity != uidvalidity:
+                raise ValueError(f"Folder {folder!r} reports UIDVALIDITY {validity}, but this request names {uidvalidity}; "
                                  "nothing was read. Use the uid, uidvalidity and folder of one email_search result, "
                                  "or its message_ref, and search this folder again if needed.")
             return self.fetch(box, folder, uid, validity, include_attachment_data=include_attachment_data)
@@ -500,6 +584,7 @@ class MailClient:
             raise ValueError("A destination folder is required")
         destination = self._canonical_folder(destination) if addressed else ""
         if action not in {"list", "create"}:
+            uid, uidvalidity = normalize_imap_identity(uid, uidvalidity)
             folder = self._canonical_folder(folder)
 
         def prepare(names, root=None):
@@ -514,12 +599,6 @@ class MailClient:
 
         with self.imap(None if action in {"list", "create"} else folder,
                        readonly=action not in {"move", "flags"}) as box:
-            if prepare_targets and action in {"copy", "move", "flags"}:
-                validity, _ = self.metadata(box)
-                if validity != int(uidvalidity or 0) or not uid or int(uid) < 1:
-                    raise ValueError("A current UID and UIDVALIDITY from search/read are required")
-                if needed := prepare([] if action == "copy" else [folder], self.identity_root(box, folder, uid)):
-                    return needed
             if action == "list":
                 rows = self._list_entries(self._ok(box.list(), "list"), "folder", strict=False)
                 return {"folders": [self.decode_folder(line.decode("utf-8", errors="replace")) for _m, _r, line in rows]}
@@ -528,24 +607,28 @@ class MailClient:
                     return needed
                 self._ok(box.create(self.folder_name(destination)), "create")
                 return {"ok": True}
+            # imaplib.response() consumes the selection replies; reuse this validity through dispatch.
             validity, _ = self.metadata(box)
-            if validity != int(uidvalidity or 0) or not uid or int(uid) < 1:
-                raise ValueError("A current UID and UIDVALIDITY from search/read are required")
+            if validity != uidvalidity:
+                raise ValueError(_CURRENT_IDENTITY)
+            if prepare_targets and action in {"copy", "move", "flags"}:
+                if needed := prepare([] if action == "copy" else [folder], self.identity_root(box, folder, uid, validity)):
+                    return needed
             if action in {"copy", "move"}:
                 if action == "move" and not any(
                     (cap.decode("ascii", errors="ignore") if isinstance(cap, bytes) else str(cap)).upper() == "MOVE"
                     for cap in box.capabilities
                 ):
                     raise RuntimeError("Server does not support atomic UID MOVE; use copy and flags explicitly")
-                self._ok(box.uid(action.upper(), str(int(uid)), self.folder_name(destination)), action)
+                self._ok(box.uid(action.upper(), str(uid), self.folder_name(destination)), action)
             elif action == "flags":
                 flags = flags or []
                 if not flags or any(not re.fullmatch(r"\\?[A-Za-z0-9_-]+", f) for f in flags):
                     raise ValueError("flags must contain IMAP flag atoms")
-                self._ok(box.uid("STORE", str(int(uid)), "-FLAGS.SILENT" if remove_flags else "+FLAGS.SILENT", "(" + " ".join(flags) + ")"), "store")
+                self._ok(box.uid("STORE", str(uid), "-FLAGS.SILENT" if remove_flags else "+FLAGS.SILENT", "(" + " ".join(flags) + ")"), "store")
             else:
                 raise ValueError("Supported actions: list, create, copy, move, flags")
-            return {"ok": True, "uid": int(uid), "uidvalidity": validity}
+            return {"ok": True, "uid": uid, "uidvalidity": validity}
 
     def draft(self, *, to, subject, body="", folder="Drafts", reply_to_message_id="", references=None,
               cc=(), bcc=(), html_body="", body_type="plain", attachments=(), sender=""):

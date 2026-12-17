@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import decimal
 import hashlib
 import inspect
 import json
@@ -13,7 +14,7 @@ from functools import wraps
 from pathlib import Path
 
 from .accounts import AccountError, AccountStore, SETTING_KEYS, public_message_ref
-from .client import MailClient
+from .client import MailClient, normalize_imap_identity
 from .delivery import tool_origin
 from .gmail import GmailClient
 from .gmail_host import GmailSignIn, read_view
@@ -125,7 +126,14 @@ class MailService:
             # drafts.get reveals the underlying physical message only inside the provider. Check retained
             # authority there too, before a replacement/deletion can erase an old comment-derived Place.
             def retained_source_check(message):
-                if held := self._historical_mutation_hold(account, store, message):
+                if held := self._historical_mutation_hold(account, store, message, fresh=message):
+                    raise ValueError(held['error'])
+            client.retained_source_check = retained_source_check
+        elif account['provider'] == 'imap':
+            # The provider reads the message's fresh projection before a prepared change; an old cached
+            # projection without syntax is checked against it there (see MailClient.identity_root).
+            def retained_source_check(message):
+                if held := self._historical_mutation_hold(account, store, message, fresh=message):
                     raise ValueError(held['error'])
             client.retained_source_check = retained_source_check
         try:
@@ -176,17 +184,19 @@ class MailService:
             if not str(reference).startswith("mail:"):
                 raise ValueError
             encoded = reference[5:]
-            value = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+            # A link written by hand must not round a fractional number into an integer identity.
+            value = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)), parse_float=decimal.Decimal)
             if value["account_id"] != account["id"]:
                 raise AccountError("This message_ref belongs to another account")
             result = value["ref"]
             if account["provider"] in {"gmail", "ews"} and isinstance(result, str):
                 return {"message_ref": result}
             if account["provider"] == "imap" and isinstance(result, dict) and set(result) == {"uid", "uidvalidity", "folder"}:
-                return result
+                uid, uidvalidity = normalize_imap_identity(result["uid"], result["uidvalidity"])
+                return {**result, "uid": uid, "uidvalidity": uidvalidity}
         except AccountError:
             raise
-        except (ValueError, TypeError, KeyError):
+        except (ValueError, TypeError, KeyError, decimal.InvalidOperation):
             pass
         raise ValueError("Use the complete message_ref returned by email_search or email_read")
 
@@ -329,14 +339,13 @@ class MailService:
                 'message': f'Retry with the actual {argument} below; no provider change was made.',
                 'retry_arguments': {**retry_arguments, argument: value}}
 
-    def _historical_mutation_hold(self, account, store, selection):
+    def _historical_mutation_hold(self, account, store, selection, fresh=None):
         # The provider's fresh parser checks actual ancestry. A retained old projection may also have a Place;
         # neither a new read nor a parser upgrade releases restrictions attached to that historical scope.
         if account.get('provider') == 'imap':
-            folder = selection.get('folder', 'INBOX')  # same default and INBOX case semantics as MailClient.mailbox
-            if isinstance(folder, str):
-                selection = {**selection, 'folder': MailClient._canonical_folder(folder)}
-        scopes = store.historical_message_roots(selection)
+            uid, uidvalidity = normalize_imap_identity(selection.get('uid'), selection.get('uidvalidity'))
+            selection = {**selection, 'uid': uid, 'uidvalidity': uidvalidity}
+        scopes = store.historical_message_roots(selection, fresh=fresh)
         if scopes:
             with self._presence_host() as host:
                 if host:
@@ -381,7 +390,13 @@ class MailService:
         original = reply_source(original)
         chain = reply_chain(original)
         root = conversation_fields(original).get('conversation_id', '')
-        historical = store.historical_message_roots(original)
+        from .retained import UndecidableThreadSyntax, source_thread_fields
+        try:
+            syntax_kept = source_thread_fields(original) is not None
+        except UndecidableThreadSyntax:
+            syntax_kept = True
+        # A cached source that kept no syntax of its own is no fresh projection: it proves nothing about older records.
+        historical = store.historical_message_roots(original, fresh=original if syntax_kept else None)
         if len(historical) > 1:
             raise ValueError('Retained source has conflicting historical conversation scopes; nothing was queued or saved')
         if historical:

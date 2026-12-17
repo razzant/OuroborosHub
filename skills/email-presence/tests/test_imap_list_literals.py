@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from lib import client as imap_client
 from lib.client import MailClient
 
 # Untagged LIST answers by command; literals are written exactly as a server sends them.
@@ -50,7 +51,7 @@ class Server:
             sock.close()
 
 
-class WireIMAP(imaplib.IMAP4):
+class WireIMAP(imap_client._IMAP4):
     def __init__(self, server, host, port):
         self.server = server
         super().__init__(host, port, timeout=10)
@@ -67,7 +68,7 @@ class WireIMAP(imaplib.IMAP4):
 def wired(monkeypatch):
     def connect(answers):
         server = Server(answers)
-        monkeypatch.setattr(imaplib, "IMAP4_SSL", lambda host, port, *, ssl_context=None, timeout=None:
+        monkeypatch.setattr(imap_client, "_IMAP4_SSL", lambda host, port, *, ssl_context=None, timeout=None:
                             WireIMAP(server, host, port))
         client = MailClient({"EMAIL_IMAP_HOST": "imap.invalid", "EMAIL_USER": "reader@example.invalid",
                              "EMAIL_PASSWORD": "fixture-secret"})

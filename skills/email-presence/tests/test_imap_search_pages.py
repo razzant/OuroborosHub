@@ -22,7 +22,7 @@ import pytest
 from lib import ews
 from lib import service as service_module
 from lib.accounts import AccountStore
-from lib.client import MailClient
+from lib.client import MailClient, _IMAP4
 from lib.service import MailService
 from test_accounts import gmail_account
 
@@ -232,7 +232,7 @@ class Server:
         return [uid for uid in sorted(folder.mail) if all(test(self.view(*folder.mail[uid])) for test in tests)]
 
 
-class WireIMAP(imaplib.IMAP4):
+class WireIMAP(_IMAP4):
     """imaplib's own client over a socketpair to the fixture server."""
 
     def __init__(self, server, host, port):
@@ -278,7 +278,7 @@ def fill_inbox(folder, rng):
 def mail(tmp_path, monkeypatch):
     server = Server()
     made = fill_inbox(server.folders["INBOX"], random.Random(20261114))
-    monkeypatch.setattr(imaplib, "IMAP4_SSL", lambda host, port, *, ssl_context=None, timeout=None: WireIMAP(server, host, port))
+    monkeypatch.setattr("lib.client._IMAP4_SSL", lambda host, port, *, ssl_context=None, timeout=None: WireIMAP(server, host, port))
     accounts = AccountStore(tmp_path)
     first, second = (accounts.save_imap({"address": address, "password": "fixture", "imap_host": "imap.invalid",
                                          "smtp_host": "smtp.invalid"})["id"]

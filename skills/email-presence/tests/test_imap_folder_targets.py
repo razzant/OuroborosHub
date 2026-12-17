@@ -1,9 +1,12 @@
 """Check each registered IMAP operation through the Host guard before dispatch and retry."""
+import base64
+import imaplib
+import re
 from contextlib import contextmanager
 
 import pytest
 
-from lib.client import MailClient
+from lib.client import MailClient, _IMAP4
 from lib.service import MailService
 from test_declared_target_preparation import published_targets
 from test_write_targets import host_guard, tools_for
@@ -21,6 +24,7 @@ class RecordingBox:
     @contextmanager
     def open(self, folder=None, *, readonly=True):
         self.sessions.append((folder, readonly))
+        self.untagged_responses = {"UIDVALIDITY": [b"7"], "UIDNEXT": [b"5"]} if folder else {}
         yield self
 
     def list(self, *args):
@@ -31,8 +35,10 @@ class RecordingBox:
             return "OK", [b'(\\Noselect) ' + self.delimiter + b' ""']
         return "OK", [b'() ' + self.delimiter + b' ' + args[1].encode("ascii")]
 
-    def response(self, key):
-        return key, [b"7" if key == "UIDVALIDITY" else b"5"]
+    # Use the stdlib's consuming reads against the simulated SELECT or EXAMINE replies.
+    debug = 0
+    response = imaplib.IMAP4.response
+    _untagged_response = imaplib.IMAP4._untagged_response
 
     def uid(self, *args):
         if args[0] == "FETCH":  # identity peek before a prepared write; never a write itself
@@ -44,6 +50,240 @@ class RecordingBox:
     def create(self, name):
         self.writes.append(("CREATE", name))
         return "OK", [b"done"]
+
+
+_MESSAGE_WRITES = [
+    ("move", {"destination": "Archive"}, ("MOVE", "4", '"Archive"')),
+    ("copy", {"destination": "Archive"}, ("COPY", "4", '"Archive"')),
+    ("flags", {"flags": [r"\Seen"]}, ("STORE", "4", "+FLAGS.SILENT", r"(\Seen)")),
+]
+
+
+@pytest.mark.parametrize("prepared", [False, True], ids=["direct", "prepared"])
+@pytest.mark.parametrize(("action", "options", "command"), _MESSAGE_WRITES)
+def test_mailbox_write_consumes_selected_metadata_once(action, options, command, prepared):
+    box = RecordingBox()
+    client = MailClient({})
+    client.imap = box.open
+    targets = []
+
+    assert client.mailbox(action=action, uid=4, uidvalidity=7, **options,
+                          prepare_targets=targets.append if prepared else None) == {
+        "ok": True, "uid": 4, "uidvalidity": 7,
+    }
+    assert box.sessions == [("INBOX", action == "copy")]
+    assert box.untagged_responses == {}
+    assert len(targets) == int(prepared)
+    assert box.writes == [command]
+
+
+class _ReadBox(RecordingBox):
+    """SELECT announces two UIDVALIDITY values; FETCH returns a full message."""
+    raw = b"Subject: Fixture\r\nMessage-ID: <imap-fixture@example.invalid>\r\n\r\nBody"
+
+    @contextmanager
+    def open(self, folder=None, *, readonly=True):
+        with super().open(folder, readonly=readonly):
+            if folder:
+                self.untagged_responses["UIDVALIDITY"] = [b"7", b"8"]
+            yield self
+
+    def uid(self, *args):
+        if args[0] == "FETCH":
+            return "OK", [(args[1].encode() + b' (INTERNALDATE "02-Jan-2025 03:04:05 +0000" BODY.PEEK[] {%d}'
+                           % len(self.raw), self.raw), b")"]
+        if args[0] == "SEARCH":
+            return "OK", [b"4"]
+        return super().uid(*args)
+
+
+def test_selection_metadata_takes_the_latest_reported_uidvalidity():
+    box, client = _ReadBox(), MailClient({})
+    client.imap = box.open
+    with pytest.raises(ValueError, match="UIDVALIDITY 8"):
+        client.read(uid=4, uidvalidity=7)
+    assert client.read(uid=4, uidvalidity=8)["uidvalidity"] == 8
+    assert not box.writes
+
+
+@pytest.mark.parametrize("call", ["read", "search"])
+@pytest.mark.parametrize(("announced", "allowed"), [(b"8", True), (b"9", False)], ids=["unchanged", "changed"])
+def test_reads_refuse_a_folder_reannounced_during_fetch(call, announced, allowed):
+    class Box(_ReadBox):
+        def uid(self, *args):
+            if args[0] == "FETCH":  # what the parser records after SELECT metadata was consumed
+                self.untagged_responses["UIDVALIDITY"] = [announced]
+            return super().uid(*args)
+
+    def run(client):
+        return client.read(uid=4, uidvalidity=8) if call == "read" else client.search(limit=1)
+
+    box, client = Box(), MailClient({})
+    client.imap = box.open
+    if allowed:
+        assert run(client)["uidvalidity"] == 8
+    else:
+        with pytest.raises(ValueError, match="UIDVALIDITY"):
+            run(client)
+    assert not [write for write in box.writes if write[0] != "SEARCH"]
+
+
+def test_message_link_never_rounds_a_fraction_into_an_identity():
+    account = {"id": "imap:fixture", "provider": "imap"}
+
+    def link(uid):
+        body = '{"account_id": "imap:fixture", "ref": {"uid": %s, "uidvalidity": 7, "folder": "INBOX"}}' % uid
+        return "mail:" + base64.urlsafe_b64encode(body.encode()).decode().rstrip("=")
+
+    assert MailService.unwrap_ref(account, link("4")) == {"uid": 4, "uidvalidity": 7, "folder": "INBOX"}
+    assert MailService.unwrap_ref(account, link("4.0")) == {"uid": 4, "uidvalidity": 7, "folder": "INBOX"}
+    for uid in ("4.0000000000000001", "4.5"):
+        with pytest.raises(ValueError):
+            MailService.unwrap_ref(account, link(uid))
+
+
+class FetchValidityBox(RecordingBox, _IMAP4):
+    """Inject status lines during FETCH, letting the stdlib parse and consume them."""
+
+    def __init__(self, updates, *, code=b"UIDVALIDITY", report_on=1, tagged=False):
+        super().__init__()
+        self._mode_ascii()
+        self.tagre = re.compile(rb"(?P<tag>T1) (?P<type>OK) (?P<data>.*)")
+        self.tagged_commands = {b"T1": None}
+        self.updates = updates
+        self.code = code
+        self.report_on = report_on
+        self.status_prefix = b"T1 OK " if tagged else b"* OK "
+        self.fetches = []
+
+    def uid(self, *args):
+        if args[0] == "FETCH":
+            self.fetches.append(args)
+            if len(self.fetches) == self.report_on:
+                for value in self.updates:
+                    status = self.status_prefix + b"[" + self.code + b" " + value + b"] Selected mailbox identity"
+                    self._get_line = lambda: status
+                    self._get_response()
+            if self.report_on == 2:
+                # Without Message-ID or ancestry, identity_root has to fetch the full source.
+                section = b"BODY[HEADER]" if len(self.fetches) == 1 else b"BODY[]"
+                raw = b"Subject: Fixture\r\n\r\n" + (b"Body" if section == b"BODY[]" else b"")
+                return "OK", [(b"4 (" + section + b" {%d}" % len(raw), raw), b")"]
+        return super().uid(*args)
+
+
+@pytest.mark.parametrize(("updates", "allowed"), [
+    ((), True), ((b"7",), True), ((b"8",), False), ((b"8", b"7"), False),
+], ids=["absent", "unchanged", "changed", "changed-then-repeated"])
+@pytest.mark.parametrize(("action", "options", "command"), [
+    *_MESSAGE_WRITES, ("mark_read", {}, _MESSAGE_WRITES[-1][2]),
+])
+def test_prepared_write_checks_uidvalidity_from_fetch(action, options, command, updates, allowed):
+    box = FetchValidityBox(updates)
+    client = MailClient({})
+    client.imap = box.open
+    targets = []
+    kwargs = {"uid": 4, "uidvalidity": 7, "prepare_targets": targets.append}
+
+    def write():
+        if action == "mark_read":
+            return client.mark_read(**kwargs)
+        return client.mailbox(action=action, **options, **kwargs)
+
+    if allowed:
+        assert write() == {"ok": True, "uid": 4, "uidvalidity": 7}
+        assert len(targets) == 1
+        assert box.writes == [command]
+    else:
+        with pytest.raises(ValueError, match="UIDVALIDITY"):
+            write()
+        assert not targets and not box.writes
+    assert box.fetches == [("FETCH", "4", "(BODY.PEEK[HEADER])")]
+    assert "UIDVALIDITY" not in box.untagged_responses
+
+
+@pytest.mark.parametrize('code', [b'UIDVALIDITY', b'uidvalidity', b'UidValidity'])
+@pytest.mark.parametrize('tagged', [False, True], ids=['untagged', 'tagged'])
+@pytest.mark.parametrize('report_on', [1, 2], ids=['headers', 'full-source'])
+@pytest.mark.parametrize('value', [b'7', b'8'], ids=['same', 'stale'])
+def test_identity_read_checks_case_insensitive_response_code(code, tagged, report_on, value):
+    client = MailClient({})
+    box = FetchValidityBox((value,), code=code, report_on=report_on, tagged=tagged)
+    with box.open('INBOX'):
+        validity, _ = client.metadata(box)
+        if value == b'7':
+            assert client.identity_root(box, 'INBOX', 4, validity)
+        else:
+            with pytest.raises(ValueError, match='UIDVALIDITY'):
+                client.identity_root(box, 'INBOX', 4, validity)
+    assert len(box.fetches) == report_on
+    assert 'UIDVALIDITY' not in box.untagged_responses
+
+
+@pytest.mark.parametrize("prepared", [False, True], ids=["direct", "prepared"])
+@pytest.mark.parametrize(("uid", "uidvalidity"), [
+    (4, 6), (None, 7), (0, 7), (-1, 7), ("bad", 7), (4.5, 7), (4, 7.5),
+    (True, 7), (4, False), ("4.0", 7), (4, " 7"), (float("inf"), 7), (4, float("nan")),
+    (2 ** 32, 7), (4, 2 ** 32),
+])
+def test_mailbox_refuses_invalid_message_identity_before_preparation_or_write(uid, uidvalidity, prepared):
+    box = RecordingBox()
+    client = MailClient({})
+    client.imap = box.open
+
+    def unexpected(*args):
+        pytest.fail(f"Unexpected command or preparation: {args!r}")
+
+    box.uid = unexpected
+    with pytest.raises(ValueError):
+        client.mailbox(action="move", destination="Archive", uid=uid, uidvalidity=uidvalidity,
+                       prepare_targets=unexpected if prepared else None)
+    if (uid, uidvalidity) != (4, 6):  # A valid-looking but stale identity needs selection to compare it.
+        assert not box.sessions
+
+
+@pytest.mark.parametrize(("uid", "uidvalidity"), [("4", "7"), (4, 7), (4.0, 7.0)])
+def test_prepared_mailbox_write_accepts_exact_integer_representations(uid, uidvalidity):
+    box = RecordingBox()
+    client = MailClient({})
+    client.imap = box.open
+    account = {"id": "imap:fixture", "provider": "imap"}
+    identity = {"folder": "INBOX", "uid": uid, "uidvalidity": uidvalidity}
+    ref = MailService.wrap_ref(account, identity)
+    normalized = MailService.unwrap_ref(account, ref)
+    assert type(normalized["uid"]) is type(normalized["uidvalidity"]) is int
+    result = client.mailbox(action="move", destination="Archive", **identity,
+                            prepare_targets=lambda targets: None)
+    assert result == {"ok": True, "uid": 4, "uidvalidity": 7}
+    assert box.writes == [("MOVE", "4", '"Archive"')]
+
+
+@pytest.mark.parametrize(("uid", "uidvalidity"), [(4.5, 7), (4, 7.5), (True, 7), (4, "-7")])
+def test_unwrap_ref_refuses_malformed_imap_identity(uid, uidvalidity):
+    account = {"id": "imap:fixture", "provider": "imap"}
+    ref = MailService.wrap_ref(account, {"folder": "INBOX", "uid": uid, "uidvalidity": uidvalidity})
+    with pytest.raises(ValueError, match="Use the complete message_ref"):
+        MailService.unwrap_ref(account, ref)
+
+
+def test_mailbox_preparation_can_return_needs_arguments_before_move():
+    box = RecordingBox()
+    client = MailClient({})
+    client.imap = box.open
+    needed = {"status": "needs_arguments"}
+
+    def prepare(targets):
+        assert targets == {
+            "destination": "Archive", "folder_names": ["INBOX"],
+            "message_conversation_id": "<imap-fixture@example.invalid>",
+            "message_thread_id": "<imap-fixture@example.invalid>",
+        }
+        assert not box.writes
+        return needed
+
+    assert client.mailbox(action="move", destination="Archive", uid=4, uidvalidity=7,
+                          prepare_targets=prepare) is needed
+    assert not box.writes
 
 
 def guarded_calls(tmp_path, monkeypatch, tool, scopes, *, delimiter=b'"/"', box=None):

@@ -1,6 +1,6 @@
 # Email Presence
 
-Version 0.11.0 connects Gmail, on-premises Exchange (EWS over HTTPS with NTLM),
+Version 0.11.1 connects Gmail, on-premises Exchange (EWS over HTTPS with NTLM),
 and IMAP/SMTP mailboxes, including Yandex and Proton Mail Bridge. Each account
 has its own connection, inbox, outbox and receipts. On hosts with service
 sign-in, Gmail uses the email-presence card (the catalog lists it as Email inbox) for its separate Google consent.
