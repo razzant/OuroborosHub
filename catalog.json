@@ -1,7 +1,7 @@
 {
   "description": "Official Ouroboros skills catalog.",
   "name": "OuroborosHub",
-  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/4dea6a19620390948bb6f85cc9adcdc04324479e",
+  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/2330d78264505179864e40318c0fa75634e6ae05",
   "schema_version": 1,
   "skills": [
     {
@@ -5340,20 +5340,20 @@
       "when_to_use": "User wants to generate a photorealistic cinematic video, film scene, documentary, live-action style video, or realistic narrative with consistent characters, Gemini multimodal quality control, and Hollywood-grade production quality. Separate from anime_studio which generates 2D anime cartoons."
     },
     {
-      "description": "How to add VK WorkSpace's official MCP server to Ouroboros and sign in with a company account: read and send messages and email, manage chats, mail threads and files, share files and change access, and create, change and delete calendar events. For organizations on VK WorkSpace with the paid Assistant option on the Extended or Individual plan.",
+      "description": "Connect personal Mail.ru email (Почта Mail), Cloud (Облако) and Calendar (Календарь), or company VK WorkSpace mail, VK Teams Messenger, Disk and Calendar. Both use the same MCP server and browser sign-in.",
       "files": [
         {
           "path": "SKILL.md",
-          "sha256": "e0a7b0f87fbb6f21dcdd7c3da73a49cb454f4c1be5e4c32c85e7b5ce84bd2570",
-          "size": 6302
+          "sha256": "a8f61583a0e22ce0f3e4497edf99f5635a1afc4950d003cb50c9ec5175d12040",
+          "size": 5381
         }
       ],
       "name": "vk-workspace-mcp-guide",
       "slug": "vk-workspace-mcp-guide",
-      "title": "VK WorkSpace MCP: messenger, mail, disk and calendar",
+      "title": "Mail.ru and VK WorkSpace MCP: Mail, Cloud, Messenger, Disk and Calendar",
       "type": "instruction",
-      "version": "0.1.0",
-      "when_to_use": "A person whose organization uses VK WorkSpace wants Ouroboros to read, send or manage company messages, mail, files or calendar events, or asks how to connect VK WorkSpace's MCP server. Needs a company account and the Assistant option enabled by the organization's administrator."
+      "version": "0.2.0",
+      "when_to_use": "A person wants to connect Mail.ru (Почта Mail), Mail Cloud or Calendar, or use a company VK WorkSpace account to work with email, chats, files or meetings from Ouroboros."
     },
     {
       "description": "Connect VkusVill (ВкусВилл) directly for grocery search, recipes (рецепты), barcode lookup, store search and cart links. The public MCP needs no sign-in. Keep the extension for existing grocery search, product details and cart workflows.",
