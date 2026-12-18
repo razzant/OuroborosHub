@@ -4,7 +4,7 @@
       "stars": 0
     }
   },
-  "generated_at": "2026-12-17T11:02:31.108612Z",
+  "generated_at": "2026-12-18T10:47:47.281004Z",
   "schema_version": 1,
   "skills": {
     "2gis": {
@@ -20,6 +20,11 @@
     "adaptive-code-review": {
       "comments": 0,
       "discussion_url": "https://github.com/razzant/OuroborosHub/discussions/151",
+      "votes": 0
+    },
+    "afisha-mcp-guide": {
+      "comments": 0,
+      "discussion_url": "https://github.com/razzant/OuroborosHub/discussions/407",
       "votes": 0
     },
     "agentmail-mcp-guide": {
