@@ -1,104 +1,63 @@
 ---
 name: vk-workspace-mcp-guide
-title: "VK WorkSpace MCP: messenger, mail, disk and calendar"
-description: "How to add VK WorkSpace's official MCP server to Ouroboros and sign in with a company account: read and send messages and email, manage chats, mail threads and files, share files and change access, and create, change and delete calendar events. For organizations on VK WorkSpace with the paid Assistant option on the Extended or Individual plan."
-version: 0.1.0
+title: "Mail.ru and VK WorkSpace MCP: Mail, Cloud, Messenger, Disk and Calendar"
+description: "Connect personal Mail.ru email (Почта Mail), Cloud (Облако) and Calendar (Календарь), or company VK WorkSpace mail, VK Teams Messenger, Disk and Calendar. Both use the same MCP server and browser sign-in."
+version: 0.2.0
 type: instruction
 permissions: []
-when_to_use: "A person whose organization uses VK WorkSpace wants Ouroboros to read, send or manage company messages, mail, files or calendar events, or asks how to connect VK WorkSpace's MCP server. Needs a company account and the Assistant option enabled by the organization's administrator."
+when_to_use: "A person wants to connect Mail.ru (Почта Mail), Mail Cloud or Calendar, or use a company VK WorkSpace account to work with email, chats, files or meetings from Ouroboros."
 model_experience:
-  what_model_sees: "A short guide: the server address, who can use it, the sign-in steps under Settings → Extensions → MCP servers, the 57 tools VK documents with their effects, plans and limits. The guide adds no tools, servers or credentials."
-  token_effect: "Read only as an instruction. Tools come from the server after the person signs in; with 57 tools, leaving Schemas from task start off lets Ouroboros load call schemas only when needed."
+  what_model_sees: "One server address, separate requirements for personal and company accounts, and a paste-ready import for Ouroboros. The guide installs no tools or connection."
+  token_effect: "Enable the server and sign in to use its tools. Leave Schemas from task start off to load tool schemas on demand."
 ---
 
-# VK WorkSpace MCP
+# Mail.ru and VK WorkSpace MCP
 
-VK WorkSpace is VK's workplace suite for organizations: the VK Teams messenger, mail,
-disk and calendar. It is for organizations on VK WorkSpace with the paid Assistant
-option on the Extended or Individual plan; Extended starts at 499 ₽ per user a month.
-After the person signs in with their company account, an assistant can read and send
-messages and email, manage chats, mail threads and files, share files and change their
-access, and create, change and delete calendar events.
+Use one Streamable HTTP server, `https://ai.workspace.vk.ru/mcp`. The account you choose at browser sign-in determines which data the connection can reach.
 
-This entry is a guide and adds no tools by itself. Add the server once as described
-below; the tools then come from VK WorkSpace's server.
+| Account | What you can connect | What you need |
+| --- | --- | --- |
+| Personal Mail.ru | Mail, Cloud and Calendar | A Mail account. Mail offers this MCP connection for free. |
+| Company VK WorkSpace | Work Mail, VK Teams Messenger, Disk and Calendar | A company account with MCP access. VK lists MCP in the Extended («Расширенный») cloud plan; Individual («Индивидуальный») includes Extended features. Check availability for your account with your administrator. |
 
-## Server
-
-- Address: `https://ai.workspace.vk.ru/mcp`
-- Transport: Streamable HTTP
-- Sign-in: the person's VK WorkSpace account in the browser, through VK ID. Ouroboros
-  registers itself automatically, so no client ID is needed.
-- Who can use it: organizations on the Extended («Расширенный») or Individual
-  («Индивидуальный») plan, after an administrator turns on and pays for the Assistant
-  option in the admin panel under the plan's options.
-- Prices: VK's tariffs page gives Extended from 499 ₽ per user a month, with a 14-day
-  trial for 1 ₽ on the first connection, and the Individual plan by agreement. It states
-  no price for the Assistant option.
-- Language: the documentation is in Russian.
-
-## Add it to Ouroboros
+## Connect in Ouroboros
 
 These steps are for Ouroboros 7.12 or later.
 
-1. Open **Settings → Extensions → MCP servers** and turn on **Use MCP servers** if it is off.
-2. Press **Add server** and fill in **Name** `VK WorkSpace`, **Server ID**
-   `vk_workspace`, **Transport** Streamable HTTP and **Address**
-   `https://ai.workspace.vk.ru/mcp`. Leave the headers empty.
-3. Press **Test**. Before sign-in it reports that the server needs the owner's sign-in.
-4. Switch on **Use this server** at the top of the form and press **Save**. Ouroboros
-   returns to the list of servers, where the server's row shows **Sign in**.
-5. Open the server from the list and press **Sign in**. Ouroboros opens the VK ID
-   sign-in page; **Open the sign-in page** shows the same link. Sign in with the company
-   account and allow access.
-6. When the browser comes back to Ouroboros, the server's page lists the tools. If it
-   does not come back, paste the address the browser stopped on under **Details** and
-   press **Finish sign-in**.
+1. Open **Settings → Extensions → MCP servers → More: timeout, import, refresh → Import MCP servers → Import**. Paste:
 
-On 2026-11-26 the sign-in was checked up to the VK ID sign-in page; the step order was
-walked in a clean Ouroboros with another sign-in server. No account was used.
+   ```json
+   {
+     "mcpServers": {
+       "vk_workspace": {
+         "type": "http",
+         "url": "https://ai.workspace.vk.ru/mcp"
+       }
+     }
+   }
+   ```
 
-## Tools
+2. Use a different server ID for each account. In the JSON, replace `vk_workspace` with `mail_personal` for personal Mail.ru or keep `vk_workspace` for work. Click **Preview**. If you see **Update**, close the dialog and choose an unused ID: updating a connection keeps its existing headers. For **Add (off)**, check the origin (`https://ai.workspace.vk.ru`) and click **Apply 1**.
+3. On the **MCP servers** page, turn on **Use MCP servers**. Open the saved server and check the full **Address** (`https://ai.workspace.vk.ru/mcp`). Turn on **Use this server** and click **Test**. Before sign-in, the card may show **Test failed** and then offer **Sign in**. Click **Sign in**; if the browser does not open, use **Open the sign-in page**.
+4. Choose the personal or company account on the provider's page and review the access the site asks you to grant. Enter sign-in details only on the provider's page, and keep passwords and sign-in links out of chat.
+5. Return to Ouroboros and check the tools on the server card. If automatic sign-in did not finish, paste the final callback URL into the field under **Details** and click **Finish sign-in**.
 
-VK's user guide lists 57 tools:
+**Manual alternative to steps 1–2:** In **Settings → Extensions → MCP servers**, click **Add server**. Enter a **Name** and an unused **Server ID**, for example `Mail.ru` / `mail_personal` or `VK WorkSpace` / `vk_workspace`. Set **Transport** to **Streamable HTTP** and **Address** to `https://ai.workspace.vk.ru/mcp`. Leave headers empty, click **Save**, then continue at step 3.
 
-- Messenger (24): list and search chats, messages and folders, find people and chats,
-  read chat details, reactions and attachment metadata (`get-file` returns only the
-  attachment's name, size and type, not its contents); send messages in chats and
-  threads, set or clear a chat's draft, open a thread, mark a chat as read; create,
-  rename and delete chat folders (chats stay) and change which chats they hold; create
-  group chats, add or remove members, join or leave groups and channels (`join-chat` may
-  send a request to join, in which case membership waits for approval); and re-create the
-  session and its chat cache.
-- Mail (13): unread mail, folders, threads, search and contacts; send an email,
-  schedule it, save a draft; flag messages, move threads, delete threads (to Trash) and
-  unsubscribe from a mailing.
-- Disk (10): list, inspect and search files; create folders and files, move items,
-  remove them to Trash, create public links, see who has access, and invite people,
-  change their access level, remove access or close a public link.
-- Calendar (10): list events, attendees, calendars and free slots; create events,
-  including recurring ones with a meeting room and a call; reschedule or edit them,
-  change recurrence, cancel or delete them, and add or remove attendees.
+## What you can ask for
 
-## Limits
+- **Personal Mail.ru:** “Summarize the latest email thread about my trip.” You can also draft and send email, find, organize and delete files in Cloud, and manage your personal Calendar.
+- **Work Mail:** Read or draft email, send it now or schedule it, move threads to Trash, and unsubscribe from mailings.
+- **Work Disk:** Find and move files, move them to Trash, and share them through invitations or public links. You can change or revoke access.
+- **Work Calendar:** Find a free slot, create, move or cancel a meeting, and update attendees.
+- **VK Teams Messenger (company):** Find people, read chats and threads, send or delete messages, and manage chat members. The company guide lists `get-file` for attachment metadata such as name, size and type.
 
-- Per VK, the assistant uses the user's access rights and sees only what the user can
-  see.
-- Only for organizations with the paid Assistant option; personal accounts are not
-  described as supported.
-- If the connection fails, VK suggests checking network access to
-  `https://ai.workspace.vk.ru`.
+Check the tools shown after sign-in before choosing an action. The connection works within the selected account's access rights. If it fails to connect, check that your computer can reach `ai.workspace.vk.ru` over HTTPS.
 
 ## Sources
 
-- [VK WorkSpace MCP user guide](https://workspace.vk.ru/docs/saas/user-guides/ru/vk-teams/ai/mcp)
-  (updated 2026-11-24): address and the 57 tools. Checked 2026-11-26.
-- [VK WorkSpace MCP setup](https://ai.workspace.vk.ru/mcp/help) and its
-  [documentation copy](https://workspace.vk.ru/docs/saas/ru/vk-teams/assistant/mcp)
-  (updated 2026-11-19): address, sign-in and clients. Checked 2026-11-26.
-- [VK WorkSpace Assistant](https://workspace.vk.ru/docs/saas/ru/vk-teams/assistant):
-  plans, the Assistant option and access rights. Checked 2026-11-26.
-- [VK WorkSpace tariffs](https://workspace.vk.ru/docs/saas/ru/tariffs/info) (updated
-  2026-06-24). Checked 2026-11-26.
-- Sign-in discovery, client registration and the sign-in page: Ouroboros's Test and
-  Sign in on 2026-11-26.
+- [Mail setup guide and FAQ](https://ai.workspace.vk.ru/mcp/connect) and [Mail's announcement](https://vk.company/ru/press/releases/12535/): personal access, services and browser authorization.
+- [VK WorkSpace MCP user guide](https://workspace.vk.ru/docs/saas/user-guides/ru/vk-teams/ai/mcp) and [client setup](https://ai.workspace.vk.ru/mcp/help): server address, OAuth, Messenger tools and rate limits.
+- [VK WorkSpace plan update](https://workspace.vk.ru/docs/saas/ru/tariffs/new-monthly): MCP on Extended. [Plan descriptions](https://workspace.vk.ru/docs/saas/ru/tariffs/info#tarif_individualnyy): Individual includes Extended features.
+
+Checked on 2026-12-18: Ouroboros recognized the JSON as Streamable HTTP, requested sign-in and opened the Mail login form on `id.vk.ru`. The examples above describe the providers' documented features.
