@@ -57,7 +57,7 @@ def external_event(calendar_id, name, start, reminders="[15]", **extra):
         "calendar_id": calendar_id, "uid": f"{name}@example.test", "external_id": f"remote-{name}",
         "href": f"https://caldav.yandex.ru/calendars/round2/{name}.ics", "etag": '"e1"', "title": name,
         "start_utc": iso_utc(start), "end_utc": iso_utc(start + timedelta(hours=1)), "tz": "UTC",
-        "reminders_json": reminders, "origin": "external", "sync_state": "synced", **extra,
+        "reminders_json": reminders, "origin": "external", "sync_state": "synced", "status": "confirmed", **extra,
     }
 
 
