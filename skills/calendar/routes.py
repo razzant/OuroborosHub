@@ -196,10 +196,12 @@ def register_routes(api, make_ctx) -> None:
             if err:
                 return _err(err)
         changes: Dict[str, Any] = {}
+        duration = None
         if body.get("start") or body.get("end"):
             try:
-                changes.update(tools._update_times(ctx, current, occurrence, start=body.get('start'), end=body.get('end'),
-                                                   all_day=body.get('all_day'), scope=scope))
+                times, duration = tools._update_times(ctx, current, occurrence, start=body.get('start'), end=body.get('end'),
+                                                      all_day=body.get('all_day'), scope=scope)
+                changes.update(times)
             except ValueError as exc:
                 return _err(str(exc))
         if "all_day" in body and body.get("all_day") != bool(current.get("all_day")):
@@ -221,7 +223,8 @@ def register_routes(api, make_ctx) -> None:
             changes["attendees"] = [{"email": str(a).strip()} if not isinstance(a, dict) else a for a in body.get("attendees") or [] if str(a).strip()]
         result = {"status": "ok", "event": None, "assignments": []}
         if changes:
-            result = ops.update_event(ctx.store, ctx.providers, event_id, changes, scope=scope, send_updates=bool(body.get("send_updates")), owner_tz=ctx.tz)
+            result = ops.update_event(ctx.store, ctx.providers, event_id, changes, scope=scope,
+                                      send_updates=bool(body.get("send_updates")), owner_tz=ctx.tz, nominal_duration=duration)
             if result.get('status') == 'argument_required':
                 return JSONResponse({key: result[key] for key in ('status', 'argument', 'message')}, status_code=400)
             if result.get("status") == "not_found":

@@ -14,16 +14,18 @@ import os
 import socket
 import links
 from datetime import datetime, timedelta, timezone
+from graphlib import CycleError, TopologicalSorter
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from model import (
     AVAIL_BUSY, AVAIL_FREE, AVAIL_SOFT, BUSY_COPY_TITLE, INTENT_CONFLICT, INTENT_DONE, INTENT_FAILED, INTENT_PENDING,
-    PROVIDER_LOCAL, CALDAV_PROVIDERS, PUBLISH_BUSY, PUBLISH_FULL, SCOPES, SCOPE_ALL, SCOPE_FOLLOWING, SCOPE_THIS, VISIBILITY_SHOWN,
+    PROVIDER_LOCAL, CALDAV_PROVIDERS, LOCAL_OCCURRENCE_RSVP, PUBLISH_BUSY, PUBLISH_FULL, SCOPES, SCOPE_ALL, SCOPE_FOLLOWING, SCOPE_THIS, VISIBILITY_SHOWN,
     get_tz, iso_utc, new_id, new_uid, overlaps, own_reminders, parse_stored, reminders_to_json, routine_time, calendar_time, event_field_value, normalize_rrule_until, has_recurrence, event_time_kind, stage_event_times,
-    held_series, native_instance, instance_slot,
+    held_series, native_instance, instance_slot, effective_response,
     shift_event_time as _shift_instant, recurrence_time_delta, shift_recurrence_time,
     validate_rrule_interval, shifted_rrule, following_series_start, series_move_changes,
 )
+from store import depends_on_caldav_address, moves_occurrence_address, require_intent
 
 RETRY_BACKOFF_SEC = (30, 120, 600, 1800, 7200)
 MAX_ATTEMPTS = len(RETRY_BACKOFF_SEC)
@@ -40,6 +42,10 @@ class ProviderError(Exception):
         self.kind, self.message, self.status = kind, message, status
         self.unsent = bool(unsent)
         self.reason = str(reason or '')
+
+
+class UnrepresentableSeriesMove(ValueError):
+    """The requested move cannot preserve the recurrence's address or interval."""
 
 
 def never_connected(error) -> bool:
@@ -71,14 +77,44 @@ def _parse_occurrence_key(value: str) -> Optional[datetime]:
     return parsed if parsed.tzinfo is not None and parsed.microsecond == 0 else None
 
 
+def _event_duration(first, last, kind, zone):
+    if kind == 'absolute':
+        return last.astimezone(timezone.utc) - first.astimezone(timezone.utc)
+    first, last = first.astimezone(zone), last.astimezone(zone)
+    if kind == 'date':
+        return timedelta(days=max(1, (last.date() - first.date()).days))
+    return last.replace(tzinfo=None) - first.replace(tzinfo=None)
+
+
+def _end_at(start, duration, kind, zone):
+    instant = start.astimezone(timezone.utc)
+    if kind == 'absolute':
+        return instant + duration
+    # Normalize an imaginary start before adding wall time; elapsed addition
+    # would write 02:45–02:15 for half an hour across the autumn fold.
+    local = instant.astimezone(zone)
+    if kind == 'date':
+        return datetime.combine(local.date() + duration, datetime.min.time(), tzinfo=zone)
+    end = local + duration
+    return end.replace(fold=1) if local.fold and end.astimezone(timezone.utc) < instant else end
+
+
+def nonexistent_wall(value):
+    return value.astimezone(timezone.utc).astimezone(value.tzinfo).replace(tzinfo=None) != value.replace(tzinfo=None)
+
+
+def _series_end_utc(end, kind):
+    if kind == 'floating' and nonexistent_wall(end):
+        raise UnrepresentableSeriesMove(f'The series end {end:%Y-%m-%d %H:%M} does not exist in {end.tzinfo}. '
+                                        'Choose another start or end time.')
+    return iso_utc(end)
+
+
 def _occurrence_end(master, start, tz=None):
     first, last = parse_stored(master['start_utc']), parse_stored(master['end_utc'])
-    if master.get('all_day'):
-        source_zone = get_tz(master.get('tz') or '')
-        zone = tz or source_zone
-        days = max(1, (last.astimezone(source_zone).date() - first.astimezone(source_zone).date()).days)
-        return datetime.combine(start.astimezone(zone).date() + timedelta(days=days), datetime.min.time(), tzinfo=zone)
-    return start + (last - first)
+    kind = event_time_kind(master)
+    source_zone = get_tz(master.get('tz') or '')
+    return _end_at(start, _event_duration(first, last, kind, source_zone), kind, tz or source_zone)
 
 
 def resolve_occurrence(store, row: Dict[str, Any], occ_key: str, scope: str = SCOPE_THIS, *, read_cancelled=False) -> Tuple[Dict[str, Any], str]:
@@ -154,7 +190,8 @@ def edit_refusal(store, row: Dict[str, Any], occ_key: str = '', scope: str = SCO
 
 
 def expand(rows: Sequence[Dict[str, Any]], start: datetime, end: datetime, exceptions_for: Callable[[str], List[Dict[str, Any]]],
-           owner_tz=None, strict: bool = False, failed: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
+           owner_tz=None, strict: bool = False, failed: Optional[Dict[str, str]] = None,
+           *, response_for=effective_response) -> List[Dict[str, Any]]:
     """Turn stored rows into concrete occurrences inside [start, end).
 
     A local «обычно» (soft) routine follows the owner's CURRENT zone (16 A), everything else keeps its own zone.
@@ -183,7 +220,8 @@ def expand(rows: Sequence[Dict[str, Any]], start: datetime, end: datetime, excep
             continue
         follow_owner = owner_tz is not None and event_time_kind(row) != 'absolute'
         try:
-            out.extend(_expand_master(row, start, end, exceptions_for(row["id"]), owner_tz if follow_owner else None, strict=strict, owner_tz=owner_tz))
+            out.extend(_expand_master(row, start, end, exceptions_for(row["id"]), owner_tz if follow_owner else None,
+                                      strict=strict, owner_tz=owner_tz, response_for=response_for))
         except Exception as exc:
             if failed is None:
                 raise
@@ -192,7 +230,8 @@ def expand(rows: Sequence[Dict[str, Any]], start: datetime, end: datetime, excep
     return out
 
 
-def waiting_instances(store, calendar_id: Optional[Union[str, Sequence[str]]] = None) -> Dict[str, Dict[str, Dict[str, Any]]]:
+def waiting_instances(store, calendar_id: Optional[Union[str, Sequence[str]]] = None, *,
+                      reject_ambiguous_for=(), selected_series=None, slot_window=None, effective_window=None) -> Dict[str, Dict[str, Dict[str, Any]]]:
     """Received Google date records that are not their stored series' override: series ID → slot → record.
 
     This is the one reading of those dates for every view, address and copy of the series. A record bound to its
@@ -201,10 +240,17 @@ def waiting_instances(store, calendar_id: Optional[Union[str, Sequence[str]]] = 
     recurringEventId of its native payload, read once. Series are read together, only when such records exist.
     """
     out: Dict[str, Dict[str, Dict[str, Any]]] = {}
-    for record, master, original in held_with_series(store, store.held_instances(calendar_id, include_removed='bound')):
+    scope = {} if selected_series is None else {'selected_series': selected_series}
+    if slot_window:
+        scope.update(slot_window=slot_window, effective_window=effective_window)
+    records = store.held_instances(calendar_id, include_removed='bound', **scope)
+    for record, master, original in held_with_series(store, records):
         slot = kept_slot(record, master, original)
         if slot:
-            out.setdefault(master['id'], {})[slot] = record
+            dates = out.setdefault(master['id'], {})
+            if master['id'] in reject_ambiguous_for and slot in dates and dates[slot]['id'] != record['id']:
+                raise ValueError('Two retained records address the same recurrence slot')
+            dates[slot] = record
     return out
 
 
@@ -271,18 +317,26 @@ def kept_copy_calendars(store, record: Dict[str, Any]) -> set:
     return {member['calendar_id'] for member in store.group_masters(record['link_group_id']) if member['id'] != record['id']}
 
 
-def copied_overrides(store, master: Dict[str, Any], calendar_id: str = '') -> List[Dict[str, Any]]:
+def copied_overrides(store, master: Dict[str, Any], calendar_id: str = '', *, reject_ambiguous=False, waiting=None,
+                     exceptions=None) -> List[Dict[str, Any]]:
     """A series' dates as its copy in ``calendar_id`` carries them: stored exceptions, plus each waiting kept record
     at its own time and content. That slot is cancelled once the record is removed, or where the date has its own
     copy, so every calendar shows the meeting once and never at the hour it left."""
-    exceptions = store.exceptions_for(master['id'])
-    taken = {exc.get('recurrence_id') for exc in exceptions}
-    for slot, record in waiting_instances(store, master.get('calendar_id')).get(master['id'], {}).items():
+    if exceptions is None:
+        exceptions = store.exceptions_for(master['id'])
+    taken = {exc.get('recurrence_id'): exc['id'] for exc in exceptions}
+    if reject_ambiguous and len(taken) != len(exceptions):
+        raise ValueError('Two retained records address the same recurrence slot')
+    if waiting is None:
+        waiting = waiting_instances(store, master.get('calendar_id'), reject_ambiguous_for=(master['id'],) if reject_ambiguous else ())
+    for slot, record in waiting.get(master['id'], {}).items():
         if slot not in taken:
             withdrawn = (_withdrawn(record) or store.delete_requested(record['id'])
                          or (calendar_id and calendar_id in kept_copy_calendars(store, record)))
             exceptions.append({**record, 'master_id': master['id'], 'recurrence_id': slot,
                                **({'status': 'cancelled'} if withdrawn else {})})
+        elif reject_ambiguous and record['id'] != taken[slot] and not _withdrawn(record):
+            raise ValueError('Two retained records address the same recurrence slot')
     return exceptions
 
 
@@ -295,12 +349,30 @@ def kept_google_series(store, row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return kept_series_of(store, row)
 
 
+def verified_occurrence_response(view, override, master):
+    """None holds automation when a legacy copied reply changes the date's attendance."""
+    response = effective_response(override, master)
+    own = (override.get('my_response') or '').casefold()
+    if (not own or (own == 'declined') == ((master.get('my_response') or '').casefold() == 'declined')
+            or override.get('raw_payload') == LOCAL_OCCURRENCE_RSVP or master.get('provider') != PROVIDER_LOCAL):
+        return response
+    # 2.1.2 copied the master's reply into a new local exception. Read history
+    # only if the old shape is ambiguous and it matters for attendance now.
+    reply = next((i for i in reversed(view.intents_for_event(override['id']))
+                  if i['kind'] == 'rsvp' and i['state'] == 'done'
+                  and json.loads(i.get('result_json') or '{}').get('ok') is True), None)
+    if reply and json.loads(reply['payload_json']).get('response') == own:
+        return response
+    return None
+
+
 def expand_window(store, start, end, calendar_ids=None, include_hidden=True, owner_tz=None, strict=False, failed=None):
     with store.read_snapshot() as view:
         # A visible master can have a hidden date, and the reverse also holds. Filter the effective rows.
         rows = view.window(start, end, calendar_ids, owner_tz=owner_tz)
         series_calendars = sorted({row['calendar_id'] for row in rows if has_recurrence(row)})
-        dates = expand(rows, start, end, series_overrides(view, series_calendars), owner_tz=owner_tz, strict=strict, failed=failed)
+        dates = expand(rows, start, end, series_overrides(view, series_calendars), owner_tz=owner_tz, strict=strict, failed=failed,
+                       response_for=lambda override, master: verified_occurrence_response(view, override, master))
         return dates if include_hidden else [row for row in dates if row.get('visibility') == 'shown']
 
 
@@ -449,7 +521,7 @@ def _after(store, assignments: List[Dict[str, Any]], predecessor: Optional[str])
         for iid in assignment.get('_intent_ids', []):
             intent = store.get_intent(iid)
             payload = json.loads(intent['payload_json'])
-            payload.setdefault('after_intent_id', predecessor)
+            require_intent(payload, predecessor)
             with store._conn() as c:
                 c.execute('UPDATE intents SET payload_json=? WHERE id=?', (json.dumps(payload), iid))
 
@@ -531,47 +603,100 @@ def validate_rrule(rule: Any, start_utc: str, zone: str) -> str:
     return text
 
 
+def _recurrence_rule(master, dtstart, force_tz=None):
+    from dateutil.rrule import rrulestr, rruleset
+
+    tz = dtstart.tzinfo
+    rule_text = str(master['rrule'])
+    validate_rrule_interval(rule_text)
+    if force_tz is not None:
+        parts = rule_text.split(';')
+        for index, part in enumerate(parts):
+            if part.upper().startswith('UNTIL=') and part.upper().endswith('Z'):
+                bound = datetime.strptime(part.split('=', 1)[1].upper(), '%Y%m%dT%H%M%SZ').replace(tzinfo=timezone.utc)
+                moved = routine_time(master, iso_utc(bound), force_tz)
+                parts[index] = 'UNTIL=' + moved.astimezone(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+        rule_text = ';'.join(parts)
+    rule = rrulestr(normalize_rrule_until(rule_text, tz), dtstart=dtstart, forceset=True) if rule_text else rruleset()
+    if not rule_text:
+        rule.rdate(dtstart)
+    for ex in _split_dates(master.get('exdates')):
+        rule.exdate(routine_time(master, iso_utc(ex), force_tz).astimezone(tz))
+    for rd in _split_dates(master.get('rdates')):
+        rule.rdate(routine_time(master, iso_utc(rd), force_tz).astimezone(tz))
+    return rule
+
+
+def _spring_alias(local):
+    """An earlier, nonexistent wall time may denote the same instant."""
+    gap = local.utcoffset() - (local - timedelta(days=1)).utcoffset()
+    if gap > timedelta():
+        nominal = (local - gap).replace(fold=0)
+        if nominal.astimezone(timezone.utc) == local.astimezone(timezone.utc):
+            return nominal
+    return None
+
+
+def _generated_spring_alias(row, slot):
+    if row.get('rrule') and not row.get('all_day'):
+        zone = get_tz(row.get('tz') or '')
+        observed = slot.astimezone(zone)
+        nominal = _spring_alias(observed)
+        if nominal is not None:
+            rule = _recurrence_rule({**row, 'exdates': ''}, parse_stored(row['start_utc']).astimezone(zone))
+            if rule.after(nominal, inc=True) == nominal:
+                if rule.after(observed, inc=True) == observed:
+                    raise UnrepresentableSeriesMove(
+                        'Two recurrence wall times map to the same stored slot. Choose an unambiguous occurrence or edit the series master.')
+                return nominal
+    return None
+
+
+def series_slot_time(row, slot, owner_tz):
+    """Project a virtual date from the generator's clock, including after travel."""
+    start = calendar_time(row, slot, owner_tz)
+    if (start is not None and owner_tz is not None and event_time_kind(row) == 'floating'
+            and owner_tz != get_tz(row.get('tz') or '')):
+        nominal = _generated_spring_alias(row, parse_stored(slot))
+        if nominal is not None:
+            start = nominal.replace(tzinfo=owner_tz)
+    return start.astimezone(timezone.utc) if start is not None else None
+
+
+def shift_series_slot(source, target, slot, delta):
+    """Translate a slot in the generator's wall clock, including its nominal spring-gap time."""
+    nominal = _generated_spring_alias(source, slot)
+    if nominal is not None:
+        return (nominal.replace(tzinfo=None) + delta).replace(tzinfo=get_tz(target.get('tz') or ''))
+    return shift_recurrence_time(target, slot, delta)
+
+
+def _wall_search_floor(local):
+    # dateutil orders dates by wall time. Around clock jumps the first
+    # possible label can precede the wall clock shown at the UTC boundary.
+    width = local.replace(fold=0).utcoffset() - local.replace(fold=1).utcoffset()
+    return local - abs(width) if width else _spring_alias(local) or local
+
+
 def _expand_master(master: Dict[str, Any], start: datetime, end: datetime, exceptions: List[Dict[str, Any]],
-                   force_tz=None, strict: bool = False, owner_tz=None) -> List[Dict[str, Any]]:
+                   force_tz=None, strict: bool = False, owner_tz=None, *, response_for=effective_response) -> List[Dict[str, Any]]:
     display_tz = owner_tz if owner_tz is not None else force_tz
     m_start, m_end = parse_stored(master.get("start_utc")), parse_stored(master.get("end_utc"))
     if m_start is None or m_end is None:
         if strict:
             raise ValueError("recurring event has invalid start or end")
         return []
-    duration = m_end - m_start
+    start, end = start.astimezone(timezone.utc), end.astimezone(timezone.utc)
+    kind = event_time_kind(master)
     try:
-        from dateutil.rrule import rrulestr, rruleset  # transitive dependency of icalendar
-    except Exception:
-        if strict:
-            raise  # a partial recurrence projection must not authorize destructive queue reconciliation
-        row = dict(master)
-        return [row] if overlaps(m_start, m_end, start, end) else []
-    try:
-        from model import get_tz
-        tz = force_tz or get_tz(master.get("tz") or "")
-        dtstart = m_start.astimezone(tz)
+        source_zone = get_tz(master.get("tz") or "")
+        tz = force_tz or source_zone
+        duration = _event_duration(m_start, m_end, kind, source_zone)
+        dtstart = m_start.astimezone(source_zone)
         if force_tz is not None:
             # keep the wall-clock time of the routine in the owner's current zone
-            local_src = m_start.astimezone(get_tz(master.get("tz") or ""))
-            dtstart = local_src.replace(tzinfo=tz)
-        rule_text = str(master['rrule'])
-        validate_rrule_interval(rule_text)
-        if force_tz is not None:
-            parts = rule_text.split(';')
-            for index, part in enumerate(parts):
-                if part.upper().startswith('UNTIL=') and part.upper().endswith('Z'):
-                    bound = datetime.strptime(part.split('=', 1)[1].upper(), '%Y%m%dT%H%M%SZ').replace(tzinfo=timezone.utc)
-                    moved = routine_time(master, iso_utc(bound), force_tz)
-                    parts[index] = 'UNTIL=' + moved.astimezone(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
-            rule_text = ';'.join(parts)
-        rule = rrulestr(normalize_rrule_until(rule_text, tz), dtstart=dtstart, forceset=True) if rule_text else rruleset()
-        if not rule_text:
-            rule.rdate(dtstart)
-        for ex in _split_dates(master.get("exdates")):
-            rule.exdate(routine_time(master, iso_utc(ex), force_tz).astimezone(tz))
-        for rd in _split_dates(master.get("rdates")):
-            rule.rdate(routine_time(master, iso_utc(rd), force_tz).astimezone(tz))
+            dtstart = dtstart.replace(tzinfo=tz)
+        rule = _recurrence_rule(master, dtstart, force_tz)
     except Exception:
         if strict:
             raise
@@ -581,12 +706,17 @@ def _expand_master(master: Dict[str, Any], start: datetime, end: datetime, excep
     excluded = excluded_slots(master)   # an EXDATE cancels its slot, even if a stale override still names it
     visited = set()
     out: List[Dict[str, Any]] = []
-    window_start = (start - duration).astimezone(tz)
+    lower = ((start - duration).astimezone(tz) if kind == 'absolute'
+             else _wall_search_floor(start.astimezone(tz)) - duration)
+    window_start = _wall_search_floor(lower)
+    window_end = end.astimezone(tz)
+    if window_end.fold:
+        window_end += window_end.replace(fold=0).utcoffset() - window_end.utcoffset()
     for occ in rule.xafter(window_start, inc=True):
-        if occ > end.astimezone(tz):
+        if occ > window_end:
             break
         occ_utc = occ.astimezone(timezone.utc)
-        canonical = occ.replace(tzinfo=get_tz(master.get('tz') or '')) if force_tz is not None else occ
+        canonical = occ.replace(tzinfo=source_zone) if force_tz is not None else occ
         key = iso_utc(canonical)
         visited.add(key)
         exc = by_recurrence.get(key)
@@ -595,6 +725,7 @@ def _expand_master(master: Dict[str, Any], start: datetime, end: datetime, excep
                 continue
             row = dict(master)
             row.update({k: v for k, v in exc.items() if v is not None})
+            row['my_response'] = response_for(exc, master)
             if own_reminders(exc.get("reminders_json")) is None:
                 row["reminders_json"] = master.get("reminders_json") or "[]"
             row["id"] = exc["id"]
@@ -604,7 +735,7 @@ def _expand_master(master: Dict[str, Any], start: datetime, end: datetime, excep
             row = dict(master)
             row["id"] = f"{master['id']}@{key}"
             row["start_utc"] = iso_utc(occ_utc)
-            row["end_utc"] = iso_utc(_occurrence_end(master, occ_utc, tz))
+            row["end_utc"] = iso_utc(_end_at(occ_utc, duration, kind, tz))
         row["occurrence_start_utc"] = key
         row["display_occurrence_start_utc"] = iso_utc(occ_utc)
         row["series_id"] = master["id"]
@@ -624,6 +755,7 @@ def _expand_master(master: Dict[str, Any], start: datetime, end: datetime, excep
         if s and e and overlaps(s, e, start, end):
             row = dict(master)
             row.update({k: v for k, v in exc.items() if v is not None})
+            row['my_response'] = response_for(exc, master)
             if own_reminders(exc.get("reminders_json")) is None:
                 row["reminders_json"] = master.get("reminders_json") or "[]"
             row["id"] = exc["id"]
@@ -742,9 +874,15 @@ def create_event(store, providers, spec, owner=""):
     return _finish_command(store, providers, _stage_create_event, owner, spec)
 
 
-def update_event(store, providers, event_id, changes, scope=SCOPE_THIS, owner="", propagate=True, send_updates=False, owner_tz=None):
-    return _finish_command(store, providers, _stage_update_event, owner, event_id, changes,
-                           scope=scope, propagate=propagate, send_updates=send_updates, owner_tz=owner_tz)
+def update_event(store, providers, event_id, changes, scope=SCOPE_THIS, owner="", propagate=True, send_updates=False, owner_tz=None,
+                 *, nominal_duration=None):
+    try:
+        return _finish_command(store, providers, _stage_update_event, owner, event_id, changes,
+                               scope=scope, propagate=propagate, send_updates=send_updates, owner_tz=owner_tz,
+                               nominal_duration=nominal_duration)
+    except UnrepresentableSeriesMove as exc:
+        # _finish_command has rolled back the entire linked edit before any provider dispatch.
+        return {'status': 'argument_required', 'argument': 'start', 'message': str(exc), 'assignments': []}
 
 
 def delete_event(store, providers, event_id, scope=SCOPE_THIS, owner="", send_updates=False, cascade=True):
@@ -776,7 +914,10 @@ def reassign_event(store, providers, row, calendar_ids, owner="", scope=None, *,
 
 
 def link_event(store, providers, event_id, action, scope=SCOPE_ALL):
-    return _finish_command(store, providers, _stage_link_event, '', event_id, action, scope)
+    try:
+        return _finish_command(store, providers, _stage_link_event, '', event_id, action, scope)
+    except UnrepresentableSeriesMove as exc:
+        return {'status': 'error', 'message': str(exc), 'assignments': []}
 
 
 def _stage_link_event(store, event_id, action, scope):
@@ -803,37 +944,65 @@ def _stage_link_event(store, event_id, action, scope):
     if source['id'] == row['id']:
         return {'status': 'ok', 'assignments': [], 'link': links.inspect(store, row)}
     assignments = []
+    source_exceptions = {event['recurrence_id']: event for event in copied_overrides(store, source, row['calendar_id'])}
+    cancelled = excluded_slots(source)
+
+    def projection_at(key):
+        instant = parse_stored(key)
+        if instant is None:
+            return None
+        # Follow has a stored address, not a choice between the two nominal
+        # occurrences that can acquire it on the source side of a move.
+        _generated_spring_alias(source, instant)
+        match = source_exceptions.get(key)
+        if key in cancelled:
+            match = {**source, 'start_utc': key, 'end_utc': iso_utc(_occurrence_end(source, instant)), 'status': 'cancelled'}
+        elif match is None:
+            projected = _expand_master(source, instant, instant + timedelta(seconds=1), [], strict=True)
+            match = next((event for event in projected if event.get('occurrence_start_utc') == key), None)
+        if match is not None:
+            return {field: value for field, value in links.projection_changes(store, match, row).items()
+                    if field not in ('rrule', 'rdates', 'exdates')}
+        return None
+
+    applied = set()
+
+    def project_moved_slot(key):
+        projection = projection_at(key)
+        if projection is not None:
+            applied.add(key)
+        return projection
+
     if not slot or scope == SCOPE_ALL:
         result = _stage_update_event(store, row['id'], links.projection_changes(store, source, row),
-                                     scope=SCOPE_ALL, propagate=False, from_source=True)
+                                     scope=SCOPE_ALL, propagate=False, from_source=True, follow_slot=project_moved_slot)
         assignments.extend(result.get('assignments', []))
         if result.get('status') == 'failed':
             return result
-        slots = {e['recurrence_id'] for e in copied_overrides(store, source, row['calendar_id']) + store.exceptions_for(row['id'])}
+        slots = set(source_exceptions) | {e['recurrence_id'] for e in store.exceptions_for(row['id'])}
     else:
         slots = {slot}
+    shared_resource = (store.get_calendar(row['calendar_id']) or {}).get('provider') in CALDAV_PROVIDERS
     unmatched = []
-    source_exceptions = {event['recurrence_id']: event for event in copied_overrides(store, source, row['calendar_id'])}
-    for key in sorted(slots):
-        if key in excluded_slots(source):
+    for key in sorted(slots - applied):
+        if key in cancelled:
             for child in store.exceptions_for(row['id']):
                 if child['recurrence_id'] == key:
                     store.drop_reminders_for(child['id'])
                     store.delete_event(child['id'])
             continue  # the master's EXDATE carries the cancellation
-        instant = parse_stored(key)
-        match = source_exceptions.get(key)
-        if match is None:
-            projected = _expand_master(source, instant, instant + timedelta(seconds=1), [], strict=True)
-            match = next((event for event in projected if event.get('occurrence_start_utc') == key), None)
-        if match is None:
+        changes = projection_at(key)
+        if changes is None:
             unmatched.append(key)
             continue
-        changes = links.projection_changes(store, match, row)
-        for field in ('rrule', 'rdates', 'exdates'):
-            changes.pop(field, None)
         result = _stage_update_event(store, row['id'] + '@' + key, changes, scope=SCOPE_THIS, propagate=False, from_source=True)
-        assignments.extend(result.get('assignments', []))
+        additional = result.get('assignments', [])
+        if shared_resource:
+            # A different local row can write an old RECURRENCE-ID vacated by
+            # the move. The shared .ics must see the whole move before that edit.
+            tail = next((a['_intent_ids'][-1] for a in reversed(assignments) if a.get('_intent_ids')), None)
+            _after(store, additional, tail)
+        assignments.extend(additional)
     # Explicit resumption changes relation facts, never clears delivery conflicts or pending work.
     if not unmatched and not any(item.get('status') in (INTENT_FAILED, INTENT_CONFLICT) for item in assignments):
         for child in store.exceptions_for(row['id']):
@@ -900,7 +1069,7 @@ def _stage_create_event(store, spec: Dict[str, Any], owner: str = "") -> Dict[st
 
 def _stage_update_event(store, event_id: str, changes: Dict[str, Any], scope: str = SCOPE_THIS,
                  propagate: bool = True, send_updates: bool = False, owner_tz=None, from_source=False,
-                 restore_kept_slot=False, preserve_slots=()) -> Dict[str, Any]:
+                 restore_kept_slot=False, preserve_slots=(), follow_slot=None, nominal_duration=None) -> Dict[str, Any]:
     """Apply ``changes`` to an event, an occurrence, a whole series or «from this date on».
 
     ``changes`` may contain start_utc/end_utc/all_day/tz/title/description/location/
@@ -919,7 +1088,12 @@ def _stage_update_event(store, event_id: str, changes: Dict[str, Any], scope: st
         row = {**row, 'origin': 'projection', 'time_kind': links.projection_time_kind(row, store.get_calendar(row['calendar_id']) or {})}
     exception = next((exc for exc in store.exceptions_for(row['id']) if exc.get('recurrence_id') == occ_key), None) if occ_key else None
     effective = {**row, **exception} if exception else row
+    requested = changes
     changes = stage_event_times(effective, changes, owner_tz)
+    start_only = (scope in (SCOPE_ALL, SCOPE_FOLLOWING) and has_recurrence(row)
+                  and requested.get('start_utc') and not requested.get('end_utc') and nominal_duration is None)
+    if start_only:
+        changes.pop('end_utc', None)  # DATE staging may have supplied the addressed date's default end.
     if has_recurrence(row) and not occ_key and scope == SCOPE_THIS:
         raise ValueError("a recurring master needs an occurrence id or scope=all")
     if scope == SCOPE_FOLLOWING and not occ_key:
@@ -936,7 +1110,16 @@ def _stage_update_event(store, event_id: str, changes: Dict[str, Any], scope: st
         pinned_slots.update(slot for mid in member_ids for slot in waiting.get(mid, {}))
         pinned_slots.update(exc['recurrence_id'] for mid in member_ids for exc in store.exceptions_for(mid)
                             if exc.get('kept_master') == mid)
-    changes = _shift_for_scope_all(store, row, occ_key, scope, changes, pinned=occ_key in pinned_slots)
+    selected_exception = None if occ_key in pinned_slots else exception
+    changes = _shift_for_scope_all(row, occ_key, scope, changes, selected_exception, requested, owner_tz, nominal_duration)
+    if scope == SCOPE_ALL and not occ_key and has_recurrence(row):
+        target = {**row, **changes}
+        kind = event_time_kind(target)
+        if start_only or nominal_duration is not None and kind == 'floating':
+            start = parse_stored(target['start_utc'])
+            end = (_occurrence_end(row, start) if start_only else
+                   _end_at(start, nominal_duration, kind, get_tz(target.get('tz') or '')))
+            changes['end_utc'] = _series_end_utc(end, kind)
     recurrence = None
     try:
         if not from_source and scope == SCOPE_ALL and 'rrule' not in changes and changes.get('start_utc') and has_recurrence(row):
@@ -974,13 +1157,14 @@ def _stage_update_event(store, event_id: str, changes: Dict[str, Any], scope: st
     elif occ_key and scope == SCOPE_FOLLOWING:
         new_group = (new_id("lg") if links.source_is(store, row) else row['link_group_id']) if row.get("link_group_id") else ""
         split_uid = new_uid()
-        targets.extend(_split_series(store, row, occ_key, changes, recurrence, new_group, split_uid, pinned_slots))
+        targets.extend(_split_series(store, row, occ_key, changes, recurrence, new_group, split_uid, pinned_slots,
+                                     nominal_duration=nominal_duration))
     else:
         series_delta = _series_delta(row, changes)
         _apply_changes(store, row, changes)
         targets.append(store.get_event(row["id"]))
         if series_delta:
-            targets.extend(_shift_series_rows(store, row, series_delta, changes, pinned_slots))
+            targets.extend(_shift_series_rows(store, row, series_delta, changes, pinned_slots, follow_slot=follow_slot))
     # Linked copies: only time moves to busy copies; full copies get everything but attendees/reminders.
     if propagate and row.get("link_group_id"):
         sibling_changes = _sibling_changes(changes)
@@ -1010,7 +1194,8 @@ def _stage_update_event(store, event_id: str, changes: Dict[str, Any], scope: st
                 exc_id = _ensure_exception(store, sib, occ_key, allowed)
                 targets.append(store.get_event(exc_id))
             elif occ_key and scope == SCOPE_FOLLOWING:
-                targets.extend(_split_series(store, sib, occ_key, allowed, recurrence, new_group, split_uid, pinned_slots))
+                targets.extend(_split_series(store, sib, occ_key, allowed, recurrence, new_group, split_uid, pinned_slots,
+                                             nominal_duration=nominal_duration))
             else:
                 sib_delta = _series_delta(sib, allowed)
                 _apply_changes(store, sib, allowed)
@@ -1035,6 +1220,9 @@ def _stage_update_event(store, event_id: str, changes: Dict[str, Any], scope: st
             continue
         cal = store.get_calendar(target["calendar_id"])
         if cal is None or cal["provider"] == PROVIDER_LOCAL:
+            if (not from_source and scope == SCOPE_THIS and 'my_response' in changes
+                    and target['master_id'] and not target.get('raw_payload')):
+                store.update_event(target['id'], {'raw_payload': LOCAL_OCCURRENCE_RSVP})
             assignments.append({"calendar_id": target["calendar_id"], "event_id": target["id"], "status": INTENT_DONE})
             continue
         store.update_event(target["id"], {"sync_state": "pending"})
@@ -1053,7 +1241,8 @@ def _stage_update_event(store, event_id: str, changes: Dict[str, Any], scope: st
             kinds.append(write_kind)
         result: Dict[str, Any] = {"status": INTENT_PENDING, "_intent_ids": [birth['id']] if recover_birth else []}
         for kind in kinds:
-            payload = {"scope": scope, "changes": {k: v for k, v in changes.items() if k != "my_response"}, "send_updates": bool(send_updates)}
+            target_changes = target.get('_follow_changes', changes)
+            payload = {"scope": scope, "changes": {k: v for k, v in target_changes.items() if k != "my_response"}, "send_updates": bool(send_updates)}
             if restore_kept_slot:
                 payload['restore_kept_slot'] = True
             payload['family_root_id'] = roots[cal['id']]
@@ -1077,7 +1266,7 @@ def _stage_update_event(store, event_id: str, changes: Dict[str, Any], scope: st
                 payload.update({"response": changes.get("my_response"), "notify_organizer": bool(send_updates)})
             current = store.get_event(target["id"]) or target
             old_target = before.get(target['id'])
-            if 'exdates' in changes:
+            if 'exdates' in target_changes:
                 # Remove only exclusions this command actually observed and replaces.
                 # Independent occurrence cancellations can exist only in the live ICS.
                 payload['previous_exdates'] = (old_target or {}).get('exdates') or ''
@@ -1323,58 +1512,111 @@ def _series_delta(master: Dict[str, Any], changes: Dict[str, Any]) -> Optional[t
     return recurrence_time_delta(old, new, {**master, **changes})
 
 
-def _shift_series_rows(store, master: Dict[str, Any], delta: timedelta, changes=None, pinned_slots=()) -> List[Dict[str, Any]]:
+def _check_moved_slots(slots):
+    if len(set(slots)) != len(slots):
+        raise UnrepresentableSeriesMove('The series move has overlapping occurrence identities. Choose a different start.')
+
+
+def _caldav_move_order(rows):
+    """Vacate each destination's previous VEVENT before installing its replacement."""
+    _check_moved_slots([row['recurrence_id'] for row in rows])
+    _check_moved_slots([row['_previous_recurrence_id'] for row in rows])
+    by_old = {row['_previous_recurrence_id']: row for row in rows}
+    dependencies = {old: (new,) if new != old and new in by_old else ()
+                    for old, row in by_old.items() for new in (row['recurrence_id'],)}
+    try:
+        return [by_old[old] for old in TopologicalSorter(dependencies).static_order()]
+    except CycleError as exc:
+        raise UnrepresentableSeriesMove('The series move would exchange occupied occurrence identities. Choose a different start.') from exc
+
+
+def _shift_series_rows(store, master: Dict[str, Any], delta: timedelta, changes=None, pinned_slots=(), *, follow_slot=None) -> List[Dict[str, Any]]:
     """Move relative slots, but keep explicitly supplied absolute date sets.
 
     Provider snapshots may replace EXDATE/RDATE while moving the anchor. Owner
     moves that omit those sets still shift the existing sets with the series.
     """
     target = {**master, **(changes or {})}
-    def shifted(csv: str) -> str:
+    def shifted(csv: str, field: str) -> str:
         out = []
         for x in str(csv or "").split(","):
             dt = parse_stored(x) if x else None
-            out.append(iso_utc(shift_recurrence_time(target, dt, delta)) if dt else x)
+            shift = shift_series_slot(master, target, dt, delta) if dt and field == 'exdates' else (
+                shift_recurrence_time(target, dt, delta) if dt else None)
+            out.append(iso_utc(shift) if shift else x)
         return ",".join(v for v in out if v)
     fields = {}
     if master.get("exdates") and 'exdates' not in (changes or {}):
-        fields["exdates"] = shifted(master["exdates"])
+        fields["exdates"] = shifted(master["exdates"], 'exdates')
     if master.get("rdates") and 'rdates' not in (changes or {}):
-        fields["rdates"] = shifted(master["rdates"])
+        fields["rdates"] = shifted(master["rdates"], 'rdates')
     if fields:
         store.update_event(master["id"], fields)
     moved: List[Dict[str, Any]] = []
     for exc in store.exceptions_for(master["id"]):
         rid, s, e = parse_stored(exc.get("recurrence_id")), parse_stored(exc.get("start_utc")), parse_stored(exc.get("end_utc"))
         upd = {}
+        projection = None
+        kind = event_time_kind(exc)
         effective_delta = delta
         if rid is not None:
-            shifted_slot = shift_recurrence_time(target, rid, delta)
+            shifted_slot = shift_series_slot(master, target, rid, delta)
             upd["recurrence_id"] = iso_utc(shifted_slot)
-            if event_time_kind(exc) == 'absolute':
+            if follow_slot is not None:
+                projection = follow_slot(upd['recurrence_id'])
+                if projection is None:
+                    raise UnrepresentableSeriesMove(
+                        f'Cannot follow the source: occurrence {exc["recurrence_id"]} would move to '
+                        f'{upd["recurrence_id"]}, where the source has no occurrence. The copy was left unchanged.')
+            if kind == 'absolute':
                 effective_delta = shifted_slot.astimezone(timezone.utc) - rid.astimezone(timezone.utc)
-        if s is not None and e is not None and exc.get('recurrence_id') not in pinned_slots:
-            upd.update({"start_utc": iso_utc(_shift_instant(s, effective_delta, bool(exc.get('all_day')), get_tz(exc.get('tz') or master.get('tz') or ''), event_time_kind(exc) == 'floating')), "end_utc": iso_utc(_shift_instant(e, effective_delta, bool(exc.get('all_day')), get_tz(exc.get('tz') or master.get('tz') or ''), event_time_kind(exc) == 'floating'))})
+        if projection is not None:
+            # Follow supplies the final source state. Shifting a diverged
+            # interval first could reject it or freeze it in a provider intent.
+            _apply_changes(store, exc, projection)
+        elif s is not None and e is not None and exc.get('recurrence_id') not in pinned_slots:
+            zone = get_tz(exc.get('tz') or master.get('tz') or '')
+            if s == rid and kind == 'floating' and get_tz(exc.get('tz') or '') == get_tz(master.get('tz') or ''):
+                shifted_start = shifted_slot  # a slot-aligned start follows the nominal wall clock through a gap
+            else:
+                shifted_start = _shift_instant(s, effective_delta, kind == 'date', zone, kind == 'floating')
+            duration = _event_duration(s, e, kind, zone)
+            shifted_end = (_shift_instant(e, effective_delta, True, zone) if kind == 'date'
+                           else _end_at(shifted_start, duration, kind, zone))
+            if (kind == 'floating' and exc.get('status') != 'cancelled' and not exc.get('deleted_at')
+                    and nonexistent_wall(shifted_end)):
+                # An imaginary end and its normalized alias serialize to the same UTC/CalDAV value.
+                # Once stored, an ordinary longer override would be indistinguishable from this move.
+                raise UnrepresentableSeriesMove(
+                    f'Cannot preserve the duration of occurrence {exc["id"]}: its moved end '
+                    f'{shifted_end:%Y-%m-%d %H:%M} does not exist in {zone}. Choose a different start '
+                    'for the series or move this occurrence separately first.')
+            upd.update(start_utc=iso_utc(shifted_start), end_utc=iso_utc(shifted_end))
         if upd:
             store.update_event(exc["id"], upd)
             fresh = store.get_event(exc["id"])
             if fresh is not None and (fresh.get("external_id") or fresh.get("href") or fresh.get("master_id")):
                 fresh["_previous_recurrence_id"] = exc.get("recurrence_id")   # the provider still knows it under the old slot
+                if projection is not None:
+                    fresh['_follow_changes'] = projection
                 moved.append(fresh)
     for record in store.kept_dates([master["id"]]):
         # A received date kept as its own record keeps its own time; the slot it holds moves with the series.
         rid = parse_stored(record.get("recurrence_id"))
         if rid is not None:
-            store.update_event(record["id"], {"recurrence_id": iso_utc(shift_recurrence_time(target, rid, delta))})
+            store.update_event(record["id"], {"recurrence_id": iso_utc(shift_series_slot(master, target, rid, delta))})
+    if (store.get_calendar(master['calendar_id']) or {}).get('provider') in CALDAV_PROVIDERS:
+        return _caldav_move_order(moved)
+    _check_moved_slots([row['recurrence_id'] for row in moved])
     return moved
 
 
-def _shift_for_scope_all(store, row: Dict[str, Any], occ_key: str, scope: str, changes: Dict[str, Any], pinned=False) -> Dict[str, Any]:
+def _shift_for_scope_all(row: Dict[str, Any], occ_key: str, scope: str, changes: Dict[str, Any], exception,
+                         requested: Dict[str, Any], owner_tz, nominal_duration=None) -> Dict[str, Any]:
     """«All of them at 19:00», said about one occurrence: move the series by the same delta, never re-anchor DTSTART
     to that later date (that would silently drop every earlier occurrence)."""
     if not (occ_key and scope == SCOPE_ALL and changes.get("start_utc")):
         return changes
-    exception = None if pinned else next((e for e in store.exceptions_for(row['id']) if e.get('recurrence_id') == occ_key), None)
     effective_start = exception["start_utc"] if exception else occ_key
     occ_s, new_s = parse_stored(effective_start), parse_stored(changes.get("start_utc"))
     m_s, m_e = parse_stored(row.get("start_utc")), parse_stored(row.get("end_utc"))
@@ -1388,9 +1630,29 @@ def _shift_for_scope_all(store, row: Dict[str, Any], occ_key: str, scope: str, c
             m_e.astimezone(zone).date() - m_s.astimezone(zone).date()).days
         return {**changes, 'start_utc': iso_utc(datetime.combine(first, datetime.min.time(), tzinfo=zone)),
                 'end_utc': iso_utc(datetime.combine(first + timedelta(days=max(1, days)), datetime.min.time(), tzinfo=zone))}
-    duration = (new_e - new_s) if new_e else ((m_e - m_s) if m_e else timedelta(hours=1))
-    shifted = shift_recurrence_time(row, m_s, recurrence_time_delta(occ_s, new_s, row))
-    return {**changes, "start_utc": iso_utc(shifted), "end_utc": iso_utc(shifted + duration)}
+    floating = event_time_kind({**row, **changes}) == 'floating'
+    if exception is None and owner_tz is not None and floating and event_time_kind(row) == 'floating':
+        zone = get_tz(row.get('tz') or '')
+        first = parse_stored(requested['start_utc'])
+        last = parse_stored(requested.get('end_utc'))
+        # A normalized display is an alias, not a new recurrence anchor. Keep
+        # the nominal slot when it was re-entered (also for an end-only edit).
+        nominal = _generated_spring_alias(row, occ_s) or occ_s.astimezone(zone)
+        desired = nominal if first == series_slot_time(row, occ_key, owner_tz) else first.astimezone(owner_tz)
+        shifted = shift_recurrence_time(row, m_s, desired.replace(tzinfo=None) - nominal.replace(tzinfo=None))
+        duration = nominal_duration if nominal_duration is not None else (
+            _event_duration(first, last, 'floating', owner_tz) if last else None)
+        end = _end_at(shifted, duration, 'floating', zone) if duration is not None else _occurrence_end(row, shifted)
+    else:
+        shifted = shift_recurrence_time(row, m_s, recurrence_time_delta(occ_s, new_s, row))
+        if floating and nominal_duration is not None:
+            end = _end_at(shifted, nominal_duration, 'floating', get_tz(changes.get('tz') or row.get('tz') or ''))
+        elif floating and (new_e or m_e):
+            end = _occurrence_end({**row, **changes} if new_e else row, shifted)
+        else:
+            duration = (new_e - new_s) if new_e else ((m_e - m_s) if m_e else timedelta(hours=1))
+            end = _end_at(shifted, duration, 'absolute', None)
+    return {**changes, 'start_utc': iso_utc(shifted), 'end_utc': _series_end_utc(end, 'floating' if floating else 'absolute')}
 
 
 def _ensure_exception(store, master: Dict[str, Any], occ_key: str, changes: Dict[str, Any]) -> str:
@@ -1403,7 +1665,7 @@ def _ensure_exception(store, master: Dict[str, Any], occ_key: str, changes: Dict
             return exc["id"]
     occ_start = parse_stored(occ_key) or parse_stored(master['start_utc'])
     row = {k: master.get(k) for k in ("calendar_id", "uid", "visibility", "availability", "is_primary", "title", "description", "status",
-                                       "location", "tz", "time_kind", "all_day", "organizer", "attendees_json", "my_response", "origin", "link_group_id", "link_state")}
+                                       "location", "tz", "time_kind", "all_day", "organizer", "attendees_json", "origin", "link_group_id", "link_state")}
     row['status'] = materialized_event_status(master, store, occurrence_key=occ_key)
     row["reminders_json"] = "[]"  # no own override: later whole-series reminder edits remain effective
     # The exception has NO provider identity of its own: Google resolves the instance id from the master + recurrence key,
@@ -1491,19 +1753,19 @@ def _truncate_series(store, master: Dict[str, Any], occ_key: str, keep_later_exc
     return later
 
 
-def _split_series(store, master: Dict[str, Any], occ_key: str, changes: Dict[str, Any], recurrence, new_group: str = "", split_uid: str = "", pinned_slots=()) -> List[Dict[str, Any]]:
+def _split_series(store, master: Dict[str, Any], occ_key: str, changes: Dict[str, Any], recurrence, new_group: str = "", split_uid: str = "", pinned_slots=(), *, nominal_duration=None) -> List[Dict[str, Any]]:
     """«Starting from this date»: truncate the old series, start a new one carrying the changes.
 
     Later exceptions move to the new series (their date keeps the edit, the slot follows the new wall time);
     linked copies split together under one new link group.
     """
     from providers import materialized_event_status
-    later = _truncate_series(store, master, occ_key, keep_later_exceptions=True, recurrence=recurrence)
     m_start, m_end = parse_stored(master["start_utc"]), parse_stored(master["end_utc"])
     occ_start = parse_stored(occ_key) or m_start
     duration = (m_end - m_start) if (m_start and m_end) else timedelta(hours=1)
-    cut_exception = next((exc for exc in later if str(exc.get("recurrence_id") or "") == occ_key), None)
-    cut_start = parse_stored(cut_exception.get("start_utc")) if cut_exception and occ_key not in pinned_slots else None
+    cut_exception = (next(iter(store.exceptions_for(master['id'], slots=(occ_key,))), None)
+                     if occ_key not in pinned_slots else None)
+    cut_start = parse_stored(cut_exception.get('start_utc')) if cut_exception else None
     # A moved cut has two times: its original recurrence slot and its effective
     # start. Even when a caller submits the displayed start with an end edit,
     # only a change from the effective start moves the following series.
@@ -1514,15 +1776,36 @@ def _split_series(store, master: Dict[str, Any], occ_key: str, changes: Dict[str
     new_start, slot_shift = recurrence['start'], recurrence['delta']
     requested_end = parse_stored(changes.get("end_utc"))
     new_duration = (requested_end - requested_start) if requested_end else duration
-    span = {**target, 'start_utc': iso_utc(requested_start), 'end_utc': iso_utc(requested_end)} if requested_end else target
-    new_end = _occurrence_end(span, new_start) if target.get('all_day') else new_start + new_duration
+    kind = event_time_kind(target)
+    if kind == 'floating' and nominal_duration is not None:
+        new_end = _end_at(new_start, nominal_duration, kind, get_tz(target.get('tz') or ''))
+    elif kind == 'absolute':
+        new_end = _end_at(new_start, new_duration, kind, None)
+    else:
+        # A start-only edit moves the cut, not either endpoint used to measure the original span.
+        span = {**target, 'start_utc': iso_utc(requested_start), 'end_utc': iso_utc(requested_end)} if requested_end else master
+        new_end = _occurrence_end(span, new_start)
+    new_end_utc = _series_end_utc(new_end, kind)
     new_cut_start = requested_start
-    cut_end = parse_stored(cut_exception.get("end_utc")) if cut_exception and occ_key not in pinned_slots else None
+    cut_end = parse_stored(cut_exception.get('end_utc')) if cut_exception else None
     new_cut_end = requested_end or (cut_end + elapsed_shift if cut_end else new_cut_start + duration)
     cut_basis = {**master, **(cut_exception or {}), **changes}
+    cut_kind = event_time_kind(cut_basis)
     if cut_basis.get('all_day'):
         cut_span = {**cut_basis, 'start_utc': iso_utc(requested_start if requested_end else cut_effective), 'end_utc': iso_utc(requested_end or cut_end or m_end)}
         new_cut_end = _occurrence_end(cut_span, new_cut_start)
+    elif cut_kind == 'floating' and cut_exception:
+        if nominal_duration is not None:
+            new_cut_end = _end_at(new_cut_start, nominal_duration, cut_kind, get_tz(cut_basis.get('tz') or ''))
+        elif cut_end and not requested_end:
+            cut_span = {**cut_basis, 'start_utc': iso_utc(cut_effective), 'end_utc': iso_utc(cut_end)}
+            new_cut_end = _occurrence_end(cut_span, new_cut_start)
+    edit_cut_times = cut_exception and (changes.get('start_utc') or changes.get('end_utc'))
+    new_cut_end_utc = _series_end_utc(new_cut_end, cut_kind) if edit_cut_times else ''
+    later = _truncate_series(store, master, occ_key, keep_later_exceptions=True, recurrence=recurrence)
+    moved_slots = [(exc, iso_utc(shift_recurrence_time(target, key, slot_shift)))
+                   for exc in later if (key := parse_stored(exc.get('recurrence_id'))) is not None]
+    _check_moved_slots([key for _, key in moved_slots])
     # EXDATE/RDATE at/after the cut belong to the new series (shifted with it); the old one keeps only the earlier ones
     row = {k: master.get(k) for k in ("calendar_id", "visibility", "availability", "is_primary", "title", "description", "location", "tz", "time_kind",
                                        "all_day", "organizer", "attendees_json", "my_response", "reminders_json", "origin", "status")}
@@ -1534,7 +1817,7 @@ def _split_series(store, master: Dict[str, Any], occ_key: str, changes: Dict[str
                 dt = parse_stored(x)
                 out.append(iso_utc(shift_recurrence_time(target, dt, slot_shift)) if dt is not None else x)
         return ",".join(out)
-    row.update({"uid": split_uid or new_uid(), "start_utc": iso_utc(new_start), "end_utc": iso_utc(new_end), "link_group_id": new_group,
+    row.update({"uid": split_uid or new_uid(), "start_utc": iso_utc(new_start), "end_utc": new_end_utc, "link_group_id": new_group,
                 "exdates": _shift_csv(master.get("exdates")), "rdates": _shift_csv(master.get("rdates")),
                 "rrule": recurrence['rrule'], "sync_state": "synced"})
     saved = store.insert_event(row)
@@ -1587,20 +1870,16 @@ def _split_series(store, master: Dict[str, Any], occ_key: str, changes: Dict[str
                                         notice_id_for(saved["id"], effective, previous["offset_min"], original))
     _apply_changes(store, saved, {k: v for k, v in changes.items() if k not in ("start_utc", "end_utc", "rrule")})
     moved: List[Dict[str, Any]] = []
-    for exc in later:
-        old_key = parse_stored(exc.get("recurrence_id"))
-        if old_key is None:
-            continue
-        new_key = shift_recurrence_time(target, old_key, slot_shift)
-        upd = {"master_id": saved["id"], "recurrence_id": iso_utc(new_key), "uid": saved["uid"], "link_group_id": new_group,
+    for exc, new_key in moved_slots:
+        upd = {"master_id": saved["id"], "recurrence_id": new_key, "uid": saved["uid"], "link_group_id": new_group,
                **({"kept_master": saved["id"]} if exc.get("kept_master") else {}),
                "status": materialized_event_status(exc, store),
                "external_id": "", "href": "", "etag": "", "sync_state": "synced" if not master.get("external_id") and not master.get("href") else "pending"}
         if str(exc.get("recurrence_id") or "") == occ_key and occ_key not in pinned_slots:
             # Its recurrence key follows the segment, while its individual
             # effective time remains separate from the series anchor.
-            if changes.get("start_utc") or changes.get("end_utc"):
-                upd.update({"start_utc": iso_utc(new_cut_start), "end_utc": iso_utc(new_cut_end)})
+            if edit_cut_times:
+                upd.update({"start_utc": iso_utc(new_cut_start), "end_utc": new_cut_end_utc})
             upd.update({k: v for k, v in changes.items() if k in
                         ("title", "description", "location", "visibility", "availability", "all_day", "time_kind", "tz") and v is not None})
         store.update_event(exc["id"], upd)
@@ -1665,9 +1944,10 @@ def _blocked_by(store, intent: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         predecessor = store.get_intent(earlier)
         if (predecessor and predecessor['state'] == 'resolved' and predecessor['kind'] != 'create'
                 and not payload.get('source_connection')
-                and json.loads(predecessor.get('result_json') or '{}').get('outcome') == 'withdrawn'
-                and json.loads(predecessor.get('payload_json') or '{}').get('source_connection')):
-            continue
+                and json.loads(predecessor.get('result_json') or '{}').get('outcome') == 'withdrawn'):
+            before = json.loads(predecessor.get('payload_json') or '{}')
+            if before.get('source_connection') and not depends_on_caldav_address(payload, before):
+                continue
         if predecessor is None or predecessor['state'] != INTENT_DONE:
             return predecessor or {'id': earlier, 'state': INTENT_FAILED}
     if dependency:
@@ -1723,7 +2003,9 @@ def _finish(store, intent: Dict[str, Any], state: str, result: Dict[str, Any], e
             state, event_state = 'uncertain', 'conflict'
             result = {**result, **unknown, 'previous_result': json.loads(current['result_json'] or '{}')}
         tx.settle_intent(intent['id'], state, result)
-        if event_state:
+        held_conflict = state == INTENT_FAILED and result.get('blocked_by') and (
+            tx.get_event(intent['event_id']) or {}).get('sync_state') == 'conflict'
+        if event_state and not held_conflict:
             tx.update_event(intent['event_id'], {'sync_state': event_state})
     if unknown:
         return {'status': 'uncertain', 'message': 'исход прежней записи неизвестен; сравни версии до повтора'}
@@ -1918,6 +2200,9 @@ def run_leased_intent(store, providers, intent: Dict[str, Any]) -> Dict[str, Any
                 elif not res.get('matches'):
                     raise ProviderError('conflict', 'прежнее создание найдено, но содержимое изменилось; нужна сверка')
         elif intent["kind"] == "update":
+            if cal['provider'] in CALDAV_PROVIDERS and payload.get('previous_recurrence_id'):
+                payload['_pin_caldav_rekey_input'] = lambda text: store.pin_caldav_rekey_input(
+                    intent, hashlib.sha256(text.encode('utf-8')).hexdigest())
             res = adapter.update(cal, event, expected, payload)
         elif intent["kind"] == "delete":
             if not event.get("external_id") and not event.get("href"):
@@ -2003,14 +2288,20 @@ def run_leased_intent(store, providers, intent: Dict[str, Any]) -> Dict[str, Any
                         "message": exc.message + f"; эта попытка не отправлена, запись сохранена, повтор через {SIGN_IN_WAIT_SEC} с после входа"}
             if exc.kind in ('network', 'server', 'retry', 'uncertain'):
                 return _defer(receipt, intent, exc.message, kind=exc.kind, unsent=exc.unsent, lost=lost)
-            outcome = _finish(receipt, intent, INTENT_FAILED,
+            # A definite refusal of an address change leaves the locally moved
+            # slot unconfirmed. Keep the comparison on that operation so neither
+            # waiting nor newly requested writes can mistake it for an ordinary failed edit.
+            move_refused = cal['provider'] in CALDAV_PROVIDERS and moves_occurrence_address(payload)
+            state = INTENT_CONFLICT if move_refused else INTENT_FAILED
+            outcome = _finish(receipt, intent, state,
                               {"error": exc.message, "kind": exc.kind,
+                               **({'http_status': exc.status} if move_refused and exc.status is not None else {}),
                                **({"unsent": True} if exc.unsent else {}),
                                **({"reason": exc.reason} if getattr(exc, "reason", "") else {})},
-                              "pending_delete" if intent["kind"] == "delete" else "failed")
+                              'conflict' if move_refused else 'pending_delete' if intent['kind'] == 'delete' else 'failed')
             if exc.kind == "auth":
                 receipt.set_account_status(intent["account_id"], "auth_failed", exc.message)
-            return outcome or {"status": INTENT_FAILED, "message": exc.message}
+            return outcome or {"status": state, "message": exc.message}
     except Exception as exc:  # adapter bug: disclose, do not loop forever
         result = _defer(store, intent, f"{type(exc).__name__}: {exc}", kind='adapter_error', lost=getattr(adapter, '_sent', False) is True)
         result['message'] = f"внутренняя ошибка адаптера: {type(exc).__name__}"

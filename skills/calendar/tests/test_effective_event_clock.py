@@ -231,3 +231,23 @@ def test_following_end_only_retains_the_effective_cut_start_after_travel(tmp_pat
         assert saved['end_utc'] == '2026-12-11T12:00:00+00:00'
         assert native.decoded('DTSTART') == model.parse_stored(child['start_utc'])
         assert native.decoded('DTEND') == datetime(2026, 12, 11, 12, tzinfo=UTC)
+
+
+@pytest.mark.parametrize('scope', ['all', 'following'])
+@pytest.mark.parametrize('master_kind,child_kind,new_start', [
+    ('date', 'absolute', '2026-12-13T10:00:00Z'), ('tzid', 'date', '2026-12-13')])
+def test_mixed_start_only_preserves_series_and_exception_clocks(tmp_path, scope, master_kind, child_kind, new_start):
+    ctx, master, child, server = mixed_context(tmp_path, master_kind, child_kind)
+    result = json.loads(tools.cal_update(ctx, id=child['id'], start=new_start, scope=scope, confirm=True))
+    assert result['status'] == 'updated', result
+    moved = ctx.store.get_event(child['id'])
+    series = ctx.store.get_event(moved['master_id'])
+    wire, etag = server.resources[series['href']]
+    remote_series, remote_child = providers.ics_to_rows(wire, series['calendar_id'], series['href'], etag, ctx.tz)
+    for original, saved, observed in [(master, series, remote_series), (child, moved, remote_child)]:
+        assert bool(observed['all_day']) == bool(saved['all_day']) == bool(original['all_day'])
+        assert observed['start_utc'] == saved['start_utc'] and observed['end_utc'] == saved['end_utc']
+        assert model.parse_stored(saved['end_utc']) - model.parse_stored(saved['start_utc']) == (
+            model.parse_stored(original['end_utc']) - model.parse_stored(original['start_utc']))
+    assert model.parse_stored(moved['start_utc']) == model.parse_stored(child['start_utc']) + timedelta(days=2)
+    assert model.parse_stored(moved['recurrence_id']) == model.parse_stored(child['recurrence_id']) + timedelta(days=2)

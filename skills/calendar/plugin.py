@@ -17,6 +17,7 @@ if _HERE not in sys.path:
 
 import tools  # noqa: E402
 import management  # noqa: E402
+import work_source  # noqa: E402
 from routes import register_routes  # noqa: E402
 
 TOOL_DESCRIPTIONS = {
@@ -71,6 +72,10 @@ TOOL_DESCRIPTIONS = {
                    'role,send_notifications; grantee and rule_id are top-level destinations (required for share/unshare). Результат preview без confirm; confirm=true применяет действие в рамках разового/постоянного поручения. '
                    'request_id повторяет только receipt, не запрос. uncertain требует сверки через cal_calendars/провайдера, не слепого повтора. '
                    'Доступ CalDAV настраивается на сайте сервера, если API не поддерживает операцию.'),
+    'cal_work': ('Читать сроки из Calendar. Preview для точного event_id одной встречи/вхождения или series_ids выбранных серий; '
+                 'minutes_before либо days_before + at (HH:MM) + timezone (IANA). Для расписания с watch.mode=windows '
+                 'передай возвращённые arguments целиком, включая anchors для повторов, без action. Lookup с теми же '
+                 'аргументами и key сверяет текущую встречу и возвращает id вхождения. При not_found/unavailable сначала выясни её состояние.'),
 }
 
 _ATTENDEE = {'type': 'object', 'properties': {'email': {'type': 'string'}}, 'required': ['email']}
@@ -81,8 +86,27 @@ _ATTENDEE_ADDRESSES = {
     'type': 'array', 'items': {'type': 'string'},
     'description': 'Exact email addresses for rich/encoded attendees; use retry_arguments when preparation is needed.'}
 
+_WORK_SELECTION = {
+    'event_id': {'type': 'string', 'maxLength': 200, 'description': 'Exact cal_events ID for one event or occurrence, including its slot if virtual.'},
+    'series_ids': {'type': 'array', 'items': {'type': 'string', 'maxLength': 200},
+                   'minItems': 1, 'maxItems': work_source.MAX_SERIES, 'uniqueItems': True},
+    'minutes_before': {'type': 'integer', 'minimum': 1, 'maximum': work_source.MAX_LEAD_DAYS * 1440},
+    'days_before': {'type': 'integer', 'minimum': 0, 'maximum': work_source.MAX_LEAD_DAYS},
+    'at': {'type': 'string'}, 'timezone': {'type': 'string'},
+    'anchors': {'type': 'array', 'maxItems': work_source.MAX_SERIES,
+                'description': 'For a series or virtual occurrence, copy the exact immutable anchors returned by preview.',
+                'items': {'type': 'object', 'properties': {
+                    **{key: {'type': 'string'} for key in sorted(work_source.CLOCK_FIELDS - {'all_day'})},
+                    'all_day': {'type': 'boolean'}}, 'required': sorted(work_source.CLOCK_FIELDS),
+                    'additionalProperties': False}},
+}
+
 SCHEMAS = {
     "cal_status": {"type": "object", "properties": {}},
+    'cal_work': {'type': 'object', 'properties': {
+        **_WORK_SELECTION, 'action': {'type': 'string', 'enum': ['preview', 'windows', 'lookup'], 'default': 'windows'},
+        'key': {'type': 'string', 'pattern': '^[a-f0-9]{32}$'}},
+        'additionalProperties': False},
     "cal_events": {"type": "object", "properties": {
         "start": {"type": "string"}, "end": {"type": "string"}, "calendars": {"type": "string"}, "query": {"type": "string"},
         "id": {"type": "string"}, "include_hidden": {"type": "boolean", "default": True},
@@ -175,15 +199,18 @@ def register(api):
                     preparation = _attendee_arguments(kwargs)
                     if preparation:
                         return tools.json_dumps(preparation)
-                ctx = make_ctx()
-                return fn(ctx, **kwargs)
+                if fn is work_source.cal_work:
+                    from work_provider import confirm
+                    return fn(api.get_state_dir(), **kwargs, confirm=lambda checks, timing: confirm(api, checks, timing))
+                return fn(make_ctx(), **kwargs)
             except Exception as exc:  # never raise into the agent; disclose
                 return tools.json_dumps({"status": "error", "message": f"{type(exc).__name__}: {exc}"})
         handler.__name__ = fn.__name__
         return handler
 
     for name in TOOL_DESCRIPTIONS:
-        module = management if name in ('cal_calendars', 'cal_manage') else tools
+        module = (management if name in ('cal_calendars', 'cal_manage') else
+                  work_source if name == 'cal_work' else tools)
         api.register_tool(name=name, description=TOOL_DESCRIPTIONS[name], schema=SCHEMAS[name], handler=bind(getattr(module, name)))
 
     register_routes(api, make_ctx)

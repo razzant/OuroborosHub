@@ -416,6 +416,50 @@ def event_field_value(row, field, *, provider_observation=False):
     return value or ''
 
 
+DAV_REPLACED = 'provider_replaced'  # A retired CalDAV resource address now serves a different UID.
+LOCAL_OCCURRENCE_RSVP = '{"local_occurrence_rsvp":true}'  # Local rows have no provider receipt.
+
+
+def calendar_address(value):
+    return str(value or '').strip().casefold().removeprefix('mailto:')
+
+
+def caldav_has_mail_addresses(addresses):
+    return any(re.fullmatch(r'[^\s@:/]+@[^\s@:/]+', calendar_address(value)) for value in addresses)
+
+
+def caldav_can_exclude_attendance(row, login, addresses=()):
+    """A complete event can show the owner is not invited; an unrelated principal URI cannot."""
+    own = {calendar_address(value) for value in (*addresses, login)} - {''}
+    return (calendar_address(row.get('organizer')) in own or not json.loads(row.get('attendees_json') or '[]')
+            or caldav_has_mail_addresses(addresses))
+
+
+def caldav_partstat(row, login, addresses=(), *, check_unknown=False):
+    """Read the owner's PARTSTAT; None means an unidentified alias may change attendance."""
+    people = json.loads(row.get('attendees_json') or '[]')
+    if not isinstance(people, list) or any(not isinstance(person, dict) for person in people):
+        raise ValueError('invalid attendee list')
+    own = {calendar_address(value) for value in (*addresses, login)} - {''}
+    parts = [(calendar_address(person.get('email')), str(person.get('status') or 'needs-action').casefold())
+             for person in people]
+    states = {state for address, state in parts if address in own}
+    if len(states) > 1:
+        raise ValueError('conflicting attendee responses')
+    response = next(iter(states), '')
+    if check_unknown and calendar_address(row.get('organizer')) not in own and not caldav_has_mail_addresses(addresses):
+        # An unidentified address matters if it could change whether the owner declined.
+        if any(address and address not in own and (state == 'declined') != (response == 'declined')
+               for address, state in parts):
+            return None
+    return response
+
+
+def effective_response(row, master=None):
+    """An override stores its own reply; an untouched reply follows the series."""
+    return row.get('my_response') or (master or {}).get('my_response') or ''
+
+
 def event_time_kind(row):
     """One effective clock: DATE first, owner-wall floating/local routines, otherwise an instant."""
     if row.get('all_day'):

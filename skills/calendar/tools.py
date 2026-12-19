@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import ops
@@ -14,9 +14,9 @@ import reminders as rem
 import google_host
 from model import (
     AVAIL_BUSY, AVAIL_FREE, AVAIL_SOFT, MAX_EVENTS, MAX_WINDOW_DAYS, PROVIDER_GOOGLE,
-    PROVIDER_LOCAL, REMINDERS_DEFAULT, SCOPES, SECRET_KEYS, SCOPE_FOLLOWING, SCOPE_THIS, VISIBILITY_HIDDEN, VISIBILITY_SHOWN,
+    PROVIDER_LOCAL, REMINDERS_DEFAULT, SCOPES, SECRET_KEYS, SCOPE_ALL, SCOPE_FOLLOWING, SCOPE_THIS, VISIBILITY_HIDDEN, VISIBILITY_SHOWN,
     TOOL_RESULT_LIMIT, WEEKDAY_LABELS,
-    bounded_result, day_bounds, event_public, get_tz, iso_local, iso_utc, json_dumps, label, new_id, now_utc, parse_input,
+    bounded_result, calendar_time, day_bounds, event_public, event_time_kind, get_tz, iso_local, iso_utc, json_dumps, label, new_id, now_utc, parse_input,
     parse_stored, parse_working_hours, tz_name, has_recurrence,
 )
 from providers import Providers
@@ -290,7 +290,10 @@ def cal_events(ctx: Context, start: str = "", end: str = "", calendars: Any = No
             overrides = ops.series_overrides(st, master['calendar_id'])
             exception = next((e for e in overrides(master["id"]) if e.get("recurrence_id") == occ), None)
             effective_row = {**master, **exception} if exception else master
-            effective = ops.routine_time(effective_row, exception["start_utc"] if exception and exception.get("start_utc") else occ, ctx.tz)
+            effective = (calendar_time(effective_row, exception['start_utc'], ctx.tz)
+                         if exception and exception.get('start_utc') else ops.series_slot_time(master, occ, ctx.tz))
+            if effective is not None:
+                effective = effective.astimezone(timezone.utc)
             failed = {}
             live = [o for o in ops.expand([master], effective - timedelta(minutes=1), effective + timedelta(days=2),
                                           overrides, owner_tz=ctx.tz, strict=True, failed=failed)
@@ -394,33 +397,56 @@ def _spec_from_args(ctx: Context, start: Any, end: Any, duration_min: Any, all_d
     return {"start_utc": iso_utc(s), "end_utc": iso_utc(e), "all_day": all_day, "tz": tz_name(ctx.tz)}, ""
 
 
-def _update_times(ctx, row, occurrence, *, start='', end='', duration_min=None, all_day=None, scope=SCOPE_THIS):
-    """One temporal edit projection for tools and the widget, retaining civil dates."""
-    exception = next((e for e in ctx.store.exceptions_for(row['id']) if e.get('recurrence_id') == occurrence), None) if occurrence else None
+def _update_times(ctx, row, occurrence, *, start='', end='', duration=None, all_day=None, scope=SCOPE_THIS):
+    """Project edit fields and retain any computed wall duration separately from UTC."""
+    if row.get('master_id'):
+        exception, occurrence = row, row['recurrence_id']
+        row = ctx.store.get_event(row['master_id'])
+    else:
+        exception = next(iter(ctx.store.exceptions_for(row['id'], slots=(occurrence,))), None) if occurrence else None
     effective = exception or row
     original = effective['start_utc'] if exception else occurrence or row['start_utc']
     new_start, is_date = parse_input(start, ctx.tz)
     civil = bool(effective.get('all_day')) and all_day is not False or all_day is True or all_day is None and is_date
+    floating = not civil and event_time_kind(effective) == 'floating'
     old_start = parse_stored(original) if civil else ops.routine_time(effective, original, ctx.tz)
+    if scope == SCOPE_ALL and floating and occurrence and exception is None:
+        old_start = ops.series_slot_time(row, occurrence, ctx.tz)
     new_start = new_start or old_start
     new_end, _ = parse_input(end, ctx.tz, None)
+    if not civil and new_end is not None and ops.nonexistent_wall(new_end):
+        raise ValueError(f'Calendar end {new_end:%Y-%m-%d %H:%M} does not exist in {new_end.tzinfo}. Choose another end.')
     if civil:
         zone = get_tz(effective.get('tz') or row.get('tz') or '')
         if start:
             new_start = datetime.combine(new_start.astimezone(ctx.tz).date(), datetime.min.time(), tzinfo=zone)
         if end:
             new_end = datetime.combine(new_end.astimezone(ctx.tz).date(), datetime.min.time(), tzinfo=zone)
-    if duration_min is not None and new_end is None:
-        new_end = new_start + timedelta(minutes=max(5, _int(duration_min, 60)))
-    if new_end is None or new_end <= new_start:
-        new_end = ops._occurrence_end(effective, new_start) if civil else new_start + (
-            parse_stored(effective['end_utc']) - parse_stored(effective['start_utc']))
-    changes = {'end_utc': iso_utc(new_end)}
+    changes = {}
     if start or scope != SCOPE_FOLLOWING:
         changes['start_utc'] = iso_utc(new_start)
-    if all_day is not None or is_date:
+    series_start_only = (scope in (SCOPE_ALL, SCOPE_FOLLOWING) and start and new_end is None and duration is None
+                         and has_recurrence(row) and civil == bool(effective.get('all_day'))
+                         and (all_day is None or _bool(all_day, is_date) == bool(row.get('all_day'))))
+    if all_day is not None or is_date and not series_start_only:
         changes['all_day'] = _bool(all_day, is_date)
-    return changes
+    if series_start_only:
+        # A start-only move does not inherit the addressed exception's span or clock kind.
+        return changes, None
+    if duration is not None and new_end is None:
+        new_end = ops._end_at(new_start, duration, 'floating', ctx.tz) if floating else new_start + duration
+    if floating:
+        if new_end is None or new_end.astimezone(timezone.utc) <= new_start.astimezone(timezone.utc):
+            new_end = ops._occurrence_end(effective, new_start, ctx.tz)
+            if duration is None and start and scope in (SCOPE_ALL, SCOPE_FOLLOWING):
+                zone = get_tz(effective.get('tz') or '')
+                duration = ops._event_duration(parse_stored(effective['start_utc']), parse_stored(effective['end_utc']),
+                                               'floating', zone)
+    elif new_end is None or new_end <= new_start:
+        new_end = ops._occurrence_end(effective, new_start) if civil else new_start + (
+            parse_stored(effective['end_utc']) - parse_stored(effective['start_utc']))
+    changes['end_utc'] = iso_utc(new_end)
+    return changes, duration
 
 
 def cal_create(ctx: Context, title: str = "", start: str = "", end: str = "", duration_min: int = 60, all_day: bool = False,
@@ -482,7 +508,7 @@ def cal_update(ctx: Context, id: str = "", start: str = "", end: str = "", durat
             return bounded_result({'status': 'needs_confirm', 'message': CONFIRM_MESSAGE, 'event': event_public(row, ctx.tz),
                                    'link_action': link_action, 'scope': scope, 'link': links.inspect(ctx.store, row)})
         result = ops.link_event(ctx.store, ctx.providers, str(id), str(link_action), scope=scope)
-        warning = _plan_reminders(ctx)
+        warning = _plan_reminders(ctx) if result.get('status') in ('ok', 'partial') else ''
         return bounded_result({**result, **({'warning': warning} if warning else {})})
     if resolution or resolution_token:
         if not id:
@@ -516,9 +542,11 @@ def cal_update(ctx: Context, id: str = "", start: str = "", end: str = "", durat
     if ops.edit_refusal(ctx.store, row, occ, scope):
         return json_dumps({"status": "error", "message": ops.edit_refusal(ctx.store, row, occ, scope)})
     changes: Dict[str, Any] = {}
+    duration = timedelta(minutes=max(5, _int(duration_min, 60))) if duration_min is not None and not str(end or '').strip() else None
     if start or end or duration_min is not None or all_day is not None:
         try:
-            changes.update(_update_times(ctx, row, occ, start=start, end=end, duration_min=duration_min, all_day=all_day, scope=scope))
+            times, duration = _update_times(ctx, row, occ, start=start, end=end, duration=duration, all_day=all_day, scope=scope)
+            changes.update(times)
         except ValueError as exc:
             return json_dumps({'status': 'error', 'message': str(exc)})
     if title not in (None, ""):
@@ -557,7 +585,8 @@ def cal_update(ctx: Context, id: str = "", start: str = "", end: str = "", durat
         return bounded_result({"status": "needs_confirm", "message": CONFIRM_MESSAGE, "event": event_public(row, ctx.tz), "changes": changes, "scope": scope})
     result = {"status": "ok", "event": None, "assignments": []}
     if changes:
-        result = ops.update_event(ctx.store, ctx.providers, str(id), changes, scope=scope, send_updates=_bool(send_updates), owner_tz=ctx.tz)
+        result = ops.update_event(ctx.store, ctx.providers, str(id), changes, scope=scope, send_updates=_bool(send_updates),
+                                  owner_tz=ctx.tz, nominal_duration=duration)
         if result.get('status') == 'argument_required':
             return json_dumps({key: result[key] for key in ('status', 'argument', 'message')})
     if cal_ids is not None:

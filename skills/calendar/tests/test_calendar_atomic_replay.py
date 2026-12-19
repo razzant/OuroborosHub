@@ -226,6 +226,76 @@ class AtomicReplayTests(unittest.TestCase):
         self.assertEqual(ctx.store.open_intents()[-1]['state'], 'conflict')
         self.assertIn('SUMMARY:Other writer', next(iter(server.resources.values()))[0])
 
+    def test_caldav_rsvp_ack_only_updates_attendees_from_its_own_snapshot(self):
+        for concurrent in (False, True):
+            with self.subTest(concurrent=concurrent):
+                ctx, cid, server = caldav_context()
+                adapter = ctx.providers.adapter_for('')
+                eid = create(ctx, cid, attendees=[adapter.login, 'original@example.test'])
+                send, fired = adapter._request, []
+
+                def inject(method, *a, **kw):
+                    result = send(method, *a, **kw)
+                    if concurrent and method == 'PUT' and not fired:
+                        fired.append(json.loads(tools.cal_update(ctx, id=eid, confirm=True, attendees=['new@example.test']))['status'])
+                    return result
+
+                with patch.object(adapter, '_request', inject):
+                    tools.cal_update(ctx, id=eid, response='accepted', confirm=True)
+                intents = ctx.store.intents_for_event(eid)
+                self.assertEqual(next(i for i in intents if i['kind'] == 'rsvp')['state'], 'done')
+                local = json.loads(tools.cal_events(ctx, id=eid))['event']['attendees']
+                if concurrent:
+                    self.assertEqual(fired, ['pending'])
+                    self.assertEqual([person['email'] for person in local], ['new@example.test'])
+                    run_open_intents(ctx)
+                    self.assertEqual(ctx.store.intents_for_event(eid)[-1]['state'], 'done')
+                    self.assertEqual(json.loads(tools.cal_events(ctx, id=eid))['event']['attendees'], local)
+                    text = next(iter(server.resources.values()))[0]
+                    self.assertIn('new@example.test', text)
+                    self.assertNotIn('original@example.test', text)
+                else:
+                    self.assertEqual(next(person['status'] for person in local if person['email'] == adapter.login), 'accepted')
+
+    def test_two_caldav_rsvp_preserve_last_response(self):
+        for later_guest_edit in (False, True):
+            with self.subTest(later_guest_edit=later_guest_edit):
+                ctx, cid, server = caldav_context()
+                adapter = ctx.providers.adapter_for('')
+                eid = create(ctx, cid, attendees=[adapter.login, 'original@example.test'])
+                server.down = True
+                for reply in ('declined', 'accepted'):
+                    assert json.loads(tools.cal_update(ctx, id=eid, response=reply, confirm=True))['status'] == 'pending'
+                first, second = [i for i in ctx.store.open_intents() if i['kind'] == 'rsvp']
+                server.down = False
+                send, staged = adapter._request, []
+
+                def inject(method, url, body=None, headers=None):
+                    result = send(method, url, body, headers)
+                    if later_guest_edit and method == 'PUT' and not staged and 'PARTSTAT=ACCEPTED' in body:
+                        guests = [{'email': adapter.login, 'status': 'accepted'},
+                                  {'email': 'new@example.test', 'status': 'tentative'}]
+                        staged.append(json.loads(tools.cal_update(ctx, id=eid, attendees=guests, confirm=True))['status'])
+                    return result
+
+                with patch.object(adapter, '_request', inject):
+                    run_open_intents(ctx, rounds=2)  # the guest edit joins after the first round took its snapshot
+                self.assertEqual(staged, ['pending'] if later_guest_edit else [])
+                self.assertEqual([ctx.store.get_intent(i['id'])['state'] for i in (first, second)], ['done', 'done'])
+                event = json.loads(tools.cal_events(ctx, id=eid))['event']
+                guests = {att['email']: att.get('status') for att in event['attendees']}
+                other = 'new@example.test' if later_guest_edit else 'original@example.test'
+                self.assertEqual(set(guests), {adapter.login, other})
+                self.assertEqual((event['my_response'], guests[adapter.login]), ('accepted', 'accepted'))
+                text = next(iter(server.resources.values()))[0]
+                self.assertIn('PARTSTAT=ACCEPTED', text)
+                self.assertNotIn('PARTSTAT=DECLINED', text)
+                self.assertIn(other, text)
+                if later_guest_edit:
+                    self.assertEqual(ctx.store.intents_for_event(eid)[-1]['state'], 'done')
+                    self.assertEqual(guests[other], 'tentative')
+                    self.assertIn('PARTSTAT=TENTATIVE', text)
+
     def test_first_google_occurrence_cancel_is_conditional(self):
         ctx, cid, server = google_context(); eid = create(ctx, cid, rrule='FREQ=DAILY;COUNT=10')
         ext, addressed = instance(ctx, server, eid)

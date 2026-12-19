@@ -50,6 +50,7 @@ class CalendarStateContracts(unittest.TestCase):
     def test_connection_reports_http_transport_on_success_and_failure(self):
         class Adapter:
             home = 'http://dav.example.test/calendar/'
+            attendee_addresses = ()
             def __init__(self, *args, **kwargs): pass
             def list_calendars(self): return []
         with patch.object(accounts, 'CalDAVAdapter', Adapter):

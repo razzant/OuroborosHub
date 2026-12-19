@@ -47,6 +47,7 @@ class HostGoogleAdapter(GoogleAdapter):
                          credential_key=key, scopes=mark.get('scope') or None)
         self._host, self._host_account, self._store = host, str(mark['account']), store
         self._connection_id = _text(mark.get('connection_id'))
+        self._pin_read_connection = False
         # The offline grant is the host's fact: no answer of the handover or the token call proves a
         # refreshable grant, so offline_access stays unknown (null) — never claimed here.
         self._offline_access = None
@@ -82,13 +83,16 @@ class HostGoogleAdapter(GoogleAdapter):
 
     def _refresh(self) -> None:
         rejected = getattr(self, '_rejected_token', None)  # set only after an actual 401 from Google
-        for_write = bool(getattr(self, '_for_write', False))
+        pinned = bool(getattr(self, '_for_write', False) or self._pin_read_connection)
         try:
             answer = self._host.token(self._host_account, rejected=rejected,
-                                      connection_id=(self._connection_id or None) if for_write else None)
+                                      connection_id=(self._connection_id or None) if pinned else None)
         except HostError as exc:
             # unsent only while nothing of this operation has gone out: a refresh the provider's 401
             # demanded, or any later step of a composite action, happened after the send started.
+            if self._pin_read_connection and exc.status == 404 and not _text(exc.body.get('reason')):
+                # An untyped HTTP error cannot prove that a watched account was removed.
+                raise ProviderError('server', 'Sign-in could not be verified.', 404, unsent=not self._sent) from None
             raise _refusal(exc, unsent=not self._sent) from None
         except (OSError, ValueError) as exc:
             raise ProviderError('network', 'The Ouroboros sign-in service did not answer '
@@ -96,7 +100,7 @@ class HostGoogleAdapter(GoogleAdapter):
         if not answer.get('access_token'):
             raise ProviderError('server', 'The Ouroboros sign-in service answered without an access token.')
         returned_conn = _text(answer.get('connection_id'))
-        if for_write:
+        if pinned:
             if self._connection_id and returned_conn != self._connection_id:
                 raise _connection_changed(not self._sent)
             if not self._connection_id and returned_conn:
@@ -223,7 +227,9 @@ def _card_consent(account: Dict[str, Any], subject: Any) -> bool:
 def _vault_generation(providers, key: str) -> Any:
     """The generation the vault holds for ``key`` now; None when it holds none or cannot be read."""
     try:
-        vault = load_tokens(providers.state_dir, str((getattr(providers, 'secrets', None) or {}).get('CALENDAR_TOKEN_KEY') or ''))
+        passphrase = str((getattr(providers, 'secrets', None) or {}).get('CALENDAR_TOKEN_KEY') or '')
+        vault = (load_tokens(providers.state_dir, passphrase, create_key=False) if getattr(providers, 'read_only_vault', False)
+                 else load_tokens(providers.state_dir, passphrase))
     except (ProviderError, OSError, ValueError):
         return None
     held = vault.get(key) if isinstance(vault, dict) else None

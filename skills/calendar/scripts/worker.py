@@ -30,9 +30,11 @@ import links  # noqa: E402
 import reminders as rem  # noqa: E402
 import google_host  # noqa: E402
 from host_sign_in import HostSignIn  # noqa: E402
-from model import PROVIDER_GOOGLE, PROVIDER_LOCAL, CALDAV_PROVIDERS, SCOPE_ALL, SECRET_KEYS, get_tz, iso_utc, now_utc, own_reminders, parse_stored, civil_in_basis, has_recurrence, held_series, instance_slot  # noqa: E402
+from model import (PROVIDER_GOOGLE, PROVIDER_LOCAL, CALDAV_PROVIDERS, SCOPE_ALL, SECRET_KEYS, caldav_can_exclude_attendance,  # noqa: E402
+                   caldav_has_mail_addresses, caldav_partstat, civil_in_basis, get_tz, has_recurrence, held_series,
+                   instance_slot, iso_utc, now_utc, own_reminders, parse_stored)
 from providers import Providers, sync_window  # noqa: E402
-from store import Store  # noqa: E402
+from store import Store, require_intent  # noqa: E402
 
 TICK_SEC = 60
 SYNC_INTERVAL_SEC = 180
@@ -100,7 +102,7 @@ def sync_account(store: Store, providers: Providers, account: Dict[str, Any], tz
             ctag = cal.get("ctag") or ""
             window_start, window_end = map(iso_utc, sync_window(now_utc()))
             if (ctag and state.get("cursor") == ctag and state.get("cursor_kind") == "ctag"
-                    and state.get("window_start") == window_start and state.get("window_end") == window_end):
+                    and not state.get('last_error') and state.get("window_start") == window_start and state.get("window_end") == window_end):
                 continue  # unchanged server AND unchanged query: a moving horizon still needs a fetch
             cursor = state.get("cursor") if state.get("cursor_kind") == GOOGLE_CURSOR_KIND else ""
             try:
@@ -124,7 +126,7 @@ def sync_account(store: Store, providers: Providers, account: Dict[str, Any], tz
             if kind == "google_sync_token":
                 store.set_sync_state(cal["id"], cursor=next_cursor, cursor_kind=GOOGLE_CURSOR_KIND, last_ok_at=iso_utc(now_utc()), last_error=parse_note)
             else:
-                store.set_sync_state(cal["id"], cursor=ctag if next_cursor is not None else '', cursor_kind="ctag" if ctag else "window",
+                store.set_sync_state(cal["id"], cursor=ctag if next_cursor is not None and not bad else '', cursor_kind="ctag" if ctag else "window",
                                      window_start=window_start, window_end=window_end, last_ok_at=iso_utc(now_utc()), last_error=parse_note)
         parse_total = len(report.get("parse_errors") or [])
         store.set_account_status(account["id"], "ok", f"не разобрано событий: {parse_total}" if parse_total else "", synced=True)
@@ -141,6 +143,29 @@ def sync_account(store: Store, providers: Providers, account: Dict[str, Any], tz
 def wipe_external_cache(store: Store, calendar_id: str) -> None:
     """Legacy name: invalidate only the cursor; the full feed reconciles stable IDs."""
     store.set_sync_state(calendar_id, cursor="", cursor_kind="", last_error="resync after 410")
+
+
+def _dav_sync_addresses(store, cal, adapter, rows, basis, complete_hrefs):
+    addresses = getattr(adapter, 'attendee_addresses', ())
+    lookup = getattr(adapter, 'read_attendee_addresses', None)
+    if not rows or not callable(lookup) or caldav_has_mail_addresses(addresses):
+        return addresses
+    # Only a fetched change that can affect our reminders or clear a retained
+    # decline warrants the extra read. Keep the network outside the feed transaction.
+    owns_notices = bool((store.get_setting(rem.MODE_KEY) or {}).get(cal['id']))
+    declined = set() if owns_notices else {row['uid'] for row in basis.values() if row.get('my_response') == 'declined'}
+    for row in rows:
+        if (row['status'] == 'cancelled' or not (owns_notices or row['uid'] in declined)
+                or complete_hrefs is not None and row['href'] not in complete_hrefs):
+            continue
+        try:
+            response = caldav_partstat(row, adapter.login, addresses, check_unknown=True)
+            needs_lookup = (response is None or not response and not caldav_can_exclude_attendance(row, adapter.login, addresses))
+        except (ValueError, TypeError, KeyError):
+            continue
+        if needs_lookup:
+            return lookup() or addresses
+    return addresses
 
 
 def reconcile_calendar(store: Store, providers: Providers, adapter, cal: Dict[str, Any], tz, cursor: str = ""):
@@ -172,8 +197,11 @@ def reconcile_calendar(store: Store, providers: Providers, adapter, cal: Dict[st
         for row in rows:
             if row.get('master_external_id') and row.get('recurrence_id') and row.get('status') != 'cancelled':
                 received.setdefault(row['master_external_id'], []).append(row)
+    complete_hrefs = getattr(adapter, 'complete_report_hrefs', None)
+    addresses = _dav_sync_addresses(store, cal, adapter, rows, basis, complete_hrefs) if cal['provider'] in CALDAV_PROVIDERS else ()
     result = ops._finish_command(store, providers, _stage_feed, 'companion',
-                                 cal, rows, basis, awaiting, kind, next_cursor, connection, cancelled, received)
+                                 cal, rows, basis, awaiting, kind, next_cursor, connection, cancelled, received,
+                                 addresses, complete_hrefs)
     if result.get('disconnected'):
         return 0, 0, 0, None, 'disconnected'
     upserts, deleted, propagated = result['upserts'], result['deleted'], result['propagated']
@@ -233,7 +261,7 @@ def reconcile_calendar(store: Store, providers: Providers, adapter, cal: Dict[st
                     retry_required = True
                 continue
             deleted += confirmed(local)
-    if not incremental and kind != "google_sync_token":
+    if kind != 'google_sync_token' and next_cursor is not None:
         # CalDAV window: rows inside the window whose resource is gone from the server.
         seen_hrefs = set(extra)
         for local in store.window(now_utc() - timedelta(days=30), now_utc() + timedelta(days=400), [cal["id"]], include_hidden=True, include_masters=True):
@@ -293,7 +321,8 @@ def _parent_date_observations(adapter, calendar, master, basis, received, explic
     return kept, absent
 
 
-def _stage_feed(store, cal, rows, basis, awaiting, kind, next_cursor, connection, cancelled=frozenset(), received=None):
+def _stage_feed(store, cal, rows, basis, awaiting, kind, next_cursor, connection, cancelled=frozenset(), received=None,
+                attendee_addresses=(), complete_hrefs=None):
     """Commit accepted source snapshots and their copy intents together, with no network.
 
     A failure anywhere before commit retains the old source ETag, so the next
@@ -306,6 +335,58 @@ def _stage_feed(store, cal, rows, basis, awaiting, kind, next_cursor, connection
     upserts = deleted = propagated = 0
     assignments = []
     temporal_gaps = []
+    whole_dav_resources = kind != 'google_sync_token' and (complete_hrefs is not None or next_cursor is not None)
+    if cal['provider'] in CALDAV_PROVIDERS:
+        # A fully parsed resource proves its own UID even when another REPORT
+        # member failed. Whole-feed completeness is needed for omission only.
+        by_href, listed = {}, set()
+        for row in rows:
+            if row.get('href') and row.get('uid') and not row.get('recurrence_id'):
+                listed.add(row['uid'])
+                by_href.setdefault(row['href'], set()).add(row['uid'])
+        unverified = set()
+        for old in basis.values():
+            uids = by_href.get(old['href'], ())
+            if (old['calendar_id'] != cal['id'] or old['master_id'] or old['deleted_at'] or not old['uid']
+                    or not uids or uids == {old['uid']}):
+                continue
+            complete = old['href'] in complete_hrefs if complete_hrefs is not None else next_cursor is not None
+            if not complete or len(uids) != 1:
+                unverified.update((old['href'], uid) for uid in uids if uid != old['uid'])
+                retry_required = True
+                continue
+            if old['uid'] in listed:
+                continue  # even a partial observation elsewhere may be this UID moving
+            # The bounded REPORT cannot rule out an old UID moving elsewhere.
+            if store.retire_provider_absent(old['id'], old, replaced=True):
+                if old['link_group_id'] and not old['is_primary']:
+                    store.update_event(old['id'], {'link_state': links.MISSING})
+                deleted += 1
+            else:
+                retry_required = True
+        if unverified:
+            rows = [row for row in rows if (row.get('href'), row.get('uid')) not in unverified]
+        if complete_hrefs is not None:
+            # CalDAV versions the whole VCALENDAR. Partial data cannot advance
+            # its ETag or prove that a previously stored override is absent.
+            rows = [row for row in rows if row.get('href') in complete_hrefs]
+        login = (store.get_account(cal['account_id']) or {}).get('login')
+        if login:
+            for row in rows:
+                if row['status'] == 'cancelled':
+                    continue
+                try:
+                    response = caldav_partstat(row, login, attendee_addresses, check_unknown=True)
+                    if response is None:
+                        # Preserve the stored response when discovery cannot resolve an alias.
+                        # A directly observed owner decline can still suppress local reminders.
+                        if caldav_partstat(row, login, attendee_addresses) == 'declined':
+                            row['my_response'] = 'declined'
+                        continue
+                    if response or caldav_can_exclude_attendance(row, login, attendee_addresses):
+                        row['my_response'] = response
+                except (ValueError, TypeError, KeyError):
+                    continue  # the exact work probe will refuse ambiguous attendance
     masters: Dict[str, str] = {}
     copy_commands = {}  # all parts of this feed for one destination stage together
     refreshed: Dict[str, str] = {}   # CalDAV master id → UID, for series whose whole resource was re-read this pass
@@ -373,17 +454,23 @@ def _stage_feed(store, cal, rows, basis, awaiting, kind, next_cursor, connection
                 enrichment['status'] = row['status']
             if row.get('raw_payload') and row['raw_payload'] != existing.get('raw_payload'):
                 enrichment['raw_payload'] = row['raw_payload']
+            if cal['provider'] in CALDAV_PROVIDERS:
+                for field in ('href', 'uid', 'external_id', 'attendees_json', 'my_response'):
+                    if field in row and row[field] != existing.get(field):
+                        enrichment[field] = row[field]
             if enrichment:
                 if existing['id'] not in basis or not store.apply_provider_snapshot(existing['id'], enrichment, observed=basis[existing['id']]):
                     protected_masters.add(existing['id'])
                     next_cursor = ''
                     continue
                 upserts += 1
-            if kind != 'google_sync_token' and has_recurrence(row):
+            if whole_dav_resources and has_recurrence(row):
                 refreshed[existing['id']] = row['uid']
             continue
         changes = {k: row[k] for k in ("title", "description", "location", "start_utc", "end_utc", "tz", "time_kind", "all_day", "rrule", "exdates", "rdates",
                                         "status", "organizer", "attendees_json", "my_response", "etag", "raw_payload") if k in row}
+        if cal['provider'] in CALDAV_PROVIDERS:
+            changes.update({field: row[field] for field in ('href', 'uid', 'external_id') if row.get(field)})
         if existing.get("origin") == "external":
             changes["reminders_json"] = _imported_reminders(existing, row["reminders_json"], cal["provider"], bool((store.get_setting(rem.MODE_KEY) or {}).get(cal["id"])))
             changes["availability"] = row.get("availability") or existing.get("availability")
@@ -402,7 +489,7 @@ def _stage_feed(store, cal, rows, basis, awaiting, kind, next_cursor, connection
             continue
         links.observe_projection(store, existing, row)
         upserts += 1
-        if kind != "google_sync_token" and has_recurrence(row):
+        if whole_dav_resources and has_recurrence(row):
             refreshed[existing["id"]] = row["uid"]
         _queue_source_delta(store, existing, row, copy_commands, preserve_slots=[e['recurrence_id'] for e in dates])
         if kind == 'google_sync_token':
@@ -477,16 +564,20 @@ def _stage_feed(store, cal, rows, basis, awaiting, kind, next_cursor, connection
             payload.update({key: master_row.get(key) for key in ('link_group_id', 'is_primary', 'link_state')})
         status_enrichment = bool(exc and exc.get('etag') == row['etag'] and row.get('status') and exc.get('status') != row['status'])
         native_enrichment = bool(exc and row.get('raw_payload') and row['raw_payload'] != exc.get('raw_payload'))
-        changed = exc is None or exc.get("etag") != row["etag"] or exc.get('recurrence_id') != row['recurrence_id'] or ('time_kind' in row and exc.get('time_kind', '') != row['time_kind']) or status_enrichment or native_enrichment
+        response_enrichment = bool(exc and cal['provider'] in CALDAV_PROVIDERS and any(
+            field in row and exc.get(field) != row[field] for field in ('attendees_json', 'my_response')))
+        changed = exc is None or exc.get("etag") != row["etag"] or exc.get('recurrence_id') != row['recurrence_id'] or ('time_kind' in row and exc.get('time_kind', '') != row['time_kind']) or status_enrichment or native_enrichment or response_enrichment
         same_status = {'status': row['status']} if status_enrichment and row['status'] != 'cancelled' else {}
-        materially = exc is None or links.changed({**exc, **same_status}, row, provider_observation=True)
+        # A sparse cancellation supplies the status and slot, not the old occurrence's projected fields.
+        observed_content = {'status': 'cancelled'} if row.get('_sparse_cancel') else row
+        materially = exc is None or links.changed({**exc, **same_status}, observed_content, provider_observation=True)
         if exc is None:
             if kind == 'google_sync_token' and master_row.get('visibility') == 'hidden':
                 payload['visibility'] = 'hidden'   # only an explicit owner edit makes this newly seen day visible
             saved = store.insert_provider_exception(master_id, payload)
             if saved is None:
                 next_cursor = ''
-                continue   # the slot was taken by an owner write, or the series closed, since we looked: the next pass decides
+                continue   # The series closed, or a local row or unsettled rekey already claims the slot.
             observed_id = saved['id']
         elif changed:
             if exc.get("sync_state") in ("pending", "conflict", "pending_delete", "failed"):
@@ -496,7 +587,9 @@ def _stage_feed(store, cal, rows, basis, awaiting, kind, next_cursor, connection
                 continue   # our own write to this occurrence is in flight
             fields = {k: payload[k] for k in ("title", "description", "location", "start_utc", "end_utc", "status", "etag",
                                               "attendees_json", "my_response", "tz", "time_kind", "all_day", "recurrence_id", "raw_payload") if k in payload}
-            if row.get('status') == 'cancelled' and kind == 'google_sync_token':
+            if row.get('_sparse_cancel'):
+                fields = {'status': 'cancelled', 'etag': row['etag'], 'recurrence_id': row['recurrence_id']}
+            elif row.get('status') == 'cancelled' and kind == 'google_sync_token':
                 # The provider may give only the address of the cancelled slot.
                 fields = {'status': 'cancelled', 'etag': row.get('etag') or exc.get('etag') or '',
                           'raw_payload': _merged_native(exc, row), 'recurrence_id': row['recurrence_id']}
@@ -942,7 +1035,7 @@ def _stage_sync_copy_commands(view, basis, root, commands):
                 intent = view.get_intent(iid)
                 payload = json.loads(intent['payload_json'])
                 if previous:
-                    payload.setdefault('after_intent_id', previous)
+                    require_intent(payload, previous)
                     if payload.get('baseline'):
                         observed = ops._baseline_before(basis, view.get_event(intent['event_id']))
                         if observed and links.changed(observed, payload['baseline']):
