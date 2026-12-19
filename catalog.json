@@ -1,7 +1,7 @@
 {
   "description": "Official Ouroboros skills catalog.",
   "name": "OuroborosHub",
-  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/2330d78264505179864e40318c0fa75634e6ae05",
+  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/f1faf52ec770018ad21e5cd3c28a72686044ec8e",
   "schema_version": 1,
   "skills": [
     {
@@ -574,28 +574,28 @@
       "files": [
         {
           "path": "SKILL.md",
-          "sha256": "831ba3ccd534b932e792c4c4d88c85d9e47c04661317ce3914c17872c69d5a82",
-          "size": 71268
+          "sha256": "0cb524d0ea68273276a5b721d52782321bc230c88ce6cfb0764e06e960cdb3c1",
+          "size": 84317
         },
         {
           "path": "accounts.py",
-          "sha256": "76c2cd923cd9425a474c1f976a6944378fdf9449ba421c9f64dd8fa67c89cff0",
-          "size": 31408
+          "sha256": "7073ebffd83f5e43d89b1786b4ecc293482c5d6b5e4ed5a7bc8de0f94626fb1b",
+          "size": 31479
         },
         {
           "path": "conflicts.py",
-          "sha256": "0c91fbb22af4ed2bc493ec720b575f922f355e77d8d703edc563c3729b7aa046",
-          "size": 21215
+          "sha256": "0f930fbad7c6bc57f068786e8e7aad21f95821167fe94fd5285faccde803d8ff",
+          "size": 30583
         },
         {
           "path": "credentials.py",
-          "sha256": "5dd13f87cfc42e97ed9e16fbfef7cc4b3fec4106dab2d6720f3d003454e3909a",
-          "size": 5047
+          "sha256": "243349e625f8eec20ccfa2eb386c32c4ae7dc7927d0ab98ffd4a5dc638a6f5d1",
+          "size": 5253
         },
         {
           "path": "google_host.py",
-          "sha256": "adbc2dfa35fc7349957d5d3c489fd6a3907b6d03dc5861ec187b7b04c54e3e9a",
-          "size": 71142
+          "sha256": "7287ad15512e9a189da65b3c8ef1304523068373c167cbf774e77e62d1ba87bb",
+          "size": 71680
         },
         {
           "path": "host_sign_in.py",
@@ -614,48 +614,48 @@
         },
         {
           "path": "model.py",
-          "sha256": "73ed521e98e3cd58e4c1a3cdf2fcf536206deba99032ea7bd2434805f704faee",
-          "size": 32518
+          "sha256": "8bc831ddc0889e0862309dcf6f4be6698478c55116c9e28b3c18aa6b8876678b",
+          "size": 34745
         },
         {
           "path": "ops.py",
-          "sha256": "dec9bcedadf7bb44c8fc328488c820c101a4cd695d780ec8ccabea8210c7d371",
-          "size": 137841
+          "sha256": "f069c3f5ef315801b45923fe67ce01ff2c7c86044244d81a85db53fd5afaa232",
+          "size": 154338
         },
         {
           "path": "plugin.py",
-          "sha256": "2f2c541e676f365dae305300c42a9b8fb9c75f49d9692583260337c0c3afc66f",
-          "size": 17924
+          "sha256": "8865d9ecd12ed39928c1a88c86e4ba9d0f8b54ce59b26a9833c409d918e5accb",
+          "size": 20336
         },
         {
           "path": "providers.py",
-          "sha256": "58dbcc2f932bf70cbae992e08f235860ee9c59c315b60ee21fa83c9fd51a9020",
-          "size": 60923
+          "sha256": "c966f87563b7091d7e8a9189fcc01aa46ab843681a67cca40c0e06263597f31a",
+          "size": 68459
         },
         {
           "path": "providers_google.py",
-          "sha256": "7eff40dadd86d330d01669a2cafd228a63736d3098ee0a7eac42bec6304ab6fd",
-          "size": 51190
+          "sha256": "2d7182208b61c0b80ae382aa219ea03a8aff150548ec4b2942a950dd1211a271",
+          "size": 58296
         },
         {
           "path": "reminders.py",
-          "sha256": "3f457435bbbcbd810f232e2350a19aa8e3cf83bdcd187d76679fb250c49f4442",
-          "size": 26732
+          "sha256": "d9c5529c9d101d8ec6c25f5a92d5ec14c9130f164d5abac3327cfe25d031a641",
+          "size": 27078
         },
         {
           "path": "routes.py",
-          "sha256": "e8e2c3305b11ecf89d1ea6b1cd121098f6d7db726411c247df5c1b68cf50068f",
-          "size": 21337
+          "sha256": "c5c85e8893899950922a4c89a79b780dfaed7497f3b77628fcfaa2ac34e9e90d",
+          "size": 21469
         },
         {
           "path": "scripts/worker.py",
-          "sha256": "a19ca7f00873507abed6d012f828e26cac423eb028efb67a70bb102c28b089ce",
-          "size": 67463
+          "sha256": "83de9b02fbd0324446e7bedb0fe582c33372540ef5a79938ffe75200bb3b859d",
+          "size": 73324
         },
         {
           "path": "store.py",
-          "sha256": "848c0bb7b064b1b7b1adc90381c0187d8451d5a1037f54375b84204e2bb686fa",
-          "size": 94031
+          "sha256": "d2a555c2f6045db2ec1563dcbf4aa68657b564e8763bb0202660947b8ea38995",
+          "size": 104020
         },
         {
           "path": "tests/conftest.py",
@@ -689,8 +689,8 @@
         },
         {
           "path": "tests/test_calendar_atomic_replay.py",
-          "sha256": "fd898574fb3aa211fe2ba67beb3c0733d8925836163e3ecfd77ed0717dc357b9",
-          "size": 15490
+          "sha256": "bc086d02e436319b90d9a5180647dd9e02c0b35773d7f67bb5e31725a9c44953",
+          "size": 20049
         },
         {
           "path": "tests/test_calendar_availability.py",
@@ -759,8 +759,8 @@
         },
         {
           "path": "tests/test_calendar_reminder_queue.py",
-          "sha256": "0ba2ea6b6b0962636300167bbf88d5f9394aee812c9a22ab9309abe31d6169e7",
-          "size": 47801
+          "sha256": "1c9a4229ed0d19e9faffd83d992588aae31740159d62582f1c5652cc0c3b5d04",
+          "size": 47824
         },
         {
           "path": "tests/test_calendar_review.py",
@@ -819,8 +819,8 @@
         },
         {
           "path": "tests/test_calendar_state_contracts.py",
-          "sha256": "36229037e77d0e512e2e321b8e5fa01ba62751489aa99ca8502a03433a54f51e",
-          "size": 7558
+          "sha256": "8bc051ef0bb0d9ed4b02bca46464e05c52e7d6cf3513685dab713bded2467f75",
+          "size": 7594
         },
         {
           "path": "tests/test_calendar_temporal_roundtrip.py",
@@ -834,8 +834,8 @@
         },
         {
           "path": "tests/test_civil_recurrence_contract.py",
-          "sha256": "acc0c7f4d252ba94ced776fefb98f5ebbb8dd360002b329d0335bc295899923f",
-          "size": 7408
+          "sha256": "309008b5456a1ee02292f6303101fca94941554c5c7a9d022c4f8e63a6febbfc",
+          "size": 15277
         },
         {
           "path": "tests/test_clock_consumer_consistency.py",
@@ -849,8 +849,8 @@
         },
         {
           "path": "tests/test_effective_event_clock.py",
-          "sha256": "650f28a650a34c2ab4e404502f90241dfc9022ebd7ef5b4bec83e96c5e5d777e",
-          "size": 14289
+          "sha256": "338176080409751d91d8ca955feeb52b9557faf54745122d971a2d6f6d199e25",
+          "size": 15840
         },
         {
           "path": "tests/test_google_date_transitions.py",
@@ -879,8 +879,8 @@
         },
         {
           "path": "tests/test_linked_temporal_semantics.py",
-          "sha256": "4a54003168910eb3a1ec512743a643079727f1b198a563741bfdd3b3ae8d174e",
-          "size": 23816
+          "sha256": "6c88f963bac83acfbe353e3ebb6680c3f30854c6e8dcd4549666e9bad7eaf9dc",
+          "size": 76572
         },
         {
           "path": "tests/test_native_cache_materialization.py",
@@ -973,14 +973,39 @@
           "size": 10543
         },
         {
+          "path": "tests/test_work_caldav.py",
+          "sha256": "da7a1fb3f4af5147da67454f067e0fe0b43be8c02dbe2379ff8ff5547873a766",
+          "size": 20372
+        },
+        {
+          "path": "tests/test_work_source.py",
+          "sha256": "606ecff096aebd47d06dba11ece56536f14a9e47a4554179261220898316d4f7",
+          "size": 108936
+        },
+        {
           "path": "tools.py",
-          "sha256": "18d1463909ab6639fed474171cfcab326513fde102d9bd7ba6feb81414d08089",
-          "size": 62120
+          "sha256": "01f803a8a26a167c0caa8ec83ce3fd8ae0fc6df2b974467b6b481304888f77aa",
+          "size": 64201
         },
         {
           "path": "widget.js",
           "sha256": "8571a7b4aa1e1c0e04cfe7fcc5273dab745b7af8dd3e06f70375b7b8f89eed9d",
           "size": 116516
+        },
+        {
+          "path": "work_google.py",
+          "sha256": "d9705729cd57f2baa19b09109e4157b7a48f77b04661d128b9daa890c27fdcba",
+          "size": 2593
+        },
+        {
+          "path": "work_provider.py",
+          "sha256": "67ab75376f894ef1ffd4263d29879fe176b5874c04a61630b0a47192f98169cd",
+          "size": 8738
+        },
+        {
+          "path": "work_source.py",
+          "sha256": "74a1314220b44cdc40f5a1b648adde4fa003170c6173074dea662d92bd7f679d",
+          "size": 28054
         }
       ],
       "install_specs": [
@@ -991,8 +1016,8 @@
       "name": "calendar",
       "slug": "calendar",
       "type": "extension",
-      "version": "2.1.2",
-      "when_to_use": "Владелец говорит «что у меня сегодня / завтра / на неделе», «поставь / создай / забей встречу, обед, тренировку на 16», «найди окно на час», «перенеси … на 17», «отмени …», «напомни о …», «покажи мою занятость в рабочем календаре», «обычно я завтракаю в 6:30» (служебное событие-распорядок), «подключи Яндекс / Google»."
+      "version": "2.2.0",
+      "when_to_use": "Владелец говорит «что у меня сегодня / завтра / на неделе», «поставь / создай / забей встречу, обед, тренировку на 16», «найди окно на час», «перенеси … на 17», «отмени …», «напомни о …», «покажи мою занятость в рабочем календаре», «обычно я завтракаю в 6:30» (служебное событие-распорядок), «подключи Яндекс / Google», «подготовь меня перед этой встречей»."
     },
     {
       "description": "Opt-in check-in agreement. If you miss a check-in you promised, Ouroboros first tells you; only if you armed it may it then write once to one consenting contact.",
