@@ -24,7 +24,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from model import (
     AVAIL_BUSY, AVAIL_FREE, PROVIDER_GOOGLE, PROVIDER_LOCAL, PROVIDER_YANDEX, PROVIDER_CALDAV, account_id as make_account_id, calendar_id as make_calendar_id,
-    get_tz, tz_name as zone_name, iso_utc, now_utc, own_reminders, parse_stored, normalize_rrule_until, has_recurrence, event_status,
+    get_tz, tz_name as zone_name, iso_utc, now_utc, own_reminders, parse_stored, normalize_rrule_until, has_recurrence, event_status, calendar_address,
+    caldav_has_mail_addresses,
 )
 from ops import ProviderError, never_connected
 from xml.sax.saxutils import escape
@@ -76,9 +77,10 @@ def parse_yandex_accounts(raw: Any) -> Tuple[List[Dict[str, str]], str]:
 class Providers:
     """Resolve an adapter for an account id from the secrets both processes were given."""
 
-    def __init__(self, secrets: Dict[str, Any], state_dir: str, host: Any = None):
+    def __init__(self, secrets: Dict[str, Any], state_dir: str, host: Any = None, *, read_only_vault=False):
         self.secrets = dict(secrets or {})
         self.state_dir = state_dir
+        self.read_only_vault = read_only_vault
         self.yandex_accounts, self.yandex_error = parse_yandex_accounts(self.secrets.get("YANDEX_CALDAV_ACCOUNTS"))
         self._cache: Dict[str, Any] = {}
         self.errors: Dict[str, str] = {}   # account_id → why no adapter (wrong key, missing token…), for honest statuses
@@ -87,7 +89,9 @@ class Providers:
         self.google_host = {'host': host} if host is not None else None   # google_host's session: the Host Service client and store, on first use
         try:
             from credentials import load_tokens
-            self.saved_accounts = load_tokens(state_dir, str(self.secrets.get('CALENDAR_TOKEN_KEY') or ''))
+            passphrase = str(self.secrets.get('CALENDAR_TOKEN_KEY') or '')
+            self.saved_accounts = (load_tokens(state_dir, passphrase, create_key=False) if read_only_vault
+                                   else load_tokens(state_dir, passphrase))
         except ProviderError as exc:
             self.vault_error = exc.message
 
@@ -106,6 +110,7 @@ class Providers:
                 else:
                     adapter = CalDAVAdapter(saved['login'], saved['password'], saved['server_url'], account_id=account_id,
                                             home_url=saved.get('home_url'))
+                adapter.attendee_addresses = tuple(saved.get('attendee_addresses') or ())
             elif account_id.startswith(PROVIDER_YANDEX + ":"):
                 login = account_id.split(":", 1)[1]
                 for acc in self.yandex_accounts:
@@ -154,7 +159,7 @@ def _floating_start(component):
     return isinstance(value, datetime) and value.tzinfo is None and not getattr(component.get('DTSTART'), 'params', {}).get('TZID')
 
 
-def _dt_list(prop: Any, tz_hint=timezone.utc) -> List[str]:
+def _dt_list(prop: Any, tz_hint=timezone.utc, parse_errors=None) -> List[str]:
     """EXDATE/RDATE (single or list of vDDDLists) → sorted ISO-UTC strings; DATE values live in the event's zone (like DTSTART)."""
     items = prop if isinstance(prop, list) else [prop]
     out: List[str] = []
@@ -162,16 +167,21 @@ def _dt_list(prop: Any, tz_hint=timezone.utc) -> List[str]:
         if item is None:
             continue
         dts = getattr(item, "dts", None) or []
+        if not dts and parse_errors is not None:
+            parse_errors.append('calendar recurrence date list could not be read')
         for d in dts:
             value = getattr(d, "dt", None)
             if isinstance(value, datetime):
                 out.append(iso_utc(value if value.tzinfo else value.replace(tzinfo=tz_hint)))
             elif isinstance(value, date):
                 out.append(iso_utc(datetime.combine(value, datetime.min.time(), tzinfo=tz_hint)))
+            elif parse_errors is not None:
+                parse_errors.append('calendar recurrence date has an unsupported form')
     return sorted(set(out))
 
 
-def ics_to_rows(ics_text: str, calendar_id: str, href: str, etag: str, default_tz) -> List[Dict[str, Any]]:
+def ics_to_rows(ics_text: str, calendar_id: str, href: str, etag: str, default_tz, *, parse_errors=None,
+                allow_sparse_cancel=False, allow_sparse_master=False) -> List[Dict[str, Any]]:
     """One .ics resource → master row (+ exception rows with recurrence_id). Unknown fields ride in raw_payload."""
     icalendar = _ical()
     try:
@@ -184,10 +194,25 @@ def ics_to_rows(ics_text: str, calendar_id: str, href: str, etag: str, default_t
     for comp in cal.walk("VEVENT"):
         uid = str(comp.get("UID") or "")
         dtstart = comp.decoded("DTSTART", None)
+        rec_id = comp.decoded('RECURRENCE-ID', None)
+        status = str(comp.get('STATUS') or 'CONFIRMED').lower()
+        sparse = dtstart is None and uid and status == 'cancelled' and allow_sparse_cancel
+        start_prop = 'DTSTART'
+        if sparse:
+            if isinstance(rec_id, (date, datetime)):
+                dtstart, start_prop = rec_id, 'RECURRENCE-ID'
+            elif (allow_sparse_master and comp.get('RECURRENCE-ID') is None
+                  and not any(name == 'RECURRENCE-ID' for name, _ in comp.errors)):
+                dtstart = datetime(1970, 1, 1, tzinfo=timezone.utc)  # status-only master is never materialized
         if dtstart is None:
+            if parse_errors is not None:
+                parse_errors.append('VEVENT is missing DTSTART')
             continue
+        if not uid and parse_errors is not None:
+            parse_errors.append('VEVENT is missing UID')
         tz_hint = getattr(dtstart, "tzinfo", None) or default_tz
-        floating = _floating_start(comp)
+        start_tzid = str(getattr(comp.get(start_prop), 'params', {}).get('TZID') or '')
+        floating = isinstance(dtstart, datetime) and dtstart.tzinfo is None and not start_tzid
         start_utc, all_day = _as_utc(dtstart, tz_hint)
         dtend = comp.decoded("DTEND", None)
         if dtend is None:
@@ -199,8 +224,13 @@ def ics_to_rows(ics_text: str, calendar_id: str, href: str, etag: str, default_t
         end_utc, _ = _as_utc(dtend, tz_hint)
         tz_name = getattr(getattr(dtstart, "tzinfo", None), "key", "") or ""
         rrule = comp.get("RRULE")
+        if isinstance(rrule, list):
+            if parse_errors is not None:
+                parse_errors.append('calendar event contains more than one recurrence rule')
+            rrule = rrule[-1] if rrule else None
         rrule_text = rrule.to_ical().decode() if rrule is not None else ""
-        rec_id = comp.decoded("RECURRENCE-ID", None)
+        if parse_errors is not None and (comp.get('EXRULE') or getattr(comp.get('RECURRENCE-ID'), 'params', {}).get('RANGE')):
+            parse_errors.append('calendar recurrence contains an unsupported range or exclusion rule')
         rec_tz = getattr(rec_id, 'tzinfo', None) or default_tz
         rec_key = _as_utc(rec_id, rec_tz)[0] if rec_id is not None else ""
         attendees = []
@@ -214,15 +244,14 @@ def ics_to_rows(ics_text: str, calendar_id: str, href: str, etag: str, default_t
             trig = alarm.decoded("TRIGGER", None)
             if isinstance(trig, timedelta):
                 reminders.append(int(-trig.total_seconds() // 60))
-        status = str(comp.get("STATUS") or "CONFIRMED").lower()
         row = {
             "calendar_id": calendar_id, "uid": uid, "external_id": uid, "href": href, "etag": etag,
             "title": str(comp.get("SUMMARY") or ""), "description": str(comp.get("DESCRIPTION") or ""),
             "location": str(comp.get("LOCATION") or ""), "start_utc": start_utc, "end_utc": end_utc, "tz": tz_name or (zone_name(tz_hint) if all_day or floating else ""),
             "time_kind": "floating" if floating else "absolute",
-            "_start_tzid": str(getattr(comp.get('DTSTART'), 'params', {}).get('TZID') or ''),
-            "all_day": all_day, "rrule": rrule_text, "exdates": ",".join(_dt_list(comp.get("EXDATE"), tz_hint)) if comp.get("EXDATE") else "",
-            "rdates": ",".join(_dt_list(comp.get("RDATE"), tz_hint)) if comp.get("RDATE") else "",
+            "_start_tzid": start_tzid,
+            "all_day": all_day, "rrule": rrule_text, "exdates": ",".join(_dt_list(comp.get("EXDATE"), tz_hint, parse_errors)),
+            "rdates": ",".join(_dt_list(comp.get("RDATE"), tz_hint, parse_errors)),
             "recurrence_id": rec_key, "_recurrence_tz": zone_name(rec_tz),
             "status": event_status(status),
             "organizer": organizer, "attendees_json": json.dumps(attendees, ensure_ascii=False),
@@ -231,11 +260,18 @@ def ics_to_rows(ics_text: str, calendar_id: str, href: str, etag: str, default_t
             "sync_state": "synced", "raw_payload": ics_text if rec_key == "" else "",
         }
         if rec_key:
+            if sparse:
+                row['_sparse_cancel'] = True
             exceptions.append(row)
         else:
+            if master is not None and parse_errors is not None:
+                parse_errors.append('resource contains more than one master VEVENT')
             master = row
     if master is not None:
         rows.append(master)
+    if parse_errors is not None and any(row.get('_sparse_cancel') and (not master or row['uid'] != master['uid'])
+                                        for row in exceptions):
+        parse_errors.append('sparse CalDAV cancellation has no matching master in its resource')
     rows.extend(exceptions)
     return rows
 
@@ -557,6 +593,8 @@ class CalDAVAdapter:
 
     def __init__(self, login: str, app_password: str, server_url: str, *, account_id: str = '', home_url: str = ''):
         self.login = login.strip()
+        self.attendee_addresses = ()  # Principal addresses from authenticated CalDAV discovery, when supplied.
+        self._attendee_lookup = None  # One attempt per adapter (one worker pass or work read).
         self.parse_errors: List[str] = []   # resources the last fetch could not parse (surfaced in sync status)
         parsed = urllib.parse.urlsplit(server_url)
         if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
@@ -586,23 +624,68 @@ class CalDAVAdapter:
         self._sent = False
 
     def _discover_home(self):
+        self.attendee_addresses = self._discover_principal()
+        self._discovered = True
+
+    def read_attendee_addresses(self):
+        """Read the authenticated principal without changing the configured calendar home."""
+        if self._attendee_lookup is None:
+            self._attendee_lookup = self._discover_principal(addresses_only=True)
+        return self._attendee_lookup
+
+    def _discover_principal(self, *, addresses_only=False):
         body = ('<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">'
-                '<d:prop><d:current-user-principal/><c:calendar-home-set/></d:prop></d:propfind>')
+                '<d:prop><d:current-user-principal/><c:calendar-home-set/><c:calendar-user-address-set/></d:prop></d:propfind>')
         address = self.server_url
-        for _ in range(2):  # RFC discovery: current principal, then its calendar home
-            _, _, text = self._request('PROPFIND', address, body, {'Depth': '0', 'Content-Type': 'application/xml; charset=utf-8'})
-            root = self._xml(text, 'PROPFIND')
-            home = root.find('.//c:calendar-home-set/d:href', NS)
+        found_home = followed = False
+        home_fallback = addresses_only and self.home.rstrip('/') != address.rstrip('/')
+        addresses = ()
+        while True:  # depth zero at the configured endpoint, optionally its saved home, then one principal
+            try:
+                _, _, text = self._request('PROPFIND', address, body, {'Depth': '0', 'Content-Type': 'application/xml; charset=utf-8'})
+                root = self._xml(text, 'PROPFIND')
+            except ProviderError as exc:
+                if not found_home and not addresses_only:
+                    raise
+                if home_fallback and not followed and exc.kind in ('forbidden', 'not_found', 'unsupported'):
+                    address, home_fallback = self.home, False
+                    continue
+                break  # Addresses are optional once a calendar home is known.
+            home = None if addresses_only else root.find('.//c:calendar-home-set/d:href', NS)
             if home is not None and home.text:
                 self.home = urllib.parse.urljoin(address, home.text)
                 self._check_address(self.home)
-                break
-            principal = root.find('.//d:current-user-principal/d:href', NS)
-            if principal is None or not principal.text:
-                break  # an explicit collection/home URL needs no principal indirection
-            address = urllib.parse.urljoin(address, principal.text)
-            self._check_address(address)
-        self._discovered = True
+                found_home = True
+            responses = root.findall('d:response', NS)
+            props = []
+            if len(responses) == 1 and not self._failed_status(responses[0].findtext('d:status', namespaces=NS)):
+                props = [p for stat in responses[0].findall('d:propstat', NS)
+                         if not self._failed_status(stat.findtext('d:status', namespaces=NS))
+                         for p in stat.findall('d:prop', NS)]
+            observed = {calendar_address(node.text) for prop in props
+                        for node in prop.findall('c:calendar-user-address-set/d:href', NS)} - {''}
+            if observed:
+                addresses = tuple(sorted(observed))  # A successful principal set supersedes the earlier endpoint's set.
+            if addresses_only:
+                principal = next((node.text for prop in props for node in prop.findall('d:current-user-principal/d:href', NS)
+                                  if node.text), None)
+            else:
+                principal = root.findtext('.//d:current-user-principal/d:href', namespaces=NS)
+            target = urllib.parse.urljoin(address, principal) if principal else address
+            if not followed and target.rstrip('/') != address.rstrip('/'):
+                try:
+                    self._check_address(target)
+                except ProviderError:
+                    if not found_home and not addresses_only:
+                        raise
+                    break
+                address, followed = target, True
+                continue
+            if home_fallback and not followed and not caldav_has_mail_addresses(addresses):
+                address, home_fallback = self.home, False
+                continue
+            break
+        return addresses
 
     # transport
     def _request(self, method: str, url: str, body: Optional[str] = None, headers: Optional[Dict[str, str]] = None) -> Tuple[int, Dict[str, str], str]:
@@ -655,6 +738,11 @@ class CalDAVAdapter:
         except ET.ParseError:
             raise ProviderError("parse", f"не удалось разобрать ответ {what} от CalDAV")
 
+    @staticmethod
+    def _failed_status(value):
+        parts = (value or '').split()
+        return bool(value and not (len(parts) >= 2 and parts[1].startswith('2')))
+
     # calendars
     def list_calendars(self) -> List[Dict[str, Any]]:
         if not self._discovered:
@@ -673,10 +761,15 @@ class CalDAVAdapter:
                 continue
             collection = href.rstrip("/").rsplit("/", 1)[-1] or href
             display, description, ctag, privs_seen, can_write = "", "", "", False, False
-            for p in props:
+            for propstat in resp.findall('d:propstat', NS):
+                p = propstat.find('d:prop', NS)
+                if p is None:
+                    continue
                 display = (p.findtext("d:displayname", default="", namespaces=NS) or display).strip()
                 description = p.findtext('c:calendar-description', default='', namespaces=NS) or description
-                ctag = (p.findtext("cs:getctag", default="", namespaces=NS) or ctag).strip()
+                if not (self._failed_status(resp.findtext('d:status', namespaces=NS))
+                        or self._failed_status(propstat.findtext('d:status', namespaces=NS))):
+                    ctag = (p.findtext("cs:getctag", default="", namespaces=NS) or ctag).strip()
                 privs = p.find("d:current-user-privilege-set", NS)
                 if privs is not None and len(list(privs)):
                     privs_seen = True
@@ -760,7 +853,7 @@ class CalDAVAdapter:
         raise ProviderError('unsupported', 'Отзыв доступа по email: сайт CalDAV-провайдера')
 
     # events
-    def fetch(self, calendar: Dict[str, Any], cursor: str = "", tz=None) -> Tuple[List[Dict[str, Any]], str, str, List[str]]:
+    def fetch(self, calendar: Dict[str, Any], cursor: str = "", tz=None) -> Tuple[List[Dict[str, Any]], Optional[str], str, List[str]]:
         """Window read (calendar-query). Returns (rows, cursor, cursor_kind, hrefs_seen)."""
         tz = tz or timezone.utc
         start, end = sync_window()
@@ -772,24 +865,48 @@ class CalDAVAdapter:
         root = self._xml(text, "REPORT")
         rows: List[Dict[str, Any]] = []
         hrefs: List[str] = []
+        complete_hrefs, incomplete_hrefs = set(), set()
+        self.complete_report_hrefs = set()
         self.parse_errors = []
+        if root.tag != '{DAV:}multistatus':
+            raise ProviderError('parse', 'Calendar REPORT is not a DAV multistatus response')
         for resp in root.findall("d:response", NS):
             href = (resp.findtext("d:href", default="", namespaces=NS) or "").strip()
+            full = urllib.parse.urljoin(self.home, href)
             etag, data = "", ""
-            for p in resp.findall("d:propstat/d:prop", NS):
+            if self._failed_status(resp.findtext('d:status', namespaces=NS)):
+                self.parse_errors.append('calendar-query has an unsuccessful resource response')
+                incomplete_hrefs.add(full)
+                continue
+            for propstat in resp.findall('d:propstat', NS):
+                p = propstat.find('d:prop', NS)
+                if p is None or self._failed_status(propstat.findtext('d:status', namespaces=NS)):
+                    continue
                 etag = (p.findtext("d:getetag", default="", namespaces=NS) or etag).strip()
                 data = p.findtext("c:calendar-data", default="", namespaces=NS) or data
-            if not data:
+            if not data or not href:
+                if not href or full.rstrip('/') != calendar['href'].rstrip('/'):
+                    self.parse_errors.append('calendar-query response is missing its resource address or calendar-data')
+                    incomplete_hrefs.add(full)
                 continue
-            full = urllib.parse.urljoin(self.home, href)
             hrefs.append(full)
+            previous_errors = len(self.parse_errors)
+            if not etag:
+                self.parse_errors.append('calendar-query returned an event without its resource version')
             try:
-                rows.extend(ics_to_rows(data, calendar["id"], full, etag, tz))
-            except ProviderError as exc:
-                self.parse_errors.append(f"{full.rsplit('/', 1)[-1]}: {exc.message}")
-                continue
-        # cursor = ctag when the server exposes it; the window itself is the fallback cursor kind.
-        return rows, "", "window", hrefs
+                decoded = ics_to_rows(data, calendar["id"], full, etag, tz, parse_errors=self.parse_errors, allow_sparse_cancel=True)
+                if not decoded:
+                    self.parse_errors.append('calendar-query returned no readable event for a resource')
+                rows.extend(decoded)
+            except (ProviderError, ValueError, TypeError, AttributeError, OverflowError):
+                self.parse_errors.append('calendar-query returned an unreadable event resource')
+            if len(self.parse_errors) == previous_errors:
+                complete_hrefs.add(full)
+            else:
+                incomplete_hrefs.add(full)
+        self.complete_report_hrefs = complete_hrefs - incomplete_hrefs
+        # A partial multistatus may be retried even when the server keeps the new ctag.
+        return rows, None if self.parse_errors else '', 'window', hrefs
 
     def get(self, href: str) -> Tuple[str, str]:
         _, headers, text = self._request("GET", href)
@@ -944,9 +1061,11 @@ class CalDAVAdapter:
                 hit = True
         if not hit:
             raise ProviderError("unsupported", "среди участников события нет этого аккаунта — ответить нечем")
-        return self.update(calendar, {**event, **current['event'], 'master_id': event.get('master_id') or '',
-                                      'attendees_json': json.dumps(attendees, ensure_ascii=False)}, expected,
-                           {**payload, 'changes': {'my_response': response}, '_rsvp': {'email': self.login, 'response': response}})
+        observed_attendees = json.dumps(attendees, ensure_ascii=False)
+        return {**self.update(calendar, {**event, **current['event'], 'master_id': event.get('master_id') or '',
+                                        'attendees_json': observed_attendees}, expected,
+                              {**payload, 'changes': {'my_response': response}, '_rsvp': {'email': self.login, 'response': response}}),
+                '_rsvp_attendees': observed_attendees}
 
     def _write_exception(self, event: Dict[str, Any], payload: Dict[str, Any], expected_etag: str = '') -> Dict[str, Any]:
         """One changed/cancelled date of a series lives INSIDE the master's .ics: cancelled → EXDATE on the master,
@@ -977,43 +1096,31 @@ class CalDAVAdapter:
         rec_local = rec.astimezone(slot_tz)
         slot_date = isinstance(master_start, date) and not isinstance(master_start, datetime)
         slot_floating = _floating_start(master)
-        keys = {iso_utc(rec)}
-        prev = parse_stored((payload or {}).get("previous_recurrence_id"))
-        if prev is not None:
-            keys.add(iso_utc(prev))   # the series moved: the old slot of this occurrence goes away
+        new_key = iso_utc(rec)
+        prev = parse_stored(payload.get("previous_recurrence_id"))
+        old_key = iso_utc(prev) if prev is not None else new_key
         alarm_source = master
         temporal_source = None
         changed_fields = set(payload['changes']) if isinstance(payload.get('changes'), dict) and not payload.get('_revive_cancelled') else None
         for comp in list(cal.walk("VEVENT")):
             rid = comp.decoded("RECURRENCE-ID", None)
-            if rid is not None and _as_utc(rid, slot_tz)[0] in keys:
+            if rid is None:
+                continue
+            key = _as_utc(rid, slot_tz)[0]
+            if key == old_key:
                 alarm_source = comp
                 temporal_source = comp
                 cal.subcomponents.remove(comp)
+            elif key == new_key:
+                raise ProviderError('conflict', 'у новой даты уже есть отдельное исключение CalDAV; запись не отправлена')
         if str(event.get("status") or "") == "cancelled":
-            existing = master.get("EXDATE")
-            dates = _dt_list(existing, slot_tz) if existing is not None else []
-            if "EXDATE" in master:
-                del master["EXDATE"]
-            all_dates = sorted(set(dates + [iso_utc(rec)]))
-            if slot_date:
-                master.add("EXDATE", [parse_stored(d).astimezone(slot_tz).date() for d in all_dates])
-                master["EXDATE"].params["VALUE"] = "DATE"
-            else:
-                master.add("EXDATE", [parse_stored(d).astimezone(slot_tz).replace(tzinfo=None) if slot_floating else parse_stored(d).astimezone(slot_tz) for d in all_dates])
+            if prev is None:
+                self._set_exception_exdates(master, slot_tz, slot_date, slot_floating, add=new_key)
         else:
-            existing = master.get("EXDATE")
-            if existing is not None:
-                # A date written back as a live override is no longer excluded (a cancelled date given back).
-                dates = [d for d in _dt_list(existing, slot_tz) if d not in keys]
-                if len(dates) != len(_dt_list(existing, slot_tz)):
-                    del master["EXDATE"]
-                    if dates and slot_date:
-                        master.add("EXDATE", [parse_stored(d).astimezone(slot_tz).date() for d in dates])
-                        master["EXDATE"].params["VALUE"] = "DATE"
-                    elif dates:
-                        master.add("EXDATE", [parse_stored(d).astimezone(slot_tz).replace(tzinfo=None) if slot_floating
-                                              else parse_stored(d).astimezone(slot_tz) for d in dates])
+            # The predecessor master PUT already wrote the final EXDATE set for a move.
+            # An old RECURRENCE-ID may now be another date's authoritative exclusion.
+            if prev is None:
+                self._set_exception_exdates(master, slot_tz, slot_date, slot_floating, remove=new_key)
             retained = ''
             if temporal_source is not None:
                 retained_calendar = icalendar.Calendar()
@@ -1039,9 +1146,26 @@ class CalDAVAdapter:
         headers = {"Content-Type": "text/calendar; charset=utf-8"}
         headers["If-Match"] = cached
         sent = cal.to_ical().decode("utf-8")
+        pin_input = payload.get('_pin_caldav_rekey_input')
+        if old_key != new_key and pin_input is not None and not pin_input(text):
+            raise ProviderError('retry', 'попытка переноса больше не владеет записью; PUT не отправлен', unsent=True)
         _, resp_headers, _ = self._request("PUT", href, sent, headers)
         new_etag = self._write_version(href, sent, resp_headers)
         return {"etag": new_etag, "external_id": str(event.get("uid") or ""), "href": href, "master_etag": new_etag, '_native_payload': sent}
+
+    @staticmethod
+    def _set_exception_exdates(master, zone, is_date, floating, *, add='', remove=''):
+        existing = master.get('EXDATE')
+        old = set(_dt_list(existing, zone)) if existing is not None else set()
+        desired = (old - {remove}) | ({add} if add else set())
+        if desired == old:
+            return
+        master.pop('EXDATE', None)
+        if desired:
+            dates = [parse_stored(d).astimezone(zone) for d in sorted(desired)]
+            master.add('EXDATE', [d.date() if is_date else d.replace(tzinfo=None) if floating else d for d in dates])
+            if is_date:
+                master['EXDATE'].params['VALUE'] = 'DATE'
 
 
 class YandexAdapter(CalDAVAdapter):

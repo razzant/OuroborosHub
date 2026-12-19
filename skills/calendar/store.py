@@ -12,12 +12,13 @@ import json
 import os
 import shutil
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Union
 
 from model import (
-    DEFAULT_LOCAL_CALENDAR_ID, DEFAULT_LOCAL_CALENDAR_NAME, INTENT_DONE, INTENT_PENDING, LOCAL_ACCOUNT_ID, PROVIDER_LOCAL, CALDAV_PROVIDERS, has_recurrence, iso_utc, new_id, now_utc, parse_stored,
+    DEFAULT_LOCAL_CALENDAR_ID, DEFAULT_LOCAL_CALENDAR_NAME, INTENT_DONE, INTENT_PENDING, LOCAL_ACCOUNT_ID, PROVIDER_LOCAL, CALDAV_PROVIDERS, DAV_REPLACED, has_recurrence, iso_utc, new_id, now_utc, parse_stored,
 )
 
 SCHEMA_VERSION = 1
@@ -87,6 +88,32 @@ def _ts() -> str:
     return iso_utc(now_utc())
 
 
+def require_intent(payload, predecessor):
+    """Keep a second prerequisite without replacing the first (e.g. a pending birth)."""
+    first = payload.setdefault('after_intent_id', predecessor)
+    if first != predecessor and predecessor not in payload.get('prior_intent_ids', []):
+        payload['prior_intent_ids'] = [*payload.get('prior_intent_ids', []), predecessor]
+
+
+def moves_occurrence_address(payload):
+    desired = payload.get('desired') or {}
+    if desired.get('master_id'):
+        old = payload.get('previous_recurrence_id')
+        return bool(payload.get('relocated_from_master') or old and old != desired.get('recurrence_id'))
+    return any(row['id'] == desired.get('id') and has_recurrence(row) and row['start_utc'] != desired.get('start_utc')
+               for row in payload.get('restore_rows', []))
+
+
+def depends_on_caldav_address(payload, predecessor):
+    desired = payload.get('desired') or {}
+    resource = payload.get('resource_id')
+    if not desired.get('master_id') or resource != desired['master_id'] or resource != predecessor.get('resource_id'):
+        return False
+    before = predecessor.get('desired') or {}
+    return moves_occurrence_address(predecessor) and (not before.get('master_id') or
+            desired['recurrence_id'] in (before.get('recurrence_id'), predecessor.get('previous_recurrence_id')))
+
+
 class Store:
     def __init__(self, state_dir: str):
         os.makedirs(state_dir, exist_ok=True)
@@ -148,6 +175,19 @@ class Store:
             local = object.__new__(Store)
             local.state_dir, local.path = self.state_dir, self.path
             local._transaction_connection = c
+            yield local
+
+    @classmethod
+    @contextmanager
+    def read_cache(cls, state_dir):
+        """A tool probe reads the existing cache without bootstrapping/migrating it."""
+        path = Path(state_dir).absolute() / DB_FILENAME
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5, isolation_level=None)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute('BEGIN')
+            local = object.__new__(cls)
+            local.state_dir, local.path = state_dir, str(path)
+            local._transaction_connection = conn
             yield local
 
     def _init(self) -> None:
@@ -467,6 +507,37 @@ class Store:
         last = c.execute("SELECT state FROM intents WHERE event_id=? ORDER BY rowid DESC LIMIT 1", (event_id,)).fetchone()
         return bool(last and last[0] == "failed")
 
+    def unsettled_work_events(self, rows):
+        """Check selected work slots and their masters, including older uncertain intents."""
+        if any(row['sync_state'] in ('pending', 'pending_delete', 'conflict', 'failed') for row in rows):
+            return True
+        ids = sorted({row['id'] for row in rows})
+        with self._conn() as c:
+            for offset in range(0, len(ids), 500):
+                batch = ids[offset:offset + 500]
+                values = ','.join('(?)' for _ in batch)
+                if c.execute(f"WITH selected(id) AS (VALUES {values}) SELECT 1 FROM selected s WHERE"
+                             " EXISTS (SELECT 1 FROM intents i WHERE i.event_id=s.id AND i.state IN ('pending','conflict','uncertain'))"
+                             " OR (SELECT state FROM intents i WHERE i.event_id=s.id ORDER BY rowid DESC LIMIT 1)='failed' LIMIT 1",
+                             batch).fetchone():
+                    return True
+        return False
+
+    def confirmed_delete(self, event_id):
+        with self._conn() as c:
+            row = c.execute("SELECT kind,state FROM intents WHERE event_id=? AND state!='resolved' ORDER BY rowid DESC LIMIT 1",
+                            (event_id,)).fetchone()
+        return row is not None and row['kind'] == 'delete' and row['state'] == INTENT_DONE
+
+    def dates_left_by_series(self, master):
+        """Live standalones at the former Google series' provider address."""
+        with self._conn() as c:
+            rows = c.execute("SELECT * FROM events WHERE calendar_id=? AND master_id='' AND recurrence_id!=''"
+                             " AND deleted_at IS NULL AND status!='cancelled' AND (kept_master=? OR"
+                             " (CASE WHEN json_valid(raw_payload) THEN json_extract(raw_payload,'$.recurringEventId') END)=?)",
+                             (master['calendar_id'], master['id'], master['external_id'])).fetchall()
+        return [dict(row) for row in rows]
+
     @staticmethod
     def _series_closed(c: sqlite3.Connection, master_id: str) -> bool:
         """The series a stored override belongs to is gone, deleted, or being deleted by the owner."""
@@ -585,15 +656,21 @@ class Store:
                 return "unsettled"
         return ""
 
-    def retire_provider_absent(self, event_id: str, observed: Optional[Dict[str, Any]] = None) -> bool:
+    def retire_provider_absent(self, event_id: str, observed: Optional[Dict[str, Any]] = None, *, replaced=False) -> bool:
         """Provider confirmed this resource gone: soft-delete the row and its overrides unless an owner write is unsettled."""
         with self.transaction() as tx:
             if tx.provider_absence_blocker(event_id, observed):
                 return False
             ts = _ts()
             with tx._conn() as c:
-                c.execute("UPDATE events SET deleted_at=?, updated_at=? WHERE (id=? OR master_id=?) AND deleted_at IS NULL",
-                          (ts, ts, event_id, event_id))
+                if replaced and c.execute("SELECT 1 FROM intents WHERE state='uncertain' AND event_id IN"
+                                          " (SELECT id FROM events WHERE id=? OR master_id=?) LIMIT 1",
+                                          (event_id, event_id)).fetchone():
+                    return False
+                c.execute("UPDATE events SET deleted_at=?, updated_at=?, sync_state=CASE WHEN ? THEN ? ELSE sync_state END"
+                          " WHERE (id=? OR master_id=?) AND deleted_at IS NULL", (ts, ts, replaced, DAV_REPLACED, event_id, event_id))
+            if replaced:
+                tx.drop_reminders_for(event_id)
         return True
 
     def retire_synced_exception(self, exception_id: str, observed=None) -> bool:
@@ -609,18 +686,31 @@ class Store:
         return True
 
     def insert_provider_exception(self, master_id: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """Import one provider override exactly once, only into an open series; None when the slot is taken or the series closed.
+        """Import one provider override exactly once; None when the slot is taken or reserved, or the series closed.
 
         The one-row-per-slot and series-open checks run in the transaction that inserts, so an owner command or another
         pass that committed first wins instead of leaving a twin or an orphan."""
         slot = str(payload.get("recurrence_id") or "")
         with self.transaction() as tx:
             with tx._conn() as c:
-                master = c.execute('SELECT sync_state FROM events WHERE id=?', (master_id,)).fetchone()
+                master = c.execute('SELECT e.sync_state, cal.provider FROM events e '
+                                   'JOIN calendars cal ON cal.id=e.calendar_id WHERE e.id=?', (master_id,)).fetchone()
                 if (not slot or master is None or self._unsettled_owner_write(c, master_id, master['sync_state'])
                         or self._series_closed(c, master_id)
                         or c.execute("SELECT 1 FROM events WHERE master_id=? AND recurrence_id=? AND deleted_at IS NULL LIMIT 1",
                                      (master_id, slot)).fetchone()):
+                    return None
+                # The staged row already owns this old address until its rekey
+                # settles. A REPORT must not give it a second local ID meanwhile.
+                if master['provider'] in CALDAV_PROVIDERS and c.execute(
+                        "SELECT 1 FROM events e JOIN intents i ON i.event_id=e.id "
+                        "WHERE e.master_id=? AND e.deleted_at IS NULL AND i.kind='update' "
+                        "AND i.state IN ('pending','conflict','failed','uncertain') "
+                        "AND json_extract(i.payload_json,'$.previous_recurrence_id')=? "
+                        "AND json_extract(i.payload_json,'$.desired.master_id')=e.master_id "
+                        "AND json_extract(i.payload_json,'$.desired.recurrence_id') NOT IN ('', ?) "
+                        "AND COALESCE(json_extract(i.payload_json,'$.relocated_from_master'),'')='' LIMIT 1",
+                        (master_id, slot, slot)).fetchone():
                     return None
             return tx.insert_event({**payload, "master_id": master_id})
 
@@ -765,9 +855,22 @@ class Store:
             rows = c.execute(sql, args).fetchall()
         return [dict(r) for r in rows]
 
-    def exceptions_for(self, master_id: str) -> List[Dict[str, Any]]:
+    def exceptions_for(self, master_id: str, *, slots=(), window=None, prior_window=None) -> List[Dict[str, Any]]:
+        sql = 'SELECT * FROM events WHERE master_id=? AND deleted_at IS NULL'
+        args = [master_id]
+        if slots:
+            sql += ' AND recurrence_id IN (' + ','.join('?' for _ in slots) + ')'
+            args.extend(slots)
+        elif window:
+            # Include overrides moved into the window and those moved outside it that replace an in-range slot.
+            sql += ' AND (recurrence_id BETWEEN ? AND ? OR start_utc BETWEEN ? AND ?'
+            args.extend((*window, *window))
+            if prior_window:
+                sql += ' OR recurrence_id BETWEEN ? AND ?'
+                args.extend(prior_window)
+            sql += ')'
         with self._conn() as c:
-            rows = c.execute("SELECT * FROM events WHERE master_id=? AND deleted_at IS NULL ORDER BY recurrence_id", (master_id,)).fetchall()
+            rows = c.execute(sql + ' ORDER BY recurrence_id', args).fetchall()
         return [dict(r) for r in rows]
 
     def find_by_external(self, calendar_id: str, external_id: str = "", href: str = "", uid: str = "") -> Optional[Dict[str, Any]]:
@@ -777,7 +880,11 @@ class Store:
                 if row:
                     return dict(row)
             if href:
-                row = c.execute("SELECT * FROM events WHERE calendar_id=? AND href=? AND master_id='' LIMIT 1", (calendar_id, href)).fetchone()
+                # A resource address can be reused by another event. A known
+                # CalDAV UID continues to own the existing Calendar ID.
+                row = c.execute("SELECT * FROM events WHERE calendar_id=? AND href=? AND master_id=''"
+                                " AND (?='' OR uid='' OR uid=?) ORDER BY deleted_at IS NOT NULL LIMIT 1",
+                                (calendar_id, href, uid, uid)).fetchone()
                 if row:
                     return dict(row)
             if uid:
@@ -798,7 +905,8 @@ class Store:
                              + ','.join('?' for _ in external_ids) + ')', (calendar_id, *external_ids)).fetchall()
         return [dict(row) for row in rows]
 
-    def held_instances(self, calendar_id: Optional[Union[str, Sequence[str]]] = None, include_removed=False) -> List[Dict[str, Any]]:
+    def held_instances(self, calendar_id: Optional[Union[str, Sequence[str]]] = None, include_removed=False,
+                       *, selected_series=None, slot_window=None, effective_window=None) -> List[Dict[str, Any]]:
         """Records of Google instances whose series this calendar did not hold when they were read (all calendars
         when ``calendar_id`` is None).
 
@@ -819,6 +927,26 @@ class Store:
             clauses.append("(deleted_at IS NULL OR kept_master='')")
         elif not include_removed:
             clauses.append("deleted_at IS NULL")
+        if slot_window:
+            bound = 'recurrence_id BETWEEN ? AND ?'
+            args.extend(slot_window)
+            if effective_window:
+                bound += ' OR start_utc BETWEEN ? AND ?'
+                args.extend(effective_window)
+            clauses.append('(' + bound + ')')
+        if selected_series is not None:
+            if not selected_series:
+                return []
+            ids = [row['id'] for row in selected_series]
+            external_ids = sorted({row['external_id'] for row in selected_series if row['external_id']})
+            match = 'kept_master IN (' + ','.join('?' for _ in ids) + ')'
+            args.extend(ids)
+            if external_ids:
+                match += (" OR (kept_master='' AND CASE WHEN json_valid(raw_payload) THEN"
+                          " json_extract(raw_payload,'$.recurringEventId') END IN ("
+                          + ','.join('?' for _ in external_ids) + '))')
+                args.extend(external_ids)
+            clauses.append('(' + match + ')')
         with self._conn() as c:
             rows = c.execute("SELECT * FROM events WHERE " + " AND ".join(clauses), args).fetchall()
         return [dict(r) for r in rows]
@@ -1054,6 +1182,19 @@ class Store:
                           (etag, row['payload_json'], row['id']))
             return row
 
+    def pin_caldav_rekey_input(self, leased, digest):
+        """Freeze this attempt's pre-PUT resource, independently of the event cache."""
+        with self.transaction() as local:
+            row = local.current_leased_intent(leased)
+            if row is None or self.unknown_delivery(row):
+                return False
+            payload = json.loads(row['payload_json'])
+            payload['caldav_rekey_input'] = digest
+            with local._conn() as c:
+                c.execute('UPDATE intents SET payload_json=? WHERE id=?',
+                          (json.dumps(payload, ensure_ascii=False), row['id']))
+        return True
+
     def acknowledge_write(self, intent, event, result, expected, shared_resource=False, delete=False):
         """Commit identity, matching successor versions and DONE from one own ACK."""
         with self.transaction() as local:
@@ -1083,6 +1224,15 @@ class Store:
                               (etag, intent['id'], intent['calendar_id'], expected, resource_id))
                     c.execute('UPDATE events SET etag=? WHERE id=?', (etag, resource_id))
                 fields = {k: result[k] for k in ('external_id','href','etag') if result.get(k)}
+                if current['kind'] == 'rsvp' and result.get('_rsvp_attendees') is not None:
+                    people = c.execute('SELECT attendees_json, my_response FROM events WHERE id=?', (event['id'],)).fetchone()
+                    newer_reply = c.execute("SELECT 1 FROM intents WHERE event_id=? AND kind='rsvp' "
+                                            "AND state IN ('pending','conflict','uncertain') "
+                                            "AND rowid>(SELECT rowid FROM intents WHERE id=?) LIMIT 1",
+                                            (event['id'], intent['id'])).fetchone()
+                    desired = payload.get('desired') or {}
+                    if people and not newer_reply and tuple(people) == (desired.get('attendees_json'), payload.get('response')):
+                        fields['attendees_json'] = result['_rsvp_attendees']
                 fields['sync_state'] = 'synced'
                 local.update_event(event['id'], fields)
                 local.settle_intent(intent['id'], INTENT_DONE, {'ok': True, 'etag': etag, **({'native_cache': True} if cached else {})})
@@ -1120,6 +1270,16 @@ class Store:
                 return None
         return {**source, 'provider': calendar.get('provider')}
 
+    def _require_caldav_address(self, c, calendar_id, payload, op_id):
+        """A subsequent command at a moved or vacated slot needs a provider-confirmed address."""
+        for row in c.execute("SELECT id, payload_json FROM intents WHERE calendar_id=? AND kind='update'"
+                             " AND state IN ('pending','uncertain','conflict','failed')"
+                             " AND json_extract(payload_json,'$.resource_id')=? ORDER BY rowid",
+                             (calendar_id, payload['resource_id'])):
+            earlier = json.loads(row['payload_json'])
+            if (not op_id or op_id != earlier.get('op_id')) and depends_on_caldav_address(payload, earlier):
+                require_intent(payload, row['id'])
+
     def add_intent(self, kind: str, account_id: str, calendar_id: str, event_id: str, payload: Dict[str, Any],
                    scope: str = "this", expected_etag: str = "", op_id: str = "", intent_id: str = '') -> Dict[str, Any]:
         ts = now_utc().isoformat(timespec="microseconds")   # intents of one call must order strictly (dependents wait for earlier writes)
@@ -1136,11 +1296,13 @@ class Store:
                 if e.get('status') == 'cancelled'})
         payload['resource_id'] = ((event.get('master_id') or event_id)
                                   if calendar.get('provider') in CALDAV_PROVIDERS else event_id)
-        row = {"id": intent_id or new_id("int"), "kind": kind, "account_id": account_id, "calendar_id": calendar_id, "event_id": event_id,
-               "scope": scope, "payload_json": json.dumps(payload, ensure_ascii=False, default=str), "expected_etag": expected_etag or "",
-               "state": INTENT_PENDING, "attempts": 0, "next_attempt_at": ts, "lease_until": None, "lease_owner": "",
-               "result_json": "{}", "created_at": ts, "updated_at": ts}
         with self._conn() as c:
+            if calendar.get('provider') in CALDAV_PROVIDERS and event.get('master_id'):
+                self._require_caldav_address(c, calendar_id, payload, op_id)
+            row = {"id": intent_id or new_id("int"), "kind": kind, "account_id": account_id, "calendar_id": calendar_id, "event_id": event_id,
+                   "scope": scope, "payload_json": json.dumps(payload, ensure_ascii=False, default=str), "expected_etag": expected_etag or "",
+                   "state": INTENT_PENDING, "attempts": 0, "next_attempt_at": ts, "lease_until": None, "lease_owner": "",
+                   "result_json": "{}", "created_at": ts, "updated_at": ts}
             c.execute("INSERT INTO intents (id, kind, account_id, calendar_id, event_id, scope, payload_json, expected_etag, state, attempts,"
                       " next_attempt_at, lease_until, lease_owner, result_json, created_at, updated_at) VALUES (:id, :kind, :account_id,"
                       " :calendar_id, :event_id, :scope, :payload_json, :expected_etag, :state, :attempts, :next_attempt_at, :lease_until,"

@@ -23,7 +23,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from model import AVAIL_BUSY, PROVIDER_GOOGLE, account_id as make_account_id, calendar_id as make_calendar_id, get_tz, iso_utc, now_utc, own_reminders, parse_stored
-from model import tz_name as zone_name, normalize_rrule_until, event_status
+from model import tz_name as zone_name, normalize_rrule_until, event_status, instance_slot, has_recurrence, held_series, native_instance
 from ops import ProviderError, created_content_matches, never_connected
 from credentials import (
     TOKENS_FILE as TOKENS_FILE, SALT_FILE as SALT_FILE, KEY_FILE as KEY_FILE,
@@ -436,13 +436,15 @@ class GoogleAdapter:
 
     # events
     def fetch(self, calendar: Dict[str, Any], cursor: str = "", tz=None) -> Tuple[List[Dict[str, Any]], str, str, List[str]]:
-        """Incremental when a sync token exists; otherwise initial pass with timeMin only (no timeMax)."""
+        """Incremental with an existing token, or the ordinary timeMin-only listing."""
         tz = tz or timezone.utc
         cal_path = f"/calendars/{urllib.parse.quote(calendar['external_id'], safe='')}/events"
         rows: List[Dict[str, Any]] = []
+        self.parse_errors = []
         cancelled: List[str] = []
         items: List[Dict[str, Any]] = []
         page = None
+        pages = set()
         next_sync = ""
         while True:
             params: Dict[str, Any] = {"maxResults": 2500, "singleEvents": "false", "pageToken": page}
@@ -450,14 +452,26 @@ class GoogleAdapter:
                 params["syncToken"] = cursor
                 params["showDeleted"] = "true"
             else:
-                params["timeMin"] = (now_utc() - timedelta(days=INITIAL_PAST_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                lower = now_utc() - timedelta(days=INITIAL_PAST_DAYS)
+                params["timeMin"] = lower.strftime("%Y-%m-%dT%H:%M:%SZ")
                 params["showDeleted"] = "false"
             _, _, data = self._request("GET", cal_path, params)
-            items.extend(data.get("items", []))
+            if not isinstance(data, dict):
+                raise ProviderError('parse', 'The calendar feed did not return a response object')
+            entries = data.get('items', [])
+            if not isinstance(entries, list) or any(not isinstance(entry, dict) for entry in entries):
+                raise ProviderError('parse', 'The calendar feed did not return an event list')
+            items.extend(entries)
             page = data.get("nextPageToken")
             if not page:
-                next_sync = str(data.get("nextSyncToken") or "")
+                next_sync = data.get('nextSyncToken') or ''
+                if not isinstance(next_sync, str) or not next_sync:
+                    self.parse_errors.append('the complete event page did not include a sync token')
+                    next_sync = ''  # retain the rows; the next ordinary pass reads a full listing
                 break
+            if not isinstance(page, str) or page in pages:
+                raise ProviderError('parse', 'The calendar feed returned a repeated or invalid page token')
+            pages.add(page)
         # One read can carry an event twice (it changed between pages): only its last observation is current,
         # whether that is a change or a cancellation.
         last = {str(item.get("id") or "") or index: index for index, item in enumerate(items)}
@@ -469,14 +483,22 @@ class GoogleAdapter:
                     last_slot[identity] = {key: item[key] for key in ('recurringEventId', 'originalStartTime')}
                 continue
             if str(item.get("status") or "") == "cancelled":
-                cancelled.append(str(item.get("id") or ""))
-                if not item.get("recurringEventId"):
+                if not isinstance(item.get('id'), str) or not item['id'].strip():
+                    self.parse_errors.append('cancellation has no resource identity')
+                    continue
+                cancelled.append(item['id'])
+                if not item.get('recurringEventId') or not item.get('originalStartTime'):
                     if identity not in last_slot:
-                        continue
-                    item = {**last_slot[identity], **item}
-            row = gevent_to_row(item, calendar["id"], tz)
+                        continue  # the worker still handles the tombstone by its exact stored ID
+                    item = {**item, **last_slot[identity]}
+            try:
+                row = gevent_to_row(item, calendar['id'], tz, self.parse_errors)
+            except (ValueError, TypeError, AttributeError, OverflowError):
+                row = None
             if row is not None:
                 rows.append(row)
+            else:
+                self.parse_errors.append('event has an unreadable start or end')
         return rows, next_sync, "google_sync_token", cancelled
 
     def exists_event(self, calendar: Dict[str, Any], external_id: str) -> bool:
@@ -594,6 +616,68 @@ class GoogleAdapter:
         return {'event': row, 'etag': str(data.get('etag') or headers.get('etag') or ''),
                 'cancelled': data.get('status') == 'cancelled'}
 
+    def read_work_master(self, calendar, master):
+        """Read the generator behind a virtual slot, by the pinned series ID."""
+        identity = master['external_id']
+        if not identity:
+            raise ProviderError('parse', 'The selected Google series has no provider address')
+        base = f"/calendars/{urllib.parse.quote(calendar['external_id'], safe='')}/events/"
+        _, _, data = self._request('GET', base + urllib.parse.quote(identity, safe=''))
+        if (not isinstance(data, dict) or data.get('id') != identity or data.get('recurringEventId')
+                or data.get('status') not in ('confirmed', 'tentative', 'cancelled')):
+            raise ProviderError('parse', 'Google did not confirm the selected series identity')
+        if data['status'] == 'cancelled':
+            return {'status': 'cancelled'}
+        warnings = []
+        row = gevent_to_row(data, calendar['id'], get_tz(master.get('tz') or ''), warnings)
+        if not row or warnings:
+            raise ProviderError('parse', 'Google did not confirm the selected series clock')
+        return row
+
+    def read_work_candidate(self, calendar, event, master, slot):
+        """One addressed GET, or one filtered instance page. Never enumerate a series."""
+        base = f"/calendars/{urllib.parse.quote(calendar['external_id'], safe='')}/events/"
+        identity = event.get('external_id') or ''
+        parent = (native_instance(event)[0] if identity and event.get('kept_master') else '') or (
+            master['external_id'] if master else held_series(event))
+        zone = get_tz((master or event).get('tz') or calendar.get('tz') or '')
+        instant = parse_stored(slot)
+        if instant and master and master['all_day'] and not identity:
+            identity = f"{parent}_{instant.astimezone(zone):%Y%m%d}"
+        if identity:
+            _, _, data = self._request('GET', base + urllib.parse.quote(identity, safe=''))
+        elif parent and instant:
+            _, _, page = self._request('GET', base + urllib.parse.quote(parent, safe='') + '/instances',
+                                        {'originalStart': iso_utc(instant), 'maxResults': 2, 'showDeleted': 'true'})
+            if not isinstance(page, dict) or page.get('nextPageToken') or not isinstance(items := page.get('items'), list) or len(items) != 1:
+                raise ProviderError('parse', 'Calendar could not confirm one exact Google instance')
+            data = items[0]
+        else:
+            raise ProviderError('parse', 'The selected event has no provider address')
+        if (not isinstance(data, dict) or not isinstance(data.get('id'), str) or not data['id']
+                or identity and data['id'] != identity
+                or data.get('status') not in ('confirmed', 'tentative', 'cancelled')):
+            raise ProviderError('parse', 'Google did not confirm the selected event identity')
+        if data['status'] == 'cancelled' and identity and not data.get('originalStartTime') and data.get('recurringEventId') in (None, parent):
+            return {'status': 'cancelled'}  # sparse tombstone at the already pinned resource address
+        if parent and data.get('recurringEventId') != parent:
+            raise ProviderError('parse', 'Google did not confirm the selected series identity')
+        warnings = []
+        if not slot and data['status'] == 'cancelled':
+            return {'status': 'cancelled'}  # a master or standalone tombstone needs only its id
+        if data.get('attendeesOmitted') is True:
+            raise ProviderError('parse', 'Google did not confirm participation in the selected event')
+        result = gevent_to_row(data, calendar['id'], zone, warnings)
+        # An attached received date can have a translated local slot but
+        # keep its native original slot. Require its exact id in that case.
+        saved_slot = native_instance(event)[1] if identity and not event.get('deleted_at') else {}
+        expected_slot = instance_slot(event, master or event, original=saved_slot) if saved_slot else slot
+        if not result or warnings or expected_slot and instance_slot(result, master or event) != expected_slot:
+            raise ProviderError('parse', 'Google could not confirm the original time slot')
+        if not slot and (result['master_external_id'] or has_recurrence(result)):
+            raise ProviderError('parse', 'The selected standalone Google event changed identity')
+        return result
+
     def respond(self, calendar: Dict[str, Any], event: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]:
         external_id = str(event.get("external_id") or "")
         response = str(payload.get("response") or event.get("my_response") or "")
@@ -677,7 +761,7 @@ def _google_id(event: Dict[str, Any]) -> str:
     return "o" + hashlib.sha1(seed.encode("utf-8")).hexdigest()[:31]
 
 
-def gevent_to_row(item: Dict[str, Any], calendar_id: str, default_tz) -> Optional[Dict[str, Any]]:
+def gevent_to_row(item: Dict[str, Any], calendar_id: str, default_tz, parse_errors=None) -> Optional[Dict[str, Any]]:
     start = item.get("start") or {}
     end = item.get("end") or {}
     if not start and str(item.get("status") or "") == "cancelled" and item.get("originalStartTime"):
@@ -698,15 +782,22 @@ def gevent_to_row(item: Dict[str, Any], calendar_id: str, default_tz) -> Optiona
             e = datetime.fromisoformat(str(end.get("dateTime") or start.get("dateTime")).replace("Z", "+00:00"))
     except (ValueError, TypeError, KeyError):
         return None
+    if parse_errors is not None and (s.tzinfo is None or e.tzinfo is None or
+                                    str(item.get('status') or '') != 'cancelled' and not item.get('etag')):
+        parse_errors.append('event lacks an absolute time or resource version')
     rrule = exdates = rdates = ""
     for line in item.get("recurrence") or []:
         text = str(line)
         if text.startswith("RRULE:"):
+            if rrule and parse_errors is not None:
+                parse_errors.append('calendar event contains more than one recurrence rule')
             rrule = text[6:]
         elif text.startswith("EXDATE"):
-            exdates = ",".join(filter(None, [exdates, _ical_dates(text, tz)]))
+            exdates = ",".join(filter(None, [exdates, _ical_dates(text, tz, parse_errors)]))
         elif text.startswith("RDATE"):
-            rdates = ",".join(filter(None, [rdates, _ical_dates(text, tz)]))
+            rdates = ",".join(filter(None, [rdates, _ical_dates(text, tz, parse_errors)]))
+        elif parse_errors is not None:
+            parse_errors.append('calendar event contains an unsupported recurrence property')
     attendees = [{**{k: a[k] for k in ("comment", "additionalGuests", "resource") if k in a},
                   "email": a.get("email", ""), "name": a.get("displayName", ""), "status": a.get("responseStatus", ""), "self": bool(a.get("self")),
                   "role": "optional" if a.get("optional") else ""} for a in item.get("attendees") or []]
@@ -721,9 +812,16 @@ def gevent_to_row(item: Dict[str, Any], calendar_id: str, default_tz) -> Optiona
             if "date" in orig:
                 rec_key = iso_utc(datetime.fromisoformat(orig["date"]).replace(tzinfo=rec_tz))
             else:
-                rec_key = iso_utc(datetime.fromisoformat(str(orig.get("dateTime")).replace("Z", "+00:00")))
+                stamp = datetime.fromisoformat(str(orig.get("dateTime")).replace("Z", "+00:00"))
+                if stamp.tzinfo is None and parse_errors is not None:
+                    parse_errors.append('recurring instance has an original slot without an offset')
+                rec_key = iso_utc(stamp)
         except (ValueError, TypeError):
             rec_key = ""
+            if parse_errors is not None:
+                parse_errors.append('recurring instance has an unreadable original slot')
+    if parse_errors is not None and not item.get('id'):
+        parse_errors.append('event has no resource identity')
     transparency = str(item.get("transparency") or "opaque")
     return {
         "calendar_id": calendar_id, "uid": str(item.get("iCalUID") or ""), "external_id": str(item.get("id") or ""), "href": "",
@@ -739,7 +837,7 @@ def gevent_to_row(item: Dict[str, Any], calendar_id: str, default_tz) -> Optiona
     }
 
 
-def _ical_dates(line: str, tz) -> str:
+def _ical_dates(line: str, tz, parse_errors=None) -> str:
     """``EXDATE;TZID=Europe/Moscow:20260928T190000,20261005T190000`` → ISO-UTC csv."""
     head, _, values = line.partition(":")
     tzid = ""
@@ -758,6 +856,8 @@ def _ical_dates(line: str, tz) -> str:
             else:
                 dt = datetime.strptime(v, "%Y%m%d").replace(tzinfo=zone)
         except ValueError:
+            if parse_errors is not None:
+                parse_errors.append('recurrence date could not be parsed')
             continue
         out.append(iso_utc(dt))
     return ",".join(out)

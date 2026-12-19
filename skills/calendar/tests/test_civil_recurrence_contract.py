@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import pytest
 
+from test_calendar_provider_divergence import FakeCalDAV, run_open_intents
 from test_calendar_temporal_roundtrip import context, create
 from test_recurrence_until_semantics import native_context
 import model
@@ -83,6 +84,129 @@ def test_floating_scope_all_moves_wall_coordinates_and_date_sets_through_dst(tmp
     assert exc['recurrence_id'] == '2026-10-28T08:00:00+00:00'
     assert model.parse_stored(exc['start_utc']).astimezone(ctx.tz).hour == 12
     assert [r['start'][8:16] for r in listed(ctx,'2026-10-25','2026-10-31')['events']] == ['25T09:00','26T09:00','28T12:00','30T09:00']
+
+
+def test_fall_fold_retained_floating_override_preserves_positive_wall_span_in_caldav(tmp_path):
+    ctx = context(tmp_path, 'Europe/Paris')
+    aid, cid = 'yandex:fixture', 'yandex:fixture:work'
+    href = 'https://caldav.yandex.ru/calendars/fixture/work/weekly.ics'
+    ctx.store.upsert_account({'id': aid, 'provider': 'yandex', 'login': 'fixture'})
+    ctx.store.upsert_calendar({'id': cid, 'account_id': aid, 'provider': 'yandex', 'name': 'Test'})
+    wire = '\r\n'.join(['BEGIN:VCALENDAR', 'VERSION:2.0', 'BEGIN:VEVENT', 'UID:weekly',
+        'DTSTART:20311019T034500', 'DTEND:20311019T041500', 'RRULE:FREQ=WEEKLY;COUNT=2',
+        'END:VEVENT', 'BEGIN:VEVENT', 'UID:weekly', 'RECURRENCE-ID:20311026T034500',
+        'DTSTART:20311026T034500', 'DTEND:20311026T041500', 'SUMMARY:Retained',
+        'END:VEVENT', 'END:VCALENDAR', ''])
+    master, override = providers.ics_to_rows(wire, cid, href, '"origin"', ctx.tz)
+    master = ctx.store.insert_event(master)
+    override = ctx.store.insert_event({**override, 'master_id': master['id']})
+    server = FakeCalDAV()
+    server.resources[href] = (wire, '"origin"')
+    adapter = server.attach(providers.YandexAdapter('fixture', 'synthetic'))
+    ctx.providers = SimpleNamespace(errors={}, adapter_for=lambda _: adapter)
+
+    for hour, wall_close, utc_open, utc_close in ((2, '031500', '00:45', '02:15'), (3, '041500', '02:45', '03:15')):
+        ctx.tz = model.get_tz('Europe/Paris')
+        result = json.loads(tools.cal_update(ctx, id=master['id'], scope='all', start=f'2031-10-19T0{hour}:45', confirm=True))
+        assert result['status'] == 'updated', result
+        run_open_intents(ctx, 3)
+        sent, etag = server.resources[href]
+        assert f'RECURRENCE-ID:20311026T0{hour}4500' in sent and f'DTEND:20311026T{wall_close}' in sent
+        _, observed = providers.ics_to_rows(sent, cid, href, etag, ctx.tz)
+        saved = ctx.store.get_event(override['id'])
+        assert (saved['recurrence_id'], saved['start_utc'], saved['end_utc']) == (
+            observed['recurrence_id'], f'2031-10-26T{utc_open}:00+00:00', f'2031-10-26T{utc_close}:00+00:00')
+        assert (observed['start_utc'], observed['end_utc']) == (saved['start_utc'], saved['end_utc'])
+        ctx.tz = model.get_tz('UTC')
+        shown, = listed(ctx, '2031-10-26', '2031-10-27')['events']
+        assert (shown['id'], shown['start'][11:16], shown['end'][11:16]) == (override['id'], f'0{hour}:45', f'{wall_close[0:2]}:15')
+
+
+@pytest.mark.parametrize('external', [False, True], ids=['local', 'caldav'])
+def test_spring_gap_series_move_preserves_saved_override_or_refuses_atomically(tmp_path, external):
+    ctx = context(tmp_path, 'Europe/Paris')
+    href = 'https://caldav.yandex.ru/calendars/fixture/work/weekly.ics'
+    if external:
+        ctx.store.upsert_account({'id': 'dav-fixture', 'provider': 'yandex', 'login': 'fixture'})
+        ctx.store.upsert_calendar({'id': 'dav-weekly', 'account_id': 'dav-fixture', 'provider': 'yandex', 'name': 'Test'})
+    cid = 'dav-weekly' if external else model.DEFAULT_LOCAL_CALENDAR_ID
+    wire = '\r\n'.join(['BEGIN:VCALENDAR', 'VERSION:2.0', 'BEGIN:VEVENT', 'UID:weekly',
+        'DTSTART:20310323T034500', 'DTEND:20310323T041500', 'RRULE:FREQ=WEEKLY;COUNT=2',
+        'END:VEVENT', 'BEGIN:VEVENT', 'UID:weekly', 'RECURRENCE-ID:20310330T034500',
+        'DTSTART:20310330T034500', 'DTEND:20310330T041500', 'SUMMARY:Retained',
+        'END:VEVENT', 'END:VCALENDAR', ''])
+    master, override = providers.ics_to_rows(wire, cid, href, '"origin"', ctx.tz)
+    if not external:
+        master, override = ({**row, 'href': '', 'external_id': '', 'etag': '', 'raw_payload': '', 'origin': 'local'}
+                            for row in (master, override))
+    master = ctx.store.insert_event(master)
+    override = ctx.store.insert_event({**override, 'master_id': master['id']})
+    server = FakeCalDAV()
+    if external:
+        server.resources[href] = (wire, '"origin"')
+        adapter = server.attach(providers.YandexAdapter('fixture', 'synthetic'))
+        ctx.providers = SimpleNamespace(errors={}, adapter_for=lambda _: adapter)
+
+    def move_to(hour):
+        return json.loads(tools.cal_update(ctx, id=master['id'], scope='all', start=f'2031-03-23T0{hour}:45', confirm=True))
+
+    before = {row['id']: ctx.store.get_event(row['id']) for row in (master, override)}
+    rejected = move_to(1)  # On 30 March the resulting 01:45 + 30 wall minutes ends in the gap.
+    assert (rejected['status'], rejected['argument']) == ('argument_required', 'start')
+    assert '2031-03-30 02:15' in rejected['message'] and override['id'] in rejected['message']
+    for eid, row in before.items():
+        assert ctx.store.get_event(eid) == row
+        assert not ctx.store.intents_for_event(eid)
+    if external:
+        assert server.resources[href] == (wire, '"origin"')
+        assert not server.calls
+
+    # Moving the nominal start into the gap still works when the effective start
+    # and duration can be stored. Moving back preserves the same date and span.
+    expected = ('2031-03-30T01:45:00+00:00', '2031-03-30T02:15:00+00:00')
+    for hour in (2, 3):
+        result = move_to(hour)
+        assert result['status'] == 'updated', result
+        saved = ctx.store.get_event(override['id'])
+        assert (saved['start_utc'], saved['end_utc']) == expected
+        assert saved['recurrence_id'] == expected[0]
+        if external:
+            run_open_intents(ctx, 3)
+            sent, etag = server.resources[href]
+            _, observed = providers.ics_to_rows(sent, cid, href, etag, ctx.tz)
+            assert (observed['start_utc'], observed['end_utc']) == expected
+            assert 'DTSTART:20310330T034500' in sent and 'DTEND:20310330T041500' in sent
+
+
+def test_spring_gap_existing_real_end_keeps_its_full_wall_span(tmp_path):
+    ctx = context(tmp_path, 'Europe/Paris')
+    cid = model.DEFAULT_LOCAL_CALENDAR_ID
+    master = ctx.store.insert_event({'calendar_id': cid, 'tz': 'Europe/Paris', 'time_kind': 'floating',
+        'rrule': 'FREQ=WEEKLY;COUNT=2', 'start_utc': '2031-03-23T00:45:00+00:00', 'end_utc': '2031-03-23T01:15:00+00:00'})
+    # Explicit 01:45–03:15 is a 90-minute wall span, even though both values
+    # also match the previous code's normalized result for a 30-minute move.
+    override = ctx.store.insert_event({'calendar_id': cid, 'tz': 'Europe/Paris', 'time_kind': 'floating',
+        'master_id': master['id'], 'recurrence_id': '2031-03-30T00:45:00+00:00',
+        'start_utc': '2031-03-30T00:45:00+00:00', 'end_utc': '2031-03-30T01:15:00+00:00'})
+    result = json.loads(tools.cal_update(ctx, id=master['id'], scope='all', start='2031-03-23T03:45', confirm=True))
+    assert result['status'] == 'updated', result
+    saved = ctx.store.get_event(override['id'])
+    assert (saved['start_utc'], saved['end_utc']) == ('2031-03-30T01:45:00+00:00', '2031-03-30T03:15:00+00:00')
+
+
+@pytest.mark.parametrize('scope', ['all', 'following'])
+def test_fall_fold_move_by_occurrence_keeps_floating_series_span(tmp_path, scope):
+    ctx = context(tmp_path, 'Europe/Paris')
+    source = ctx.store.insert_event({'calendar_id': 'local:personal', 'tz': 'Europe/Paris', 'time_kind': 'floating',
+        'start_utc': '2031-10-19T01:45:00+00:00', 'end_utc': '2031-10-19T02:15:00+00:00', 'rrule': 'FREQ=WEEKLY;COUNT=3'})
+    address = source['id'] + '@2031-10-26T02:45:00+00:00'
+    result = json.loads(tools.cal_update(ctx, id=address, scope=scope, start='2031-10-26T02:45', confirm=True))
+    assert result['status'] == 'updated', result
+    shown = listed(ctx, '2031-10-19', '2031-11-03')['events']
+    assert [(row['start'][11:16], row['end'][11:16]) for row in shown] == [
+        ('03:45', '04:15') if scope == 'following' else ('02:45', '03:15'),
+        ('02:45', '03:15'), ('02:45', '03:15'),
+    ]
 
 
 def rdate_series(ctx):

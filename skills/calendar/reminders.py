@@ -93,7 +93,8 @@ def offsets_for(event: Dict[str, Any], rules: Dict[str, Any], modes: Optional[Di
     provider = str(event.get("provider") or "local")
     if provider != "local" and not (modes or {}).get(str(event.get("calendar_id"))):
         return []
-    if str(event.get("my_response") or "") == "declined":
+    response = event.get('my_response', '')
+    if response is None or str(response).casefold() == 'declined':
         return []
     own = own_reminders(event.get("reminders_json"))
     if own is not None:
@@ -345,8 +346,13 @@ def _live_reminder(store, rem: Dict[str, Any], tz, now: datetime, stats: Dict[st
             # due reminders. Keep this row waiting; a later repair can recheck it.
             stats["deferred"] += 1
             return None
-        if not reason and int(rem["offset_min"]) not in offsets_for(live, get_rules(store), store.get_setting(MODE_KEY) or {}):
-            reason = "это напоминание снято: у события сейчас другие времена напоминаний"
+        if not reason:
+            if live.get('my_response', '') is None:
+                # A later explicit date reply can still release this due notice.
+                stats['deferred'] += 1
+                return None
+            if int(rem["offset_min"]) not in offsets_for(live, get_rules(store), store.get_setting(MODE_KEY) or {}):
+                reason = "это напоминание снято: у события сейчас другие времена напоминаний"
     if reason:
         store.mark_reminder(rem["id"], "skipped", reason, only_waiting=True)
         stats["skipped"] += 1
@@ -427,12 +433,13 @@ def _emit_batch(store, channel: NotifyChannel, header: str, batch: List[Tuple[Di
     stats["batched"] += len(batch)
 
 
-_OCCURRENCE_FIELDS = ("title", "description", "location", "end_utc", "visibility", "availability", "origin", "my_response", "all_day", "time_kind", "tz")
+_OCCURRENCE_FIELDS = ("title", "description", "location", "end_utc", "visibility", "availability", "origin", "all_day", "time_kind", "tz")
 
 
-def _occurrence_overlay(event: Dict[str, Any], exc: Dict[str, Any]) -> Dict[str, Any]:
+def _occurrence_overlay(event: Dict[str, Any], exc: Dict[str, Any], response: Optional[str]) -> Dict[str, Any]:
     """An exception without its own reminders follows the master, including an explicit master off."""
     live = {**event, **{k: exc[k] for k in _OCCURRENCE_FIELDS if exc.get(k) is not None}}
+    live['my_response'] = response
     if own_reminders(exc.get("reminders_json")) is not None:
         live["reminders_json"] = exc["reminders_json"]
     return live
@@ -464,12 +471,12 @@ def _occurrence_state(store, event: Dict[str, Any], start: Optional[datetime], n
     if exc is not None:
         if str(exc.get("status") or "") == "cancelled" or exc.get("deleted_at") or original in _ops.excluded_slots(event):
             return "вхождение отменено", event
-        effective = _occurrence_overlay(event, exc)
+        effective = _occurrence_overlay(event, exc, _ops.verified_occurrence_response(store, exc, event))
         effective_start = calendar_time(effective, exc.get('start_utc'), owner_tz)
         if effective_start != start:
             return "вхождение перенесено; напоминание перепланировано", event
         end_at = calendar_time(effective, exc.get('end_utc'), owner_tz) or start + duration
-        live_row = {**_occurrence_overlay(event, exc), 'start_utc': iso_utc(start), 'end_utc': iso_utc(end_at)}
+        live_row = {**effective, 'start_utc': iso_utc(start), 'end_utc': iso_utc(end_at)}
     else:
         # A legacy row with no original-slot identity must not impersonate a
         # different exception moved into its effective slot.

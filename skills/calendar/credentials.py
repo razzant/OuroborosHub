@@ -21,7 +21,7 @@ KEY_FILE = "google_tokens.key"
 
 # ── token vault ─────────────────────────────────────────────────────
 
-def _fernet(state_dir: str, passphrase: str):
+def _fernet(state_dir: str, passphrase: str, *, create_key=True):
     try:
         from cryptography.fernet import Fernet
         from cryptography.hazmat.primitives import hashes
@@ -34,7 +34,7 @@ def _fernet(state_dir: str, passphrase: str):
             with open(path, 'rb') as fh:
                 return Fernet(fh.read())
         except FileNotFoundError:
-            if os.path.exists(os.path.join(state_dir, TOKENS_FILE)):
+            if not create_key or os.path.exists(os.path.join(state_dir, TOKENS_FILE)):
                 raise ProviderError('auth', 'Для старого хранилища нужен прежний CALENDAR_TOKEN_KEY; токены не изменены')
             key = Fernet.generate_key()
             try:
@@ -50,6 +50,8 @@ def _fernet(state_dir: str, passphrase: str):
         with open(salt_path, "rb") as fh:
             salt = fh.read()
     except OSError:
+        if not create_key:
+            raise ProviderError('auth', 'The saved Calendar token salt is unavailable') from None
         salt = os.urandom(16)
         fd = os.open(salt_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as fh:
@@ -59,11 +61,11 @@ def _fernet(state_dir: str, passphrase: str):
     return Fernet(key)
 
 
-def load_tokens(state_dir: str, passphrase: str) -> Dict[str, Dict[str, Any]]:
+def load_tokens(state_dir: str, passphrase: str, *, create_key=True) -> Dict[str, Dict[str, Any]]:
     path = os.path.join(state_dir, TOKENS_FILE)
     if not os.path.exists(path):
         return {}
-    f = _fernet(state_dir, passphrase)
+    f = _fernet(state_dir, passphrase, create_key=create_key)
     with open(path, "rb") as fh:
         blob = fh.read()
     try:

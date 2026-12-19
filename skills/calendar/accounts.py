@@ -46,6 +46,7 @@ def connect_caldav(ctx, *, login, password, server_url='', alias='', preset='cal
     try:
         calendars = adapter.list_calendars()
         entry['home_url'] = adapter.home
+        entry['attendee_addresses'] = list(adapter.attendee_addresses)
         def discovered(vault):
             if vault.get(account_id, {}).get('generation') != entry['generation']:
                 return False
