@@ -23,6 +23,8 @@ import providers
 import providers_google
 import reminders
 import tools
+from google_host import HostGoogleAdapter
+from host_sign_in import HostError
 from providers_google import GoogleAdapter
 from scripts import worker
 from store import Store
@@ -639,6 +641,112 @@ def wire(eid, start, **extra):
             'end': {'dateTime': iso_utc(start + timedelta(hours=1))}, **extra}
 
 
+@pytest.mark.parametrize('loss', ['disconnect', 'missing-calendar', 'missing-account', 'freeBusyReader', 'none'])
+def test_work_access_loss_before_any_due_time(case, loss):
+    aid, cid = 'synthetic-account', 'synthetic-calendar'
+    case.store.upsert_account({'id': aid, 'provider': 'google'})
+    cal = {'id': cid, 'account_id': aid, 'provider': 'google'}
+    case.store.upsert_calendar(cal)
+    event(case, 'future', BASE + timedelta(days=30), calendar_id=cid)
+    args = {'event_id': 'future', 'minutes_before': 30}
+    case.confirm = lambda *_: pytest.fail('access already decided from the local snapshot')
+    assert assert_wire(read(case, **args))['windows'] == []
+
+    if loss == 'disconnect':
+        case.store.delete_account(aid)
+    elif loss in ('missing-calendar', 'missing-account'):
+        with case.store._conn() as conn:
+            if loss == 'missing-calendar':
+                conn.execute('DELETE FROM calendars WHERE id=?', (cid,))
+            else:
+                conn.execute('DELETE FROM accounts WHERE id=?', (aid,))
+    else:
+        case.store.upsert_calendar({**cal, 'access_role': loss})
+
+    reply = read(case, **args)
+    assert set(reply) == {'state', 'reason', 'access_lost'}
+    assert reply['state'] == 'unavailable' and reply['access_lost'] is True
+    assert read(case, action='preview', **args) == {
+        'status': 'preview', 'state': 'unavailable', 'reason': reply['reason'], 'arguments': args, 'windows': []}
+    assert read(case, action='lookup', key='0' * 32, **args) == {'status': 'unavailable', 'reason': reply['reason']}
+
+
+@pytest.mark.parametrize('kind,status,reason,lost', [
+    ('auth', 400, '', True), ('auth', 401, '', True),
+    ('auth', 404, 'unknown_account', True), ('auth', 409, 'refresh_rejected', True),
+    ('auth', 0, '', False), ('auth', 409, 'handover_unconfirmed', True),
+    ('server', 403, '', False), ('forbidden', 403, '', False),
+    ('server', 503, 'provider_unreachable', False), ('network', 0, '', False), ('not_found', 404, '', False),
+])
+def test_work_access_loss_during_confirmation_requires_proven_refusal(case, monkeypatch, kind, status, reason, lost):
+    feed = google(case, monkeypatch)
+    feed.items = [wire('selected', BASE + timedelta(minutes=20))]
+    assert feed.sync()['status'] == 'ok'
+    row = case.store.find_by_external(feed.cid, external_id='selected')
+    args = bind(case, event_id=row['id'], minutes_before=30)
+    key = assert_wire(read(case, **args))['windows'][0]['key']
+    calls = []
+
+    def refuse(method, path, *_args, **_kwargs):
+        calls.append((method, path))
+        raise ops.ProviderError(kind, 'synthetic private provider response', status, reason=reason)
+
+    monkeypatch.setattr(feed.providers.adapter_for(feed.aid), '_request', refuse)
+    reply = read(case, **args)
+    assert reply['reason'] == 'Could not confirm the selected Calendar event and time'
+    assert reply['state'] == 'unavailable' and 'rebind' not in reply and 'windows' not in reply
+    if lost:
+        assert reply['access_lost'] is True
+    else:
+        assert 'access_lost' not in reply
+    assert len(calls) == 1 and calls[0][0] == 'GET' and calls[0][1].endswith('/events/selected')
+    assert read(case, action='lookup', key=key, **args) == {'status': 'unavailable', 'reason': reply['reason']}
+    assert calls == calls[:1] * 2
+
+
+@pytest.mark.parametrize('status,reason,flag', [
+    (409, 'token_rejected', 'access_lost'), (409, 'expired', 'access_lost'),
+    (409, 'identity_mismatch', 'access_lost'), (409, 'not_signed_in', 'access_lost'),
+    (409, 'identity_unavailable', 'access_lost'), (409, 'min_valid_unmet', None),
+    (409, '', None), (503, 'sign_in_storage_unavailable', None),
+    (404, '', None), (404, 'unknown_account', 'access_lost'),
+    (409, 'consent_changed', 'rebind'), (503, 'watch_verification_unavailable', None),
+    (409, 'connection_changed', 'rebind'), (409, 'account_selection_required', 'rebind'),
+    (409, 'provider_scope_mismatch', 'access_lost'), (409, 'no_client', 'access_lost'),
+    (409, 'provider_scope_unconfirmed', 'access_lost'), (409, 'insufficient_scope', 'access_lost'),
+    (409, 'provider_approval_required', 'access_lost'), (409, 'invalid_token_response', None),
+    (503, 'identity_unavailable', None), (409, 'unrecognized', None),
+    (409, 'handover_unconfirmed', 'access_lost'), (503, 'provider_unreachable', None),
+])
+def test_work_classifies_host_token_refusal_before_google_read(case, monkeypatch, status, reason, flag):
+    feed = google(case, monkeypatch)
+    feed.items = [wire('selected', BASE + timedelta(minutes=20))]
+    assert feed.sync()['status'] == 'ok'
+    event_id = case.store.find_by_external(feed.cid, external_id='selected')['id']
+    args = bind(case, event_id=event_id, minutes_before=30)
+    key = assert_wire(read(case, **args))['windows'][0]['key']
+    calls = []
+
+    def token(account, **kwargs):
+        calls.append((account, kwargs))
+        raise HostError(status, {'reason': reason, 'hint': 'synthetic private host response'})
+
+    adapter = HostGoogleAdapter(feed.aid.removeprefix('google:'),
+                                {'account': 'host-account', 'connection_id': 'selected-connection'},
+                                SimpleNamespace(token=token))
+    adapter._pin_read_connection = True
+    monkeypatch.setattr(work_google, '_adapter', lambda *_: (adapter, lambda: None))
+    monkeypatch.setattr(providers_google.urllib.request, 'urlopen', lambda *_a, **_kw: pytest.fail('unexpected Google read'))
+
+    message = 'Could not confirm the selected Calendar event and time'
+    expected = {'state': 'unavailable', 'reason': message}
+    if flag:
+        expected[flag] = True
+    assert read(case, **args) == expected
+    assert read(case, action='lookup', key=key, **args) == {'status': 'unavailable', 'reason': message}
+    assert calls == [('host-account', {'connection_id': 'selected-connection', 'rejected': None})] * 2
+
+
 @pytest.mark.parametrize('original_series', [False, True])
 def test_rebind_requires_a_confirmed_shape_change(case, monkeypatch, original_series):
     feed = google(case, monkeypatch)
@@ -658,6 +766,7 @@ def test_rebind_requires_a_confirmed_shape_change(case, monkeypatch, original_se
     assert case.store.acknowledge_write(leased, case.store.get_event(event_id), {'etag': 'confirmed'}, pending['expected_etag'])
     changed = read(case, **args)
     assert changed['state'] == 'unavailable' and changed['rebind'] is True and 'windows' not in changed
+    assert 'access_lost' not in changed
     assert held['state'] == 'unavailable' and 'rebind' not in held and 'unsettled' in held['reason']
     preview = read(case, action='preview', event_id=event_id, minutes_before=30)
     assert preview['status'] == 'unavailable' and 'series_ids' in preview['reason'] and 'rebind' not in preview

@@ -36,6 +36,10 @@ class RebindRequired(Unavailable):
     """The cached, selected identity is positively superseded."""
 
 
+class AccessLost(Unavailable):
+    """The selected calendar or its authorization is known to be unavailable."""
+
+
 class Probe(NamedTuple):
     calendar: dict
     account: dict
@@ -325,7 +329,7 @@ def _project(view, selected, timing, now, *, key='', preview=False):
         cid, eid = row['calendar_id'], row['id']
         cal = view.get_calendar(cid)
         if not cal or cal['deleted_at']:
-            raise Unavailable('Selected calendar is disconnected or removed')
+            raise AccessLost('Selected calendar is disconnected or removed')
         if not _live(row):
             if row['sync_state'] == DAV_REPLACED:
                 raise RebindRequired('The selected CalDAV resource was replaced; preview and bind the intended event again')
@@ -353,8 +357,8 @@ def _project(view, selected, timing, now, *, key='', preview=False):
         login = ''
         if external:
             account = view.get_account(cal['account_id'])
-            if not account or cal['access_role'] == 'freeBusyReader':
-                raise Unavailable('The selected Calendar connection cannot read event details')
+            if not account or cal['access_role'] in ('none', 'freeBusyReader'):
+                raise AccessLost('The selected Calendar connection cannot read event details')
             login = account['login'].casefold() if cal['provider'] in CALDAV_PROVIDERS else ''
             members = [row, *([master] if master and row['master_id'] else [])]
             for exc in overrides:
@@ -427,6 +431,27 @@ def _preview(arguments, state, windows, **fields):
     return text
 
 
+def _confirmation_failure(exc):
+    # Only an explicit refusal proves access loss. A changed binding cannot be
+    # restored by retrying the old request, even if the new account works.
+    if exc.kind != 'auth':
+        return Unavailable
+    if exc.status == 409:
+        if exc.reason in ('account_selection_required', 'connection_changed', 'consent_changed'):
+            return RebindRequired
+        # At the first refresh of a moved sign-in, the Host removes the tokens
+        # on identity_unavailable. A temporary identity lookup failure is 503.
+        if exc.reason in ('account_disconnected', 'expired', 'handover_unconfirmed',
+                          'identity_mismatch', 'identity_unavailable',
+                          'insufficient_scope', 'no_client', 'not_signed_in', 'provider_approval_required',
+                          'provider_refused', 'provider_scope_mismatch', 'provider_scope_unconfirmed',
+                          'refresh_rejected', 'token_rejected'):
+            return AccessLost
+    if exc.status in (400, 401, 403) or (exc.status == 404 and exc.reason in ('unknown_account', 'not_signed_in')):
+        return AccessLost
+    return Unavailable
+
+
 def cal_work(state_dir, action='windows', event_id='', series_ids=None, minutes_before=None, days_before=None,
              at=None, timezone=None, anchors=None, key='', *, confirm=None):
     """Preview an immutable set of arguments, read its windows, or resolve a window key."""
@@ -452,8 +477,9 @@ def cal_work(state_dir, action='windows', event_id='', series_ids=None, minutes_
                 raise Unavailable('The selected provider cannot confirm work windows')
             try:
                 withdrawn = confirm(checks, timing)
-            except ops.ProviderError:
-                raise Unavailable('Could not confirm the selected Calendar event and time') from None
+            except ops.ProviderError as exc:
+                error = _confirmation_failure(exc)
+                raise error('Could not confirm the selected Calendar event and time') from None
             with Store.read_cache(state_dir) as view:
                 selected, _ = _selection(view, event_id, series_ids, anchors, False)
                 if _project(view, selected, timing, now, key=key) != projection:
@@ -472,9 +498,10 @@ def cal_work(state_dir, action='windows', event_id='', series_ids=None, minutes_
         if len(result) > TOOL_RESULT_LIMIT:
             raise Unavailable('Calendar work windows exceed the tool result limit')
         return result
-    except RebindRequired as exc:
+    except (RebindRequired, AccessLost) as exc:
         if action == 'windows':
-            return json_dumps({'state': 'unavailable', 'reason': str(exc), 'rebind': True})
+            flag = 'rebind' if isinstance(exc, RebindRequired) else 'access_lost'
+            return json_dumps({'state': 'unavailable', 'reason': str(exc), flag: True})
         reason = str(exc)
     except Unavailable as exc:
         reason = str(exc)

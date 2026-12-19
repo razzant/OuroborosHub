@@ -90,6 +90,9 @@ class HostGoogleAdapter(GoogleAdapter):
         except HostError as exc:
             # unsent only while nothing of this operation has gone out: a refresh the provider's 401
             # demanded, or any later step of a composite action, happened after the send started.
+            if self._pin_read_connection and exc.status == 404 and not _text(exc.body.get('reason')):
+                # An untyped HTTP error cannot prove that a watched account was removed.
+                raise ProviderError('server', 'Sign-in could not be verified.', 404, unsent=not self._sent) from None
             raise _refusal(exc, unsent=not self._sent) from None
         except (OSError, ValueError) as exc:
             raise ProviderError('network', 'The Ouroboros sign-in service did not answer '
