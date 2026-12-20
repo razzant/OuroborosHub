@@ -100,7 +100,7 @@ NON_TEXT = [
                   "prize_description": "A book"}, "giveaway", "giveaway 3 winners prize: A book"),
     ("checklist", {"title": "Trip", "tasks": [{"id": 1, "text": "Tickets"}, {"id": 2, "text": "Hotel"}]},
      "checklist", 'checklist "Trip" tasks: "Tickets"; "Hotel"'),
-    ("rich_message", {"blocks": []}, "other", "Telegram rich message (not described by this connector)"),
+    ("rich_message", {"blocks": []}, "rich_message", "Telegram rich message (empty)"),
 ]
 
 

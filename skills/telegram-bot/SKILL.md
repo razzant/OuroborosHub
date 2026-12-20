@@ -2,7 +2,7 @@
 name: telegram-bot
 description: Durable Telegram transport for generic Ouroboros presences, with exact actor and conversation
   provenance, media staging, and provider receipts.
-version: 0.15.2
+version: 0.15.3
 type: extension
 plugin_api: '2.5'
 runtime: python3
@@ -174,7 +174,7 @@ does not deliver bot-authored reactions as user reactions. See
 
 ## Incoming content (0.12.0)
 
-Every message a person sends is an event; `event.text` is only their words or caption, never made up.
+Every message a person sends is an event; `event.text` is only their words, caption, or structured text extracted from a Bot API `rich_message`, never made up.
 Files are `message.attachments` records (`kind`, `file_id`, `file_name`, `mime_type`, `file_size`, 0 if
 unknown, `duration_sec` for sound and video): photo, document, voice, audio, video, video_note and animation
 (a GIF, not also as a document), captioned or not, downloaded unchanged and staged; nothing is cut,
@@ -195,12 +195,19 @@ a sleeping Mac fails no file. After 6 counted failures and 30 minutes since the 
 and the chat moves on. Settled records and fetched files are kept, so a retry, a Host's too, submits the same
 event and asks Telegram only about the rest.
 
+Bot API `rich_message` blocks (paragraphs, headings, lists, blockquotes, pull quotes, preformatted code, tables,
+formulas, details, footers, media captions) are rendered into `event.text` (and `reply_to_message.text` when replied
+to), embedded media blocks (`photo`, `video`, `animation`, `audio`, `voice_note`, `document`, including inside
+collages/slideshows/containers) become `message.attachments` records, and `TextQuote.rich_texts` fills an empty
+`quote.text`. Rich-message mentions and words also feed `mention` and `signal.words`.
+
 Anything else is `message.non_text`: `[{"kind", "description"}]`, plain words as Telegram reports them, up to
 4000 characters: sticker (emoji and set; not fetched), poll, location, venue, contact, dice, story, paid_media
 (paid files Telegram gives are attachments), game, invoice, giveaway,
-checklist, and `other` for a live photo (its photo is an attachment), rich message, shared users or chats and
-web app data. A live location's later positions are edits, not events: they only refresh its description for
-reposts. `forward_origin`, `is_automatic_forward`, `quote` and `reply_to_message` stay as Telegram sent them. An
+checklist, rich-message maps/buttons/empty shells, and `other` for a live photo (its photo is an attachment),
+unknown rich-message blocks, shared users or chats and web app data. A live location's later positions are edits,
+not events: they only refresh its description for reposts. `forward_origin`, `is_automatic_forward`, `quote` and
+`reply_to_message` stay as Telegram sent them (with `rich_message` text/media and `quote.rich_texts` extracted). An
 album member keeps `media_group_id` and a 1-based `media_group_position` counted from the members this bot retained
 (one update each, in message order, even across getUpdates batches).
 

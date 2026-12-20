@@ -22,7 +22,7 @@ import re
 from datetime import datetime
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
-from .events import _AUDIO_SUFFIXES, _VIDEO_SUFFIXES, _attachments, _contact_facts, _non_text, _time_facts
+from .events import _AUDIO_SUFFIXES, _VIDEO_SUFFIXES, _attachments, _contact_facts, _non_text, _time_facts, message_text
 from .formatting import _telegram_html_to_plain
 
 FORWARD_KIND = "forward"
@@ -178,7 +178,7 @@ def snapshot_from_message(result: Mapping[str, Any], account_id: str, known_as: 
     edited = result.get("edit_date") if type(result.get("edit_date")) is int else None
     entities = result.get("entities") if result.get("entities") else result.get("caption_entities")
     return _snapshot(known_as=known_as, sender=sender, times=_time_facts(date, edited),
-                     text=str(result.get("text") or result.get("caption") or ""), entities=entities,
+                     text=message_text(result), entities=entities,
                      media=_media([item.to_dict() for item in _attachments(dict(result))]),
                      other=_non_text(dict(result)), contact=_contact_facts(result), message=result)
 
@@ -573,7 +573,7 @@ def receipt_message(answer: Mapping[str, Any], *, words: bool = False) -> Dict[s
                                 for item in media]
         if words:
             entities = answer.get("entities") if answer.get("entities") else answer.get("caption_entities")
-            repeated: Dict[str, Any] = {"text": str(answer.get("text") or answer.get("caption") or "")}
+            repeated: Dict[str, Any] = {"text": message_text(answer)}
             if isinstance(entities, list) and entities:
                 repeated["entities"] = entities
             other = _non_text(dict(answer))

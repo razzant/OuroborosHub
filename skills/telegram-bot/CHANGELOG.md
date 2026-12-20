@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.15.3
+
+- Incoming Bot API `rich_message` messages are now parsed instead of collapsed into a generic `other` marker:
+  structured blocks (paragraphs, headings, lists, blockquotes, pull quotes, preformatted code, tables, formulas,
+  details, footers, media captions) render into `event.text` and `reply_to_message.text`; embedded media blocks
+  stage as `message.attachments`; `TextQuote.rich_texts` fills an empty `quote.text`; mentions and words inside
+  rich messages feed wake signals (`mention`, `signal.words`); and forwarding snapshots/receipts preserve rich text.
+
 ## 0.15.2
 
 - The separate bot now sends the display width and height of each supported MP4 video, alone or in an album.
