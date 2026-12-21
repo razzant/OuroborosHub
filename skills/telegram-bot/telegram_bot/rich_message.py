@@ -4,8 +4,8 @@ TextQuote.position of a quote from a rich message counts UTF-16 code units in on
 quotable texts of the message, in their order (ReplyParameters.quote_rich_texts), joined by line feeds. That text is
 an article's event text, so a quote can be found in it, and its words are the ones the chat shows: never a link's
 destination, generated formatting or a draft's thinking. A link with visible words is a text_link entity over them.
-The layout points at headings, lists, tables, quotes and media in those lines. Tables that need more room are
-described separately without dropping rows; maps, buttons, unknown types and unread content are noted separately.
+The layout points at headings, lists, tables, quotes and media in those lines. Table rows and checkbox states
+that do not fit are described separately, as are maps, buttons, unknown types and unread content.
 """
 
 from __future__ import annotations
@@ -25,12 +25,14 @@ _MAX_COLUMNS = 20
 # its own chain of formatting at full depth, every level of it an array as well.
 _MAX_PARTS = 2 * _MAX_LEVELS * (_MAX_CHARS + _MAX_BLOCKS * _MAX_COLUMNS)
 # The layout is one non_text description, under events._NON_TEXT_CHARS (4000) so nothing is cut from its end. A
-# container describes its children within its share; one nested in it has half of that. Tables can spill into
-# separate descriptions at row boundaries. Keep those within the same per-description limit.
+# container describes its children within its share; one nested in it has half of that. Tables and checkboxes can
+# spill into separate descriptions without splitting rows or states. Those share the same per-description limit.
+_DESCRIPTION_CHARS = 3800
 _LAYOUT = "article layout (Ln is line n of the text): "
 _APART = "article tables the layout leaves out (Ln is line n of the text): "
-_LAYOUT_CHARS = 3800 - len(_LAYOUT)
-_APART_CHARS = 3800 - len(_APART)
+_CHECKBOXES_APART = "article checkboxes the layout leaves out (Ln is line n of the text): "
+_LAYOUT_CHARS = _DESCRIPTION_CHARS - len(_LAYOUT)
+_APART_CHARS = _DESCRIPTION_CHARS - len(_APART)
 _MIN_SHARE = 300
 # RichText nodes whose plain text is the plain text of their own text (Telegram's RichText::get_quote_text).
 _WORDS = frozenset({
@@ -55,7 +57,7 @@ class RichMessageContent:
     media_specs: Tuple[Tuple[str, Any], ...]  # (attachment kind, Bot API file object), within the media limit
     layout: str  # what the lines of ``text`` are and where media sit; empty when it is plain paragraphs
     tables_apart: Tuple[str, ...]  # rows of tables the main layout cannot fit
-    non_text: Tuple[Tuple[str, str], ...]  # (kind, description): maps, buttons, unknown blocks, what was not read
+    non_text: Tuple[Tuple[str, str], ...]  # (kind, description): maps, buttons, omitted checkboxes, unread parts
     mentions: Tuple[Tuple[int, int, str], ...]  # UTF-16 offset, length, and target (decimal id or @username)
     incomplete: bool  # no reliable position in the full article if some text may be missing
 
@@ -67,6 +69,7 @@ class _Item(NamedTuple):
     first: int = 0
     last: int = 0
     tables: range = range(0)  # the tables read in it (indexes in _Reader.tables)
+    checkboxes: range = range(0)  # the checkboxes read in it (indexes in _Reader.checkboxes)
 
 
 class _Row(NamedTuple):
@@ -117,6 +120,8 @@ class _Reader:
         self.buttons: List[str] = []
         self.tables: List[Tuple[str, ...]] = []  # the complete descriptions of each table, in reading order
         self.lost: Set[int] = set()  # tables whose rows are needed outside the main layout
+        self.checkboxes: List[str] = []
+        self.lost_checkboxes: Set[int] = set()
         self.mentions: List[Tuple[int, int, str]] = []
         self.unknown: Dict[str, None] = {}
         self.blocks = self.seen = self.malformed = 0
@@ -234,11 +239,11 @@ class _Reader:
         for block in blocks:
             if self.stopped:
                 break
-            before, tables = self.lines, len(self.tables)
+            before, tables, boxes = self.lines, len(self.tables), len(self.checkboxes)
             text = self._block(block, level, share)
             if text:
                 lines = (before + 1, self.lines) if self.lines > before else (0, 0)
-                items.append(_Item(text, *lines, tables=range(tables, len(self.tables))))
+                items.append(_Item(text, *lines, range(tables, len(self.tables)), range(boxes, len(self.checkboxes))))
         return items
 
     def _block(self, block: Any, level: int, share: int) -> Optional[str]:
@@ -345,12 +350,20 @@ class _Reader:
                 continue
             if not self._counted():
                 break
-            start, tables = self.lines, len(self.tables)
+            start, tables, boxes = self.lines, len(self.tables), len(self.checkboxes)
+            checkbox = ""
+            if item.get("has_checkbox") is True:
+                checkbox = "checked" if item.get("is_checked") is True else "unchecked"
+                self.checkboxes.append("")  # number parent items before any checkboxes in their children
             children = self.blocks_of(item.get("blocks"), level, half)
             lines = (start + 1, self.lines) if self.lines > start else (0, 0)
-            text = " ".join(part for part in (_mark(item), _lines(*lines) if lines[0] else "no text") if part)
+            where = _lines(*lines) if lines[0] else "no text"
+            if checkbox:
+                anchor = where if lines[0] else self._where()
+                self.checkboxes[boxes] = f"checkbox {boxes + 1}: {anchor} {checkbox}"
+            text = " ".join(part for part in (_mark(item, checkbox), where) if part)
             entries.append(_Item(text + _within(self.squeeze(children, half, "block")), *lines,
-                                 tables=range(tables, len(self.tables))))
+                                 range(tables, len(self.tables)), range(boxes, len(self.checkboxes))))
         return self.squeeze(entries, share, "item")
 
     def _table(self, block: Mapping[str, Any], level: int, share: int) -> Optional[str]:
@@ -470,7 +483,7 @@ class _Reader:
         return False
 
     def squeeze(self, items: Sequence[_Item], limit: int, noun: str) -> List[str]:
-        """Fit layout items from both ends; name any omitted middle and keep its tables apart."""
+        """Fit layout items from both ends; keep the tables and checkboxes in the omitted middle."""
         if sum(len(item.text) + 2 for item in items) <= limit:
             return [item.text for item in items]
         room, low, high, head, tail = limit - 80, 0, len(items) - 1, [], []
@@ -492,6 +505,7 @@ class _Reader:
         skipped = items[low:high + 1]
         for item in skipped:
             self.lost.update(item.tables)
+            self.lost_checkboxes.update(item.checkboxes)
         lines = [line for item in skipped for line in (item.first, item.last) if line]
         where = f" ({_lines(min(lines), max(lines))})" if lines else ""
         return head + [f"{_count(len(skipped), f'more {noun}')}{where} not described here"] + tail[::-1]
@@ -552,6 +566,9 @@ def extract_rich_message(rich_message: Any) -> Optional[RichMessageContent]:
     layout = "; ".join(reader.squeeze(items, _LAYOUT_CHARS, "block"))
     apart = _joined_chunks((part for index in sorted(reader.lost) for part in reader.tables[index]), _APART_CHARS)
     described = list(reader.described)
+    boxes = (reader.checkboxes[index] for index in sorted(reader.lost_checkboxes))
+    described.extend(("rich_message", _CHECKBOXES_APART + page)
+                     for page in _joined_chunks(boxes, _DESCRIPTION_CHARS - len(_CHECKBOXES_APART)))
     if reader.unknown:
         described.append(("other", f"Telegram rich text {', '.join(reader.unknown)} (not described by this connector)"))
     if reader.buttons:
@@ -653,12 +670,12 @@ def _leaf(kind: str, block: Mapping[str, Any]) -> str:
     return _LEAVES[kind]
 
 
-def _mark(item: Mapping[str, Any]) -> str:
+def _mark(item: Mapping[str, Any], checkbox: str) -> str:
     """A list item's label and checkbox, which the chat shows and Telegram does not quote."""
     label = item.get("label")
     parts = [f'"{label}"'] if isinstance(label, str) and label else []
-    if item.get("has_checkbox") is True:
-        parts.append("checked" if item.get("is_checked") is True else "unchecked")
+    if checkbox:
+        parts.append(checkbox)
     return " ".join(parts)
 
 

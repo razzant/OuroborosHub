@@ -971,6 +971,28 @@ def test_an_article_href_edit_at_the_same_time_invalidates_a_queued_repost(tmp_p
     assert after == {**before, "revision": after["revision"], "entities": [{**before["entities"][0], "url": url}]}
 
 
+def test_a_checkbox_edit_outside_the_article_layout_invalidates_a_queued_repost(tmp_path):
+    def article_with_checklist(checked=False):
+        items = [{"has_checkbox": True, "is_checked": checked and number == 40,
+                  "blocks": [{"type": "paragraph", "text": f"Task {number}"}]} for number in range(1, 81)]
+        return {"blocks": [{"type": "details", "summary": "Checklist", "blocks": [{"type": "list", "items": items}]}]}
+
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    receive_article(value, 20, 7, article_with_checklist(), edited=True)
+    tool = forward_tool(tmp_path)
+    call = {"account_id": BOT, "chat_id": DM, "from_chat_id": "-200", "message_ids": [7]}
+    (before,) = queue(tool, **call, request_id="before")["source"]["messages"]
+    receive_article(value, 21, 7, article_with_checklist(True), edited=True)
+    drain(value)
+    assert not wire.sent("forwardMessage")
+    receipt = value.store.delivery_receipt("telegram-forward:before")
+    assert receipt["state"] == "failed" and "source_changed" in receipt["error"]
+    (after,) = tool(**call, request_id="after")["retry_arguments"]["source"]["messages"]
+    assert after["text"] == before["text"] and after["edited_at"] == before["edited_at"]
+    assert after["revision"] != before["revision"]
+
+
 @pytest.mark.parametrize("own_post", [True, False], ids=["own", "received"])
 def test_filtered_channel_edit_invalidates_the_repost_source_without_changing_authorship(tmp_path, own_post):
     wire = Wire()

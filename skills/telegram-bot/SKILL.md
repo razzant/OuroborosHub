@@ -224,15 +224,16 @@ unresolved. `rich_text_incomplete: true` on `message`, `message.reply_to_message
 the corresponding text may be incomplete; the connector then omits any location based on that text.
 
 Link labels stay in the text. Their destinations are stored separately in `message.entities` as `text_link`
-entries with UTF-16 offsets and lengths. `signal.words` matches visible text, and `mention` requires an actual
-Telegram mention of the bot. Changing the target of a mention changes the repost revision even if its label
+entries with UTF-16 offsets and lengths. `signal.words` searches the same quotable text, including the source
+of formulas: `alpha` matches `\alpha` even if the client displays α. A `mention` requires an actual Telegram
+mention of the bot. Changing the target of a mention changes the repost revision even if its label
 stays the same. Compact `message.non_text` entries describe tables, checkbox states, maps (`map`), buttons
 and other structure, and flag incomplete extraction. Button rows, list labels and dividers are outside the
 quotable text. Thinking blocks are skipped.
 
 Embedded photos, videos, animations, audio, voice messages and documents are queued in article order,
 including inside collages and slideshows, under the usual attachment rules. Media from replied-to or
-quoted messages stays as metadata. Parsing is limited to 32,768 text characters, 500 blocks (including
+quoted messages stays as metadata. Parsing is limited to 32,768 text characters before joining, 500 blocks (including
 list items and table rows), 16 levels of nesting, 20 table columns and 50 embedded attachments per article.
 The [sender filter](#sender-filter-0160) runs before fetching; on the cloud Bot API, staging up to 50 files
 of up to 20 MiB each can temporarily use 1,000 MiB before the Host makes its own copy. Large batches may
@@ -243,7 +244,8 @@ Host response exceeds 2 MiB. If even a single update exceeds that limit, intake 
 To share an existing article, use the separate bot's [Reposting](#reposting-0150) flow. Allow room for the
 source description in both the preview and the confirmation. For example, a test article with 32,768 ASCII
 characters and 50 photos needed about 37 KB of compact JSON for the source alone. A dense table with 499 rows
-and 20 three-letter cells per row took about 50 KB. Compose new articles in Telegram.
+and 20 three-letter cells per row took about 50 KB. Empty and multiline cells require more layout detail:
+499 rows with one empty cell and 19 single letters each took about 114 KB. Compose new articles in Telegram.
 
 ## Outgoing media and typing (0.12.0)
 
@@ -734,7 +736,7 @@ How I decide each event fact:
 - `reply_to_me`: the replied-to message's sender id is this bot's id.
 - `from_bot`: Telegram identifies the sender as a bot. Own bot echoes are ignored.
 - `signal.words`: at least one configured plain string in `words` matches a whole
-  word or phrase in the visible message text (including captions and articles),
+  word or phrase in the message text, caption or [quotable article text](#telegram-articles-0170),
   case-insensitively, with non-word boundaries on each side. Punctuation is literal,
   never a pattern. The settings form takes one entry per line and stores a list;
   an empty list reports no word signal. Hidden link destinations, sender names,
@@ -1057,7 +1059,7 @@ what Telegram delivered. The Host's history gets only what Telegram's answer say
 per new message `message.kind: forward`, its mode and id; from one `forwardMessage` also what it says (`repeated`) and
 whose words they are (`forward_origin`, names only), including contact fields if present in that full answer; for a copy
 its caption action; for several chosen messages `chosen_parts` and `confirmed_parts`, counted and never matched.
-For an article, the full answer's description includes visible text, entities, structure and media descriptors.
+For an article, the full answer's description includes quotable text, entities, structure and media descriptors.
 `text` is "" except a copy's replacement caption,
 the bot's only own words. The chosen messages' recorded descriptions and addresses stay in this custody file. A
 forwarded message is recorded as the bot's own without words, so no reaction excerpt quotes another's words as the

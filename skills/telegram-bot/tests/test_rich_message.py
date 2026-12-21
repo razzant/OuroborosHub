@@ -3,6 +3,8 @@ import asyncio
 import re
 from copy import deepcopy
 
+import pytest
+
 from telegram_bot.events import BOT_API_DOWNLOAD_LIMIT, NON_TEXT_KEY, message_entities, parse_telegram_update
 from telegram_bot.forwarding import RECEIVED, receipt_message, snapshot_from_event, snapshot_from_message
 from telegram_bot.host import _EVENT_KEYS
@@ -16,6 +18,7 @@ from test_runtime import AcceptingSubmitter, Logger
 CHAT = {"id": -1001234567890, "type": "supergroup", "title": "Room"}
 LAYOUT = "article layout (Ln is line n of the text): "
 APART = "article tables the layout leaves out (Ln is line n of the text): "
+CHECKBOXES_APART = "article checkboxes the layout leaves out (Ln is line n of the text): "
 MENU = "https://example.com/pasta?dish=pasta"
 BOT = {"id": 900001, "is_bot": True, "first_name": "TestBot", "username": "test_bot"}
 
@@ -765,14 +768,16 @@ def test_depth_limited_table_cells_and_inline_buttons_only_project_text_they_rea
 def test_formatting_at_full_depth_is_read_whole_in_a_full_table_and_a_full_text():
     # 499 rows of 20 cells, each one letter under 12 formatting levels: the table and its rows are 500 blocks.
     letters = [chr(ord("a") + n % 26) for n in range(9980)]
-    rows = [[{"text": _formatted(letters[20 * row + column], 12)} for column in range(20)] for row in range(499)]
+    # Reuse the read-only formatting trees; the reader must still visit every occurrence.
+    formatted = {letter: _formatted(letter, 12) for letter in set(letters)}
+    rows = [[{"text": formatted[letters[20 * row + column]]} for column in range(20)] for row in range(499)]
     event = _event(_update(1, rich_message={"blocks": [{"type": "table", "cells": rows}]}))
     assert event.text.split("\n") == letters
     assert event.message[NON_TEXT_KEY] == [{"kind": "rich_message", "description": LAYOUT + (
         "L1-9980 table of 499 rows (rows 1-499: L1-9980, 20 one-line cells per row)")}]
 
     # 32768 characters, each under 15 formatting levels inside its paragraph: the deepest Telegram allows.
-    content = extract_rich_message({"blocks": [_paragraph(*[_formatted("y", 15) for _ in range(32768)])]})
+    content = extract_rich_message({"blocks": [_paragraph(*([_formatted("y", 15)] * 32768))]})
     assert content.text == "y" * 32768 and content.non_text == ()
 
 
@@ -817,6 +822,38 @@ def _details(block, depth):
     for _ in range(depth):
         block = {"type": "details", "summary": "abc", "blocks": [block]}
     return block
+
+
+@pytest.mark.parametrize("count, pages", [(80, 1), (240, 2)])
+def test_overflowing_checklist_keeps_every_state_and_line_in_the_event(count, pages):
+    checklist = {"type": "list", "items": [
+        {"has_checkbox": True, "is_checked": number == 40, "blocks": [_paragraph(f"Task {number}")]}
+        for number in range(1, count + 1)
+    ]}
+    event = _event(_update(rich_message={"blocks": [_details(checklist, 1)]}))
+    layout, *apart = [item["description"] for item in event.message[NON_TEXT_KEY]]
+    assert len(apart) == pages and all(page.startswith(CHECKBOXES_APART) and len(page) <= 3800 for page in apart)
+    assert "more items" in layout and "checked L41" not in layout
+    assert "checkbox 40: L41 checked" in "; ".join(apart)
+    lines = re.findall(r"\b(checked|unchecked) L(\d+)\b", layout)
+    lines += [(state, line) for line, state in re.findall(r"checkbox \d+: L(\d+) (checked|unchecked)", "; ".join(apart))]
+    assert sorted((int(line), state) for state, line in lines) == [
+        (number + 1, "checked" if number == 40 else "unchecked") for number in range(1, count + 1)]
+
+
+def test_wholly_omitted_container_keeps_nested_textless_and_multiline_checkboxes():
+    inner = {"type": "list", "items": [
+        {"has_checkbox": True, "is_checked": True, "blocks": []},
+        {"has_checkbox": True, "blocks": []},
+        {"has_checkbox": True, "blocks": [_paragraph("two\nlines")]},
+    ]}
+    outer = {"type": "list", "items": [{"has_checkbox": True, "blocks": [inner]}]}
+    heading = {"type": "heading", "size": 2, "text": "Section"}
+    content = extract_rich_message({"blocks": [*([heading] * 130), _details(outer, 2), *([heading] * 130)]})
+    assert "more blocks" in content.layout and "details" not in content.layout
+    assert content.non_text == (("rich_message", CHECKBOXES_APART + (
+        "checkbox 1: L133-134 unchecked; checkbox 2: after L132 checked; "
+        "checkbox 3: after L132 unchecked; checkbox 4: L133-134 unchecked")),)
 
 
 def test_a_table_keeps_its_last_row_in_the_layout_or_in_a_description_apart():

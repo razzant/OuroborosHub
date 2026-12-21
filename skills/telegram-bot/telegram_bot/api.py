@@ -137,6 +137,11 @@ def keyword_if_accepted(call: Any, name: str, value: Any) -> Dict[str, Any]:
     return {name: value}
 
 
+def download_temporary_path(destination: pathlib.Path) -> pathlib.Path:
+    """The sibling scratch file a download replaces its final destination with."""
+    return destination.with_name(f".{destination.name}.tmp")
+
+
 async def _before_plain_retry(endpoint: str, before_retry: Optional[Callable[[], Awaitable[None]]]) -> None:
     if before_retry is None:
         return
@@ -446,9 +451,15 @@ class TelegramClient:
                 # Not the file getFile described, even in a whole HTTP answer: a lost answer before any write.
                 raise TelegramApiError("download", f"received {len(data)} bytes, getFile said {declared_size}")
             destination.parent.mkdir(parents=True, exist_ok=True)
-            temporary = destination.with_name(f".{destination.name}.tmp")
-            temporary.write_bytes(data)
-            temporary.replace(destination)
+            temporary = download_temporary_path(destination)
+            try:
+                temporary.write_bytes(data)
+                temporary.replace(destination)
+            except OSError:
+                # Keep the original failure, and do not touch a newer attempt's file after leaving the guard.
+                with contextlib.suppress(OSError):
+                    temporary.unlink(missing_ok=True)
+                raise
         return destination
 
     async def send_message(

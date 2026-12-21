@@ -4,7 +4,8 @@
 
 - Read incoming Telegram articles (`rich_message`) as plain, quotable text alongside compact structural facts.
   Replies use the same text, and rich quotes fill an empty quote field. Link destinations stay in separate
-  entities with UTF-16 offsets. Word matching uses visible text, and mentions follow Telegram's own mention facts.
+  entities with UTF-16 offsets. Word matching uses the quotable text, including formula source, and mentions
+  follow Telegram's own mention facts.
 - Stage embedded media, including files inside collages and slideshows, in article order. The 0.16.0 sender filter
   applies before downloads; replied-to media stays as metadata. See [Telegram articles](SKILL.md#telegram-articles-0170)
   for the extraction limits. Renew the inbox claim during long batches and before Host submission.

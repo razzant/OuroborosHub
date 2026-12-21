@@ -26,6 +26,7 @@ from .api import (
     TelegramRequestNotSent,
     TelegramTokenMalformed,
     _split_text,
+    download_temporary_path,
     keyword_if_accepted,
 )
 from .custody import (
@@ -1505,7 +1506,7 @@ class TelegramTransportRuntime:
                                          attempts=lease.attempts)
             # Only a terminal settlement for this claim permits cleanup. A busy Host may have left these files
             # in custody for reuse; an inactive feed above keeps them for the same bot to return.
-            self._remove_staged_files(self._staged_paths(lease))
+            self._remove_inbox_staging(lease)
             self._log("info", f"telegram-bot: an update of bot {account_id} was not passed on; "
                               f"the bot connected for groups is now {active}")
             return False
@@ -1583,7 +1584,7 @@ class TelegramTransportRuntime:
             keep_lease(1830.0)
             # The owner's list of senders may have changed while a file downloaded: it decides again, and once more
             # inside the Host request after its wait for the Host's support (admit), before anything is posted.
-            event = self._admitted(lease, staged)
+            event = self._admitted(lease)
             if event is None:
                 return True
             async def submit_current() -> Optional[PresenceSubmission]:
@@ -1630,7 +1631,7 @@ class TelegramTransportRuntime:
                     reply_anchor=result.reply_anchor,
                     attempts=lease.attempts,
                 )
-            self._remove_staged_files(staged)
+            self._remove_inbox_staging(lease)
             return True
         except InboxLeaseLost:
             return True  # a newer attempt owns both the row and any staged files
@@ -1642,7 +1643,7 @@ class TelegramTransportRuntime:
         except (PolicyUnreadable, SenderNotAllowed) as exc:
             # A refusal after a read or the Host gate still belongs only to this claim.
             try:
-                self._not_admitted(lease, exc, staged)
+                self._not_admitted(lease, exc)
             except InboxLeaseLost:
                 pass
             return True
@@ -1701,15 +1702,15 @@ class TelegramTransportRuntime:
             return False
         return recorded is not None and recorded[0] == str(author["platform_actor_id"])
 
-    def _admitted(self, lease: InboxLease, staged: Sequence[pathlib.Path] = ()) -> Optional[Dict[str, Any]]:
+    def _admitted(self, lease: InboxLease) -> Optional[Dict[str, Any]]:
         """``_admission``, or ``None`` once this lease is settled here (``_not_admitted``)."""
         try:
             return self._admission(lease)
         except (PolicyUnreadable, SenderNotAllowed) as exc:
-            self._not_admitted(lease, exc, staged)
+            self._not_admitted(lease, exc)
             return None
 
-    def _not_admitted(self, lease: InboxLease, exc: Exception, staged: Sequence[pathlib.Path] = ()) -> None:
+    def _not_admitted(self, lease: InboxLease, exc: Exception) -> None:
         """A list that cannot be read keeps the row first in its conversation, visibly, with its files, until it can. A
         sender outside it ends the row quietly (SENDER_FILTERED, not a failure) with the files fetched for it alone."""
         if isinstance(exc, PolicyUnreadable):
@@ -1721,7 +1722,7 @@ class TelegramTransportRuntime:
         # Its download failure records go with it: an earlier attempt's retries of its files end here too.
         self.store.mark_inbox_failed(lease.event_id, reason=SENDER_FILTERED, forget_downloads=True,
                                      attempts=lease.attempts)
-        self._remove_staged_files(list(dict.fromkeys([*staged, *self._staged_paths(lease)])))
+        self._remove_inbox_staging(lease)
 
     def _staged_paths(self, lease: InboxLease) -> List[pathlib.Path]:
         """The files this event's attachments are staged as, by an earlier attempt too (named as _stage_attachments
@@ -1759,14 +1760,14 @@ class TelegramTransportRuntime:
         self._last_error = _error(refusal)
         return True
 
-    def _remove_staged_files(self, staged: Sequence[pathlib.Path]) -> None:
-        for path in staged:
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                self._log(
-                    "warning", f"telegram-bot: could not remove staged file {path.name}"
-                )
+    def _remove_inbox_staging(self, lease: InboxLease) -> None:
+        """After terminal settlement, remove only this event's known files, including interrupted writes."""
+        for destination in self._staged_paths(lease):
+            for path in (destination, download_temporary_path(destination)):
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    self._log("warning", f"telegram-bot: could not remove staged file {path.name}")
 
     async def _stage_attachments(
         self,

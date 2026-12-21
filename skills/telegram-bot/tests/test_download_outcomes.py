@@ -657,6 +657,73 @@ def test_owner_busy_staging_is_kept_until_the_bot_returns_or_is_replaced(tmp_pat
         runtime.store.close()
 
 
+@pytest.mark.parametrize("owner_relay", [False, True], ids=["sender-filtered", "changed-bot"])
+def test_retiring_an_article_removes_only_its_known_staging_leftovers(tmp_path, monkeypatch, owner_relay):
+    if owner_relay:
+        clock, api, submitter = Clock(), RelayFiles(), SizingSubmitter()
+        use_clock(monkeypatch, clock)
+        runtime = api.runtime(tmp_path, submitter)
+    else:
+        clock, api, runtime, submitter = _setup(tmp_path, monkeypatch)
+    _queue_article(runtime)
+    try:
+        lease = runtime.store.claim_inbox()
+        [destination] = runtime._staged_paths(lease)
+        destination.parent.mkdir(parents=True)
+        temporary = destination.with_name(f".{destination.name}.tmp")
+        unknown = temporary.with_name(".unlisted.tmp")
+        other_event = temporary.parent.with_name("other-event") / temporary.name
+        other_event.parent.mkdir()
+        for path in (destination, temporary, unknown, other_event):
+            path.write_bytes(b"retained")
+        assert runtime.store.release_inbox(lease.event_id, reason="interrupted", retry_after_sec=0,
+                                           attempts=lease.attempts)
+
+        settings = tmp_path / "settings.json"
+        if owner_relay:
+            runtime._feed_enabled = False
+        else:
+            settings.write_text("{")  # an unreadable policy does not retire the event
+        assert asyncio.run(runtime.process_one_inbox())
+        assert all(path.read_bytes() == b"retained" for path in (destination, temporary, unknown, other_event))
+
+        if owner_relay:
+            runtime._bot_id, runtime._feed_enabled = "10", True
+        else:
+            settings.write_text(json.dumps(normalize_policy("allowlist", ["4"])))
+        clock.now = _due(runtime.store.path.parent, 7)
+        assert asyncio.run(runtime.process_one_inbox())
+        with sqlite3.connect(runtime.store.path) as conn:
+            assert conn.execute("SELECT state FROM inbox").fetchone() == ("failed",)
+        assert not destination.exists() and not temporary.exists()
+        assert unknown.read_bytes() == other_event.read_bytes() == b"retained"
+        assert not submitter.calls and not api.methods("getFile") and not api.methods("download")
+    finally:
+        runtime.store.close()
+
+
+def test_failed_replace_removes_only_the_current_download_temporary(tmp_path, monkeypatch):
+    api = FakeBotApi()
+    api.files["photo"] = b"photo"
+    destination = tmp_path / "photo.jpg"
+    destination.write_bytes(b"previous")
+    unrelated = tmp_path / ".unrelated.tmp"
+    unrelated.write_bytes(b"unrelated")
+    temporary = tmp_path / ".photo.jpg.tmp"
+    failure = OSError("synthetic staging replace failure")
+
+    def fail_replace(source, target):
+        assert (source, target) == (temporary, destination)
+        assert source.read_bytes() == b"photo"
+        raise failure
+
+    monkeypatch.setattr(type(destination), "replace", fail_replace)
+    with pytest.raises(OSError) as caught:
+        asyncio.run(api.client().download_file("photo", destination))
+    assert caught.value is failure and not temporary.exists()
+    assert destination.read_bytes() == b"previous" and unrelated.read_bytes() == b"unrelated"
+
+
 # -- The real urllib reader ---------------------------------------------------------------------------------------
 
 class FileServer:
