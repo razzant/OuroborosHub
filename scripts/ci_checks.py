@@ -168,6 +168,8 @@ SUITES = {
     # The provider keys widget's issuer-binding regressions: purely synthetic settings and an
     # intercepted HTTP boundary keep the suite offline; it needs nothing beyond the interpreter.
     'provider-keys': {'skills': ['provider_keys'], 'tests': ['tests/test_provider_keys.py']},
+    # Stand-in host and evaluator only; no provider, core checkout or extra dependencies.
+    'model-router': {'skills': ['model-router'], 'tests': ['skills/model-router/tests']},
     # The Amberkeep regressions: invented Portable Memory packages built in the test,
     # so the suite is offline and needs nothing beyond the interpreter. The reader's
     # own test, the CLI's flow test and the offline export readers' test travel

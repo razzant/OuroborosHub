@@ -1,0 +1,22 @@
+{
+  "category": [
+    "ouroboros"
+  ],
+  "description": "Chooses the first model of new work from your list using your rules, the request and the context you allow.",
+  "digest": "244abdb96829b9e1cfd9a90789264bae4b158237f20851fa58d0fdf4543dd83e",
+  "mark": "",
+  "name": "model-router",
+  "needs": "",
+  "owner": "razzant",
+  "pitch": "Pick the first model of new work by your own rules",
+  "schema_version": 2,
+  "source": {
+    "kind": "hosted",
+    "path": "skills/model-router"
+  },
+  "title": "Contextual model router",
+  "type": "extension",
+  "version": "0.1.0",
+  "when_to_use": "Choose the first model of new work using rules you write in your own words. Set a normal option for whenever the router abstains.",
+  "withdrawn": null
+}
