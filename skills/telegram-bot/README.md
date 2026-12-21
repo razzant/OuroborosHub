@@ -1,4 +1,4 @@
-# Telegram Bot 0.16.0
+# Telegram Bot 0.17.0
 
 A public Telegram bot connector for private-chat, group and channel places,
 separate from the built-in owner-control Telegram bridge. It keeps incoming
@@ -22,9 +22,14 @@ list covers DMs and groups across the extension, including the owner's group
 feed. Place rules still govern replies, and group replies are visible to the
 group. See [Sender filter](SKILL.md#sender-filter-0160) for what is admitted
 and how queued replies are handled. Read [Earlier upgrades](SKILL.md#earlier-upgrades)
-before rolling back: older versions do not enforce a saved list.
+before rolling back to a version earlier than 0.16.0: those versions do not enforce a saved list.
 
 ## Using the connector
+
+Send a Telegram article to a connected chat and Ouroboros can read its text and stage its embedded media,
+such as the photos in a recipe. When you quote a passage in a reply, Ouroboros sees the quote too.
+**Words to notice** checks the article's quotable text, including formula source and link labels. A word found
+only in a link's destination doesn't count. See [Telegram articles](SKILL.md#telegram-articles-0170) for limits.
 
 The separate bot can repost messages it knows (it received them, or sent them itself) with Telegram's own
 forward, files above a bot's 20 MiB download limit included, or copy them when asked: see

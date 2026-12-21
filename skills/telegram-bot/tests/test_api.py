@@ -1,7 +1,11 @@
 import asyncio
+import io
+import json
 import pathlib
 
-from telegram_bot.api import TelegramClient
+import pytest
+
+from telegram_bot.api import TelegramApiError, TelegramClient
 
 
 class FakeTransport:
@@ -25,6 +29,38 @@ class FakeTransport:
     async def get_bytes(self, url, timeout_sec, max_bytes):
         self.download_calls.append((url, timeout_sec, max_bytes))
         return b"data"
+
+
+def _client_with_answer(monkeypatch, endpoint, body):
+    def open_response(request, *, timeout):
+        assert request.full_url == f"https://example.invalid/bottoken/{endpoint}"
+        return io.BytesIO(body)
+
+    monkeypatch.setattr("urllib.request.urlopen", open_response)
+    return TelegramClient("token", api_server="https://example.invalid")
+
+
+def test_get_updates_accepts_a_rich_message_batch_over_two_mib(monkeypatch):
+    article = {"blocks": [{"type": "paragraph", "text": "Set the table for dinner. " * 1200}]}
+    updates = [{"update_id": i, "message": {
+        "message_id": i, "date": 1_700_000_000,
+        "chat": {"id": -42, "type": "supergroup", "title": "Recipes"},
+        "from": {"id": 3, "is_bot": False, "first_name": "Cook"},
+        "rich_message": article,
+    }} for i in range(1, 81)]
+    body = json.dumps({"ok": True, "result": updates}).encode("utf-8")
+    assert 2 * 1024 * 1024 < len(body) <= 4 * 1024 * 1024
+    client = _client_with_answer(monkeypatch, "getUpdates", body)
+    assert asyncio.run(client.get_updates(offset=1)) == updates
+
+
+@pytest.mark.parametrize("endpoint,limit", [("getMe", 2 * 1024 * 1024), ("getUpdates", 4 * 1024 * 1024)])
+def test_client_rejects_a_json_answer_one_byte_over_its_limit(monkeypatch, endpoint, limit):
+    result = {"id": 9, "is_bot": True, "first_name": "Bot", "username": "test_bot"} if endpoint == "getMe" else []
+    body = json.dumps({"ok": True, "result": result}).encode("utf-8").ljust(limit + 1, b" ")
+    client = _client_with_answer(monkeypatch, endpoint, body)
+    with pytest.raises(TelegramApiError, match=rf"response exceeds {limit} bytes$"):
+        asyncio.run(client.get_me() if endpoint == "getMe" else client.get_updates(offset=1))
 
 
 def test_get_file_download_and_text_topic_reply(tmp_path):
@@ -105,7 +141,7 @@ class _TooBigTransport(FakeTransport):
 
 
 def test_a_file_telegram_will_not_serve_is_a_typed_refusal(tmp_path):
-    from telegram_bot.api import TelegramApiError, TelegramFileTooLarge
+    from telegram_bot.api import TelegramFileTooLarge
 
     async def attempt(response):
         client = TelegramClient("token", transport=_TooBigTransport(response))

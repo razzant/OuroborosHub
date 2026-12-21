@@ -16,7 +16,7 @@ import socket
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Awaitable, Callable, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple
+from typing import Any, Awaitable, Callable, ContextManager, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple
 
 from .formatting import prepare_text, prepare_caption, _telegram_html_to_plain
 
@@ -135,6 +135,11 @@ def keyword_if_accepted(call: Any, name: str, value: Any) -> Dict[str, Any]:
     except (TypeError, ValueError):
         return {}
     return {name: value}
+
+
+def download_temporary_path(destination: pathlib.Path) -> pathlib.Path:
+    """The sibling scratch file a download replaces its final destination with."""
+    return destination.with_name(f".{destination.name}.tmp")
 
 
 async def _before_plain_retry(endpoint: str, before_retry: Optional[Callable[[], Awaitable[None]]]) -> None:
@@ -407,8 +412,10 @@ class TelegramClient:
     async def download_file(
         self, file_id: str, destination: pathlib.Path, *,
         before_download: Optional[Callable[[], None]] = None,
+        stage_guard: Optional[Callable[[], ContextManager[None]]] = None,
     ) -> pathlib.Path:
-        """Check admission before each request (metadata and bytes), after waiting for the worker thread."""
+        """Check before each request and again before staging. A supplied guard checks and holds staging authority
+        through the local write; otherwise reuse the request check before writing as usual."""
         try:
             metadata = await self.get_file(file_id, gate=before_download)
         except CallWithheld as exc:
@@ -436,14 +443,23 @@ class TelegramClient:
         if not check and before_download is not None:
             before_download()
         data = await reader(url, 35.0, self.download_limit, **check)
-        if declared_size > 0 and len(data) != declared_size:
-            # Not the file getFile described, even in a whole HTTP answer: a lost answer, before anything is written.
-            raise TelegramApiError("download", f"received {len(data)} bytes, getFile said {declared_size}")
         destination = pathlib.Path(destination)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        temporary = destination.with_name(f".{destination.name}.tmp")
-        temporary.write_bytes(data)
-        temporary.replace(destination)
+        with stage_guard() if stage_guard is not None else contextlib.nullcontext():
+            if stage_guard is None and before_download is not None:
+                before_download()
+            if declared_size > 0 and len(data) != declared_size:
+                # Not the file getFile described, even in a whole HTTP answer: a lost answer before any write.
+                raise TelegramApiError("download", f"received {len(data)} bytes, getFile said {declared_size}")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            temporary = download_temporary_path(destination)
+            try:
+                temporary.write_bytes(data)
+                temporary.replace(destination)
+            except OSError:
+                # Keep the original failure, and do not touch a newer attempt's file after leaving the guard.
+                with contextlib.suppress(OSError):
+                    temporary.unlink(missing_ok=True)
+                raise
         return destination
 
     async def send_message(
@@ -858,10 +874,12 @@ def _open_json(request: urllib.request.Request, timeout_sec: float, *, strict: b
     nothing about what Telegram did, so it is an error without a code: never a refusal that permits another request.
     """
     open_request = _open_multipart if strict else urllib.request.urlopen
+    # Telegram's JsonUpdates batches updates with a 4 MiB budget (telegram-bot-api Client.cpp).
+    max_bytes = (4 if _method_of(request.full_url) == "getUpdates" else 2) * 1024 * 1024
     malformed = ""
     try:
         with open_request(request, timeout=timeout_sec) as response:
-            data = _read_answer(response, 2 * 1024 * 1024, require_whole=strict)
+            data = _read_answer(response, max_bytes, require_whole=strict)
     except urllib.error.HTTPError as exc:
         try:
             with exc:

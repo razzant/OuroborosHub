@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from telegram_bot import api as bot_api, forwarding, senders
+from telegram_bot import api as bot_api, events, forwarding, senders
 from telegram_bot.api import TelegramApiError, TelegramClient, TelegramRequestNotSent
 from telegram_bot.custody import CALL_STARTED, CustodyStore
 from telegram_bot.events import parse_telegram_update
@@ -175,6 +175,22 @@ def heard(store, *updates):
         store.commit_update(update["update_id"], event)
 
 
+def article(url="https://example.invalid/source", *, label="Menu"):
+    return {"blocks": [
+        {"type": "paragraph", "text": ["📚 ", {"type": "url", "text": label, "url": url}]},
+        {"type": "photo", "photo": [{"file_id": "embedded", "file_unique_id": "u-cover", "file_size": 42}]},
+    ]}
+
+
+def receive_article(value, update_id, message_id, rich, *, edited=False):
+    update = said(update_id, message_id, edited=edited)
+    message = update["edited_message" if edited else "message"]
+    message.pop("text")
+    message["rich_message"] = rich
+    value._commit_raw_update(update, account=BOT, username="presence_bot", download_limit=20 * 1024**2,
+                             group_only=False)
+
+
 def allow_individual_senders(path):
     (path / "settings.json").write_text(json.dumps({"sender_filter_mode": "allowlist",
                                                     "allowed_sender_ids": ["55"]}), encoding="utf-8")
@@ -327,6 +343,108 @@ def test_a_video_too_large_for_the_bot_to_download_is_forwarded_without_fetching
     drain(value)
     assert [name for name, _ in wire.calls] == ["forwardMessage"]  # no getFile, no download, no upload
     assert value.store.delivery_receipt("telegram-forward:big")["state"] == "delivered"
+
+
+def test_a_full_article_answer_is_parsed_once_for_report_receipt_and_own_snapshot(tmp_path, monkeypatch):
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    receive_article(value, 20, 7, article())
+    retry = queue(forward_tool(tmp_path), account_id=BOT, chat_id=DM, from_chat_id="-200", message_ids=[7],
+                  request_id="article")
+    (source,) = retry["source"]["messages"]
+    link = {"type": "text_link", "offset": 3, "length": 4, "url": "https://example.invalid/source"}
+    assert source["is_rich_message"] is True and source["text"] == "📚 Menu" and source["entities"] == [link]
+    assert source["sender"] == {"name": "Ann Lee", "username": "ann"}
+
+    # Telegram can show a different revision than the one already in custody.
+    url = "https://example.invalid/delivered"
+    content = article(url, label="Dish")
+    content["blocks"].append({"type": "map", "location": {"latitude": 12.5, "longitude": 34.5}, "zoom": 9})
+    origin = {"type": "hidden_user", "sender_user_name": "Original Reader", "date": 1_699_000_000}
+    message = wire._message(DM, rich_message=content, forward_origin=origin)
+    wire.answer("forwardMessage", message)
+    parsed = []
+    extract = events.extract_rich_message
+
+    def count_parse(value):
+        parsed.append(value)
+        return extract(value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(events, "extract_rich_message", count_parse)
+        drain(value)
+        (report,) = reports(value)
+        receipt = value.store.delivery_receipt("telegram-forward:article")["provider_receipt"]
+    assert parsed == [content]
+    assert [name for name, _ in wire.calls] == ["forwardMessage"]
+    valid_receipt(report)
+    assert (report["text"], report["format"]) == ("", "")
+    observed = report["message"]
+    repeated = observed["repeated"]
+    assert repeated["text"] == "📚 Dish" and repeated["entities"] == [{**link, "url": url}]
+    assert [item["kind"] for item in repeated["other_content"]] == ["rich_message", "map"]
+    assert "photo after L1" in repeated["other_content"][0]["description"]
+    assert observed["forward_origin"]["name"] == "Original Reader"
+    assert observed["media"] == [{"kind": "photo", "mime_type": "image/jpeg", "size_bytes": 42}]
+
+    assert receipt["messages"] == [{key: observed[key] for key in (
+        "message_id", "date", "is_rich_message", "forward_origin", "media")}]
+    message_id = message["message_id"]
+    snapshot = value.store.forward_sources(BOT, DM, [message_id])[message_id]["snapshot"]
+    assert snapshot["known_as"] == forwarding.FORWARDED and snapshot["is_rich_message"] is True
+    assert snapshot["forward_origin"] == origin and snapshot["media"][0]["file_unique_id"] == "u-cover"
+    assert {key: snapshot[key] for key in repeated} == repeated
+    with sqlite3.connect(value.store.path) as db:
+        words, own = db.execute("SELECT text, is_self FROM telegram_messages WHERE message_id=?",
+                                (message_id,)).fetchone()
+    assert (words, own) == ("", 1)
+
+
+def test_article_copy_keeps_embedded_photo_but_cannot_change_a_caption(tmp_path):
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    content = article()
+    receive_article(value, 20, 7, content)
+    tool = forward_tool(tmp_path)
+    call = {"account_id": BOT, "chat_id": DM, "from_chat_id": "-200", "message_ids": [7], "mode": "copy"}
+    for caption in ("", "new caption"):
+        assert tool(**call, caption=caption, request_id="blocked")["code"] == "no_caption"
+    assert outbox_rows(tmp_path) == []
+    wire.answer("copyMessage", {"message_id": 951})
+    queue(tool, **call, request_id="copy-article")
+    drain(value)
+    assert wire.sent("copyMessage") == [{"chat_id": DM, "from_chat_id": "-200", "message_id": 7}]
+    assert value.store.delivery_receipt("telegram-forward:copy-article")["provider_receipt"]["messages"] == [
+        {"message_id": 951}]
+    (report,) = reports(value)
+    assert report["text"] == "" and report["message"] == {
+        "kind": "forward", "mode": "copy", "message_id": 951, "caption": {"action": "keep"}}
+    assert value.store.forward_sources(BOT, DM, [951])[951]["snapshot"] is None
+
+    # Even when the provider's whole answer is kept under an ordinary send, this is still an article, not a photo post.
+    cover = tmp_path / "cover.jpg"
+    cover.write_bytes(b"\xff\xd8\xff\xe0" + b"synthetic" * 8)
+    own = wire._message(DM, rich_message=content)
+    wire.answer("sendPhoto", own)
+    assert send_tool(tmp_path)(chat_id=DM, kind="photo", file_path=str(cover), request_id="own-article")["ok"]
+    drain(value)
+    original = "telegram-send:own-article"
+    target = value.store.caption_edit_target(BOT, DM, own["message_id"], original_delivery_id=original)
+    assert target["own"] and target["snapshot"]["is_rich_message"] is True
+    assert not forwarding.confirms_media_send(target["snapshot"]) and target["send_media"] is None
+    edit = make_operation_tool(SimpleNamespace(get_state_dir=lambda: str(tmp_path)), lambda: BOT)
+    result = edit(method="editMessageCaption", chat_id=DM, message_id=own["message_id"], request_id="edit-article",
+                  account_id=BOT, original_delivery_id=original, text="new caption")
+    assert result["code"] == "caption_not_supported"
+    assert ("telegram-operation:edit-article",) not in outbox_rows(tmp_path) and not wire.sent("editMessageCaption")
+
+
+def test_remove_caption_does_not_apply_to_an_article_even_alongside_an_ordinary_photo():
+    records = {mid: {"topic_id": "", "snapshot": {"album": "a", "media": [{"kind": "photo"}], "protected": False}}
+               for mid in (1, 2)}
+    records[2]["snapshot"]["is_rich_message"] = True
+    with pytest.raises(forwarding.ForwardRefused, match="no caption"):
+        forwarding.assess(BOT, DM, "", [1, 2], records, mode="copy", caption="")
 
 
 def test_the_bots_own_video_and_its_forward_can_be_reposted(tmp_path):
@@ -803,6 +921,76 @@ def test_a_newer_description_after_queueing_ends_the_repost_unsent(tmp_path):
     assert receipt["state"] == "failed" and "source_changed" in receipt["error"]
     fresh = tool(account_id=BOT, chat_id=DM, from_chat_id="-200", message_ids=[7], request_id="new")
     assert fresh["retry_arguments"]["source"]["messages"][0]["text"] == "second words"
+
+
+@pytest.mark.parametrize("change", ["same", "user", "position", "username"])
+def test_article_mentions_bind_the_repost_without_exposing_hidden_ids(tmp_path, change):
+    def names(user=777101, second=False, username="first_bot"):
+        named = {"type": "text_mention", "text": "Alex", "user": {"id": user}}
+        pair = ["Alex", named] if second else [named, "Alex"]
+        return {"blocks": [{"type": "paragraph", "text": [
+            "🍝", *pair, {"type": "mention", "text": "Bot", "username": username}]}]}
+
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    receive_article(value, 20, 7, names(), edited=True)
+    tool = forward_tool(tmp_path)
+    call = {"account_id": BOT, "chat_id": DM, "from_chat_id": "-200", "message_ids": [7]}
+    (before,) = queue(tool, **call, request_id="old")["source"]["messages"]
+    assert before["text"] == "🍝AlexAlexBot" and "mention_targets" not in before
+    assert "777101" not in json.dumps({k: v for k, v in before.items() if k != "revision"})
+    content = names(777102 if change == "user" else 777101, change == "position",
+                    "other_bot" if change == "username" else "first_bot")
+    receive_article(value, 21, 7, content, edited=True)
+    drain(value)
+    receipt = value.store.delivery_receipt("telegram-forward:old")
+    if change == "same":
+        assert len(wire.sent("forwardMessage")) == 1 and receipt["state"] == "delivered"
+    else:
+        assert not wire.sent("forwardMessage") and "source_changed" in receipt["error"]
+        (after,) = tool(**call, request_id="new")["retry_arguments"]["source"]["messages"]
+        assert after["revision"] != before["revision"]
+        assert after == {**before, "revision": after["revision"]}
+
+
+def test_an_article_href_edit_at_the_same_time_invalidates_a_queued_repost(tmp_path):
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    receive_article(value, 20, 7, article(), edited=True)
+    tool = forward_tool(tmp_path)
+    call = {"account_id": BOT, "chat_id": DM, "from_chat_id": "-200", "message_ids": [7]}
+    (before,) = queue(tool, **call, request_id="before")["source"]["messages"]
+    url = "https://example.invalid/same-label"
+    receive_article(value, 21, 7, article(url), edited=True)
+    drain(value)
+    assert not wire.sent("forwardMessage")
+    receipt = value.store.delivery_receipt("telegram-forward:before")
+    assert receipt["state"] == "failed" and "source_changed" in receipt["error"]
+    (after,) = tool(**call, request_id="after")["retry_arguments"]["source"]["messages"]
+    assert after["revision"] != before["revision"]
+    assert after == {**before, "revision": after["revision"], "entities": [{**before["entities"][0], "url": url}]}
+
+
+def test_a_checkbox_edit_outside_the_article_layout_invalidates_a_queued_repost(tmp_path):
+    def article_with_checklist(checked=False):
+        items = [{"has_checkbox": True, "is_checked": checked and number == 40,
+                  "blocks": [{"type": "paragraph", "text": f"Task {number}"}]} for number in range(1, 81)]
+        return {"blocks": [{"type": "details", "summary": "Checklist", "blocks": [{"type": "list", "items": items}]}]}
+
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    receive_article(value, 20, 7, article_with_checklist(), edited=True)
+    tool = forward_tool(tmp_path)
+    call = {"account_id": BOT, "chat_id": DM, "from_chat_id": "-200", "message_ids": [7]}
+    (before,) = queue(tool, **call, request_id="before")["source"]["messages"]
+    receive_article(value, 21, 7, article_with_checklist(True), edited=True)
+    drain(value)
+    assert not wire.sent("forwardMessage")
+    receipt = value.store.delivery_receipt("telegram-forward:before")
+    assert receipt["state"] == "failed" and "source_changed" in receipt["error"]
+    (after,) = tool(**call, request_id="after")["retry_arguments"]["source"]["messages"]
+    assert after["text"] == before["text"] and after["edited_at"] == before["edited_at"]
+    assert after["revision"] != before["revision"]
 
 
 @pytest.mark.parametrize("own_post", [True, False], ids=["own", "received"])

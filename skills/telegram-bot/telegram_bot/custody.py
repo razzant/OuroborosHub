@@ -24,6 +24,10 @@ from .owner_feed import OWNER_BOT_SUBDIR, canonical_bot_id
 from .senders import ANCHOR, SENDER_FILTERED, normalized_chat
 
 
+class InboxLeaseLost(RuntimeError):
+    """This inbox claim was released or replaced."""
+
+
 @dataclass(frozen=True)
 class InboxLease:
     event_id: str
@@ -33,6 +37,7 @@ class InboxLease:
     # The person the update as Telegram sent it proved ("" none), kept beside the event (inbox.sender_proof), never in
     # it; ``None`` for a row an earlier version stored (senders.event_sender).
     sender_proof: Optional[str] = None
+    lease_until: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -1068,6 +1073,7 @@ class CustodyStore:
 
     def claim_inbox(self, *, lease_sec: float = 90.0) -> Optional[InboxLease]:
         now = time.time()
+        lease_until = now + max(1.0, lease_sec)
         with self._connect() as conn:
             row = self._claim_candidate(conn, _CLAIMABLE_INBOX, now)
             if row is None:
@@ -1081,7 +1087,7 @@ class CustodyStore:
                     OR (state='leased' AND lease_until<=?)
                 )
                 """,
-                (now + max(1.0, lease_sec), row["event_id"], now, now),
+                (lease_until, row["event_id"], now, now),
             )
             conn.commit()
             if updated.rowcount != 1:
@@ -1092,7 +1098,43 @@ class CustodyStore:
                 attempts=int(row["attempts"]) + 1,
                 place_binding=_parse_optional_dict(row["place_binding_json"]),
                 sender_proof=row["sender_proof"],
+                lease_until=lease_until,
             )
+
+    def renew_inbox(self, lease: InboxLease, *, previous_until: float, lease_sec: float) -> Optional[float]:
+        """Give this claim more time, or return None if it was released or another worker took it."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            lease_until = max(previous_until, time.time() + max(1.0, lease_sec))
+            updated = conn.execute(
+                "UPDATE inbox SET lease_until=? WHERE event_id=? AND state='leased' AND attempts=? AND lease_until=?",
+                (lease_until, lease.event_id, lease.attempts, previous_until),
+            )
+            conn.commit()
+            return lease_until if updated.rowcount == 1 else None
+
+    @staticmethod
+    def _check_inbox_claim(conn: sqlite3.Connection, event_id: str, attempts: int) -> None:
+        # Reclaim advances attempts. A newer worker may give back its own increment on defer, but that
+        # makes the row pending; its next claim increments again before it can write anything as leased.
+        if conn.execute("SELECT 1 FROM inbox WHERE event_id=? AND state='leased' AND attempts=?",
+                        (event_id, attempts)).fetchone() is None:
+            raise InboxLeaseLost("this attempt no longer holds the inbox row")
+
+    def check_inbox_claim(self, lease: InboxLease) -> None:
+        """Check before starting I/O. Renewal thresholds alone cannot see an early release."""
+        with self._connect() as conn:
+            self._check_inbox_claim(conn, lease.event_id, lease.attempts)
+
+    @contextmanager
+    def guarded_inbox_write(self, event_id: str, attempts: Optional[int]) -> Iterator[sqlite3.Connection]:
+        """Fence local effects with the lock used to release or claim the row. No waits on the network inside."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if attempts is not None:
+                self._check_inbox_claim(conn, event_id, attempts)
+            yield conn
+            conn.commit()
 
     def inbox_place_binding(self, event_id: str) -> Optional[Dict[str, Any]]:
         """Retained wire-v2 place binding for an owner-bot inbox event, else ``None``."""
@@ -1121,25 +1163,26 @@ class CustodyStore:
         return payload, _parse_optional_dict(row["place_binding_json"]), row["sender_proof"]
 
     def release_inbox(
-        self, event_id: str, *, reason: str, retry_after_sec: float, stage: str = ""
-    ) -> None:
+        self, event_id: str, *, reason: str, retry_after_sec: float, stage: str = "", attempts: Optional[int] = None
+    ) -> bool:
         """Return a leased event to its queue; ``stage`` (INBOX_STAGES or "") says where its attempt stopped, and is
-        stamped with this attempt's end and the available_at it sets (_STAGE)."""
+        stamped with this attempt's end and the available_at it sets (_STAGE). When supplied, match the claim's
+        ``attempts`` so a failed or cancelled worker does not release a later claim."""
         now = time.time()
         due = now + max(0.0, retry_after_sec)
         with self._connect() as conn:
-            conn.execute(
+            return conn.execute(
                 """
                 UPDATE inbox
                 SET state='pending', available_at=?, lease_until=0, last_error=?, last_stage=?,
                     last_stage_at=?, last_stage_due=?
-                WHERE event_id=? AND state='leased'
+                WHERE event_id=? AND state='leased' AND (? IS NULL OR attempts=?)
                 """,
-                (due, str(reason)[:500], stage if stage in INBOX_STAGES else "", now, due, event_id),
-            )
+                (due, str(reason)[:500], stage if stage in INBOX_STAGES else "", now, due, event_id, attempts, attempts),
+            ).rowcount == 1
 
     def defer_inbox(
-        self, event_id: str, *, reason: str, retry_after_sec: float
+        self, event_id: str, *, reason: str, retry_after_sec: float, attempts: Optional[int] = None
     ) -> None:
         """Keep a busy-refused event first in its conversation; the attempt is not counted.
 
@@ -1148,7 +1191,7 @@ class CustodyStore:
         """
         now = time.time()
         due = now + max(0.0, retry_after_sec)
-        with self._connect() as conn:
+        with self.guarded_inbox_write(event_id, attempts) as conn:
             conn.execute(
                 """
                 UPDATE inbox
@@ -1173,8 +1216,9 @@ class CustodyStore:
 
         Residual: if an extension reload starts the new runtime before the old
         one has stopped, this can release a live lease -- the same outcome as a
-        lease expiring, only sooner. An event may then be submitted to the Host
-        again and an edit or moderation repeated; a send or reaction whose call
+        lease expiring, only sooner. Lease checks protect later local settlement,
+        but cannot recall a request already sent: an event may still reach the Host
+        twice and an edit or moderation may repeat. A send or reaction whose call
         may have started ends uncertain instead (runtime.py).
         """
         now = time.time()
@@ -1194,9 +1238,9 @@ class CustodyStore:
             conn.commit()
         return released
 
-    def checkpoint_inbox(self, event_id: str, payload: Dict[str, Any]) -> None:
+    def checkpoint_inbox(self, event_id: str, payload: Dict[str, Any], *, attempts: Optional[int] = None) -> None:
         """Keep a leased event's decided attachment outcomes, so every later attempt submits the same record."""
-        with self._connect() as conn:
+        with self.guarded_inbox_write(event_id, attempts) as conn:
             conn.execute("UPDATE inbox SET payload_json=? WHERE event_id=? AND state='leased'", (_json(payload), event_id))
 
     def download_failure(self, event_id: str, ordinal: int) -> Optional[Dict[str, Any]]:
@@ -1206,9 +1250,9 @@ class CustodyStore:
         return dict(row) if row is not None else None
 
     def note_download_failure(self, event_id: str, ordinal: int, *, error: str, counted: bool,
-                              now: float) -> Dict[str, Any]:
+                              now: float, attempts: Optional[int] = None) -> Dict[str, Any]:
         """One more failed download of this attachment; ``counted`` when it says something about the file."""
-        with self._connect() as conn:
+        with self.guarded_inbox_write(event_id, attempts) as conn:
             conn.execute(
                 """
                 INSERT INTO download_failures(event_id, ordinal, own_failures, first_failed_at, last_failed_at,
@@ -1225,10 +1269,12 @@ class CustodyStore:
             return dict(conn.execute("SELECT * FROM download_failures WHERE event_id=? AND ordinal=?",
                                      (event_id, int(ordinal))).fetchone())
 
-    def forget_download_failures(self, event_id: str) -> None:
+    def forget_download_failures(self, event_id: str, *, attempts: Optional[int] = None) -> None:
         with self._connect() as conn:
-            if conn.execute("SELECT 1 FROM download_failures WHERE event_id=? LIMIT 1", (event_id,)).fetchone():
-                conn.execute("DELETE FROM download_failures WHERE event_id=?", (event_id,))
+            if conn.execute("SELECT 1 FROM download_failures WHERE event_id=? LIMIT 1", (event_id,)).fetchone() is None:
+                return
+        with self.guarded_inbox_write(event_id, attempts) as conn:
+            conn.execute("DELETE FROM download_failures WHERE event_id=?", (event_id,))
 
     def request_typing(
         self,
@@ -1287,12 +1333,12 @@ class CustodyStore:
             ).fetchone() is not None
 
     def mark_inbox_failed(
-        self, event_id: str, *, reason: str, receipt: Optional[Dict[str, Any]] = None, forget_downloads: bool = False
+        self, event_id: str, *, reason: str, receipt: Optional[Dict[str, Any]] = None,
+        forget_downloads: bool = False, attempts: Optional[int] = None,
     ) -> None:
         """End a leased event here. ``forget_downloads``: its attachments' download failure records go in the same
         commit, once the row has ended (a filtered sender's: no attempt reads them again)."""
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self.guarded_inbox_write(event_id, attempts) as conn:
             ended = conn.execute(
                 """
                 UPDATE inbox
@@ -1305,10 +1351,9 @@ class CustodyStore:
             if ended and forget_downloads:
                 # By the table's primary key (event_id, ordinal): this event's records only.
                 conn.execute("DELETE FROM download_failures WHERE event_id=?", (event_id,))
-            conn.commit()
 
     def record_retention(
-        self, event_id: str, *, binding_id: str, receipt: Dict[str, Any]
+        self, event_id: str, *, binding_id: str, receipt: Dict[str, Any], attempts: Optional[int] = None
     ) -> None:
         """Release a retained event's conversation without resubmitting it.
 
@@ -1323,8 +1368,7 @@ class CustodyStore:
         child_ref = str(response.get("work_ref") or "").strip()
         mode = int(response.get("delivery_reporting_version") == 1)
         now = time.time()
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self.guarded_inbox_write(event_id, attempts) as conn:
             row = conn.execute(
                 "SELECT payload_json, place_binding_json FROM inbox WHERE event_id=? AND state='leased'",
                 (event_id,),
@@ -1351,7 +1395,6 @@ class CustodyStore:
             if updated.rowcount != 1:
                 conn.rollback()
                 raise ValueError("inbox event lease changed")
-            conn.commit()
 
     @staticmethod
     def _add_work(
@@ -1395,6 +1438,7 @@ class CustodyStore:
         continuation_ref: str = "",
         output_ref: str = "",
         reply_anchor: Optional[Dict[str, Any]] = None,
+        attempts: Optional[int] = None,
     ) -> None:
         """Atomically retain Host custody, immediate text, and deferred work.
 
@@ -1403,8 +1447,7 @@ class CustodyStore:
         conversation's next event may go to the Host at once.
         """
         now = time.time()
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self.guarded_inbox_write(event_id, attempts) as conn:
             row = conn.execute(
                 "SELECT payload_json, place_binding_json FROM inbox WHERE event_id=? AND state='leased'",
                 (event_id,),
@@ -1461,7 +1504,6 @@ class CustodyStore:
             if updated.rowcount != 1:
                 conn.rollback()
                 raise ValueError("inbox event lease changed")
-            conn.commit()
 
     def enqueue_outbox(self, delivery_id: str, payload: Dict[str, Any], *, conditional: bool = False) -> bool:
         """Store the normal payload and its private queue class in the same insert."""
@@ -2094,11 +2136,6 @@ class CustodyStore:
         error = str(row["last_error"])
         note = ""
         if payload.get("kind") == forwarding.FORWARD_KIND:
-            if answers is not None:
-                # A repost's new messages as its receipt names them, each once: never the repeated words or the files'
-                # handles again.
-                answers = ([forwarding.receipt_message(answer) for answer in forwarding.confirmed_messages(payload)],
-                           answers[1])
             if state == "failed" and payload.get("_terminal_outcome") != "uncertain":
                 recorded, outcome = forwarding.recorded_end(payload, call_open=CALL_STARTED in payload)
                 if recorded:
@@ -2108,6 +2145,11 @@ class CustodyStore:
                     if recorded == "delivered":
                         provider_receipt = provider_receipt or outcome
                     state, error = recorded, cause
+            if answers is not None and state != "delivered":
+                # A delivered repost already has its receipt. Only incomplete deliveries need the separate
+                # list of confirmed messages, without the repeated words or the files' handles.
+                answers = ([forwarding.receipt_message(answer) for answer in forwarding.confirmed_messages(payload)],
+                           answers[1])
         elif recorded_caption_edit(payload) and state in ("delivered", "failed"):
             recorded, outcome = caption_recorded_end(payload, terminal_error=error)
             if recorded == "delivered":
