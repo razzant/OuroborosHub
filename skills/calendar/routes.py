@@ -64,6 +64,8 @@ def agenda_payload(ctx: tools.Context, view: str, anchor: str, calendar_ids: Any
             continue
         avail = occ.get("availability") or AVAIL_BUSY
         pub = event_public(occ, ctx.tz)
+        if not pub.get('series_id'):
+            pub.update(tools._series_binding(ctx.store, occ, 'this'))
         pub["provider"] = occ.get("provider")
         if occ.get("visibility") == VISIBILITY_HIDDEN and not show_hidden:
             if avail == AVAIL_BUSY:
@@ -123,8 +125,8 @@ def register_routes(api, make_ctx) -> None:
                     return _err('draft needs event and inputs objects, or null to clear it')
                 # Only card data, never an account form, credentials or a whole widget snapshot.
                 event_fields = ('id', 'title', 'start', 'end', 'all_day', 'calendars', 'primary_calendar', 'hidden',
-                                'availability', 'location', 'description', 'reminders', 'attendees', 'rrule', 'series',
-                                'grouped', 'linkState', 'readonly')
+                                'availability', 'location', 'description', 'reminders', 'attendees', 'rrule', 'series', 'series_id',
+                                'expected_series_id', 'grouped', 'linkState', 'readonly')
                 input_fields = ('title', 'start', 'end', 'all_day', 'calendars', 'hidden', 'availability', 'location',
                                 'description', 'reminders', 'attendees', 'rrule', 'scope', 'send_updates')
                 value = {'event': {k: value['event'][k] for k in event_fields if k in value['event']},
@@ -182,7 +184,11 @@ def register_routes(api, make_ctx) -> None:
         if current is None or current.get("deleted_at"):
             return _err("событие не найдено", 404)
         try:
+            expected_series_id = body.get('expected_series_id')
+            ops.require_series_binding(ctx.store, current, scope, expected_series_id)
             current, occurrence = ops.addressed(ctx.store, current, occurrence, scope)
+        except ops.StaleSeriesBinding as exc:
+            return _err(str(exc), 409)
         except ValueError as exc:
             return _err(str(exc))
         if has_recurrence(current) and not occurrence and scope == "this":
@@ -223,8 +229,12 @@ def register_routes(api, make_ctx) -> None:
             changes["attendees"] = [{"email": str(a).strip()} if not isinstance(a, dict) else a for a in body.get("attendees") or [] if str(a).strip()]
         result = {"status": "ok", "event": None, "assignments": []}
         if changes:
-            result = ops.update_event(ctx.store, ctx.providers, event_id, changes, scope=scope,
-                                      send_updates=bool(body.get("send_updates")), owner_tz=ctx.tz, nominal_duration=duration)
+            try:
+                result = ops.update_event(ctx.store, ctx.providers, event_id, changes, scope=scope,
+                                          send_updates=bool(body.get("send_updates")), owner_tz=ctx.tz,
+                                          nominal_duration=duration, expected_series_id=expected_series_id)
+            except ops.StaleSeriesBinding as exc:
+                return _err(str(exc), 409)
             if result.get('status') == 'argument_required':
                 return JSONResponse({key: result[key] for key in ('status', 'argument', 'message')}, status_code=400)
             if result.get("status") == "not_found":
@@ -234,14 +244,23 @@ def register_routes(api, make_ctx) -> None:
             cal_ids, err = ctx.resolve_calendars(body.get("calendars"))
             if err:
                 return _err(err)
+            split = result.get('split_master_id') or ''
             try:
-                row = shown = ops.reassign_target(ctx.store, event_id, scope, result.get("split_master_id") or '')
+                row = shown = ops.reassign_target(ctx.store, event_id, scope, split)
             except ValueError as exc:
                 return _err(str(exc))
             if row is None:
                 return _err("событие не найдено", 404)
-            result["reassign"] = ops.reassign_event(ctx.store, ctx.providers, row, cal_ids, scope=scope,
-                                                    address='' if result.get('split_master_id') else event_id)
+            try:
+                # A segment created by this command has a fixed ID. Otherwise the second transaction must
+                # recheck the original card, even after the event's content was successfully updated.
+                result['reassign'] = ops.reassign_event(ctx.store, ctx.providers, row, cal_ids, scope=scope,
+                                                       address='' if split else event_id,
+                                                       expected_series_id=None if split else expected_series_id)
+            except ops.StaleSeriesBinding as exc:
+                message = ('Назначение календарей не изменилось. Первое изменение уже обработано. '
+                           if result['assignments'] else '') + str(exc)
+                return JSONResponse({'status': 'error', 'message': message, 'assignments': result['assignments']}, status_code=409)
             if result['reassign'].get('failed') and not any(a.get('status') in ('failed', 'conflict') and a.get('message') for a in result['reassign']['added']):
                 result['assignments'].append({'calendar_id': row['calendar_id'], 'calendar_name': row.get('calendar_name') or row['calendar_id'], 'event_id': row['id'],
                                               'action': 'reassign', 'status': 'failed', 'message': result['reassign']['failed']})
@@ -268,14 +287,22 @@ def register_routes(api, make_ctx) -> None:
         if current is None or current.get("deleted_at"):
             return _err("событие не найдено", 404)
         try:
+            expected_series_id = body.get('expected_series_id')
+            ops.require_series_binding(ctx.store, current, scope, expected_series_id)
             current, occurrence = ops.addressed(ctx.store, current, occurrence, scope)
+        except ops.StaleSeriesBinding as exc:
+            return _err(str(exc), 409)
         except ValueError as exc:
             return _err(str(exc))
         if has_recurrence(current) and not occurrence and scope == "this":
             return _err("для одной даты нужен id вхождения (…@дата); для серии выбери all или following")
         if scope == "following" and not occurrence and not current.get("master_id"):
             return _err("для following нужен id вхождения (…@дата)")
-        result = ops.delete_event(ctx.store, ctx.providers, event_id, scope=scope, send_updates=bool(body.get("send_updates")))
+        try:
+            result = ops.delete_event(ctx.store, ctx.providers, event_id, scope=scope, send_updates=bool(body.get("send_updates")),
+                                      expected_series_id=expected_series_id)
+        except ops.StaleSeriesBinding as exc:
+            return _err(str(exc), 409)
         if result.get("status") == "not_found":
             return _err("событие не найдено", 404)
         return JSONResponse({"status": _aggregate(result["assignments"]), "assignments": result["assignments"]})
@@ -294,7 +321,10 @@ def register_routes(api, make_ctx) -> None:
         body = await _body(request)
         try:
             result = json.loads(tools.cal_update(make_ctx(), id=str(body.get('id') or ''),
-                                                link_action=str(body.get('action') or ''), scope=str(body.get('scope') or 'all'), confirm=True))
+                                                link_action=str(body.get('action') or ''), scope=str(body.get('scope') or 'all'),
+                                                expected_series_id=body.get('expected_series_id'), confirm=True))
+        except ops.StaleSeriesBinding as exc:
+            return _err(str(exc), 409)
         except ValueError as exc:
             return _err(str(exc))
         return JSONResponse(result, status_code=400 if result.get('status') in ('error', 'not_found') else 200)

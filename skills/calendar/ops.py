@@ -48,6 +48,10 @@ class UnrepresentableSeriesMove(ValueError):
     """The requested move cannot preserve the recurrence's address or interval."""
 
 
+class StaleSeriesBinding(ValueError):
+    """A widget command would act on a different series than the card showed."""
+
+
 def never_connected(error) -> bool:
     """urllib reports a failed connection and a reset or timeout while sending alike; only a failed name
     lookup or a refused connection prove that no byte of the request left."""
@@ -170,6 +174,36 @@ def addressed(store, row: Dict[str, Any], occ_key: str, scope: str = SCOPE_THIS)
     return row, occ_key
 
 
+def series_command_binding(store, row):
+    """Name both the command's extent and the series that can receive its effects."""
+    if row.get('master_id'):
+        return row['master_id']
+    if row.get('kept_master'):
+        return 'waiting:' + row['kept_master']
+    if parent := held_series(row):
+        master = kept_series_of(store, row)
+        return 'waiting:' + master['id'] if master else 'waiting-google:' + parent
+    return row['id']
+
+
+def require_series_binding(store, row, scope, expected_series_id):
+    """Compare the card's series before resolving an occurrence's mutable parent.
+
+    None is a command without card context; '' is a widget draft without a captured series.
+    Ordinary overrides with no captured series retain their old command behavior.
+    """
+    if expected_series_id is None:
+        return
+    if scope not in (SCOPE_ALL, SCOPE_FOLLOWING) and not str(expected_series_id).startswith(('waiting:', 'waiting-google:')):
+        return  # a waiting date's captured binding is also checked for a one-date command
+    if not expected_series_id:
+        if row.get('kept_master') or held_series(row):
+            raise StaleSeriesBinding('В черновике не сохранена серия. Открой событие заново, чтобы изменить расписание.')
+        return
+    if series_command_binding(store, row) != expected_series_id:
+        raise StaleSeriesBinding('Серия этой даты изменилась. Открой событие заново, чтобы изменить расписание.')
+
+
 def received_cancelled(store, row: Dict[str, Any], occ_key: str = '', scope: str = SCOPE_THIS) -> bool:
     """The address names one Google date received without its series that its organizer cancelled (or that was
     removed): the date's own record (any scope: it is its own event), or, after it joined, its override by its ID or
@@ -290,22 +324,47 @@ def _withdrawn(record: Dict[str, Any]) -> bool:
 
 
 def series_overrides(store, calendar_id: Optional[Union[str, Sequence[str]]] = None) -> Callable[[str], List[Dict[str, Any]]]:
-    """Overrides that shape a series' listed dates: its stored exceptions, plus a cancelled stand-in for the
-    original slot of each kept Google record of that exact series that has not joined it yet.
+    """Override projection for lists, availability and reminder planning and delivery.
 
-    The live record is listed on its own time (hidden once cancelled); a removed one stays hidden. Either way
-    its series date is never shown twice or brought back.
+    A kept record supplies its own hour; a removed one still occupies its original slot. A received instance may
+    still stand in its former series while its native Google ID, parent and original slot already identify it in
+    another series. Suppress that second series' otherwise virtual slot without moving any stored date or changing
+    owner bindings (including detached dates bound by a local following edit). An EXDATE of the former series
+    then removes its generated hour, but must not hide the instance Google already reports under the other series.
     """
-    waiting: Optional[Dict[str, Dict[str, Dict[str, Any]]]] = None
+    suppressed: Optional[Dict[str, Dict[str, str]]] = None
+    visible_crossings: Dict[str, set] = {}
     def overrides(master_id: str) -> List[Dict[str, Any]]:
-        nonlocal waiting
-        if waiting is None:
+        nonlocal suppressed
+        if suppressed is None:
             waiting = waiting_instances(store, calendar_id)
+            suppressed = {mid: {slot: record['id'] for slot, record in records.items()}
+                          for mid, records in waiting.items()}
+            for destination in store.crossed_google_slots(calendar_id):
+                original = json.loads(destination['original'])
+                if destination['all_day']:
+                    valid_slot = original.get('date') and 'dateTime' not in original
+                else:
+                    valid_slot = 'date' not in original and _parse_occurrence_key(original.get('dateTime')) is not None
+                if valid_slot and (slot := instance_slot({}, destination, original)):
+                    suppressed.setdefault(destination['id'], {}).setdefault(slot, destination['instance_id'])
+                    source = destination['master_id']
+                    if source and destination['recurrence_id'] in excluded_slots(destination):
+                        held = waiting.get(destination['id'], {}).get(slot) or {}
+                        # An explicit copy at the native address makes its own disposition (including cancellation).
+                        if (held.get('external_id') != destination['external_id'] and not any(
+                                exc['external_id'] == destination['external_id']
+                                for exc in store.exceptions_for(destination['id'], slots=(slot,)))):
+                            visible_crossings.setdefault(source, set()).add(destination['instance_id'])
         exceptions = store.exceptions_for(master_id)
-        if waiting.get(master_id):
+        if master_id in visible_crossings:
+            exceptions = [{**exc, '_crossed_google_date': True} if exc['id'] in visible_crossings[master_id] else exc
+                          for exc in exceptions]
+        if suppressed.get(master_id):
             taken = {exc.get('recurrence_id') for exc in exceptions}
-            exceptions.extend({'id': record['id'], 'master_id': master_id, 'recurrence_id': slot, 'status': 'cancelled'}
-                              for slot, record in waiting[master_id].items() if slot not in taken)
+            exceptions.extend({'id': record_id, 'master_id': master_id, 'recurrence_id': slot, 'status': 'cancelled',
+                               '_projected_suppression': True}
+                              for slot, record_id in suppressed[master_id].items() if slot not in taken)
         return exceptions
     return overrides
 
@@ -396,8 +455,9 @@ def carry_date_notices(store, old_id, old_slot, new_id, new_slot, row):
     if instant is None:
         return
     effective = iso_utc(instant)
-    for previous in store.settled_reminders_for_split(old_id, old_slot):
-        if previous['recurrence_id'] in ('', old_slot) and parse_stored(previous['occurrence_start_utc']) == parse_stored(effective):
+    effective_time = parse_stored(effective)
+    for previous in store.settled_reminders_for_date(old_id, old_slot):
+        if parse_stored(previous['occurrence_start_utc']) == effective_time:
             store.carry_settled_reminder(previous, new_id, effective, new_slot, previous['fire_at_utc'],
                                          notice_id_for(new_id, effective, previous['offset_min'], new_slot))
 
@@ -748,7 +808,8 @@ def _expand_master(master: Dict[str, Any], start: datetime, end: datetime, excep
             break
     # Exceptions moved INTO the window from an occurrence date outside it.
     for key, exc in by_recurrence.items():
-        if key in visited or key in excluded or str(exc.get("status") or "") == "cancelled" or exc.get("deleted_at"):
+        if (key in visited or (key in excluded and not exc.get('_crossed_google_date'))
+                or str(exc.get("status") or "") == "cancelled" or exc.get("deleted_at")):
             continue
         effective = {**master, **{k: v for k, v in exc.items() if v is not None}}
         s, e = calendar_time(effective, exc.get("start_utc"), display_tz), calendar_time(effective, exc.get("end_utc"), display_tz)
@@ -875,19 +936,19 @@ def create_event(store, providers, spec, owner=""):
 
 
 def update_event(store, providers, event_id, changes, scope=SCOPE_THIS, owner="", propagate=True, send_updates=False, owner_tz=None,
-                 *, nominal_duration=None):
+                 *, nominal_duration=None, expected_series_id=None):
     try:
         return _finish_command(store, providers, _stage_update_event, owner, event_id, changes,
                                scope=scope, propagate=propagate, send_updates=send_updates, owner_tz=owner_tz,
-                               nominal_duration=nominal_duration)
+                               nominal_duration=nominal_duration, expected_series_id=expected_series_id)
     except UnrepresentableSeriesMove as exc:
         # _finish_command has rolled back the entire linked edit before any provider dispatch.
         return {'status': 'argument_required', 'argument': 'start', 'message': str(exc), 'assignments': []}
 
 
-def delete_event(store, providers, event_id, scope=SCOPE_THIS, owner="", send_updates=False, cascade=True):
+def delete_event(store, providers, event_id, scope=SCOPE_THIS, owner="", send_updates=False, cascade=True, *, expected_series_id=None):
     return _finish_command(store, providers, _stage_delete_event, owner, event_id,
-                           scope=scope, send_updates=send_updates, cascade=cascade)
+                           scope=scope, send_updates=send_updates, cascade=cascade, expected_series_id=expected_series_id)
 
 
 def reassign_target(store, event_id: str, scope: str, split_master_id: str = '') -> Optional[Dict[str, Any]]:
@@ -909,22 +970,25 @@ def reassign_target(store, event_id: str, scope: str, split_master_id: str = '')
     return row
 
 
-def reassign_event(store, providers, row, calendar_ids, owner="", scope=None, *, address=''):
-    return _finish_command(store, providers, _stage_reassign_event, owner, row, calendar_ids, scope, address=address)
+def reassign_event(store, providers, row, calendar_ids, owner="", scope=None, *, address='', expected_series_id=None):
+    return _finish_command(store, providers, _stage_reassign_event, owner, row, calendar_ids, scope,
+                           address=address, expected_series_id=expected_series_id)
 
 
-def link_event(store, providers, event_id, action, scope=SCOPE_ALL):
+def link_event(store, providers, event_id, action, scope=SCOPE_ALL, *, expected_series_id=None):
     try:
-        return _finish_command(store, providers, _stage_link_event, '', event_id, action, scope)
+        return _finish_command(store, providers, _stage_link_event, '', event_id, action, scope, expected_series_id)
     except UnrepresentableSeriesMove as exc:
         return {'status': 'error', 'message': str(exc), 'assignments': []}
 
 
-def _stage_link_event(store, event_id, action, scope):
+def _stage_link_event(store, event_id, action, scope, expected_series_id=None):
     base, slot = _series_id(event_id)
     row = store.get_event(base)
-    if row is None:
+    if row is None or (row.get('master_id') and row.get('deleted_at')):
         return {'status': 'not_found', 'assignments': []}
+    # Even a one-date Follow replaces content from the displayed series' source.
+    require_series_binding(store, row, SCOPE_ALL, expected_series_id)
     if row.get('master_id'):
         slot, row = row['recurrence_id'], store.get_event(row['master_id'])
     if row is None:
@@ -1069,7 +1133,8 @@ def _stage_create_event(store, spec: Dict[str, Any], owner: str = "") -> Dict[st
 
 def _stage_update_event(store, event_id: str, changes: Dict[str, Any], scope: str = SCOPE_THIS,
                  propagate: bool = True, send_updates: bool = False, owner_tz=None, from_source=False,
-                 restore_kept_slot=False, preserve_slots=(), follow_slot=None, nominal_duration=None) -> Dict[str, Any]:
+                 restore_kept_slot=False, preserve_slots=(), follow_slot=None, nominal_duration=None, *,
+                 expected_series_id=None) -> Dict[str, Any]:
     """Apply ``changes`` to an event, an occurrence, a whole series or «from this date on».
 
     ``changes`` may contain start_utc/end_utc/all_day/tz/title/description/location/
@@ -1081,6 +1146,7 @@ def _stage_update_event(store, event_id: str, changes: Dict[str, Any], scope: st
     row = store.get_event(base_id)
     if row is None or row.get("deleted_at"):
         return {"status": "not_found", "assignments": []}
+    require_series_binding(store, row, scope, expected_series_id)
     row, occ_key = resolve_occurrence(store, row, occ_key, scope)
     if not from_source and received_cancelled(store, row, occ_key, scope):
         raise ValueError("occurrence is cancelled")   # its organizer cancelled this received date
@@ -1297,7 +1363,8 @@ def _stage_update_event(store, event_id: str, changes: Dict[str, Any], scope: st
 
 
 def _stage_delete_event(store, event_id: str, scope: str = SCOPE_THIS, send_updates: bool = False,
-                 cascade: bool = True, from_source: bool = False, series_slot: bool = True) -> Dict[str, Any]:
+                 cascade: bool = True, from_source: bool = False, series_slot: bool = True, *,
+                 expected_series_id=None) -> Dict[str, Any]:
     """Delete the addressed event; only its chosen source can cascade to following projections.
 
     A received Google date kept as its own record is one date of its series: deleting the series (or its dates from
@@ -1309,6 +1376,7 @@ def _stage_delete_event(store, event_id: str, scope: str = SCOPE_THIS, send_upda
     row = store.get_event(base_id)
     if row is None or row.get("deleted_at"):
         return {"status": "not_found", "assignments": []}
+    require_series_binding(store, row, scope, expected_series_id)
     row, occ_key = resolve_occurrence(store, row, occ_key, scope)
     if has_recurrence(row) and not occ_key and scope == SCOPE_THIS:
         raise ValueError("a recurring master needs an occurrence id or scope=all")
@@ -2350,7 +2418,8 @@ def retry_due_intents(store, providers, owner: str = "companion", limit: int = 2
     return out
 
 
-def _stage_reassign_event(store, row: Dict[str, Any], calendar_ids: List[str], scope: Optional[str] = None, *, address='') -> Dict[str, Any]:
+def _stage_reassign_event(store, row: Dict[str, Any], calendar_ids: List[str], scope: Optional[str] = None, *, address='',
+                          expected_series_id=None) -> Dict[str, Any]:
     """Change the set of calendars an event lives in (12 A: only on explicit command).
 
     Copies are added/removed per the target calendars' ``publish_mode``; the primary row stays where it is —
@@ -2359,6 +2428,10 @@ def _stage_reassign_event(store, row: Dict[str, Any], calendar_ids: List[str], s
     its own kept record again and only it is assigned (scope=all assigns the series).
     """
     from providers import materialized_event_status
+    if expected_series_id is not None:
+        current = store.get_event(_series_id(address)[0] if address else row['id'])
+        if current is not None and not current.get('deleted_at'):
+            require_series_binding(store, current, scope, expected_series_id)
     try:
         row = reassign_target(store, address, scope) if address else store.get_event(row['id'])
     except ValueError as exc:

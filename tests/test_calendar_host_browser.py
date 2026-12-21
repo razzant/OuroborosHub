@@ -544,7 +544,9 @@ def test_link_actions_change_the_real_store_only_after_the_owner_applies_them(li
             shoot(page, frame, evidence, f'calendar-{engine}-link-follow')
             box.get_by_role('button', name='Применить').click()
             expect(frame.locator('.card')).to_have_count(0)
-            assert state['posts'][-1] == ('event/link', {'id': planning['copy'], 'action': 'follow', 'scope': 'all'})
+            assert state['posts'][-1] == ('event/link', {
+                'id': planning['copy'], 'action': 'follow', 'scope': 'all', 'expected_series_id': planning['copy'],
+            })
             expect(strip).to_have_count(0)
             copy = store.get_event(planning['copy'])
             assert (copy['title'], copy['link_state']) == ('Planning', links.FOLLOWING)

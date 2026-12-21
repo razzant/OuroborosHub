@@ -207,6 +207,9 @@ class Store:
             if 'time_kind' not in event_columns:
                 # Unknown legacy parsing provenance never licenses rewriting anchors or queued work.
                 c.execute("ALTER TABLE events ADD COLUMN time_kind TEXT NOT NULL DEFAULT ''")
+            # Every stored copy of one provider ID, and the dates bound to a series, without a scan of all events.
+            c.execute("CREATE INDEX IF NOT EXISTS idx_events_external ON events(calendar_id, external_id)")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_events_kept ON events(kept_master)")
             cols = {r[1] for r in c.execute("PRAGMA table_info(reminders)").fetchall()}
             if "attempts" not in cols:
                 c.execute("ALTER TABLE reminders ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
@@ -988,6 +991,38 @@ class Store:
                              " AND external_id IN (%s)" % ",".join("?" for _ in external), external).fetchall()
         return [dict(r) for r in rows if (r['calendar_id'], r['external_id']) in keys]
 
+    def crossed_google_slots(self, calendar_id):
+        """Attached or bound Google instances that already name another stored series, in one read for the view."""
+        ids = None if calendar_id is None else [calendar_id] if isinstance(calendar_id, str) else list(calendar_id)
+        if ids == []:
+            return []
+        scope = ' AND e.calendar_id IN (' + ','.join('?' for _ in ids) + ')' if ids is not None else ''
+        with self._conn() as c:
+            rows = c.execute("""
+                WITH dates AS (
+                    SELECT e.id, e.calendar_id, former.id AS former_id, e.master_id, e.recurrence_id, e.external_id,
+                           former.exdates,
+                           CASE WHEN json_valid(e.raw_payload) THEN e.raw_payload END AS native
+                    FROM events e JOIN calendars cal ON cal.id=e.calendar_id
+                    JOIN events former ON former.id=COALESCE(NULLIF(e.master_id,''), e.kept_master)
+                         AND former.calendar_id=e.calendar_id
+                    WHERE cal.provider='google' AND cal.deleted_at IS NULL AND former.deleted_at IS NULL
+                      AND e.deleted_at IS NULL AND e.recurrence_id!='' AND e.external_id!='' AND e.origin='external'
+            """ + scope + """
+                )
+                SELECT dates.id AS instance_id, dates.master_id, dates.recurrence_id, dates.exdates, dates.external_id,
+                       dest.id, dest.tz, dest.all_day, dest.time_kind,
+                       json_extract(dates.native, '$.originalStartTime') AS original
+                FROM dates JOIN events dest ON dest.calendar_id=dates.calendar_id
+                     AND dest.external_id=json_extract(dates.native, '$.recurringEventId')
+                WHERE dest.id!=dates.former_id AND dest.master_id='' AND dest.recurrence_id=''
+                  AND dest.deleted_at IS NULL AND (dest.rrule!='' OR dest.rdates!='' OR dest.exdates!='')
+                  AND json_type(dates.native, '$.id')='text' AND dates.external_id=json_extract(dates.native, '$.id')
+                  AND json_type(dates.native, '$.recurringEventId')='text'
+                  AND json_type(dates.native, '$.originalStartTime')='object'
+            """, ids or ()).fetchall()
+        return [dict(r) for r in rows]
+
     def detach_instance(self, event_id: str) -> bool:
         """Make a received Google date that joined its series its own kept record again, in place, when the owner gives
         that one date its own calendars. Only a date received without its series (``kept_master``) detaches; an
@@ -1495,6 +1530,13 @@ class Store:
                              (event_id, first_original)).fetchall()
         return [dict(row) for row in rows]
 
+    def settled_reminders_for_date(self, event_id: str, slot: str) -> List[Dict[str, Any]]:
+        """Terminal candidates for one slot, including old receipts with no slot identity."""
+        with self._conn() as c:
+            rows = c.execute("SELECT * FROM reminders WHERE event_id=? AND state IN ('sent','unknown')"
+                             " AND recurrence_id IN ('', ?)", (event_id, slot)).fetchall()
+        return [dict(row) for row in rows]
+
     def carry_settled_reminder(self, previous: Dict[str, Any], new_event_id: str, effective: str,
                                original: str, fire_at: str, notice_id: str) -> None:
         """Carry terminal custody across an address change, including a waiting destination."""
@@ -1525,6 +1567,28 @@ class Store:
             rows = c.execute(query, (*states, iso_utc(now), *([limit] if limit is not None else []))).fetchall()
         return [dict(r) for r in rows]
 
+    @staticmethod
+    def _twin_notice(c, reminder_id: str):
+        """Another series may have queued this very Google date before sync could settle a split.
+
+        Resolve both reminder addresses (series + slot, or the date's own record) inside the send reservation.
+        Only a nonempty Google instance ID in the same calendar, for the same hour and lead time, counts. A sent
+        notice is preferred over an uncertain one: its receipt is what the reserving row takes.
+        """
+        return c.execute("""
+            SELECT prior.state, prior.sent_at FROM reminders r
+            JOIN events e ON (r.recurrence_id!='' AND e.master_id=r.event_id AND e.recurrence_id=r.recurrence_id)
+                          OR (r.recurrence_id='' AND e.id=r.event_id AND e.master_id='')
+            JOIN calendars cal ON cal.id=e.calendar_id AND cal.provider='google'
+            JOIN events twin ON twin.calendar_id=e.calendar_id AND twin.external_id=e.external_id AND twin.id!=e.id
+            JOIN reminders prior ON prior.event_id=CASE WHEN twin.master_id='' THEN twin.id ELSE twin.master_id END
+                           AND prior.recurrence_id=CASE WHEN twin.master_id='' THEN '' ELSE twin.recurrence_id END
+                           AND prior.occurrence_start_utc=r.occurrence_start_utc AND prior.offset_min=r.offset_min
+            WHERE r.id=? AND e.external_id!='' AND e.recurrence_id!='' AND twin.recurrence_id!=''
+              AND e.deleted_at IS NULL AND twin.deleted_at IS NULL AND prior.state IN ('sent','unknown')
+            ORDER BY prior.state='sent' DESC LIMIT 1
+        """, (reminder_id,)).fetchone()
+
     def reserve_reminder_send(self, reminder_ids: Sequence[str]) -> List[str]:
         """Mark a send's rows uncertain *before* HTTP, in one transaction; returns the ids reserved.
 
@@ -1535,6 +1599,14 @@ class Store:
         with self._conn() as c:
             c.execute("BEGIN IMMEDIATE")
             for reminder_id in reminder_ids:
+                twin = self._twin_notice(c, reminder_id)
+                if twin:
+                    if twin['state'] == 'sent':
+                        # The twin's receipt: as a sent notice this row goes on with the date through a later split.
+                        c.execute("UPDATE reminders SET state='sent', sent_at=?, detail=?, updated_at=?"
+                                  " WHERE id=? AND state IN ('scheduled','no_channel')",
+                                  (twin['sent_at'], 'напоминание уже отправлено для этой встречи Google', _ts(), reminder_id))
+                    continue  # an in-flight reservation may yet return a retryable refusal
                 result = c.execute("UPDATE reminders SET state='unknown', updated_at=? WHERE id=? AND state IN ('scheduled', 'no_channel')"
                                    " AND EXISTS (SELECT 1 FROM events e JOIN calendars c ON c.id=e.calendar_id"
                                    " JOIN accounts a ON a.id=c.account_id WHERE e.id=reminders.event_id AND e.master_id=''"

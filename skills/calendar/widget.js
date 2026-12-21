@@ -573,6 +573,7 @@
         var series = !!(e.rrule || e.series_id);
         if (series) changes.scope = 'this';
         changes.id = e.id;
+        if (e.expected_series_id) changes.expected_series_id = e.expected_series_id;
         return post('event/update', changes).then(function (r) {
             var outcome = noteAssignments(r);
             state.notice = [series ? 'Change requested for this occurrence; edit the whole series from its card.' : '', outcome].filter(Boolean).join(' ');
@@ -610,6 +611,8 @@
             calendars: ev ? [ev.calendar_id] : (defaultCal ? [defaultCal] : []), primary_calendar: ev ? ev.calendar_id : defaultCal,
             hidden: ev ? ev.visibility === 'hidden' : false, availability: ev ? ev.availability : 'busy', location: ev ? (ev.location || '') : '',
             description: '', reminders: [], attendees: [], rrule: ev ? (ev.rrule || '') : '', series: ev ? !!(ev.rrule || ev.series_id) : false,
+            series_id: ev ? (ev.series_id || '') : '',   // the opened row, never a later details read by the same event ID
+            expected_series_id: ev ? (ev.expected_series_id || '') : '',   // binding of a waiting date, not a series selector
             orig: ev, loading: !!ev, armed: false,
             grouped: !!(ev && ev.link_group_id), linkState: ev ? ev.link_state || '' : '', link: null, linkUi: {},
             readonly: !!ev && ev.link_state === 'missing'   // a copy the provider removed is kept for the record, not editable
@@ -643,7 +646,8 @@
     function rememberDraft(f) {
         var event = {};
         ['id', 'title', 'start', 'end', 'all_day', 'calendars', 'primary_calendar', 'hidden', 'availability',
-            'location', 'description', 'reminders', 'attendees', 'rrule', 'series', 'grouped', 'linkState', 'readonly'].forEach(function (key) { event[key] = f[key]; });
+            'location', 'description', 'reminders', 'attendees', 'rrule', 'series', 'series_id', 'grouped', 'linkState', 'readonly'].forEach(function (key) { event[key] = f[key]; });
+        if (f.expected_series_id) event.expected_series_id = f.expected_series_id;
         state.savedDraft = { event: event, inputs: Object.assign({}, f.draft) };
         state.draftDirty = true; saveDraft();
     }
@@ -746,7 +750,9 @@
                     return;
                 }
                 del.disabled = true; status.textContent = 'Удаляю…'; status.className = 'status';
-                post('event/delete', { id: f.id, scope: f.series ? scopeSel.value : 'this', send_updates: notify.checked })
+                var body = { id: f.id, scope: f.series ? scopeSel.value : 'this', send_updates: notify.checked };
+                if (body.scope !== 'this' || f.expected_series_id) body.expected_series_id = f.expected_series_id || f.series_id || '';
+                post('event/delete', body)
                     .then(function (r) {
                         var outcome = noteAssignments(r);
                         if (r.status === 'failed' || r.status === 'error') {
@@ -784,6 +790,7 @@
             var p;
             if (f.id) {
                 body.id = f.id; body.scope = f.series ? scopeSel.value : 'this';
+                if (body.scope !== 'this' || f.expected_series_id) body.expected_series_id = f.expected_series_id || f.series_id || '';
                 /* A card is a snapshot of one occurrence. Unedited times must never
                  * become a time-change command against its master series. */
                 if (body.title === f.title) delete body.title;
@@ -1447,7 +1454,10 @@
             if (!p || ui.busy) return;
             ui.busy = true; ui.error = ''; paint();
             /* source and detach address the series master; follow keeps the occurrence the card was opened on */
-            post('event/link', { id: p.action === 'follow' ? f.id : m.self, action: p.action, scope: p.action === 'follow' && m.series ? p.scope : 'all' }).then(function (r) {
+            var command = { id: p.action === 'follow' ? f.id : m.self, action: p.action, scope: p.action === 'follow' && m.series ? p.scope : 'all' };
+            // A stored date can move while the card is open; keep the binding of the row the owner opened.
+            if (f.id === m.self) command.expected_series_id = f.expected_series_id || (m.series ? (f.series_id || '') : m.self);
+            post('event/link', command).then(function (r) {
                 if (r.status !== 'ok' && r.status !== 'partial') throw new Error(r.message || 'Уроборос не подтвердил изменение связи');
                 if (state.editing === f) state.editing = null;
                 state.notice = linkOutcome(r, p.action, m);
