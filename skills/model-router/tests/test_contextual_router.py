@@ -1378,6 +1378,46 @@ class HistoricalReplyTests(Case):
                                  (linked.handle_for("REPLY_TARGET"), decision.handle))
                 self.assertFalse(last.blocks_of("REPLY_TARGET"))
 
+    def test_a_listed_correction_quote_marks_truncated_text_but_not_an_unread_reply(self):
+        text = "Review both versions of the report."
+        correction = fx.row("c1", "Proceed.", author="Owner", after_order=1, reply_to="outer")
+        for truncated in (False, True):
+            with self.subTest(truncated=truncated):
+                shown = "Review both…" if truncated else text
+                outer = fx.row("outer", shown, has_reply=True, truncated=truncated)
+                request = fx.make_request(corrections=[correction], conversation={"rows": [outer]})
+                sources = {"outer": fx.source(text, refs=["inner"], reply_excerpt="keep both"),
+                           "inner": fx.decision_source("Keep both versions?", "Yes.")}
+                script = Script(choose("Deep")) if truncated else Script(
+                    read(lambda view: view.handle_for("ROW")), choose("Deep"))
+                api = fx.FakeAPI(referee=script, sources=sources)
+                run = router.Run(api, router.parse_request(request))
+                draft, _ = run.prompt(1)  # In actual routing a truncated quote is prefetched before asking.
+                quote, = fx.View([{"content": router.SYSTEM_PROMPT}, {"content": draft}]).blocks_of("REPLY_TARGET")
+                self.assertEqual((quote.body, quote.attrs.get("cut_off")), (shown, True if truncated else None))
+
+                self.assertEqual(run.decide()["option"], DEEP)
+                first, *later = api.prompts()
+                row, = first.blocks_of("ROW")
+                self.assertEqual(row.handle, quote.handle)
+                if not truncated:
+                    self.assertEqual(first.readable, [row.handle])
+                    self.assertTrue(row.attrs["has_reply"])
+                    self.assertNotIn("replies_to", row.attrs)
+                resolved = (later or [first])[-1]
+                target, = [b for b in resolved.blocks_of("REPLY_TARGET") if not b.attrs.get("quoted")]
+                row, = resolved.blocks_of("ROW")
+                excerpt, = resolved.blocks_of("REPLY_EXCERPT")
+                self.assertEqual((row.handle, row.body, row.attrs["replies_to"]), (quote.handle, text, target.handle))
+                self.assertEqual((excerpt.body, excerpt.attrs), ("keep both", {"replies_to": target.handle}))
+                self.assertEqual((resolved.readable, api.read_refs), ([target.handle], ["outer"]))
+                for view in (first, *later):
+                    copy, = [b for b in view.blocks_of("REPLY_TARGET") if b.attrs.get("quoted")]
+                    self.assertEqual((copy.handle, copy.body), (quote.handle, text))
+                    self.assertNotIn("cut_off", copy.attrs)
+                    self.assertNotIn("has_reply", copy.attrs)
+                    self.assertNotIn("replies_to", copy.attrs)
+
     def test_a_prefetched_correction_quote_keeps_its_edge_on_an_earlier_page(self):
         ts = "2026-01-01T10:00:00Z"
         text = "We discussed the audit and the caption."

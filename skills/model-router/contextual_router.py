@@ -270,7 +270,8 @@ class Plan:
             return None
         known = self.dialogue_refs.get(ref)
         if known is None:
-            quote = Entry("REPLY_TARGET", "", self.source(ref, "reply"), ref, out_of_page=True, quoted=True)
+            quote = Entry("REPLY_TARGET", "", self.source(ref, "reply"), ref,
+                          out_of_page=True, quoted=True, cut_off=True)
         else:
             card = known.label == "DECISION"
             quote = Entry("DECISION" if card else "REPLY_TARGET", known.text, known.source, ref,
@@ -514,7 +515,8 @@ class Writer:
         edge = entry.reply
         if source is not None:
             attrs["handle"] = source.handle
-            if not source.done and not attrs.get("has_reply"):
+            # A quote already records its own text completeness; its handle can read the row's Reply edge.
+            if not source.done and not quoted and not attrs.get("has_reply"):
                 attrs["cut_off"] = True
             if source.done:
                 attrs.pop("cut_off", None)
