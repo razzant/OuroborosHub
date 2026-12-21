@@ -478,6 +478,39 @@ def test_retained_target_must_name_its_own_topic_for_the_guard(tmp_path):
     assert "topic_id" not in payload["parameters"] and "message_thread_id" not in payload["parameters"]
 
 
+@pytest.mark.parametrize("chat", [FORUM, PRIVATE], ids=["group", "private"])
+@pytest.mark.parametrize("kind", ["message", "edited_message"])
+def test_filtered_standalone_forum_target_keeps_only_route_for_independent_reaction(tmp_path, kind, chat):
+    value = world(tmp_path)
+    (tmp_path / "settings.json").write_text(json.dumps({
+        "sender_filter_mode": "allowlist", "allowed_sender_ids": ["67"],
+    }), encoding="utf-8")
+    message = said(chat=chat, topic=5, text="Ignored words", sender={**ANN, "is_bot": False})["message"]
+    if kind == "edited_message":
+        message["edit_date"] = message["date"] + 1
+    value._commit_raw_update({"update_id": 20, kind: message}, account=BOT, username="bot",
+                             download_limit=0, group_only=False)
+    assert value.store.telegram_offset() == 21
+    assert value.store.inbox_event(f"telegram:{BOT}:20") is None
+
+    operate = tool(tmp_path)
+    args = dict(method="setMessageReaction", chat_id=str(chat["id"]), message_id=7, reaction=[THUMB])
+    assert "forum_topic_mismatch" in operate(**args, request_id="missing")["error"]
+    wrong = operate(**args, topic_id=6, request_id="wrong")
+    assert wrong["ok"] is False and "forum_topic_mismatch" in wrong["error"] and "topic 5" in wrong["error"]
+    assert value.store.delivery_receipt("telegram-operation:wrong") == {"state": "not_found"}
+    right = operate(**args, topic_id=5, request_id="right")
+    assert right["state"] == "queued"
+    payload = value.store.outbox_payload("telegram-operation:right")
+    assert payload["topic_id"] == "5" and payload["_reaction_target"] == {"message_id": "7", "resolution": "resolved"}
+    assert "topic_id" not in payload["parameters"] and "message_thread_id" not in payload["parameters"]
+    with sqlite3.connect(value.store.path) as db:
+        assert db.execute(
+            "SELECT topic_id, author_id, author_name, text, source_json, author_is_person "
+            "FROM telegram_messages WHERE account_id=? AND chat_id=? AND message_id=7", (BOT, str(chat["id"])),
+        ).fetchone() == ("5", "", "", "", "", None)
+
+
 def test_explicit_topic_on_an_unretained_forum_message_is_kept_unproven(tmp_path):
     store = CustodyStore(tmp_path / "custody.sqlite3")
     commit(store, said(chat=FORUM, topic=5, message_id=7))

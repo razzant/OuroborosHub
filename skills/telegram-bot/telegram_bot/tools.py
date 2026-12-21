@@ -13,6 +13,7 @@ from .api import CLOUD_PHOTO_UPLOAD_LIMIT, CLOUD_UPLOAD_LIMIT, MEDIA_METHODS
 from .custody import CustodyStore
 from .delivery import tool_origin
 from .formatting import prepare_caption
+from .senders import ANSWERS, SKILL_EVENT_ID, linked_event, normalized_chat
 from .owner_feed import (
     SOURCE_OWNER_BOT,
     SOURCE_STANDALONE,
@@ -129,7 +130,7 @@ def turn_target(root: pathlib.Path, ctx: Any, chat_id: Any, *, topic_id: Any = N
     own message (``message_id``: a reaction, a deletion); else ``None``. Read from the store that kept the event, so the
     answer keeps the bot and connection the event arrived under, whichever bots are active now."""
     event = _turn_event(ctx)
-    source_id, chat = str(event.get("source_event_id") or ""), str(chat_id or "").strip()
+    source_id, chat = str(event.get("source_event_id") or ""), normalized_chat(chat_id)
     if not source_id or not chat or str(event.get("conversation_id") or "") != chat:
         return None
     target = message_id if message_id is not None else topic_id
@@ -168,6 +169,33 @@ def turn_target(root: pathlib.Path, ctx: Any, chat_id: Any, *, topic_id: Any = N
             raise _turn_source_unavailable()
         return TurnTarget(kind, account, binding)
     return None
+
+
+def answered_event(ctx: Any, chat_id: Any) -> Optional[str]:
+    """What a tool's row to ``chat_id`` answers (senders.ANSWERS). This turn's own event ID when the event came through
+    a bot of this skill and the row goes to its chat (any topic) or its sender's direct chat (senders.linked_event):
+    the outbox sends such a row only while it finds that event and its sender is allowed. ``""`` when the row goes to
+    another chat and the event names both its chat and its sender: it demonstrably answers no event of these bots, so
+    it is sent even while the list cannot be read or the event's record is gone. ``None`` leaves the row unmarked, as
+    rows of earlier versions are, and the outbox judges it by its origin (tool_origin) and the event kept for that:
+    a turn with no event of these bots (proactive work, another connector's turn) is then never the list's, and a turn
+    whose event cannot tell is checked as a possible answer."""
+    event = _turn_event(ctx)
+    source_id = str(event.get("source_event_id") or "")
+    if SKILL_EVENT_ID.fullmatch(source_id) is None:
+        return None
+    if linked_event(chat_id, event):
+        return source_id
+    actor = event.get("actor") if isinstance(event.get("actor"), dict) else {}
+    named = str(event.get("conversation_id") or "") and str(actor.get("platform_actor_id") or "")
+    return "" if named and re.fullmatch(r"-?[1-9][0-9]*", normalized_chat(chat_id)) else None
+
+
+def mark_answered(payload: dict[str, Any], answered: Optional[str]) -> dict[str, Any]:
+    """Store what the row answers (answered_event), ``""`` included; ``None`` leaves the row unmarked."""
+    if answered is not None:
+        payload[ANSWERS] = answered
+    return payload
 
 
 def _not_this_turns_route(account: str) -> SendRefused:
@@ -983,6 +1011,7 @@ def make_forward_tool(
                     "This call's direct-chat condition belongs to plain text replies; a repost is checked as itself. "
                     "Nothing was queued.",
                 )
+            answered = answered_event(ctx, chat)
         except SendRefused as refusal:
             return refusal.answer()
         except (TypeError, ValueError) as exc:
@@ -1068,6 +1097,7 @@ def make_forward_tool(
             forwarding.REQUEST_KEY: request,
             "_reporting": {"version": -1, "origin": tool_origin(ctx), "account_id": account},
         }
+        mark_answered(payload, answered)
         if topic:
             payload["topic_id"] = topic
         if recorded_topic:
@@ -1343,6 +1373,7 @@ def make_operation_tool(
                 raise SendRefused("edit_pending", "An earlier edit of this message is still queued or being sent. Read "
                                   "its telegram_receipt, then ask again. Nothing was queued.")
             place_binding = turn_place_or_bind(source, turn, target, topic_id=held_topic)
+            answered = answered_event(ctx, target)
             before = _caption_before(known)
             payload: dict[str, Any] = {
                 "kind": "operation", "chat_id": target, "method": "editMessageCaption", "parameters": parameters,
@@ -1352,6 +1383,7 @@ def make_operation_tool(
                 "_caption_edit_state": known["edits"],
                 "_reporting": {"version": -1, "origin": tool_origin(ctx), "account_id": account},
             }
+            mark_answered(payload, answered)
             if place_binding is not None:
                 payload["_place_binding"] = place_binding
             if original:
@@ -1442,6 +1474,7 @@ def make_operation_tool(
                 topic_id=local_topic_id,
                 owner_place_binder=owner_place_binder,
             )
+            answered = answered_event(ctx, target)
         except SendRefused as refusal:
             return refusal.answer()
         except (TypeError, ValueError) as exc:
@@ -1450,11 +1483,11 @@ def make_operation_tool(
         reporting: dict[str, Any] = {"version": -1, "origin": origin}
         if source.pin_account:
             reporting["account_id"] = source.account_id
-        payload = {
+        payload = mark_answered({
             "kind": "operation", "chat_id": target, "method": method,
             "parameters": parameters, "text": str(text or ""),
             "_reporting": reporting,
-        }
+        }, answered)
         if source.pin_account:
             payload["account_id"] = source.account_id
         if place_binding is not None:

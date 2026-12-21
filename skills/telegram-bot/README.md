@@ -1,4 +1,4 @@
-# Telegram Bot 0.15.2
+# Telegram Bot 0.16.0
 
 A public Telegram bot connector for private-chat, group and channel places,
 separate from the built-in owner-control Telegram bridge. It keeps incoming
@@ -7,14 +7,28 @@ events and outgoing delivery receipts in its durable inbox/outbox.
 On an Ouroboros that offers it (`telegram_group_feed: 1`), groups can also talk
 to Ouroboros through your own Telegram bot, with no second token, or through a
 separate `TELEGRAM_PUBLIC_BOT_TOKEN` bot beside it. Your private chat with your
-own bot stays with the built-in bridge. An older Ouroboros keeps the separate
-bot exactly as before. See [Your own bot in groups](SKILL.md#your-own-bot-in-groups-0140).
-If automatic grants are off, use **Skills → Grant access** after Update to confirm
-the existing permissions for the new version; keep your tokens and connected groups.
+own bot stays with the built-in bridge. See [Your own bot in groups](SKILL.md#your-own-bot-in-groups-0140).
+This release needs Ouroboros 7.11.0 or newer. If automatic grants are off, use
+**Skills → Grant access** after each **Update**. See [Earlier upgrades](SKILL.md#earlier-upgrades)
+for rollout checks when coming from 0.13.0 or 0.13.1.
+
+## Let only selected people reach Ouroboros
+
+Open the **telegram-bot** settings in **Extensions**. Under **Whose messages to
+accept**, choose **Only the people listed below**, enter one numeric Telegram
+user ID per line (including yours), then **Save allowed senders**. Check the
+saved list before opening a group to the connector. The same
+list covers DMs and groups across the extension, including the owner's group
+feed. Place rules still govern replies, and group replies are visible to the
+group. See [Sender filter](SKILL.md#sender-filter-0160) for what is admitted
+and how queued replies are handled. Read [Earlier upgrades](SKILL.md#earlier-upgrades)
+before rolling back: older versions do not enforce a saved list.
+
+## Using the connector
 
 The separate bot can repost messages it knows (it received them, or sent them itself) with Telegram's own
 forward, files above a bot's 20 MiB download limit included, or copy them when asked: see
-[Reposting](SKILL.md#reposting-0150). Telegram Bot 0.15.x needs Ouroboros 7.11.0 or newer.
+[Reposting](SKILL.md#reposting-0150).
 
 The bot's own media post can get a new caption, or lose it, without a new post:
 `telegram_operation` with `editMessageCaption`, see [Caption edits](SKILL.md#caption-edits-0151).
@@ -34,7 +48,7 @@ per line. Matching is literal, case-insensitive, and requires non-word
 boundaries on both sides. The list is empty by default. Choose **Words you
 chose appear (connector setting)** under **What calls it here** on the place's
 sheet to let matching events wake it. Silent places can wake but still hold
-replies and writes; bot messages still require the bot wake choice.
+replies and writes; admitted bot messages still require the bot wake choice.
 
 A reaction on an album member is set by Telegram on the album's first non-deleted
 message, and Telegram answers only True. Receipts therefore name the requested

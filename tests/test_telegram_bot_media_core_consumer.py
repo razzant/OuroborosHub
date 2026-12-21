@@ -25,6 +25,7 @@ TOKEN = "fixture-skill-token"
 BOT = "9"
 ALBUM = "13981234567890123"
 OLD_NOTE = "Not staged: larger than the Bot API's 20 MiB download limit. The Telegram message reference is retained."
+SENDER_CASES = ("queued before restriction", "unlisted forward in group", "listed message in group")
 
 
 def _run(tmp_path, mode):
@@ -98,20 +99,48 @@ def test_a_0_10_6_shaped_event_still_passes_and_is_never_fetched(tmp_path):
     assert facts["get_file"] == ["small"]
 
 
+@pytest.mark.parametrize("mode", ["sender-all", "sender-allowlist"])
+def test_mixed_group_sender_policy_at_the_real_host_boundary(tmp_path, mode):
+    facts = _run(tmp_path, mode)
+    restricted = mode == "sender-allowlist"
+    admitted = [3] if restricted else [1, 2, 3]
+    assert facts["statuses"] == {f"telegram:{BOT}:{n}": 200 for n in admitted}
+    assert set(facts["turns"]) == set(facts["posted"]) == set(facts["statuses"])
+    assert facts["sender_inbox_before_claim"] == (2 if restricted else 3)
+    assert facts["sender_next_offset"] == 4
+    assert facts["inbox_submitted"] == len(admitted) and facts["inbox_failed"] == 0
+    expected_files = ["small"] if restricted else ["queued", "unlisted", "small"]
+    assert facts["get_file"] == facts["downloaded"] == expected_files
+
+    allowed = facts["turns"][f"telegram:{BOT}:3"]
+    assert allowed["actor_id"] == "55"
+    assert allowed["observed_text"] == SENDER_CASES[2]
+    assert [row["status"] for row in allowed["manifest"]] == ["staged"]
+    for index, marker in enumerate(SENDER_CASES, start=1):
+        assert (marker in allowed["room"]) == (index in admitted)
+    if not restricted:
+        forwarded = facts["turns"][f"telegram:{BOT}:2"]
+        assert forwarded["actor_id"] == "66"
+        assert forwarded["message"]["forward_origin"]["sender_user"]["id"] == 55
+
+
 # --------------------------------------------------------------------------- subprocess side
 
 
-def _core(root):
+def _core(root, *, inspect_room=False):
     from types import SimpleNamespace
 
     import httpx
 
-    from ouroboros import places as p, presence_admission, presence_context
+    from ouroboros import memory_view, places as p, presence_admission, presence_context
+    from ouroboros.chronicle_store import ChronicleStore
     from ouroboros.gateway import host_service
     from ouroboros.presence_runner import run_presence_turn
     from ouroboros.task_results import write_task_result
 
     data, repo = root / "data", root / "repo"
+    if inspect_room:
+        ChronicleStore(data).ensure_activated()
     p.connect_place(data, connector="telegram-bot", provider="telegram", account_id=BOT, conversation_id="",
                     wakes=["any_message"])
     presence_admission.focus_enabled = lambda _root: True
@@ -138,6 +167,10 @@ def _core(root):
                 "actor_id": (event.get("actor") or {}).get("platform_actor_id"),
                 "manifest": [{key: row.get(key) for key in ("status", "label", "mime", "size")} for row in manifest],
             }
+            if inspect_room:
+                spec = memory_view.view_spec_for_task(task, data)
+                world.turns[event["source_event_id"]]["room"] = memory_view.render_room(
+                    memory_view.capture_memory_view(data, task, spec))
             write_task_result(data, task["id"], "completed", metadata=metadata, result="")
             return [{"type": "presence_result", "outcome": "silent", "text": "", "work_ref": ""}]
 
@@ -172,10 +205,12 @@ def _bot(root, mode):
     from telegram_bot.host import PresenceHostClient, PresenceHostHTTPError
     from telegram_bot.runtime import TelegramTransportRuntime
 
-    world = _core(root)
+    sender_case = mode.startswith("sender-")
+    world = _core(root, inspect_room=sender_case)
     mp4 = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2mp41" + bytes(64)
     files = {"vid": mp4, "note": mp4, "gif": mp4, "zip-small": bytes(4_000_000), "small": b"%PDF-1.4\n" + bytes(64)}
     get_file = []
+    downloaded = []
 
     class Provider:
         async def post_json(self, url, payload, timeout_sec):
@@ -186,7 +221,9 @@ def _bot(root, mode):
             return {"ok": True, "result": {"file_id": payload["file_id"], "file_path": f"media/{payload['file_id']}"}}
 
         async def get_bytes(self, url, timeout_sec, max_bytes):
-            return files[url.rsplit("/", 1)[-1]]
+            file_id = url.rsplit("/", 1)[-1]
+            downloaded.append(file_id)
+            return files[file_id]
 
     class HostTransport:
         async def request_json(self, method, url, *, headers, payload, timeout_sec):
@@ -217,7 +254,44 @@ def _bot(root, mode):
 
     video = {"file_id": "vid", "file_unique_id": "uv", "duration": 3, "width": 64, "height": 64,
              "mime_type": "video/mp4", "file_name": "clip.mp4", "file_size": len(mp4)}
-    if mode == "new":
+    sender_facts = {}
+    if sender_case:
+        files.update(queued=files["small"], unlisted=files["small"])
+        unlisted = {"id": 66, "is_bot": False, "first_name": "Other"}
+        updates = [
+            update(1, **{"from": unlisted}, caption=SENDER_CASES[0],
+                   document=document("queued", len(files["queued"]), "queued.pdf")),
+            update(2, **{"from": unlisted}, caption=SENDER_CASES[1],
+                   document=document("unlisted", len(files["unlisted"]), "unlisted.pdf"),
+                   forward_origin={"type": "user", "date": 1_699_000_000,
+                                   "sender_user": {"id": 55, "is_bot": False, "first_name": "Ann"}}),
+            update(3, caption=SENDER_CASES[2], document=document("small", len(files["small"]), "listed.pdf")),
+        ]
+
+        async def ingest_and_drain():
+            await client.discover_delivery_support()
+
+            def capture(item):
+                runtime._commit_raw_update(item, account=BOT, username="fixture_bot",
+                                           download_limit=runtime._client.download_limit, group_only=False)
+
+            capture(updates[0])  # already in custody when the operator enables the restriction
+            assert runtime.store.status_snapshot()["inbox_waiting"] == 1
+            policy = ({"sender_filter_mode": "allowlist", "allowed_sender_ids": ["55"]}
+                      if mode == "sender-allowlist" else {"sender_filter_mode": "all", "allowed_sender_ids": []})
+            (state / "settings.json").write_text(json.dumps(policy), encoding="utf-8")
+            for item in updates[1:]:
+                capture(item)
+            sender_facts["sender_inbox_before_claim"] = runtime.store.status_snapshot()["inbox_waiting"]
+            sender_facts["sender_next_offset"] = runtime.store.telegram_offset()
+            for _ in range(len(updates)):
+                if not await runtime.process_one_inbox():
+                    break
+            assert not await runtime.process_one_inbox()
+
+        asyncio.run(ingest_and_drain())
+        events = []
+    elif mode == "new":
         updates = [
             update(1, video=video, caption="watch this"),
             update(2, video_note={"file_id": "note", "file_unique_id": "un", "duration": 2, "length": 240,
@@ -252,9 +326,11 @@ def _bot(root, mode):
             runtime.store.commit_update(number, event)
         for _ in events:
             assert await runtime.process_one_inbox()
-    asyncio.run(work())
+    if not sender_case:
+        asyncio.run(work())
     snapshot = runtime.store.status_snapshot()
     return {"statuses": world.statuses, "turns": world.turns, "get_file": get_file, "posted": world.posted,
+            "downloaded": downloaded, **sender_facts,
             "sent_text": {event.source_event_id: event.text for event in events},
             "inbox_submitted": snapshot["inbox_submitted"], "inbox_failed": snapshot["inbox_failed"]}
 

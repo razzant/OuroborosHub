@@ -214,6 +214,15 @@ def route_status(state, url):
         return json.loads(response.read())
 
 
+def dispose_card(page, state):
+    # Let the Host finish revoking the lease. Closing WebKit mid-request can leave the gateway with an empty POST.
+    from playwright.sync_api import expect
+    page.evaluate('async () => { await disposeWidget(); }')
+    expect(page.locator('iframe')).to_have_count(0)
+    assert state['leases'].ended and not state['leases'].held
+    assert not state['faults'], state['faults']
+
+
 @pytest.mark.parametrize('width', [335, 366])  # the owner's two-column card, and a 390 px phone's card
 @pytest.mark.parametrize('engine,theme', [('webkit', 'dark'), ('webkit', 'light'), ('chromium', 'dark'), ('chromium', 'light')])
 def test_card_first_line_is_the_route_line_and_nothing_overflows(served, engine, theme, width):
@@ -238,12 +247,7 @@ def test_card_first_line_is_the_route_line_and_nothing_overflows(served, engine,
             assert inner.evaluate('document.documentElement.scrollWidth <= innerWidth')
             frame.locator('.tc-fresh button').click()
             expect(frame.locator('.tc-fresh')).to_contain_text('Updated')
-            # Disposal goes through the host's handshake and leaves no fault behind.
-            page.evaluate('async () => { await disposeWidget(); }')
-            expect(page.locator('iframe')).to_have_count(0)
-            # The gateway minted the route lease for the published tab, and the disposal revoked it.
-            assert state['leases'].ended and not state['leases'].held
-            assert not state['faults'], state['faults']
+            dispose_card(page, state)
         finally:
             browser.close()
 
@@ -279,6 +283,7 @@ def test_telegram_group_form_validates_saves_and_says_so(served, engine):
             assert state['posts'][-1] == ('settings/save', {'management_group_id': ''})
             saved = json.loads((state['root'] / 'settings.json').read_text(encoding='utf-8'))
             assert not saved.get('management_group_id')
+            dispose_card(page, state)
         finally:
             browser.close()
 
@@ -320,6 +325,7 @@ def test_status_repaints_while_the_group_field_is_being_edited(served, engine):
                                   'document.activeElement.selectionEnd]') == ['-1001234', 2, 5]
             assert inner.evaluate("document.querySelector('details.tc-setting').open") is True
             assert state['posts'] == []
+            dispose_card(page, state)
         finally:
             browser.close()
 
@@ -353,6 +359,7 @@ def test_an_unreadable_status_keeps_the_group_form_and_the_explanation(served, e
             assert state['posts'] == [('settings/save', {'management_group_id': '-1000000000010'})]
             inner = next(f for f in page.frames if f is not page.main_frame)
             assert inner.evaluate('document.documentElement.scrollWidth <= innerWidth')
+            dispose_card(page, state)
         finally:
             browser.close()
 
@@ -497,6 +504,7 @@ def test_a_saved_group_survives_a_repaint_from_older_status(served, engine):
             saved = json.loads((state['root'] / 'settings.json').read_text(encoding='utf-8'))
             assert saved['management_group_id'] == '-1000000000077'
             assert state['posts'] == [('settings/save', {'management_group_id': '-1000000000077'})]
+            dispose_card(page, state)
         finally:
             browser.close()
 
@@ -618,6 +626,7 @@ def test_refresh_keeps_the_same_focused_button_and_repaints_a_bounded_number_of_
             page.wait_for_timeout(10500)  # one 10-second tick repaints the freshness line
             assert inner.evaluate("document.activeElement && document.activeElement.__probe") == 'the-focused-one'
             assert inner.evaluate('window.__refreshRemoved') == 0
+            dispose_card(page, state)
         finally:
             browser.close()
 

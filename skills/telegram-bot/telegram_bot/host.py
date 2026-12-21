@@ -191,15 +191,13 @@ class UrllibPresenceHostTransport:
         headers: Dict[str, str],
         payload: Optional[Dict[str, Any]],
         timeout_sec: float,
+        prepare: Optional[Callable[[], Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        return await asyncio.to_thread(
-            self._request_json,
-            method,
-            url,
-            headers,
-            payload,
-            timeout_sec,
-        )
+        def request() -> Dict[str, Any]:
+            body = prepare() if prepare is not None else payload
+            return self._request_json(method, url, headers, body, timeout_sec)
+
+        return await asyncio.to_thread(request)
 
     async def request_owner_dm(
         self,
@@ -306,6 +304,23 @@ class UrllibPresenceHostTransport:
         return result
 
 
+async def _post_prepared_json(
+    transport: PresenceHostTransport,
+    url: str,
+    *,
+    headers: Dict[str, str],
+    timeout_sec: float,
+    prepare: Callable[[], Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Prepare a POST after the urllib worker wait, before encoding or opening its request. Injected transports may
+    accept arbitrary keywords without running a callback; check before calling them instead, once, without a retry."""
+    if type(transport) is UrllibPresenceHostTransport:
+        return await transport.request_json(
+            "POST", url, headers=headers, payload=None, timeout_sec=timeout_sec, prepare=prepare,
+        )
+    return await transport.request_json("POST", url, headers=headers, payload=prepare(), timeout_sec=timeout_sec)
+
+
 @dataclass(frozen=True)
 class HostCapabilities:
     """What one completed /identity check found, with its outcome (``status``) and when it ended (``checked_at``)."""
@@ -327,6 +342,9 @@ class HostCapabilities:
 
 class PresenceHostClient:
     """Submit provider events and poll deferred work through one Host permission."""
+
+    # submit() takes ``admit``: the connector's last decision before the Host's POST.
+    submit_admits = True
 
     def __init__(
         self,
@@ -622,35 +640,46 @@ class PresenceHostClient:
         *,
         binding_id: str = "",
         connected_revision: Optional[int] = None,
+        admit: Optional[Callable[[], Dict[str, Any]]] = None,
     ) -> PresenceSubmission:
         if not isinstance(event, dict) or set(event) - {"facts"} != _EVENT_KEYS:
             raise PresenceHostError("presence event does not match the frozen contract")
         mode = await self.discover_delivery_support()
+        capabilities = self.capabilities
         explicit_binding = str(binding_id or "").strip()
-        resolved_binding = explicit_binding or ("" if self.places_version else load_binding_id(self.state_dir))
-        event = dict(event)
-        if not self.places_version:
-            event.pop("facts", None)
-        elif not self.presence_wake_signals and "facts" in event:
-            event["facts"] = [fact for fact in event["facts"] if fact != "signal.words"]
-        if self.presence_identity and self.connector_identity:
-            event["identity"] = self.connector_identity
-        early = self.continuation_version == _EARLY_CONTINUATION
+        resolved_binding = explicit_binding or ("" if capabilities.places_version else load_binding_id(self.state_dir))
+        identity = self.connector_identity if capabilities.identity else None
+        early = capabilities.continuation_version == _EARLY_CONTINUATION
+        envelope = {
+            **({"binding_id": resolved_binding} if (explicit_binding or not capabilities.places_version) else {}),
+            **({"connected_revision": connected_revision}
+               if type(connected_revision) is int and connected_revision >= 0 else {}),
+            "staged_files": [str(path) for path in staged_files],
+            **({"delivery_reporting_version": 1} if mode else {}),
+            **({"continuation_version": _EARLY_CONTINUATION} if early else {}),
+        }
+
+        def prepare() -> Dict[str, Any]:
+            # Admission may return a fresh event (e.g. a reaction whose target can no longer be disclosed).
+            current = admit() if admit is not None else event
+            if not isinstance(current, dict) or set(current) - {"facts"} != _EVENT_KEYS:
+                raise PresenceHostError("presence event does not match the frozen contract")
+            wire_event = dict(current)
+            if not capabilities.places_version:
+                wire_event.pop("facts", None)
+            elif not capabilities.wake_signals and "facts" in wire_event:
+                wire_event["facts"] = [fact for fact in wire_event["facts"] if fact != "signal.words"]
+            if identity:
+                wire_event["identity"] = identity
+            return {**envelope, "event": wire_event}
+
         try:
-            response = await self.transport.request_json(
-                "POST",
+            response = await _post_prepared_json(
+                self.transport,
                 f"{self.host_base}/presence/turn",
                 headers=self._headers(),
-                payload={
-                    **({"binding_id": resolved_binding} if (explicit_binding or not self.places_version) else {}),
-                    **({"connected_revision": connected_revision}
-                       if type(connected_revision) is int and connected_revision >= 0 else {}),
-                    "event": dict(event),
-                    "staged_files": [str(path) for path in staged_files],
-                    **({"delivery_reporting_version": 1} if mode else {}),
-                    **({"continuation_version": _EARLY_CONTINUATION} if early else {}),
-                },
                 timeout_sec=1800.0,
+                prepare=prepare,
             )
         except PresenceHostHTTPError as exc:
             exc.binding_id = resolved_binding  # retained references are polled under this binding

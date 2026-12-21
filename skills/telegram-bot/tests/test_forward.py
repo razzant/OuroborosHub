@@ -6,14 +6,16 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import io
 import itertools
 import json
 import sqlite3
+import threading
 from types import SimpleNamespace
 
 import pytest
 
-from telegram_bot import forwarding
+from telegram_bot import api as bot_api, forwarding, senders
 from telegram_bot.api import TelegramApiError, TelegramClient, TelegramRequestNotSent
 from telegram_bot.custody import CALL_STARTED, CustodyStore
 from telegram_bot.events import parse_telegram_update
@@ -171,6 +173,60 @@ def heard(store, *updates):
         event = parse_telegram_update(update, bot_account_id=BOT, places=True)
         assert event is not None
         store.commit_update(update["update_id"], event)
+
+
+def allow_individual_senders(path):
+    (path / "settings.json").write_text(json.dumps({"sender_filter_mode": "allowlist",
+                                                    "allowed_sender_ids": ["55"]}), encoding="utf-8")
+
+
+def receive_filtered_channel_edit(value, post, **change):
+    update = {"update_id": 20, "edited_channel_post": {**post, "edit_date": post["date"] + 2, **change}}
+    value._commit_raw_update(update, account=BOT, username="presence_bot", download_limit=20 * 1024**2,
+                             group_only=False)
+    assert value.store.telegram_offset() == 21
+    assert value.store.inbox_event(f"telegram:{BOT}:20") is None
+
+
+def process_at_http_worker(value, monkeypatch, method, *, during_wait, result):
+    """Park the real urllib POST worker at entry until the fixture's update is committed on the loop."""
+    requests = []
+    real_post = bot_api.UrllibTelegramTransport._post_json
+
+    def open_request(request, *, timeout):
+        endpoint = request.full_url.rsplit("/", 1)[-1]
+        requests.append((endpoint, json.loads(request.data)))
+        assert endpoint == method
+        body = json.dumps({"ok": True, "result": result}).encode()
+        response = io.BytesIO(body)
+        response.headers = {"Content-Length": str(len(body))}
+        return response
+
+    async def process():
+        loop = asyncio.get_running_loop()
+        waiting, resume = asyncio.Event(), threading.Event()
+
+        def post(url, *args, **kwargs):
+            if url.endswith(f"/{method}"):
+                loop.call_soon_threadsafe(waiting.set)
+                assert resume.wait(10), "the fixture never released the HTTP worker"
+            return real_post(url, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(bot_api.UrllibTelegramTransport, "_post_json", staticmethod(post))
+            patch.setattr(bot_api, "_open_multipart", open_request)  # strict JSON requests
+            patch.setattr(bot_api.urllib.request, "urlopen", open_request)
+            patch.setattr(value, "_client", TelegramClient("fake-token", api_server="https://telegram.invalid"))
+            task = asyncio.create_task(value.process_one_outbox())
+            try:
+                await asyncio.wait_for(waiting.wait(), timeout=5)
+                during_wait()
+            finally:
+                resume.set()
+                assert await task
+
+    asyncio.run(process())
+    return requests
 
 
 def forward_tool(path, account=BOT, owner=""):
@@ -749,6 +805,99 @@ def test_a_newer_description_after_queueing_ends_the_repost_unsent(tmp_path):
     assert fresh["retry_arguments"]["source"]["messages"][0]["text"] == "second words"
 
 
+@pytest.mark.parametrize("own_post", [True, False], ids=["own", "received"])
+def test_filtered_channel_edit_invalidates_the_repost_source_without_changing_authorship(tmp_path, own_post):
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    channel_id = str(CHANNEL["id"])
+    post = {"message_id": 7, "date": 1_700_000_000, "chat": CHANNEL, "sender_chat": CHANNEL}
+    original = "Original publication"
+    if own_post:
+        wire.answer("sendMessage", {**post, "text": original})
+        assert send_tool(tmp_path)(chat_id=channel_id, text=original, request_id="own")["ok"]
+        drain(value)
+    else:
+        heard(value.store, {"update_id": 19, "channel_post": {**post, "text": original}})
+    author = value.store.message_author(BOT, channel_id, 7)
+    assert author is not None and author[1] is own_post
+    tool = forward_tool(tmp_path)
+    call = {"account_id": BOT, "chat_id": DM, "from_chat_id": channel_id, "message_ids": [7]}
+    queued = queue(tool, **call, request_id="before-edit")
+    (shown,) = queued["source"]["messages"]
+    assert shown["text"] == original and bool(shown["sender"].get("self")) is own_post
+
+    (tmp_path / "settings.json").write_text(json.dumps({"sender_filter_mode": "allowlist",
+                                                        "allowed_sender_ids": ["55"]}), encoding="utf-8")
+    edited = {**post, "edit_date": 1_700_000_100, "text": "Words from another admin",
+              "author_signature": "Another admin"}
+    value._commit_raw_update({"update_id": 20, "edited_channel_post": edited}, account=BOT,
+                             username="presence_bot", download_limit=20 * 1024**2, group_only=False)
+    assert value.store.telegram_offset() == 21
+    assert value.store.inbox_event(f"telegram:{BOT}:20") is None
+    assert value.store.message_author(BOT, channel_id, 7) == author
+    with sqlite3.connect(value.store.path) as db:
+        # Our own receipt's words survive. Neither description is safe to repost now.
+        row = db.execute("SELECT text, source_json FROM telegram_messages "
+                         "WHERE account_id=? AND chat_id=? AND message_id=?", (BOT, channel_id, 7)).fetchone()
+        assert row[0] == (original if own_post else "")
+        assert edited["text"] not in row[1] and original not in row[1]
+    assert value.store.forward_sources(BOT, channel_id, [7])[7]["snapshot"] is None
+    assert tool(**call, request_id="after-edit")["code"] == "source_unknown"
+    drain(value)
+    receipt = value.store.delivery_receipt("telegram-forward:before-edit")
+    assert receipt["state"] == "failed" and "source_unknown" in receipt["error"]
+    assert not wire.sent("forwardMessage")
+
+
+@pytest.mark.parametrize("when", ["unchanged", "worker-wait", "reading-origin"])
+def test_repost_checks_revision_after_http_worker_wait(tmp_path, monkeypatch, when):
+    value = worker(tmp_path, Wire())
+    channel_id = str(CHANNEL["id"])
+    post = {"message_id": 7, "date": 1_700_000_000, "chat": CHANNEL, "sender_chat": CHANNEL,
+            "text": "Original publication"}
+    heard(value.store, {"update_id": 19, "channel_post": post})
+    allow_individual_senders(tmp_path)
+    queue(forward_tool(tmp_path), account_id=BOT, chat_id=DM, from_chat_id=channel_id, message_ids=[7],
+          mode="copy", request_id="independent")
+    delivery_id = "telegram-forward:independent"
+    assert not value.store.outbox_payload(delivery_id).get(senders.ANSWERS)
+    if when == "reading-origin":
+        # Same copy, but queued as a reply to the listed person in the retained turn.
+        source = said(18, 8)
+        source["message"]["from"] = {**ANN, "is_bot": False}
+        value._commit_raw_update(source, account=BOT, username="presence_bot", download_limit=20 * 1024**2,
+                                 group_only=False)
+        with sqlite3.connect(value.store.path) as db:
+            db.execute("UPDATE outbox SET payload_json=json_set(payload_json,?,?) WHERE delivery_id=?",
+                       ("$." + senders.ANSWERS, f"telegram:{BOT}:18", delivery_id))
+
+    def receive():
+        if when == "worker-wait":
+            receive_filtered_channel_edit(value, post, text="New edition")
+            assert value.store.forward_sources(BOT, channel_id, [7])[7]["snapshot"] is None
+        elif when == "reading-origin":
+            retained = value._retained_event
+
+            def read_origin(event_id):
+                event = retained(event_id)
+                assert event and event_id == f"telegram:{BOT}:18"
+                receive_filtered_channel_edit(value, post, text="New edition")
+                return event
+
+            monkeypatch.setattr(value, "_retained_event", read_origin)
+
+    requests = process_at_http_worker(value, monkeypatch, "copyMessage", during_wait=receive, result={"message_id": 8})
+    receipt = value.store.delivery_receipt(delivery_id)
+    if when != "unchanged":
+        assert value.store.telegram_offset() == 21
+        assert requests == []
+        assert receipt["state"] == "failed" and not receipt["provider_receipt"]
+        assert CALL_STARTED not in value.store.outbox_payload(delivery_id)
+    else:
+        assert requests == [("copyMessage", {"chat_id": DM, "from_chat_id": channel_id, "message_id": 7})]
+        assert receipt["state"] == "delivered"
+
+
 @pytest.mark.parametrize("where", ["place", "source"])
 def test_repost_waits_when_local_config_changes_during_async_dispatch_checks(tmp_path, monkeypatch, where):
     wire = Wire()
@@ -778,6 +927,63 @@ def test_repost_waits_when_local_config_changes_during_async_dispatch_checks(tmp
     drain(value)
     assert wire.sent("copyMessage") == [{"chat_id": DM, "from_chat_id": "-200", "message_id": 7}]
     assert value.store.delivery_receipt(key)["state"] == "delivered"
+
+
+def test_a_delayed_filtered_channel_edit_does_not_clear_a_newer_source(tmp_path):
+    value = worker(tmp_path, Wire())
+    channel_id = str(CHANNEL["id"])
+    post = {"message_id": 7, "date": 1_700_000_000, "chat": CHANNEL, "sender_chat": CHANNEL}
+    heard(value.store, {"update_id": 20, "edited_channel_post": {
+        **post, "edit_date": post["date"] + 2, "text": "Current publication"}})
+    (tmp_path / "settings.json").write_text(json.dumps({"sender_filter_mode": "allowlist",
+                                                        "allowed_sender_ids": ["55"]}), encoding="utf-8")
+    value._commit_raw_update({"update_id": 21, "edited_channel_post": {
+        **post, "edit_date": post["date"] + 1, "text": "Old edit arrives late"}},
+        account=BOT, username="presence_bot", download_limit=20 * 1024**2, group_only=False)
+    assert value.store.telegram_offset() == 22
+    assert value.store.inbox_event(f"telegram:{BOT}:21") is None
+    current = forward_tool(tmp_path)(account_id=BOT, chat_id=DM, from_chat_id=channel_id,
+                                     message_ids=[7], request_id="current")
+    assert current["retry_arguments"]["source"]["messages"][0]["text"] == "Current publication"
+
+
+@pytest.mark.parametrize("seen_original", [False, True], ids=["edit-first", "retained-original"])
+def test_delayed_send_receipt_preserves_delivery_without_restoring_invalidated_words(tmp_path, monkeypatch,
+                                                                                     seen_original):
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    channel_id = str(CHANNEL["id"])
+    post = {"message_id": 7, "date": 1_700_000_000, "chat": CHANNEL, "sender_chat": CHANNEL,
+            "text": "Original publication"}
+    if seen_original:
+        heard(value.store, {"update_id": 19, "channel_post": post})
+        assert value.store.forward_sources(BOT, channel_id, [7])[7]["snapshot"]["text"] == post["text"]
+    wire.answer("sendMessage", post)
+    answer = wire._answer
+
+    def arrive_late(method, fields):
+        result = answer(method, fields)
+        if method == "sendMessage":
+            (tmp_path / "settings.json").write_text(json.dumps({"sender_filter_mode": "allowlist",
+                                                                "allowed_sender_ids": ["55"]}), encoding="utf-8")
+            value._commit_raw_update({"update_id": 20, "edited_channel_post": {
+                **post, "edit_date": post["date"] + 1, "text": "Filtered newer edition"}},
+                account=BOT, username="presence_bot", download_limit=20 * 1024**2, group_only=False)
+            assert value.store.telegram_offset() == 21
+            assert value.store.inbox_event(f"telegram:{BOT}:20") is None
+            record = value.store.forward_sources(BOT, channel_id, [7])[7]
+            assert record is None or record["snapshot"] is None
+        return result
+
+    monkeypatch.setattr(wire, "_answer", arrive_late)
+    assert send_tool(tmp_path)(chat_id=channel_id, text=post["text"], request_id="delayed")["state"] == "queued"
+    drain(value)
+    assert len(wire.sent("sendMessage")) == 1
+    assert own_id(value.store, "telegram-send:delayed") == 7
+    assert value.store.delivery_receipt("telegram-send:delayed")["state"] == "delivered"
+    assert value.store.message_author(BOT, channel_id, 7)[1] is True
+    assert forward_tool(tmp_path)(account_id=BOT, chat_id=DM, from_chat_id=channel_id,
+                                  message_ids=[7], request_id="repeat")["code"] == "source_unknown"
 
 
 def test_the_bots_own_edit_holds_a_repost_until_its_confirmed_result_is_recorded(tmp_path):
