@@ -1378,6 +1378,107 @@ class HistoricalReplyTests(Case):
                                  (linked.handle_for("REPLY_TARGET"), decision.handle))
                 self.assertFalse(last.blocks_of("REPLY_TARGET"))
 
+    def test_a_prefetched_correction_quote_keeps_its_edge_on_an_earlier_page(self):
+        ts = "2026-01-01T10:00:00Z"
+        text = "We discussed the audit and the caption."
+        outer = fx.row("outer", text, ts=ts, has_reply=True)
+        neighbor = fx.row("neighbor", "Unrelated conversation.", ts=ts)
+        corrections = [
+            fx.row("c1", "Keep the current filename.", author="Owner", ts=ts, after_order=1,
+                   has_reply=True, reply_to="outer", reply_excerpt="the audit"),
+            fx.row("c2", "Only translate the caption.", author="Owner", ts=ts, after_order=2,
+                   has_reply=True, reply_to="outer", reply_excerpt="the caption"),
+        ]
+        request = fx.make_request(work=fx.make_work(text="давай", ts=ts), corrections=corrections,
+                                  conversation={"rows": [neighbor], "next": "older"})
+        for slot, expected in ((0, FAST), (2, DEEP)):
+            with self.subTest(slot=slot):
+                sources = {
+                    "outer": fx.source(text, ts=ts, refs=["inner"], reply_excerpt="Audit all forty rows"),
+                    "older": fx.source(json.dumps([dict(outer, text="We discussed…", truncated=True)]),
+                                       kind="conversation", refs=["outer"]),
+                    "inner": fx.decision_source("Audit all forty rows?", "The owner chose the audit.",
+                                                ts=ts, after_opening=True, after_slot=slot),
+                }
+
+                def follow(view):
+                    row, = view.blocks_of("EARLIER_ROW")
+                    return read(row.attrs["replies_to"])(view) if "replies_to" in row.attrs else ABSTAIN
+
+                def evaluate(view):
+                    acts = [b for b in view.blocks if b.label in {"CORRECTION", "DECISION"}]
+                    return choose("Deep" if acts[-1].label == "DECISION" else "Fast")(view)
+
+                api, result = self.route(request, Script(read(lambda v: v.handle_for("EARLIER_ROWS")),
+                                                         follow, evaluate), sources)
+                self.assertEqual((result["option"] if result else None, api.read_attempts),
+                                 (expected, [("outer", 0, None), ("older", 0, None), ("inner", 0, None)]))
+                first, placed, last = api.prompts()
+                self.assertEqual(first.readable, [first.handle_for("EARLIER_ROWS")])
+                quote_handle = first.handle_for("REPLY_TARGET")
+                decision, = last.blocks_of("DECISION")
+                self.assertEqual((decision.attrs["ts"], decision.attrs["after_slot"], decision.attrs["after_opening"]),
+                                 (ts, slot, True))
+                self.assertNotIn("after_order", decision.attrs)
+                self.assertEqual(placed.readable, [decision.handle])
+                self.assertEqual(last.readable, [])
+                for view in (first, placed, last):
+                    quotes = [b for b in view.blocks_of("REPLY_TARGET") if b.attrs.get("quoted")]
+                    changes = view.blocks_of("CORRECTION")
+                    self.assertEqual([(q.handle, q.body, q.attrs.get("replies_to")) for q in quotes],
+                                     [(quote_handle, text, None)] * 2)
+                    self.assertEqual(len(changes), 2)
+                    for quote, change, raw in zip(quotes, changes, corrections):
+                        i = view.blocks.index(change)
+                        excerpt = view.blocks[i - 1]
+                        self.assertIs(view.blocks[i - 2], quote)
+                        self.assertEqual((excerpt.label, excerpt.body, excerpt.attrs.get("replies_to")),
+                                         ("REPLY_EXCERPT", raw["reply_excerpt"], None))
+                        self.assertTrue(change.attrs["replies_to_previous"])
+                        self.assertNotIn("replies_to", change.attrs)
+                    passages = view.blocks_of("REPLY_EXCERPT")
+                    if view is first:
+                        self.assertEqual(len(passages), 2)
+                    else:
+                        row, = view.blocks_of("EARLIER_ROW")
+                        self.assertEqual((row.handle, row.body, row.attrs["replies_to"]),
+                                         (quote_handle, text, decision.handle))
+                        self.assertNotIn("out_of_page", row.attrs)
+                        self.assertNotIn("cut_off", row.attrs)
+                        self.assertLess(view.blocks.index(row), view.blocks.index(view.blocks_of("ROW")[0]))
+                        selection = view.blocks[view.blocks.index(row) + 1]
+                        self.assertEqual((len(passages), selection.label, selection.body, selection.attrs),
+                                         (3, "REPLY_EXCERPT", "Audit all forty rows", {"replies_to": decision.handle}))
+
+    def test_a_prefetched_quote_needs_both_an_issued_edge_and_an_issued_history_row(self):
+        outer = fx.row("outer", "The proposal in question.", has_reply=True)
+        correction = fx.row("c1", "Continue.", author="Owner", after_order=1, reply_to="outer")
+        request = fx.make_request(corrections=[correction], conversation={"rows": [], "next": "older"})
+        for edge_issued, row_issued in ((False, True), (True, False)):
+            with self.subTest(edge_issued=edge_issued, row_issued=row_issued):
+                gap = {"kind": "decisions", "code": "not_permitted", "ref": "outer"}
+                sources = {
+                    "outer": fx.source(outer["text"], refs=["inner"] if edge_issued else [],
+                                       reply_excerpt="Unshown excerpt", gaps=[] if edge_issued else [gap]),
+                    "older": fx.source(json.dumps([outer]), kind="conversation", refs=["outer"] if row_issued else []),
+                    "inner": fx.decision_source("Audit all forty rows?", "The owner chose the audit."),
+                }
+                api, result = self.route(request, Script(read(lambda v: v.handle_for("EARLIER_ROWS")),
+                                                         choose("Fast")), sources)
+                self.assertEqual((result["option"], api.read_refs), (FAST, ["outer", "older"]))
+                first, last = api.prompts()
+                for view in (first, last):
+                    quote, = view.blocks_of("REPLY_TARGET")
+                    self.assertNotIn("replies_to", quote.attrs)
+                    self.assertFalse(view.blocks_of("REPLY_EXCERPT"))
+                    self.assertFalse(view.blocks_of("DECISION"))
+                    expected_gaps = [{"kind": "decisions", "code": "not_permitted", "source_handle": quote.handle}]
+                    self.assertEqual([b.attrs for b in view.blocks_of("GAP")], [] if edge_issued else expected_gaps)
+                row, = last.blocks_of("EARLIER_ROW")
+                self.assertEqual(row.handle, last.handle_for("REPLY_TARGET") if row_issued else None)
+                self.assertNotIn("replies_to", row.attrs)
+                self.assertEqual(last.readable, [])
+
     def test_unindexed_discovered_decisions_keep_only_their_proved_slot(self):
         near = [fx.row(f"m{i}", f"Discussion {i}", has_reply=True) for i in range(3)]
         correction = fx.row("c1", "Final clarification.", after_order=1)

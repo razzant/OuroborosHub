@@ -3,7 +3,7 @@
     "ouroboros"
   ],
   "description": "Chooses the first model of new work from your list using your rules, the request and the context you allow.",
-  "digest": "8ee3e5c585b6d3c1a96d09767395fbc40b2ef534c4e17aceff00e52c14cee4b8",
+  "digest": "60c8bb3983d4d81fc2919784a0f444ecb0690edb285e96d35e7d5796a71f2e38",
   "mark": "",
   "name": "model-router",
   "needs": "",

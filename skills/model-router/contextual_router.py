@@ -129,7 +129,7 @@ class Source:
         self.text: Optional[str] = None                           # the whole text, once available
         self.meta: Dict[str, Any] = {}                            # facts returned with the source text
         self.paging: Optional[Tuple[str, List["Entry"]]] = None   # a page of rows: its kind and the list it stands in
-        self.reply: Optional[Tuple["Source", Optional[str]]] = None
+        self.reply: Optional[Tuple[str, Optional[str]]] = None   # host-issued target ref and selection, even for a quote
         self.reply_projected = False  # an admitted CORRECTION already carries this edge, even when withheld
 
     @property
@@ -144,6 +144,7 @@ class Entry:
                  **attrs: Any) -> None:
         self.label, self.text, self.source, self.ref, self.attrs = label, text, source, ref, attrs
         self.quote: Optional["Entry"] = None
+        self.reply: Optional[Tuple[Source, Optional[str]]] = None  # the edge offered on this row, not on its quotes
 
     def fact(self, key: str) -> Any:
         value = self.attrs.get(key)
@@ -292,6 +293,11 @@ class Plan:
                 entry.source.text = entry.text  # complete inline content already shown; the handle names it
         return entry.source
 
+    def offer_reply(self, entry: Entry) -> None:
+        if entry.source is not None and entry.source.reply is not None:
+            ref, excerpt = entry.source.reply
+            entry.reply = self.reply_target(ref), excerpt
+
     def dialogue_row(self, label: str, raw: Mapping[str, Any], ref: Optional[str], issued: Optional[Set[str]]) -> Entry:
         if ref is not None and raw.get("refs") == [ref]:
             # Earlier pages may be the first mention: the typed self-link marks an answer preview.
@@ -307,6 +313,8 @@ class Plan:
             if entry is None:
                 entry = self.dialogue_row(label, raw, ref, issued)
                 if ref is not None:
+                    # A correction's quote may already have read this source without giving it a timeline row.
+                    entry.source = entry.source or self.sources.get(ref)
                     self.dialogue_refs[ref] = entry
             elif (entry.attrs.get("opening") or entry.fact("after_opening") or entry.fact("after_order") is not None
                   or entry in self.corrections or entry in entries):
@@ -326,6 +334,7 @@ class Plan:
                 if entry.label != "DECISION":
                     entry.label = label
                 entry.attrs.pop("out_of_page", None)
+            self.offer_reply(entry)
             entries.append(entry)
         return entries
 
@@ -502,7 +511,7 @@ class Writer:
         excerpt = attrs.pop("reply_excerpt", None)
         label = entry.label
         quoted = attrs.get("quoted")
-        edge = source.reply if source is not None and not quoted else None
+        edge = entry.reply
         if source is not None:
             attrs["handle"] = source.handle
             if not source.done and not attrs.get("has_reply"):
@@ -693,8 +702,7 @@ class Run:
                 refs = page["refs"]
                 issued.update(r for r in refs if isinstance(r, str))
                 if (source.kind == "dialogue" and kind == "message" and not source.reply_projected
-                        and source.ref in self.plan.dialogue_refs and len(refs) == 1
-                        and isinstance(ref := refs[0], str) and ref and ref != source.ref):
+                        and len(refs) == 1 and isinstance(ref := refs[0], str) and ref and ref != source.ref):
                     if reply_ref is not None and reply_ref != ref:
                         raise Abstain("bad_read")
                     reply_ref = ref
@@ -716,7 +724,10 @@ class Run:
         if source.paging is None:
             source.text = _read_decision(source.text) if source.kind == "decision" else clean(source.text)
             if reply_ref is not None:
-                source.reply = self.plan.reply_target(reply_ref), reply_excerpt
+                source.reply = reply_ref, reply_excerpt
+                entry = self.plan.dialogue_refs.get(source.ref)
+                if entry is not None:
+                    self.plan.offer_reply(entry)
         else:
             self.expand(source, link_ref, issued)
 
