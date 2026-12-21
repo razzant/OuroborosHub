@@ -1,14 +1,14 @@
 ---
 name: anti-slop
 description: Evidence-informed writing prompt and checklist for substantive, calibrated prose that preserves voice and fits the reader, genre, and requested language.
-version: 0.2.1
+version: 0.2.2
 type: instruction
 always_in_context: true
 permissions: []
 when_to_use: Drafting or revising human-facing prose, including scientific or technical writing, documentation, posts, slides, speeches, and correspondence; or when asked to audit writing for slop.
 model_experience:
-  what_model_sees: If absent from context, read SKILL.md. Supporting hosts always include this enabled, accepted body in every task; references stay on demand. No tools.
-  token_effect: "Body: about 1.7k tokens per task on hosts with always_in_context support; older hosts need an explicit read. References add tokens only when opened."
+  what_model_sees: Supporting hosts load the body into every context while the skill is enabled and accepted. If it is absent, read SKILL.md; pass it explicitly to an isolated editor. No tools; references on demand.
+  token_effect: "Body: about 1.8k tokens in every context on supporting hosts; older hosts need an explicit read. References add tokens only when opened."
 ---
 
 # Anti-slop: write with something to say
@@ -23,7 +23,7 @@ Identify what must survive: claims, numbers, units, dates, names, identifiers, q
 
 ## While writing
 
-- Make the point the reader needs. Explain the relation, mechanism or consequence where it matters; do not orbit around an unnamed insight.
+- Make the point the reader needs. Explain the relation, mechanism or consequence where it matters; do not orbit around an unnamed insight. If a paired phrase like 'same X, new Y' hides the mechanism, say what happens to what, as far as the source supports; do not invent a link. Once the explanation is enough, cut the empty paired closer. Keep a concise comparison, label or quotation whose meaning is already clear.
 - Support the exact claim. A real citation about the same topic is not necessarily supporting evidence. Never fabricate a reference, anecdote, experience, number, quotation or consensus to make prose vivid.
 - Put precision where it changes the meaning: name the relevant setup or comparison in the sentence, caption or nearby evidence. Keep uncertainty that changes the conclusion and qualifiers that protect scope, consent or a relationship, next to what they qualify. Preserve ambiguity the genre deliberately needs. Do not import the author's production history, review status or private handoff warnings into a reader-facing article unless the genre or venue needs them. Removing irrelevant process chatter is not removing scientific limits.
 - Choose structure for use. Lists, headings, tables, repetition and short sentences can be excellent in instructions or slides. Continuous prose can be better for an argument or personal message. Neither minimal Markdown nor maximum brevity is the goal. Avoid unintentional repetition of the same hook, contrast, triad, paragraph shape or conclusion.
@@ -53,4 +53,4 @@ The references and examples are in English. Output adapts to the task. Do not tr
 
 ## Delegating writing
 
-On a supporting host this enabled, accepted body is included through always_in_context. For an agent outside that delivery path, pass this body or a resolvable path it can read. Supply the concrete writing brief, source facts, preservation requirements and only the references and preferences that are relevant and authorized for that task. Ask for the requested deliverable without a checklist performance. Verify actual delivery rather than assuming inheritance; never copy private biography into a reusable package.
+On a supporting host this enabled, accepted body is included through always_in_context. Do not assume that isolated helpers receive it. For an agent outside that delivery path, pass this body or a resolvable path it can read. Supply the concrete writing brief, source facts, preservation requirements and only the references and preferences that are relevant and authorized for that task. Ask for the requested deliverable without a checklist performance. Verify actual delivery rather than assuming inheritance; never copy private biography into a reusable package.
