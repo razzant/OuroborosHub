@@ -1043,6 +1043,31 @@ class ContinuationTests(Case):
                          ("DECISION", "The owner pressed option 2.", True, True))
         self.assertEqual((correction.attrs["replies_to_previous"], api.read_refs), (True, []))
 
+    def test_proven_later_acts_use_one_sequence_and_keep_the_correction_with_its_quote(self):
+        first = dict(fx.decision("d-first", "Go with the audit?", "Proceed with the audit.", ts="07:00"),
+                     after_opening=True, after_order=1)
+        last = dict(fx.decision("d-last", "Resume that audit?", "Audit only totals.", ts="07:00"),
+                    after_opening=True, after_order=3)
+        proposal = fx.row("proposal", "Audit every row, or audit only totals?")
+        correction = fx.row("c-stop", "Wait before starting.", ts="12:00", after_order=2,
+                            reply_to="proposal", reply_excerpt="Audit every row")
+        legacy = fx.row("c-legacy", "And confirm capacity.", ts="13:00")
+        request = fx.make_request(decisions=[last, first], corrections=[legacy, correction],
+                                  conversation={"rows": [proposal]})
+        api, result = self.route(request, Script(choose("Fast")))
+        view, = api.prompts()
+        stamped = [b for b in view.blocks if "after_order" in b.attrs]
+        self.assertEqual([(b.label, b.attrs["after_order"]) for b in stamped],
+                         [("DECISION", 1), ("CORRECTION", 2), ("DECISION", 3)])
+        self.assertEqual([json.loads(b.body)["answer"] for b in (stamped[0], stamped[2])],
+                         ["Proceed with the audit.", "Audit only totals."])
+        before = view.blocks.index(stamped[1])
+        self.assertEqual([(b.label, b.body) for b in view.blocks[before - 2:before]],
+                         [("REPLY_TARGET", proposal["text"]), ("REPLY_EXCERPT", correction["reply_excerpt"])])
+        self.assertTrue(stamped[1].attrs["replies_to_previous"])
+        self.assertNotIn("after_order", view.find(legacy["text"], "CORRECTION")[0].attrs)
+        self.assertEqual((result["option"], api.read_refs), (FAST, []))
+
     def test_two_files_with_the_same_name_are_told_apart_and_read_to_their_ends(self):
         common = "Section text. " * 20
         first_file, second_file = common + "ENDING-ALPHA", common + "ENDING-OMEGA"
@@ -1137,6 +1162,103 @@ class ContinuationTests(Case):
                                          source, page_chars=page_chars)
                 self.assertEqual((result["option"], api.read_refs), (DEEP, ["f-1"] * reads))
                 self.assertEqual(api.prompts()[-1].blocks_of("ATTACHMENT")[0].body, "a\nb\nc")
+
+
+class HistoricalReplyTests(Case):
+    def test_a_bare_followup_uses_the_reply_edge_between_two_already_visible_proposals(self):
+        proposals = [fx.row("p-short", "Translate two lines."), fx.row("p-long", "Audit all forty rows.")]
+        discussion = fx.row("middle", "That's the one we settled on.", author="Owner", has_reply=True)
+        request = fx.make_request(work=fx.make_work(text="Go ahead.", reply_to=None),
+                                  conversation={"rows": [], "next": "old"})
+
+        def open_link(view):
+            short, long, middle = view.blocks_of("EARLIER_ROW")
+            self.assertEqual([short.body, long.body], [p["text"] for p in proposals])
+            self.assertEqual((middle.attrs["has_reply"], view.readable), (True, [middle.handle]))
+            self.assertNotIn("cut_off", middle.attrs)
+            self.assertNotIn("replies_to", middle.attrs)
+            return read(middle.handle)(view)
+
+        def decide_from_edge(view):
+            short, long, middle = view.blocks_of("EARLIER_ROW")
+            return choose("Deep" if middle.attrs["replies_to"] == long.handle else "Fast")(view)
+
+        for target, expected in zip(proposals, (FAST, DEEP)):
+            with self.subTest(target=target["ref"]):
+                rows = proposals + [discussion]
+                sources = {"old": fx.source(json.dumps(rows), kind="conversation", refs=[r["ref"] for r in rows]),
+                           "middle": fx.source(discussion["text"], refs=[target["ref"]], reply_excerpt=target["text"][:9])}
+                api, result = self.route(request, Script(read(lambda v: v.handle_for("EARLIER_ROWS")),
+                                                         open_link, decide_from_edge), sources)
+                self.assertEqual((result["option"], api.read_refs), (expected, ["old", "middle"]))
+                view = api.prompts()[-1]
+                excerpt, = view.blocks_of("REPLY_EXCERPT")
+                exact, = view.find(target["text"], "EARLIER_ROW")
+                self.assertEqual((excerpt.body, excerpt.attrs["replies_to"], view.readable),
+                                 (target["text"][:9], exact.handle, []))
+                self.assertFalse(view.blocks_of("REPLY_TARGET"))
+
+    def test_a_requested_edge_opens_the_distant_decision_without_paging_the_conversation(self):
+        near = fx.row("near", "We settled that.", has_reply=True)
+        request = fx.make_request(work=fx.make_work(text="Go ahead."),
+                                  conversation={"rows": [near], "next": "unopened"})
+        question = 'Choose "short" or audit the entire report?'
+        answer = "The owner chose the audit.\nKeep all forty rows."
+        sources = {"near": fx.source(near["text"], refs=["distant"]),
+                   "distant": fx.decision_source(question, answer)}
+
+        def open_target(view):
+            stub, = view.blocks_of("REPLY_TARGET")
+            middle, = view.blocks_of("ROW")
+            self.assertEqual(middle.attrs["replies_to"], stub.handle)
+            self.assertNotIn(middle.handle, view.readable)
+            self.assertEqual(stub.body, "(nothing shown)")
+            return read(stub.handle)(view)
+
+        api, result = self.route(request, Script(read(lambda v: v.handle_for("ROW")), open_target,
+                                                 deep_if("Keep all forty rows.", "DECISION")),
+                                 sources, page_chars=40)
+        self.assertEqual(result["option"], DEEP)
+        self.assertEqual(api.read_refs, ["near"] + ["distant"] * len(range(0, len(sources["distant"]["text"]), 40)))
+        view = api.prompts()[-1]
+        target, = view.blocks_of("DECISION")
+        self.assertEqual(json.loads(target.body), {"question": question, "answer": answer})
+        self.assertEqual(view.blocks_of("ROW")[0].attrs["replies_to"], target.handle)
+        self.assertTrue(target.attrs["out_of_page"])
+        self.assertFalse(view.blocks_of("REPLY_TARGET"))
+
+    def test_the_link_flag_does_not_force_a_read_or_substitute_for_a_denied_target(self):
+        near = fx.row("near", "We chose the one at p-text.", has_reply=True)
+        request = fx.make_request(conversation={"rows": [near]})
+        sources = {"near": fx.source(near["text"], reply_excerpt="Unbound excerpt",
+                                     gaps=[{"kind": "reply", "code": "not_permitted", "ref": "near"}]),
+                   "p-text": fx.source("Unrelated source")}
+        for opening_reply in (None, "near"):
+            with self.subTest(opening_reply=opening_reply):
+                api, result = self.route({**request, "work": fx.make_work(reply_to=opening_reply)},
+                                         Script(choose("Fast")), sources)
+                self.assertEqual((result["option"], api.read_refs, len(api.asks)), (FAST, [], 1))
+        api, result = self.route(request, Script(read(lambda v: v.handle_for("ROW")), ABSTAIN), sources)
+        view = api.prompts()[-1]
+        self.assertEqual((result, api.read_refs, view.readable), (None, ["near"], []))
+        self.assertNotIn("replies_to", view.blocks_of("ROW")[0].attrs)
+        self.assertEqual([b.attrs["code"] for b in view.blocks_of("GAP")], ["not_permitted"])
+        self.assertFalse(view.blocks_of("REPLY_TARGET") or view.blocks_of("REPLY_EXCERPT"))
+
+    def test_a_page_placing_a_discovered_target_keeps_its_handle_without_a_duplicate_read(self):
+        proposal = fx.row("proposal", "Audit the report.")
+        near = fx.row("near", "The one we discussed.", has_reply=True)
+        request = fx.make_request(conversation={"rows": [near], "next": "older"})
+        sources = {"near": fx.source(near["text"], refs=[proposal["ref"]]),
+                   "older": fx.source(json.dumps([proposal]), kind="conversation", refs=[proposal["ref"]])}
+        api, result = self.route(request, Script(read(lambda v: v.handle_for("ROW")),
+                                                 read(lambda v: v.handle_for("EARLIER_ROWS")), choose("Deep")), sources)
+        self.assertEqual((result["option"], api.read_refs), (DEEP, ["near", "older"]))
+        _, linked, placed = api.prompts()
+        target, = placed.blocks_of("EARLIER_ROW")
+        self.assertEqual((target.body, target.handle), (proposal["text"], linked.handle_for("REPLY_TARGET")))
+        self.assertEqual(placed.blocks_of("ROW")[0].attrs["replies_to"], target.handle)
+        self.assertEqual((placed.blocks_of("REPLY_TARGET"), placed.readable), ([], []))
 
 
 class IssuedRefTests(Case):
