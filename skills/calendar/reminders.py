@@ -469,7 +469,8 @@ def _occurrence_state(store, event: Dict[str, Any], start: Optional[datetime], n
     exceptions = overrides(event["id"])
     exc = next((row for row in exceptions if str(row.get("recurrence_id") or "") == original), None)
     if exc is not None:
-        if str(exc.get("status") or "") == "cancelled" or exc.get("deleted_at") or original in _ops.excluded_slots(event):
+        if (str(exc.get("status") or "") == "cancelled" or exc.get("deleted_at")
+                or (original in _ops.excluded_slots(event) and not exc.get('_crossed_google_date'))):
             return "вхождение отменено", event
         effective = _occurrence_overlay(event, exc, _ops.verified_occurrence_response(store, exc, event))
         effective_start = calendar_time(effective, exc.get('start_utc'), owner_tz)

@@ -605,7 +605,7 @@ class GoogleAdapter:
         self._request("DELETE", f"/calendars/{urllib.parse.quote(calendar['external_id'], safe='')}/events/{urllib.parse.quote(external_id, safe='')}",
                       {"sendUpdates": send}, None, headers)
 
-    def read_current(self, calendar, event, payload=None):
+    def read_current(self, calendar, event, payload=None, *, include_native=False):
         external_id = event.get('external_id') or self._instance_id(calendar, event, payload)
         if not external_id:
             raise ProviderError('not_found', 'экземпляр события не найден', 404)
@@ -613,8 +613,9 @@ class GoogleAdapter:
                 f"{urllib.parse.quote(external_id, safe='')}")
         _, headers, data = self._request('GET', path)
         row = gevent_to_row(data, calendar['id'], get_tz(event.get('tz') or ''))
+        # Only split repair needs the ID on a sparse cancellation. Keep conflict token inputs unchanged.
         return {'event': row, 'etag': str(data.get('etag') or headers.get('etag') or ''),
-                'cancelled': data.get('status') == 'cancelled'}
+                'cancelled': data.get('status') == 'cancelled', **({'native': data} if include_native else {})}
 
     def read_work_master(self, calendar, master):
         """Read the generator behind a virtual slot, by the pinned series ID."""

@@ -44,10 +44,13 @@ TOOL_DESCRIPTIONS = {
         "ответ на приглашение (response: accepted|declined|tentative), набор календарей (calendars — явная смена назначений). "
         "link_action=source|detach|follow — отдельно выбрать источник связи, отделить выбранную запись или явно вернуть копию к источнику. "
         "Правка копии не изменяет источник; источник обновляет только following-копии. Для повторяющихся: id вхождения (…@дата) + scope=this — только эта дата; scope=all — всё расписание; scope=following — начиная "
-        "с этой даты. Определи охват по поручению; при неясности уточни. При конфликте сначала cal_events(id), затем обоснованный поручением/ответом владельца выбор resolution=local|provider и resolution_token из снимка без других правок. confirm=true применяет действие."
+        "с этой даты. Определи охват по поручению; при неясности уточни. Предпросмотр scope=all|following и любого link_action возвращает expected_series_id — "
+        "привязку показанной записи. Передай значение без изменений с confirm=true. Для полученной даты Google оно обязательно при scope=all|following "
+        "и любом link_action, даже follow со scope=this: без него ответ argument_required; при смене привязки — error, повтори предпросмотр. "
+        "Ожидающая дата остаётся отдельным событием; передай её привязку и для scope=this, если она есть в предпросмотре. Если правка прошла, а назначение календарей в том же вызове отклонено, error несёт assignments первой правки. При конфликте сначала cal_events(id), затем обоснованный поручением/ответом владельца выбор resolution=local|provider и resolution_token из снимка без других правок. confirm=true применяет действие."
     ),
     "cal_delete": (
-        "Удалить выбранное событие: только источник удаляет его following-копии; удаление копии не затрагивает источник. Для повторяющихся — scope как у cal_update; при сомнении спроси "
+        "Удалить выбранное событие: только источник удаляет его following-копии; удаление копии не затрагивает источник. Для повторяющихся — scope и expected_series_id как у cal_update; при сомнении спроси "
         "владельца: удалить одну дату или всё расписание. confirm=true обязателен."
     ),
     "cal_free": (
@@ -101,6 +104,10 @@ _WORK_SELECTION = {
                     'additionalProperties': False}},
 }
 
+_EXPECTED_SERIES = {'type': 'string', 'description': 'Copy expected_series_id unchanged from the preview when confirming. '
+                    'Required for a received Google date with scope=all|following or any link_action, including follow with scope=this. '
+                    'A waiting date can also return a binding for scope=this: pass it back so a move or attachment since preview is refused.'}
+
 SCHEMAS = {
     "cal_status": {"type": "object", "properties": {}},
     'cal_work': {'type': 'object', 'properties': {
@@ -128,9 +135,11 @@ SCHEMAS = {
         'link_action': {'type': 'string', 'enum': ['source', 'detach', 'follow']},
         "rrule": {"type": "string"}, "response": {"type": "string", "enum": ["accepted", "declined", "tentative"]},
         "scope": {"type": "string", "enum": ["this", "following", "all"], "default": "this"},
+        "expected_series_id": _EXPECTED_SERIES,
         "send_updates": {"type": "boolean", "default": False}, "confirm": {"type": "boolean", "default": False}}, "required": ["id", "confirm"]},
     "cal_delete": {"type": "object", "properties": {
         "id": {"type": "string"}, "scope": {"type": "string", "enum": ["this", "following", "all"], "default": "this"},
+        "expected_series_id": _EXPECTED_SERIES,
         "send_updates": {"type": "boolean", "default": False}, "confirm": {"type": "boolean", "default": False}}, "required": ["id", "confirm"]},
     "cal_free": {"type": "object", "properties": {
         "start": {"type": "string"}, "end": {"type": "string"}, "duration_min": {"type": "integer", "default": 60},

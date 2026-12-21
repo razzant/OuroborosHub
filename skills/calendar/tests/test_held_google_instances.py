@@ -421,8 +421,12 @@ def test_old_id_with_scope_this_assigns_only_that_date_after_its_series_arrived_
     pull(ctx, cid)
     master = ctx.store.find_by_external(cid, external_id='weekly')
     assert ctx.store.get_event(record['id'])['master_id'] == master['id']   # joined its series
-    # Explicit scope=all through the date's ID still assigns the whole series.
-    assert update(ctx, id=record['id'], calendars=[cid, wide], scope='all')['status'] == 'updated'
+    # Explicit scope=all through the date's ID still assigns the whole series once it names that series. A sync could
+    # move a received date into another series, so without the name nothing changes.
+    refused = update(ctx, id=record['id'], calendars=[cid, wide], scope='all')
+    assert (refused['status'], refused['argument']) == ('argument_required', 'expected_series_id')
+    assert listed(ctx, day + timedelta(days=7), calendars=[wide]) == []
+    assert update(ctx, id=record['id'], calendars=[cid, wide], scope='all', expected_series_id=master['id'])['status'] == 'updated'
     assert [t[1:] for t in listed(ctx, day + timedelta(days=7), calendars=[wide])] == [('11:00', '12:00')]
     assert [t[1:] for t in listed(ctx, day, calendars=[wide])] == [('13:00', '14:00')]
     # Saving the date's card unchanged (its series' calendars) changes nothing.

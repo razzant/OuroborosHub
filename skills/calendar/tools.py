@@ -272,12 +272,18 @@ def cal_events(ctx: Context, start: str = "", end: str = "", calendars: Any = No
         row = st.get_event(base)
         if row is None or (row.get('deleted_at') and row.get('sync_state') != 'conflict' and row.get('link_state') != links.MISSING):
             return json_dumps({"status": "not_found", "message": f"событие {id} не найдено"})
+        overrides = ops.series_overrides(st, row['calendar_id'])
         try:
             master, occ = ops.resolve_occurrence(st, row, occ, read_cancelled=True)
             if not occ and master['id'] != row['id'] and not row.get('master_id'):
                 row, base = master, master['id']   # one date of a series that is still its own kept record: that record
         except ValueError:
-            if not occ and row.get('master_id') and row.get('sync_state') in ('conflict', 'failed'):
+            parent = st.get_event(row['master_id']) if not occ and row.get('master_id') else None
+            if parent and not parent.get('deleted_at') and any(
+                    exc['id'] == base and exc.get('_crossed_google_date') and not ops._withdrawn(exc)
+                    for exc in overrides(parent['id'])):
+                master, occ = parent, row['recurrence_id']  # read the exact retained record, never redirect a write
+            elif not occ and row.get('master_id') and row.get('sync_state') in ('conflict', 'failed'):
                 # A failed structural command may leave an old occurrence key.
                 # Its stable stored ID still names the comparison the owner needs.
                 master, occ = row, ''
@@ -287,8 +293,10 @@ def cal_events(ctx: Context, start: str = "", end: str = "", calendars: Any = No
         if row.get('link_group_id'):
             out['link'] = links.inspect(st, master)
         if occ:
-            overrides = ops.series_overrides(st, master['calendar_id'])
             exception = next((e for e in overrides(master["id"]) if e.get("recurrence_id") == occ), None)
+            if exception and exception.get('_projected_suppression'):
+                return json_dumps({'status': 'not_found', 'message': 'Этот адрес больше не обозначает отдельную дату. '
+                                   'Открой актуальную запись из списка событий за нужный день.'})
             effective_row = {**master, **exception} if exception else master
             effective = (calendar_time(effective_row, exception['start_utc'], ctx.tz)
                          if exception and exception.get('start_utc') else ops.series_slot_time(master, occ, ctx.tz))
@@ -301,7 +309,8 @@ def cal_events(ctx: Context, start: str = "", end: str = "", calendars: Any = No
             if failed:
                 return json_dumps({'status': 'error', 'events_complete': False, 'unexpanded_series': failed, 'event': out})
             if live:
-                out.update(event_public({**master, **live[0], "id": f"{master['id']}@{occ}"}, ctx.tz, compact=False))
+                address = base if exception and exception.get('_crossed_google_date') else f"{master['id']}@{occ}"
+                out.update(event_public({**master, **live[0], 'id': address}, ctx.tz, compact=False))
             elif exception and exception.get('status') == 'cancelled':
                 out.update(event_public({**effective_row, 'id': f"{master['id']}@{occ}"}, ctx.tz, compact=False))
             else:
@@ -493,12 +502,32 @@ def cal_create(ctx: Context, title: str = "", start: str = "", end: str = "", du
                            **({"warning": warning} if warning else {})})
 
 
+def _series_binding(store, row, scope: str = SCOPE_ALL) -> Dict[str, str]:
+    """A waiting Google date can also change the slot in its series' following copies."""
+    if scope in (SCOPE_ALL, SCOPE_FOLLOWING) or (not row.get('master_id') and (row.get('kept_master') or ops.held_series(row))):
+        return {'expected_series_id': ops.series_command_binding(store, row)}
+    return {}
+
+
+def _series_refusal(given: str, applied: bool = False) -> Dict[str, str]:
+    """The answer to a confirmation whose series name is missing or stale: nothing (after an applied edit, nothing more) changed."""
+    head = 'Назначение календарей не изменилось. Первое изменение уже обработано. ' if applied else 'Ничего не изменено. '
+    if given:
+        return {'status': 'error', 'message': head + 'Серия этой даты изменилась и не совпадает с expected_series_id: '
+                                                     'повтори предпросмотр и подтверди с его expected_series_id.'}
+    return {'status': 'argument_required', 'argument': 'expected_series_id',
+            'message': head + 'Синхронизация может сменить серию этой полученной даты Google: сделай предпросмотр '
+                              '(confirm=false) и передай его expected_series_id вместе с confirm=true.'}
+
+
 def cal_update(ctx: Context, id: str = "", start: str = "", end: str = "", duration_min: Any = None, all_day: Any = None, title: str = "",
                description: Any = None, location: Any = None, hidden: Any = None, availability: str = "", calendars: Any = None,
                attendees: Any = None, reminders: Any = None, rrule: Any = None, response: str = "", scope: str = SCOPE_THIS,
-               send_updates: bool = False, confirm: bool = False, resolution: str = '', resolution_token: str = '', link_action: str = '', **kwargs) -> str:
+               send_updates: bool = False, confirm: bool = False, resolution: str = '', resolution_token: str = '', link_action: str = '',
+               expected_series_id: Any = None, **kwargs) -> str:
     if link_action:
-        row = ctx.store.get_event(ops._series_id(str(id))[0])
+        base = ops._series_id(str(id))[0]
+        row = ctx.store.get_event(base)
         if row is None:
             return json_dumps({'status': 'not_found'})
         if any((start, end, title, calendars, response, resolution, resolution_token)) or any(
@@ -506,15 +535,25 @@ def cal_update(ctx: Context, id: str = "", start: str = "", end: str = "", durat
             return json_dumps({'status': 'error', 'message': 'link_action применяется отдельно от изменения содержания'})
         if not _bool(confirm):
             return bounded_result({'status': 'needs_confirm', 'message': CONFIRM_MESSAGE, 'event': event_public(row, ctx.tz),
-                                   'link_action': link_action, 'scope': scope, 'link': links.inspect(ctx.store, row)})
-        result = ops.link_event(ctx.store, ctx.providers, str(id), str(link_action), scope=scope)
+                                   'link_action': link_action, 'scope': scope, 'link': links.inspect(ctx.store, row),
+                                   **_series_binding(ctx.store, row)})
+        # Every link action, also a one-date Follow, names the series its preview showed: a sync that attached the date
+        # to a series, moved it or released it would make the same command reach another series or none.
+        binding = '' if expected_series_id is None else str(expected_series_id)
+        try:
+            result = ops.link_event(ctx.store, ctx.providers, str(id), str(link_action), scope=scope, expected_series_id=binding)
+        except ops.StaleSeriesBinding:
+            if expected_series_id is not None:
+                raise   # a stale name: the widget's command answers 409, the registered tool an error
+            return json_dumps(_series_refusal(''))
         warning = _plan_reminders(ctx) if result.get('status') in ('ok', 'partial') else ''
         return bounded_result({**result, **({'warning': warning} if warning else {})})
     if resolution or resolution_token:
         if not id:
             return json_dumps({'status':'error', 'message':'нужен id выбранной копии'})
         if any((start, end, title, availability, calendars, response, send_updates, scope != SCOPE_THIS)) or any(
-                v is not None for v in (duration_min, all_day, description, location, hidden, attendees, reminders, rrule)) or kwargs:
+                v is not None for v in (duration_min, all_day, description, location, hidden, attendees, reminders, rrule)) \
+                or expected_series_id is not None or kwargs:
             return json_dumps({'status':'error', 'message':'resolution применяется отдельно, без новых изменений'})
         if not _bool(confirm):
             return json_dumps({'status':'needs_confirm', 'message':CONFIRM_MESSAGE})
@@ -530,6 +569,7 @@ def cal_update(ctx: Context, id: str = "", start: str = "", end: str = "", durat
     scope = str(scope or SCOPE_THIS).lower()
     if scope not in SCOPES:
         return json_dumps({"status": "error", "message": "scope: this | following | all"})
+    addressed_row = row
     try:
         row, occ = ops.addressed(ctx.store, row, occ, scope)   # times, checks and previews of the date that is addressed
     except ValueError as exc:
@@ -582,20 +622,30 @@ def cal_update(ctx: Context, id: str = "", start: str = "", end: str = "", durat
         if err:
             return json_dumps({"status": "error", "message": err})
     if not _bool(confirm):
-        return bounded_result({"status": "needs_confirm", "message": CONFIRM_MESSAGE, "event": event_public(row, ctx.tz), "changes": changes, "scope": scope})
+        return bounded_result({"status": "needs_confirm", "message": CONFIRM_MESSAGE, "event": event_public(row, ctx.tz), "changes": changes, "scope": scope,
+                               **_series_binding(ctx.store, addressed_row, scope)})
+    binding = '' if expected_series_id is None else str(expected_series_id)
     result = {"status": "ok", "event": None, "assignments": []}
     if changes:
-        result = ops.update_event(ctx.store, ctx.providers, str(id), changes, scope=scope, send_updates=_bool(send_updates),
-                                  owner_tz=ctx.tz, nominal_duration=duration)
+        try:
+            result = ops.update_event(ctx.store, ctx.providers, str(id), changes, scope=scope, send_updates=_bool(send_updates),
+                                      owner_tz=ctx.tz, nominal_duration=duration, expected_series_id=binding)
+        except ops.StaleSeriesBinding:
+            return json_dumps(_series_refusal(binding))
         if result.get('status') == 'argument_required':
             return json_dumps({key: result[key] for key in ('status', 'argument', 'message')})
     if cal_ids is not None:
+        split = result.get("split_master_id") or ''
         try:
-            target_row = ops.reassign_target(ctx.store, str(id), scope, result.get("split_master_id") or '') or row
+            target_row = ops.reassign_target(ctx.store, str(id), scope, split) or row
         except ValueError as exc:
             return json_dumps({"status": "error", "message": str(exc), "assignments": result["assignments"]})
-        result["reassign"] = ops.reassign_event(ctx.store, ctx.providers, target_row, cal_ids, scope=scope,
-                                                address='' if result.get('split_master_id') else str(id))
+        try:
+            # A segment this command split off has a fixed ID; otherwise the second transaction checks the name again.
+            result["reassign"] = ops.reassign_event(ctx.store, ctx.providers, target_row, cal_ids, scope=scope,
+                                                    address='' if split else str(id), expected_series_id=None if split else binding)
+        except ops.StaleSeriesBinding:
+            return json_dumps({**_series_refusal(binding, applied=bool(changes)), "assignments": result["assignments"]})
         result["assignments"] = list(result["assignments"]) + list(result["reassign"]["added"]) \
             + [{**a, "action": "removed"} for r in result["reassign"]["removed"] for a in r["assignments"]] \
             + list(result["reassign"].get("assignments") or [])
@@ -614,7 +664,8 @@ def cal_update(ctx: Context, id: str = "", start: str = "", end: str = "", durat
                            "reassign": result.get("reassign"), 'link': result.get('link'), **({"warning": warning} if warning else {})})
 
 
-def cal_delete(ctx: Context, id: str = "", scope: str = SCOPE_THIS, send_updates: bool = False, confirm: bool = False, **kwargs) -> str:
+def cal_delete(ctx: Context, id: str = "", scope: str = SCOPE_THIS, send_updates: bool = False, confirm: bool = False,
+               expected_series_id: Any = None, **kwargs) -> str:
     if not id:
         return json_dumps({"status": "error", "message": "нужен id события"})
     base, occ = ops._series_id(str(id))
@@ -624,6 +675,7 @@ def cal_delete(ctx: Context, id: str = "", scope: str = SCOPE_THIS, send_updates
     scope = str(scope or SCOPE_THIS).lower()
     if scope not in SCOPES:
         return json_dumps({"status": "error", "message": "scope: this | following | all"})
+    addressed_row = row
     try:
         row, occ = ops.addressed(ctx.store, row, occ, scope)   # times, checks and previews of the date that is addressed
     except ValueError as exc:
@@ -634,10 +686,16 @@ def cal_delete(ctx: Context, id: str = "", scope: str = SCOPE_THIS, send_updates
     if scope == SCOPE_FOLLOWING and not occ and not row.get("master_id"):
         return json_dumps({"status": "error", "message": "scope='following' требует id вхождения (…@дата): с какой даты удалять"})
     if not _bool(confirm):
+        named = _series_binding(ctx.store, addressed_row, scope)   # bind the original address, not the row it may resolve to
         affected = ops.deletion_preview(ctx.store, row, occ, scope)
         return bounded_result({"status": "needs_confirm", "message": CONFIRM_MESSAGE, "event": event_public(row, ctx.tz),
-                               "scope": scope, "affected": affected})
-    result = ops.delete_event(ctx.store, ctx.providers, str(id), scope=scope, send_updates=_bool(send_updates))
+                               "scope": scope, "affected": affected, **named})
+    binding = '' if expected_series_id is None else str(expected_series_id)
+    try:
+        result = ops.delete_event(ctx.store, ctx.providers, str(id), scope=scope, send_updates=_bool(send_updates),
+                                  expected_series_id=binding)
+    except ops.StaleSeriesBinding:
+        return json_dumps(_series_refusal(binding))
     statuses = {a["status"] for a in result["assignments"]}
     status = "deleted" if statuses <= {"done"} else ("pending" if "pending" in statuses else "conflict" if "conflict" in statuses else "deleted_partially" if 'done' in statuses else 'failed')
     if 'uncertain' in statuses:
