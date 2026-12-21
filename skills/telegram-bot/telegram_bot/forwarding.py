@@ -113,7 +113,7 @@ def _media(attachments: Any) -> list:
 
 def _snapshot(*, known_as: str, sender: Dict[str, Any], times: Mapping[str, Any], text: str, entities: Any,
               media: list, other: Any, contact: Optional[Dict[str, Any]], message: Mapping[str, Any],
-              is_rich: bool) -> Dict[str, Any]:
+              is_rich: bool, mentions: Sequence[tuple]) -> Dict[str, Any]:
     # ``sender`` posted it in this chat; on a forward, ``forward_origin`` names whose words they first were.
     snapshot: Dict[str, Any] = {"v": _VERSION, "known_as": known_as, "sender": sender}
     snapshot.update({key: times[key] for key in ("sent_at", "edited_at") if times.get(key)})
@@ -122,6 +122,9 @@ def _snapshot(*, known_as: str, sender: Dict[str, Any], times: Mapping[str, Any]
     snapshot["text"] = str(text or "")
     if is_rich:
         snapshot["is_rich_message"] = True
+    if mentions:
+        # Bind the revision to the targets and their positions, not the users' mutable profiles.
+        snapshot["mention_targets"] = _digest(mentions)
     if isinstance(entities, list) and entities:
         snapshot["entities"] = entities
     if media:
@@ -157,7 +160,8 @@ def snapshot_from_event(event: Any) -> Dict[str, Any]:
     entities = message.get("entities") if message.get("entities") else message.get("caption_entities")
     return _snapshot(known_as=RECEIVED, sender=sender, times=message, text=event.text, entities=entities,
                      media=_media(message.get("attachments")), other=message.get("non_text"),
-                     contact=event.forward_contact, message=message, is_rich=message.get("is_rich_message") is True)
+                     contact=event.forward_contact, message=message, is_rich=message.get("is_rich_message") is True,
+                     mentions=event.forward_mentions)
 
 
 def is_full_message(answer: Mapping[str, Any]) -> bool:
@@ -193,7 +197,8 @@ def snapshot_from_message(result: Mapping[str, Any], account_id: str, known_as: 
                      text=events.message_text(message, rich=rich), entities=events.message_entities(message, rich=rich),
                      media=_media([item.to_dict() for item in attachments]),
                      other=events._non_text(message, rich=rich, attachments=attachments),
-                     contact=events._contact_facts(message), message=result, is_rich=rich is not None)
+                     contact=events._contact_facts(message), message=result, is_rich=rich is not None,
+                     mentions=rich.mentions if rich is not None else ())
 
 
 def snapshot_json(snapshot: Mapping[str, Any]) -> str:
@@ -400,7 +405,7 @@ def _shown(message_id: int, snapshot: Mapping[str, Any], revision_id: str) -> Di
     (``forward_origin``)."""
     shown: Dict[str, Any] = {"message_id": int(message_id)}
     for key, value in snapshot.items():
-        if key in ("v", "album", "media", "forward_origin", "confirmed_media_send"):
+        if key in ("v", "album", "media", "forward_origin", "confirmed_media_send", "mention_targets"):
             continue
         shown[key] = ({k: v for k, v in value.items() if k != "id"} if key == "sender" and isinstance(value, dict)
                       else value)

@@ -16,7 +16,7 @@ import socket
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Awaitable, Callable, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple
+from typing import Any, Awaitable, Callable, ContextManager, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple
 
 from .formatting import prepare_text, prepare_caption, _telegram_html_to_plain
 
@@ -407,8 +407,10 @@ class TelegramClient:
     async def download_file(
         self, file_id: str, destination: pathlib.Path, *,
         before_download: Optional[Callable[[], None]] = None,
+        stage_guard: Optional[Callable[[], ContextManager[None]]] = None,
     ) -> pathlib.Path:
-        """Check admission after the worker waits before each request, and again before staging the returned bytes."""
+        """Check before each request and again before staging. A supplied guard checks and holds staging authority
+        through the local write; otherwise reuse the request check before writing as usual."""
         try:
             metadata = await self.get_file(file_id, gate=before_download)
         except CallWithheld as exc:
@@ -436,16 +438,17 @@ class TelegramClient:
         if not check and before_download is not None:
             before_download()
         data = await reader(url, 35.0, self.download_limit, **check)
-        if before_download is not None:
-            before_download()  # a replacement claim or a changed sender list may have superseded this download
-        if declared_size > 0 and len(data) != declared_size:
-            # Not the file getFile described, even in a whole HTTP answer: a lost answer, before anything is written.
-            raise TelegramApiError("download", f"received {len(data)} bytes, getFile said {declared_size}")
         destination = pathlib.Path(destination)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        temporary = destination.with_name(f".{destination.name}.tmp")
-        temporary.write_bytes(data)
-        temporary.replace(destination)
+        with stage_guard() if stage_guard is not None else contextlib.nullcontext():
+            if stage_guard is None and before_download is not None:
+                before_download()
+            if declared_size > 0 and len(data) != declared_size:
+                # Not the file getFile described, even in a whole HTTP answer: a lost answer before any write.
+                raise TelegramApiError("download", f"received {len(data)} bytes, getFile said {declared_size}")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            temporary = destination.with_name(f".{destination.name}.tmp")
+            temporary.write_bytes(data)
+            temporary.replace(destination)
         return destination
 
     async def send_message(

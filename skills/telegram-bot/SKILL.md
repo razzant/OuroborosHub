@@ -218,12 +218,15 @@ quotable text goes in `event.text` or, for a replied-to article, `message.reply_
 nonempty fields in Telegram's quote order with one line feed between them, preserving line breaks inside
 each field. It adds no Markdown or list markers that would shift Telegram's UTF-16 quote positions.
 `TextQuote.rich_texts` supplies plain text when `message.quote.text` is empty. Telegram calls the position
-approximate. For a manual quote the reply can include a line number in `message.non_text`: it says whether
-the words occur at the reported position or are the nearest match. Equidistant matches stay unresolved.
+approximate. For a manual quote an `article_quote` entry in `message.non_text` can give the line number and
+say whether the words occur at the reported position or are the nearest match. Equidistant matches stay
+unresolved. `rich_text_incomplete: true` on `message`, `message.reply_to_message` or `message.quote` means
+the corresponding text may be incomplete; the connector then omits any location based on that text.
 
 Link labels stay in the text. Their destinations are stored separately in `message.entities` as `text_link`
 entries with UTF-16 offsets and lengths. `signal.words` matches visible text, and `mention` requires an actual
-Telegram mention of the bot. Compact `message.non_text` entries describe tables, checkbox states, maps, buttons
+Telegram mention of the bot. Changing the target of a mention changes the repost revision even if its label
+stays the same. Compact `message.non_text` entries describe tables, checkbox states, maps (`map`), buttons
 and other structure, and flag incomplete extraction. Button rows, list labels and dividers are outside the
 quotable text. Thinking blocks are skipped.
 
@@ -234,7 +237,8 @@ list items and table rows), 16 levels of nesting, 20 table columns and 50 embedd
 The [sender filter](#sender-filter-0160) runs before fetching; on the cloud Bot API, staging up to 50 files
 of up to 20 MiB each can temporarily use 1,000 MiB before the Host makes its own copy. Large batches may
 hold up the rest of the conversation while they download. The connector renews its claim during long
-downloads and before handing the event to the Host.
+downloads and before handing the event to the Host. The owner bot's group feed requests smaller pages if a
+Host response exceeds 2 MiB. If even a single update exceeds that limit, intake stops at its offset and retries.
 
 To share an existing article, use the separate bot's [Reposting](#reposting-0150) flow. Allow room for the
 source description in both the preview and the confirmation. For example, a test article with 32,768 ASCII

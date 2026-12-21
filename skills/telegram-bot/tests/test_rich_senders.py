@@ -1,9 +1,11 @@
 """Rich articles through the sender filter, SQLite custody and both connector intakes."""
 
 import asyncio
+import io
 import json
 from pathlib import Path
 import sqlite3
+import sys
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -176,6 +178,32 @@ def test_second_rich_photo_getfile_rechecks_sender_and_cleans_first_file(connect
         assert submitted == ([] if revoke else [first, second])
         assert runtime.store.status_snapshot()["senders_filtered"] == int(revoke)
         assert not _staged_bytes(runtime)
+
+    asyncio.run(exercise())
+
+
+def test_owner_article_revoked_during_relay_read_never_writes_the_photo(connector, bot, monkeypatch):
+    opened = []
+
+    def read_file(request, timeout):
+        query = parse_qs(urlsplit(request.full_url).query)
+        opened.append(query["file_path"][0].split("/")[-1])
+        _save_list(connector, ALLOWED)  # the request has already gone out
+        return io.BytesIO(_photo_bytes("first"))
+
+    async def exercise():
+        # The registered plugin loads its own module and captures bytes_transport when the bot is activated.
+        feed = connector.runtimes["owner"].owner_feed
+        feed._bytes_transport = None
+        monkeypatch.setattr(sys.modules[type(feed).__module__], "_open_host", read_file)
+        runtime = await connector.ready("owner")
+        _save_list(connector, ALLOWED, OTHER)
+        bot.files["first"] = _photo_bytes("first")
+        connector.receive("owner", _article(1, "first", "second", user=OTHER))
+        await work_inbox(runtime, 1)
+        assert opened == ["first"] and _file_calls(bot) == [("getFile", "first")]
+        assert runtime.store.status_snapshot()["senders_filtered"] == 1
+        assert not connector.host.turns and not (runtime.state_dir / "staging").exists()
 
     asyncio.run(exercise())
 

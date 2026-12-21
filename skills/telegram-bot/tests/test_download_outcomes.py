@@ -8,14 +8,17 @@ import hashlib
 import json
 import sqlite3
 import threading
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 from telegram_bot.api import TelegramApiError, TelegramClient, TelegramFileTooLarge, UrllibTelegramTransport
-from telegram_bot.custody import CustodyStore
+from telegram_bot.custody import OWNER_BOT_CHANGED, CustodyStore
 from telegram_bot.events import parse_telegram_update
 from telegram_bot.host import PresenceHostError, PresenceHostHTTPError
+from telegram_bot.owner_feed import RELAY_API_SERVER, SOURCE_OWNER_BOT, RelayTelegramTransport
 from telegram_bot.runtime import TelegramTransportRuntime
 from telegram_bot.senders import PolicyUnreadable, SenderNotAllowed, normalize_policy
 
@@ -34,7 +37,7 @@ class SizingSubmitter(AcceptingSubmitter):
         self.sizes = []
         self.digests = []
 
-    async def submit(self, event, staged_files):
+    async def submit(self, event, staged_files, **_binding):
         self.sizes.append([path.stat().st_size for path in staged_files])
         self.digests.append([hashlib.sha256(path.read_bytes()).hexdigest() for path in staged_files])
         return await super().submit(event, staged_files)
@@ -447,6 +450,210 @@ def test_displaced_inbox_claim_cannot_settle_the_new_claim_after_submit(tmp_path
             assert conn.execute("SELECT COUNT(*) FROM presence_work").fetchone() == (0,)
     finally:
         rival.close()
+        runtime.store.close()
+
+
+class RelayFiles(FakeBotApi):
+    """Synthetic HTTP replies below the real bound relay, sharing the Bot API fixture's file bodies."""
+
+    async def request_json(self, method, url, *, headers, payload, timeout_sec):
+        assert method == "POST" and url.endswith("/telegram/feed/call")
+        assert (payload["account_id"], payload["place_id"], payload["method"]) == ("9", "article", "getFile")
+        return await self.post_json("/getFile", payload["params"], timeout_sec)
+
+    async def relay_bytes(self, url, headers, timeout_sec, max_bytes):
+        target = urlsplit(url)
+        assert target.path == "/telegram/feed/file"
+        query = parse_qs(target.query)
+        assert (query["account_id"], query["place_id"]) == (["9"], ["article"])
+        return await self.get_bytes(query["file_path"][0], timeout_sec, max_bytes)
+
+    def runtime(self, tmp_path, submitter):
+        runtime = TelegramTransportRuntime(state_dir=tmp_path, token_provider=lambda: "", logger=Logger(),
+                                           submitter=submitter, source_mode=SOURCE_OWNER_BOT)
+        relay = RelayTelegramTransport(account_id="9", host_base="http://host.invalid", token_provider=lambda: "test",
+                                       allowed_files_root=tmp_path, host_transport=self, bytes_transport=self.relay_bytes)
+        runtime._client = TelegramClient("relay", transport=relay, api_server=RELAY_API_SERVER)
+        runtime._bot_id, runtime._feed_enabled = "9", True
+        return runtime
+
+
+def _queue_article(runtime):
+    fields = {"rich_message": {"blocks": [_paid_photo("photo", 5)]}}
+    if runtime.is_owner_bot:
+        runtime._commit_feed_item({"feed_id": 7, "update": _update(7, **fields),
+                                   "place": {"place_id": "article", "connected_revision": 1, "thread_id": ""}},
+                                  account="9", username="", download_limit=20 * 1024 * 1024)
+    else:
+        _commit(runtime, 7, **fields)
+
+
+@pytest.mark.parametrize("owner_relay", [False, True], ids=["standalone", "owner-relay"])
+@pytest.mark.parametrize("step", ["getFile", "bytes", "host", "claim-lost", "cancelled", "fast"])
+def test_one_inflight_request_keeps_the_inbox_claim(tmp_path, monkeypatch, owner_relay, step):
+    clock = Clock()
+    use_clock(monkeypatch, clock)
+    renewals = []
+
+    async def exchange(name):
+        if step == name or (name == "bytes" and step in {"claim-lost", "cancelled"}):
+            entered.set()
+            await finish_reply.wait()
+
+    class SlowFiles(RelayFiles):
+        async def post_json(self, url, payload, timeout_sec):
+            if url.endswith("/getFile"):
+                await exchange("getFile")
+            return await super().post_json(url, payload, timeout_sec)
+
+        async def get_bytes(self, url, timeout_sec, max_bytes):
+            await exchange("bytes")
+            return await super().get_bytes(url, timeout_sec, max_bytes)
+
+    class SlowHost(SizingSubmitter):
+        async def submit(self, event, staged_files, **binding):
+            await exchange("host")
+            return await super().submit(event, staged_files, **binding)
+
+    api, submitter = SlowFiles(), SlowHost()
+    api.files["photo"] = b"photo"
+    runtime = (api.runtime(tmp_path, submitter) if owner_relay else
+               TelegramTransportRuntime(state_dir=tmp_path, token_provider=lambda: "test", logger=Logger(),
+                                        submitter=submitter, client_factory=api.client))
+    _queue_article(runtime)
+    rival = CustodyStore(runtime.store.path, owner_bot=owner_relay)
+    renew = runtime.store.renew_inbox
+
+    def record_renewal(*args, **kwargs):
+        renewed = renew(*args, **kwargs)
+        renewals.append(renewed)
+        return renewed
+
+    monkeypatch.setattr(runtime.store, "renew_inbox", record_renewal)
+
+    async def case():
+        nonlocal entered, finish_reply
+        entered, finish_reply = asyncio.Event(), asyncio.Event()
+        monkeypatch.setattr(asyncio.get_running_loop(), "time", clock)
+        worker = asyncio.create_task(runtime.process_one_inbox())
+        if step != "fast":
+            while not entered.is_set() and not worker.done():
+                await asyncio.sleep(0)
+            assert entered.is_set(), worker.result() if worker.done() else None
+        if step == "cancelled":
+            worker.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await worker
+            assert rival.claim_inbox().attempts == 2
+            assert renewals == []
+        elif step == "claim-lost":
+            assert rival.release_own_leases()["inbox"] == 1
+            replacement = rival.claim_inbox(lease_sec=3600)
+            assert replacement.attempts == 2
+            [path] = runtime._staged_paths(replacement)
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"rival")
+            clock.advance(1700)
+            assert await worker  # renewal rejects the old attempt while its reply is still waiting
+            assert renewals == [None] and path.read_bytes() == b"rival" and not submitter.calls
+        else:
+            if step != "fast":
+                elapsed = 0
+                for delta in (1700, 161, 1600, 150):
+                    clock.advance(delta)
+                    elapsed += delta
+                    for _ in range(4):
+                        await asyncio.sleep(0)  # give the virtual clock's deadline a turn without real sleeping
+                    assert not worker.done()
+                    assert rival.claim_inbox() is None, f"replacement allowed after {elapsed}s in the same {step}"
+                assert len(renewals) == 2 and all(renewals)
+                finish_reply.set()
+            assert await worker
+            assert submitter.sizes == [[5]] and len(api.methods("getFile")) == len(api.methods("download")) == 1
+            with sqlite3.connect(runtime.store.path) as conn:
+                assert conn.execute("SELECT state, attempts FROM inbox").fetchone() == ("submitted", 1)
+            if step == "fast":
+                assert renewals == []
+        assert asyncio.all_tasks() == {asyncio.current_task()}
+
+    entered = finish_reply = None
+    try:
+        asyncio.run(case())
+    finally:
+        rival.close()
+        runtime.store.close()
+
+
+def test_final_staging_guard_fences_claim_replaced_after_the_byte_request(tmp_path, monkeypatch):
+    _, api, runtime, submitter = _setup(tmp_path, monkeypatch)
+    api.files["photo"] = b"photo"
+    _queue_article(runtime)
+    rival = CustodyStore(runtime.store.path)
+    guard = runtime.store.guarded_inbox_write
+    files = []
+
+    @contextmanager
+    def replace_before_lock(event_id, attempts):
+        assert rival.release_own_leases()["inbox"] == 1
+        taken = rival.claim_inbox()
+        assert (taken.event_id, taken.attempts) == (event_id, attempts + 1)
+        [path] = runtime._staged_paths(taken)
+        assert not path.exists(), "the retired attempt already wrote the final staging path"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"rival")
+        files.append(path)
+        with guard(event_id, attempts) as conn:
+            yield conn
+
+    monkeypatch.setattr(runtime.store, "guarded_inbox_write", replace_before_lock)
+    try:
+        assert asyncio.run(runtime.process_one_inbox())
+        [path] = files
+        assert path.read_bytes() == b"rival" and list(path.parent.iterdir()) == [path]
+        assert len(api.methods("download")) == 1 and not submitter.calls
+    finally:
+        rival.close()
+        runtime.store.close()
+
+
+@pytest.mark.parametrize("new_bot", [False, True], ids=["temporarily-off", "changed-bot"])
+def test_owner_busy_staging_is_kept_until_the_bot_returns_or_is_replaced(tmp_path, monkeypatch, new_bot):
+    class BusyOnce(SizingSubmitter):
+        async def submit(self, event, staged_files, **binding):
+            answer = await super().submit(event, staged_files, **binding)
+            if len(self.calls) == 1:
+                raise PresenceHostHTTPError(429, "busy", {"ok": False, "disposition": "retry",
+                    "code": "presence_capacity_full", "field": "capacity", "retry_after": 60})
+            return answer
+
+    clock = Clock()
+    use_clock(monkeypatch, clock)
+    api, submitter = RelayFiles(), BusyOnce()
+    api.files["photo"] = b"photo"
+    runtime = api.runtime(tmp_path, submitter)
+    _queue_article(runtime)
+    try:
+        assert asyncio.run(runtime.process_one_inbox())
+        [path] = submitter.calls[0][1]
+        unrelated = path.parent.parent / "another-event" / path.name
+        unrelated.parent.mkdir()
+        unrelated.write_bytes(b"unrelated")
+        assert path.read_bytes() == b"photo"
+        clock.advance(60)
+        runtime._feed_enabled = False
+        assert asyncio.run(runtime.process_one_inbox())  # disabled: same event and staged bytes wait
+        assert path.read_bytes() == b"photo" and len(submitter.calls) == 1
+
+        clock.advance(5)
+        runtime._bot_id, runtime._feed_enabled = ("10" if new_bot else "9"), True
+        assert asyncio.run(runtime.process_one_inbox())
+        with sqlite3.connect(runtime.store.path) as conn:
+            expected = ("failed", OWNER_BOT_CHANGED) if new_bot else ("submitted", "")
+            assert conn.execute("SELECT state, last_error FROM inbox").fetchone() == expected
+        assert not path.exists() and unrelated.read_bytes() == b"unrelated"
+        assert len(api.methods("getFile")) == len(api.methods("download")) == 1
+        assert len(submitter.calls) == (1 if new_bot else 2)
+    finally:
         runtime.store.close()
 
 

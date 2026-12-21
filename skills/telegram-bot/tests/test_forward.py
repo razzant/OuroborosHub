@@ -923,6 +923,36 @@ def test_a_newer_description_after_queueing_ends_the_repost_unsent(tmp_path):
     assert fresh["retry_arguments"]["source"]["messages"][0]["text"] == "second words"
 
 
+@pytest.mark.parametrize("change", ["same", "user", "position", "username"])
+def test_article_mentions_bind_the_repost_without_exposing_hidden_ids(tmp_path, change):
+    def names(user=777101, second=False, username="first_bot"):
+        named = {"type": "text_mention", "text": "Alex", "user": {"id": user}}
+        pair = ["Alex", named] if second else [named, "Alex"]
+        return {"blocks": [{"type": "paragraph", "text": [
+            "🍝", *pair, {"type": "mention", "text": "Bot", "username": username}]}]}
+
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    receive_article(value, 20, 7, names(), edited=True)
+    tool = forward_tool(tmp_path)
+    call = {"account_id": BOT, "chat_id": DM, "from_chat_id": "-200", "message_ids": [7]}
+    (before,) = queue(tool, **call, request_id="old")["source"]["messages"]
+    assert before["text"] == "🍝AlexAlexBot" and "mention_targets" not in before
+    assert "777101" not in json.dumps({k: v for k, v in before.items() if k != "revision"})
+    content = names(777102 if change == "user" else 777101, change == "position",
+                    "other_bot" if change == "username" else "first_bot")
+    receive_article(value, 21, 7, content, edited=True)
+    drain(value)
+    receipt = value.store.delivery_receipt("telegram-forward:old")
+    if change == "same":
+        assert len(wire.sent("forwardMessage")) == 1 and receipt["state"] == "delivered"
+    else:
+        assert not wire.sent("forwardMessage") and "source_changed" in receipt["error"]
+        (after,) = tool(**call, request_id="new")["retry_arguments"]["source"]["messages"]
+        assert after["revision"] != before["revision"]
+        assert after == {**before, "revision": after["revision"]}
+
+
 def test_an_article_href_edit_at_the_same_time_invalidates_a_queued_repost(tmp_path):
     wire = Wire()
     value = worker(tmp_path, wire)

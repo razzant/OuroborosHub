@@ -792,7 +792,10 @@ def test_the_inbox_worker_records_where_an_attempt_stopped(tmp_path):
         host = Host()
         runtime = runtime_mod.TelegramTransportRuntime(state_dir=tmp_path, token_provider=lambda: "", logger=None,
                                                        submitter=host)
-        _hello(runtime.store, 41)
+        runtime.store.commit_update(41, parse_telegram_update({"update_id": 41, "message": {
+            "message_id": 41, "date": 1, "chat": {"id": 81, "type": "private"}, "from": {"id": 3, "is_bot": False},
+            "photo": [{"file_id": "photo", "file_unique_id": "p", "width": 16, "height": 16}],
+        }}, bot_account_id="9"))
 
         async def refused_download(_lease, *, place_binding, keep_lease):
             raise TelegramApiError("getFile", "Too Many Requests", 429)

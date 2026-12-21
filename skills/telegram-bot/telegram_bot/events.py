@@ -92,6 +92,8 @@ class TelegramEvent:
     facts: Optional[list[str]] = None
     # Repost custody needs the exact contact, not the ordinary ingress summary.
     forward_contact: Optional[Dict[str, Any]] = None
+    # An edited article can retarget a name without changing any of its visible words.
+    forward_mentions: Tuple[Tuple[int, int, str], ...] = ()
 
     def in_thread(self, thread_id: str) -> TelegramEvent:
         """Keep all three route projections of a resolved topic in sync."""
@@ -104,6 +106,7 @@ class TelegramEvent:
     def to_dict(self) -> Dict[str, Any]:
         result = asdict(self)
         result.pop("forward_contact")
+        result.pop("forward_mentions")
         if self.facts is None:
             result.pop("facts")
         # This describes the reply in the room, not the content a repost would repeat.
@@ -261,6 +264,7 @@ def parse_telegram_update(
         text=text,
         facts=telegram_wake_facts(message, bot_id, bot_username, words, rich=rich) if places else None,
         forward_contact=_contact_facts(message) if not group_only else None,
+        forward_mentions=rich.mentions if rich is not None and not group_only else (),
     )
 
 
@@ -332,8 +336,8 @@ def _mentions_bot(message: Mapping[str, Any], rich: Optional[RichMessageContent]
     name = username.lstrip("@").casefold()
     raw = str(message.get("text") or message.get("caption") or "")
     if not raw:
-        return rich is not None and (bot_id in rich.mention_user_ids
-                                     or bool(name) and any(u.casefold() == name for u in rich.mention_usernames))
+        return rich is not None and any(target == bot_id or (name and target.casefold() == "@" + name)
+                                        for _, _, target in rich.mentions)
     wire = raw.encode("utf-16-le", "surrogatepass")
     for entity in message_entities(message):
         if not isinstance(entity, dict):

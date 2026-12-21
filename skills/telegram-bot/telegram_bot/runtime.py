@@ -10,9 +10,10 @@ import re
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import replace
 from time import monotonic
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Protocol, Sequence, Tuple
+from typing import Any, Awaitable, Callable, Coroutine, Dict, FrozenSet, List, Optional, Protocol, Sequence, Tuple, TypeVar
 
 from . import forwarding, outbox_files
 from .api import (
@@ -126,6 +127,11 @@ _DOWNLOAD_FAILING_SECONDS = 1800.0
 # A download that got no answer at all counts against its file only if Telegram answered this bot's poll after
 # the file's previous failure and this recently: a sleeping Mac or a network still coming up holds nothing against it.
 _POLL_EVIDENCE_SECONDS = 120.0
+# Keep a live inbox attempt ahead of expiry even during a single request. Socket timeouts limit inactivity,
+# not total transfer time; renewal does not change the request's timeout or its admission checks.
+_INBOX_LEASE_SECONDS = 1860.0
+_INBOX_RENEW_MARGIN = 180.0
+_T = TypeVar("_T")
 # "typing…": renewed this often (Telegram shows it about 5 s), for at most this long after the model asked.
 _TYPING_RENEW_SECONDS = 4.5
 _TYPING_CAP_SECONDS = 120.0
@@ -1495,33 +1501,48 @@ class TelegramTransportRuntime:
                                    attempts=lease.attempts)
             return False
         if active != account_id:
-            self.store.mark_inbox_failed(lease.event_id, reason=OWNER_BOT_CHANGED, attempts=lease.attempts)
+            self.store.mark_inbox_failed(lease.event_id, reason=OWNER_BOT_CHANGED, forget_downloads=True,
+                                         attempts=lease.attempts)
+            # Only a terminal settlement for this claim permits cleanup. A busy Host may have left these files
+            # in custody for reuse; an inactive feed above keeps them for the same bot to return.
+            self._remove_staged_files(self._staged_paths(lease))
             self._log("info", f"telegram-bot: an update of bot {account_id} was not passed on; "
                               f"the bot connected for groups is now {active}")
             return False
         return True
 
     async def process_one_inbox(self) -> bool:
-        lease_sec = 1860.0
-        lease = self.store.claim_inbox(lease_sec=lease_sec)
+        lease = self.store.claim_inbox(lease_sec=_INBOX_LEASE_SECONDS)
         if lease is None:
             return False
         lease_until = lease.lease_until
 
-        def keep_lease(seconds: float, *, check: bool = False) -> None:
+        def keep_lease(seconds: float) -> None:
             nonlocal lease_until
             if time.time() + seconds < lease_until:
-                if check:
-                    self.store.check_inbox_claim(lease)
                 return
-            renewed = self.store.renew_inbox(lease, previous_until=lease_until, lease_sec=lease_sec)
+            renewed = self.store.renew_inbox(lease, previous_until=lease_until, lease_sec=_INBOX_LEASE_SECONDS)
             if renewed is None:
                 raise InboxLeaseLost("this attempt no longer holds the inbox row")
             lease_until = renewed
 
+        async def while_claimed(operation: Coroutine[Any, Any, _T]) -> _T:
+            # Only the event loop renews. Worker-thread callbacks check the claim and current sender instead.
+            request = asyncio.create_task(operation, name="telegram-presence-inbox-request")
+            try:
+                while True:
+                    delay = max(0.0, lease_until - time.time() - _INBOX_RENEW_MARGIN)
+                    done, _ = await asyncio.wait((request,), timeout=delay)
+                    if done:
+                        return request.result()
+                    keep_lease(_INBOX_RENEW_MARGIN)
+            except BaseException:
+                request.cancel()
+                await asyncio.gather(request, return_exceptions=True)
+                raise
+
         def admit_at_host() -> Dict[str, Any]:
-            # After Host discovery and the HTTP thread's wait, the POST itself still needs up to 1800 s.
-            keep_lease(1820.0, check=True)
+            self.store.check_inbox_claim(lease)
             return self._admission(lease)  # after any wait for the database
 
         staged: List[pathlib.Path] = []
@@ -1546,15 +1567,16 @@ class TelegramTransportRuntime:
                 if not self._owner_inbox_ready(lease, owner_binding["account_id"]):
                     return True
             if str((lease.payload.get("message") or {}).get("event_kind") or "") in _REACTION_KINDS:
-                deliverable = await self._reaction_deliverable(lease.payload)
+                deliverable = await while_claimed(self._reaction_deliverable(lease.payload))
                 if owner_binding is not None and not self._owner_inbox_ready(lease, owner_binding["account_id"]):
                     return True
                 if not deliverable:
                     # Retained here as a terminal row, whatever a later Host can do.
                     self.store.mark_inbox_failed(lease.event_id, reason=REACTION_WITHHELD, attempts=lease.attempts)
                     return True
-            staged = await self._stage_attachments(lease, place_binding=owner_binding,
-                                                   keep_lease=lambda seconds: keep_lease(seconds, check=True))
+            if (lease.payload.get("message") or {}).get("attachments"):
+                staged = await while_claimed(self._stage_attachments(lease, place_binding=owner_binding,
+                                                                    keep_lease=keep_lease))
             stage = "submit"
             # Staging and the Host's 1800 s turn plus possible 10 s capability discovery share the lease.
             submit_admits = getattr(self.submitter, "submit_admits", False)
@@ -1564,23 +1586,22 @@ class TelegramTransportRuntime:
             event = self._admitted(lease, staged)
             if event is None:
                 return True
-            admit = {"admit": admit_at_host} if submit_admits else {}
-            try:
+            async def submit_current() -> Optional[PresenceSubmission]:
+                submit_kwargs: Dict[str, Any] = {"admit": admit_at_host} if submit_admits else {}
                 if not submit_admits:
                     self.store.check_inbox_claim(lease)
                 if owner_binding is not None:
-                    # The feed might have changed while waiting for a file. An already staged file stays in custody.
+                    # The feed might have changed while waiting for a file. Recheck before submitting it.
                     if not self._owner_inbox_ready(lease, owner_binding["account_id"]):
-                        return True
-                    result = await self.submitter.submit(
-                        event,
-                        staged,
-                        binding_id=owner_binding["place_id"],
-                        connected_revision=owner_binding["connected_revision"],
-                        **admit,
-                    )
-                else:
-                    result = await self.submitter.submit(event, staged, **admit)
+                        return None
+                    submit_kwargs.update(binding_id=owner_binding["place_id"],
+                                         connected_revision=owner_binding["connected_revision"])
+                return await self.submitter.submit(event, staged, **submit_kwargs)
+
+            try:
+                result = await while_claimed(submit_current())
+                if result is None:  # the owner feed was held or retired before submission
+                    return True
             except PresenceHostHTTPError as refusal:
                 keep_lease(10.0)
                 delay = refusal.busy_retry_after
@@ -1641,19 +1662,20 @@ class TelegramTransportRuntime:
                 self._last_error = _error(exc)
             return True
 
-    def _admission(self, lease: InboxLease) -> Dict[str, Any]:
-        """The event as Ouroboros receives it under the owner's list of senders now (senders.host_event). Raises
-        PolicyUnreadable while the list cannot be read and SenderNotAllowed for a sender it does not name or a record
-        that proves no person. A row kept before the list existed is decided the same way."""
+    def _check_inbox_sender(self, lease: InboxLease) -> Optional[FrozenSet[str]]:
+        """The current sender policy, or a typed refusal for this event."""
         allowed = read_policy(self._settings_dir)
         if allowed is not None and event_sender(lease.payload, lease.sender_proof) not in allowed:
             raise SenderNotAllowed(SENDER_FILTERED)
+        return allowed
+
+    def _admission(self, lease: InboxLease) -> Dict[str, Any]:
+        """The event as Ouroboros receives it under the owner's current sender policy (senders.host_event)."""
+        allowed = self._check_inbox_sender(lease)
         person = self._reacted_author_is_person(lease.payload, allowed)
         if person is not None:
             # A record was read, which may have waited: the list as saved after it decides (_answers_allowed).
-            allowed = read_policy(self._settings_dir)
-            if allowed is not None and event_sender(lease.payload, lease.sender_proof) not in allowed:
-                raise SenderNotAllowed(SENDER_FILTERED)
+            allowed = self._check_inbox_sender(lease)
         return host_event(lease.payload, allowed, author_is_person=person is not False)
 
     def _reacted_author_is_person(self, event: Dict[str, Any], allowed: Any) -> Optional[bool]:
@@ -1761,7 +1783,7 @@ class TelegramTransportRuntime:
         ``_bounded_failure`` settles it, and the event waits the longest delay Telegram named. After a flood wait
         (429) no further file is asked for; the files already fetched stay in staging for the next attempt.
         The owner's list of senders decides again before getFile, before reading its bytes, and before staging them.
-        An admission refusal (``_admission``) ends this attempt before asking for any more files.
+        An admission refusal ends this attempt before asking for any more files.
         """
         message = (
             lease.payload.get("message")
@@ -1801,13 +1823,18 @@ class TelegramTransportRuntime:
         staged, settled, waiting = [], False, None
 
         def admitted() -> None:
-            # A file can need both getFile and the byte read (the relay allows 50 s and 90 s). The client
-            # calls this gate after any wait for its HTTP thread and again before staging its reply.
-            if keep_lease is not None:
-                keep_lease(180.0)
-            self._admission(lease)  # read the latest sender policy after checking the claim
+            self.store.check_inbox_claim(lease)
+            self._check_inbox_sender(lease)  # after the wait for the HTTP thread, before making the request
+
+        @contextmanager
+        def stage_guard():
+            # Claim replacement and the shared staging path are serialized; the network is already done.
+            with self.store.guarded_inbox_write(lease.event_id, lease.attempts):
+                self._check_inbox_sender(lease)
+                yield
 
         between = keyword_if_accepted(client.download_file, "before_download", admitted)
+        staging = keyword_if_accepted(client.download_file, "stage_guard", stage_guard)
         for index, attachment in enumerate(attachments):
             if not isinstance(attachment, dict):
                 continue
@@ -1824,10 +1851,12 @@ class TelegramTransportRuntime:
             )
             destination = event_dir / f"{index}-{name}"
             if not destination.is_file() or destination.stat().st_size == 0:
+                if keep_lease is not None:
+                    keep_lease(_INBOX_RENEW_MARGIN)
                 if not between:
                     admitted()
                 try:
-                    await client.download_file(str(attachment["file_id"]), destination, **between)
+                    await client.download_file(str(attachment["file_id"]), destination, **between, **staging)
                 except TelegramFileTooLarge as exc:
                     attachment.update(status="too_large", note=too_large_note(
                         _declared_size(attachment), limit, exc.description if exc.error_code else ""))

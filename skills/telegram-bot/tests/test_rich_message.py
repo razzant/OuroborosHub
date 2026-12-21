@@ -497,6 +497,25 @@ def _cells(*texts, **fields):
     return [{**({"text": text} if text else {}), "align": "left", "valign": "top", **fields} for text in texts]
 
 
+def test_moving_an_empty_cell_in_a_large_table_changes_layout_but_not_quote_text():
+    rows = [_cells(*["Header"] * 20, is_header=True)]
+    rows += [_cells("x", "", *["x"] * 18) for _ in range(8)]
+    rows += [_cells("", "x", "", *["x"] * 17) for _ in range(5)]
+
+    def read(cells):
+        event = _event(_update(rich_message={"blocks": [{"type": "table", "cells": cells}]}))
+        descriptions = [item["description"] for item in event.message[NON_TEXT_KEY]]
+        assert all(len(description) <= 4000 and "[shortened]" not in description for description in descriptions)
+        return event.text, "; ".join(descriptions)
+
+    before = read(rows)
+    rows[6][1], rows[6][2] = rows[6][2], rows[6][1]
+    after = read(rows)
+    assert before[0] == after[0] == "\n".join(["Header"] * 20 + ["x"] * 242)
+    assert "row 7: L116 | – | L117 | L118" in before[1]
+    assert "row 7: L116 | L117 | – | L118" in after[1]
+
+
 def test_a_dense_legal_table_is_described_to_its_last_row_within_one_description():
     rows = [_cells(*["Item"] * 20, is_header=True)] + [_cells(*["1"] * 20) for _ in range(497)]
     rows.append(_cells(*["x"] * 19, ""))  # 499 rows of 20 columns: with the table itself, 500 blocks
@@ -510,20 +529,29 @@ def test_a_dense_legal_table_is_described_to_its_last_row_within_one_description
         + " | ".join(f"L{n}" for n in range(9961, 9980)) + " | –)")
 
 
-def test_a_table_too_irregular_for_one_description_names_the_rows_it_leaves_out():
-    rows = [_cells("", *[f"r{n}c{column}" for column in range(1, 10)]) for n in range(1, 301)]
-    event = _event(_update(rich_message={"blocks": [{"type": "table", "cells": rows}]}))
-    [layout] = event.message[NON_TEXT_KEY]
-    description = layout["description"]
-    assert len(description) <= 4000 and "[shortened]" not in description
-    assert description.startswith(LAYOUT + "L1-2700 table of 300 rows (row 1: – | L1 | L2 | ")
-    assert description.endswith("; row 300: – | " + " | ".join(f"L{n}" for n in range(2692, 2701)) + ")")
-    described = [int(number) for number in re.findall(r"row (\d+): ", description)]
-    [(count, first, last)] = re.findall(r"(\d+) more rows \(L(\d+)-(\d+)\) not described here", description)
-    left_out = [n for n in range(1, 301) if n not in described]
-    assert int(count) == len(left_out) == 300 - len(described)
-    assert left_out == list(range(left_out[0], left_out[-1] + 1))  # one stretch from the middle
-    assert (int(first), int(last)) == (9 * left_out[0] - 8, 9 * left_out[-1])
+def test_a_full_irregular_table_keeps_every_cell_in_order_across_descriptions():
+    # 499 rows of 20 cells. Each row has one empty cell and one multiline cell, in different positions.
+    a = _cells("", "u\nv", *["x"] * 18)
+    b = _cells("u\nv", "", *["x"] * 18)
+    a[1]["is_header"] = True
+    b[1]["is_header"] = True
+    rows = [a, b] * 249 + [a]
+    event = _event(_update(rich_message={"blocks": [{"type": "table", "caption": "Caption", "cells": rows}]}))
+    assert event.text == "Caption\n" + "\n".join(["u", "v", *["x"] * 18] * 499)
+    assert snapshot_from_event(event)["other_content"] == event.message[NON_TEXT_KEY]
+    layout, *apart = [item["description"] for item in event.message[NON_TEXT_KEY]]
+    heading = "L1-9981 table 1 of 499 rows (caption L1; "
+    assert layout == LAYOUT + heading + "rows described separately)"
+    assert len(apart) > 2
+    assert all(page.startswith(APART + heading) and len(page) <= 3800 for page in apart)
+    all_rows = "; ".join(apart)
+    assert [int(n) for n in re.findall(r"\brow (\d+): ", all_rows)] == list(range(1, 500))
+    for number in range(1, 500):
+        first = 2 + (number - 1) * 20
+        multiline = f"L{first}-{first + 1}"
+        beginning = f"– | {multiline} (header)" if number % 2 else f"{multiline} | – (header)"
+        rest = " | ".join(f"L{n}" for n in range(first + 2, first + 20))
+        assert f"row {number}: {beginning} | {rest}" in all_rows
 
 
 def test_more_than_500_blocks_stops_reading_and_says_where_the_text_ends():
@@ -532,7 +560,7 @@ def test_more_than_500_blocks_stops_reading_and_says_where_the_text_ends():
     assert event.text.split("\n") == [str(n) for n in range(1, 500)]
     assert event.message[NON_TEXT_KEY] == [
         {"kind": "rich_message",
-         "description": LAYOUT + "L1-499 table of 500 rows (rows 1-499: L1-499, 1 one-line cell per row)"},
+         "description": LAYOUT + "L1-499 table of 500 rows (rows 1-499: L1-499, 1 one-line cell per row; row 500 not read)"},
         {"kind": "rich_message",
          "description": "Telegram rich message not read in full: more than 500 blocks, so the text ends at L499"},
     ]
@@ -613,6 +641,37 @@ def test_text_past_32768_characters_ends_before_the_text_that_would_pass_the_lim
     ]
 
 
+def test_a_table_cell_interrupted_while_reading_text_is_not_an_empty_cell():
+    prefix = "a" * 32766
+    table = {"type": "table", "cells": [[{"text": "v"}, {}, {"text": ["w", "overflow"]}, {}], [{"text": "later"}]]}
+    event = _event(_update(rich_message={"blocks": [_paragraph(prefix), table, _paragraph("even later")]}))
+    assert event.text == prefix + "\nv"
+    descriptions = event.message[NON_TEXT_KEY]
+    assert "row 1: L2 | – | remaining cells not read; row 2 not read" in descriptions[0]["description"]
+    assert "more than 32768 characters, so the text ends at L2" in descriptions[1]["description"]
+
+
+def test_a_stopped_button_label_is_not_reported_as_complete(monkeypatch):
+    block = {"type": "buttons", "buttons": [
+        {"text": "Locked", "disabled": {}}, {"text": "Enabled", "disabled": False},
+        {"text": ["partial", "a" * 32768], "copy_text": {"text": "copy"}}, {"text": "later"},
+    ]}
+    event = _event(_update(rich_message={"blocks": [_paragraph("Kept"), block, _paragraph("Unread")]}))
+    assert event.text == "Kept"
+    assert event.message[NON_TEXT_KEY] == [
+        {"kind": "rich_message", "description": 'buttons after L1: "Locked" (disabled); "Enabled"'},
+        {"kind": "rich_message",
+         "description": "Telegram rich message not read in full: more than 32768 characters, so the text ends at L1"},
+    ]
+    # The same unfinished label when only its first piece fit the part budget.
+    monkeypatch.setattr(rich_message, "_MAX_PARTS", 11)
+    assert _event(_update(rich_message={"blocks": [_paragraph("Kept"), block]})).message[NON_TEXT_KEY] == [
+        {"kind": "rich_message", "description": 'buttons after L1: "Locked" (disabled); "Enabled"'},
+        {"kind": "rich_message",
+         "description": "Telegram rich message not read in full: too many parts to read, so the text ends at L1"},
+    ]
+
+
 def test_malformed_parts_are_counted_and_their_benign_neighbours_kept():
     rich = {"blocks": [
         _paragraph("Before"),
@@ -666,10 +725,41 @@ def test_table_column_limit_marks_the_last_quotable_text_instead_of_moving_later
         assert "more than 20 columns" in event.message[NON_TEXT_KEY][-1]["description"]
 
 
+def test_table_column_limit_counts_spans_cumulatively_and_marks_the_unread_cells():
+    def read(*spans):
+        table = {"type": "table", "cells": [[{"text": str(span), "colspan": span} for span in spans]]}
+        return extract_rich_message({"blocks": [table, _paragraph("after")]})
+
+    valid = read(19, 1)
+    assert valid.text == "19\n1\nafter" and not valid.incomplete
+    assert "row 1: L1 (19 columns) | L2" in valid.layout
+
+    overflow = read(19, 2)
+    assert overflow.text == "19" and overflow.incomplete
+    assert "row 1: L1 (19 columns) | remaining cells not read" in overflow.layout
+    assert "more than 20 columns" in overflow.non_text[-1][1]
+
+    overflow = read(21)
+    assert overflow.text == "" and overflow.incomplete
+    assert "row 1: remaining cells not read" in overflow.layout
+    assert "no cells" not in overflow.layout
+
+
 def _formatted(text, depth):
     for level in range(depth):
         text = {"type": "bold" if level % 2 else "italic", "text": [text]}
     return text
+
+
+def test_depth_limited_table_cells_and_inline_buttons_only_project_text_they_read():
+    unread = _formatted("unread", 16)
+    table = {"type": "table", "cells": [[{}, {"text": unread}, {"text": ["Kept", unread]}]]}
+    inline = {"type": "button", "button": {"text": ["Partial", unread], "disabled": {}}}
+    content = extract_rich_message({"blocks": [table, _paragraph("Tap ", inline)]})
+    assert content.text == "Kept\nTap Partial"
+    assert "row 1: – | ? (text incomplete) | L1 (text incomplete)" in content.layout
+    assert content.non_text == (("rich_message", "Telegram rich message not read in full: "
+                                "content nested deeper than 16 levels is not shown"),)
 
 
 def test_formatting_at_full_depth_is_read_whole_in_a_full_table_and_a_full_text():
@@ -738,19 +828,16 @@ def test_a_table_keeps_its_last_row_in_the_layout_or_in_a_description_apart():
         chain = f"L{level}-165 details (summary L{level}; collapsed; {chain})"
     assert event.message[NON_TEXT_KEY] == [{"kind": "rich_message", "description": LAYOUT + chain}]
 
-    # One header column: rows no range can stand for; one more details level leaves the table no room.
+    # One header column prevents grouping regular runs; nested details give the table a smaller share.
     mixed = {"type": "table", "cells": [[{"text": "abc", "is_header": column == 0} for column in range(20)]
                                         for _ in range(8)]}
     event = _event(_update(2, rich_message={"blocks": [_details(mixed, 6)]}))
-    chain = "1 more block (L5-166) not described here"
-    for level in range(4, 0, -1):
-        chain = f"L{level}-166 details (summary L{level}; collapsed; {chain})"
-    assert event.message[NON_TEXT_KEY] == [
-        {"kind": "rich_message", "description": LAYOUT + chain},
-        {"kind": "rich_message", "description": APART + (
-            "L7-166 table of 8 rows (row 1: L7-26, 20 one-line cells; 6 more rows (L27-146) not described here; "
-            "row 8: L147 (header) | " + " | ".join(f"L{n}" for n in range(148, 167)) + ")")},
-    ]
+    layout, apart = [item["description"] for item in event.message[NON_TEXT_KEY]]
+    assert layout.startswith(LAYOUT + "L1-166 details (summary L1; collapsed; ")
+    assert apart.startswith(APART + "L7-166 table 1 of 8 rows (")
+    for n in range(1, 9):
+        first = 7 + 20 * (n - 1)
+        assert f"row {n}: L{first} (header) | " + " | ".join(f"L{i}" for i in range(first + 1, first + 20)) in apart
 
     # 166 tables: the layout keeps those at both ends, the rest are described apart, each table once.
     tables = [{"type": "table", "cells": [[{"text": f"{n}a"}, {"text": f"{n}b"}], [{"text": f"{n}c"}, {}]]}
@@ -764,6 +851,29 @@ def test_a_table_keeps_its_last_row_in_the_layout_or_in_a_description_apart():
     [(count, first, last)] = re.findall(r"(\d+) more blocks \(L(\d+)-(\d+)\) not described here", layout)
     assert sum(last_rows[1:], []) == list(range(int(first) + 2, int(last) + 1, 3))
     assert int(count) == len(sum(last_rows[1:], []))
+
+
+def test_two_nested_tables_at_the_same_line_keep_distinct_continuations_and_spans():
+    a = _cells(*[""] * 17)
+    b = _cells(*[""] * 17)
+    a[0].update(is_header=True, colspan=2, rowspan=2)
+    b[1].update(is_header=True, colspan=2, rowspan=2)
+    first = {"type": "table", "cells": [a, _cells(*[""] * 17)] * 30}
+    second = {"type": "table", "cells": [b, _cells(*[""] * 17)] * 30}
+    rich = {"blocks": [{"type": "blockquote", "blocks": [first, second]}]}
+    event = _event(_update(rich_message=rich))
+    assert event.text == ""
+    layout, *apart = [item["description"] for item in event.message[NON_TEXT_KEY]]
+    assert all(len(page) <= 3800 for page in apart)
+    assert all(f"table {n} of 60 rows at the start (rows described separately)" in layout for n in (1, 2))
+    records = re.split(r"table (\d) of 60 rows at the start \(", "; ".join(apart))
+    table_ids, chunks = records[1::2], records[2::2]
+    assert table_ids == sorted(table_ids) and table_ids.count("1") > 1 and table_ids.count("2") > 1
+    for table_id, beginning in (("1", "– (header, 2 columns, 2 rows) | –"),
+                                ("2", "– | – (header, 2 columns, 2 rows)")):
+        combined = "; ".join(chunk for key, chunk in zip(table_ids, chunks) if key == table_id)
+        assert [int(n) for n in re.findall(r"\brow (\d+): ", combined)] == list(range(1, 61))
+        assert f"row 45: {beginning} |" in combined
 
 
 def test_mentions_and_entities_come_only_from_the_words_of_the_event_text():
