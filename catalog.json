@@ -1,7 +1,7 @@
 {
   "description": "Official Ouroboros skills catalog.",
   "name": "OuroborosHub",
-  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/d780adf794bb4f21311c24af38e8df60b54508f2",
+  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/c5affc32c09f42eaf0062ad3ef2aedca3917c752",
   "schema_version": 1,
   "skills": [
     {
@@ -445,8 +445,8 @@
       "files": [
         {
           "path": "SKILL.md",
-          "sha256": "bbad0fc036bd8235e43f4527713e9a06d5c978392b6ed022444a133964396750",
-          "size": 7563
+          "sha256": "d489be645af0fe566b0d0621eab2f463a0620350473b9c452326181c325a7018",
+          "size": 7924
         },
         {
           "path": "references/domains.md",
@@ -460,8 +460,8 @@
         },
         {
           "path": "references/examples.md",
-          "sha256": "1784fa624e715f0bd8179e8445274ae066fbe1e3437fe0e3aec2405b48a7c82b",
-          "size": 8924
+          "sha256": "8eefbb60483a435467cd4a51150db09beb5b3d38e03d693076478f4e1a37dfc5",
+          "size": 9817
         },
         {
           "path": "references/signals.md",
@@ -472,7 +472,7 @@
       "name": "anti-slop",
       "slug": "anti-slop",
       "type": "instruction",
-      "version": "0.2.1",
+      "version": "0.2.2",
       "when_to_use": "Drafting or revising human-facing prose, including scientific or technical writing, documentation, posts, slides, speeches, and correspondence; or when asked to audit writing for slop."
     },
     {
