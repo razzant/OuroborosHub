@@ -9,6 +9,7 @@ import re
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 from .api import CLOUD_DOWNLOAD_LIMIT
+from .rich_message import RichMessageContent, article_quote_location, extract_rich_message, render_rich_texts_quote
 
 
 # Chats a bot can be part of. A private chat is one person who started the bot.
@@ -46,9 +47,9 @@ _AUDIO_SUFFIXES = {
     "audio/flac": ".flac", "audio/x-flac": ".flac", "audio/wav": ".wav", "audio/x-wav": ".wav",
     "audio/webm": ".webm",
 }
-# Message content the Bot API (10.3) names that this connector does not describe further: kind "other".
+# Message content the Bot API (10.3+) names that this connector does not describe further: kind "other".
 # A live photo also sets photo, which arrives as the photo attachment.
-_OTHER_CONTENT = ("live_photo", "rich_message", "users_shared", "chat_shared", "web_app_data")
+_OTHER_CONTENT = ("live_photo", "users_shared", "chat_shared", "web_app_data")
 # event.message's 1-based place of a message in its album, counted by custody (CustodyStore.commit_update).
 ALBUM_POSITION_KEY = "media_group_position"
 _VIDEO_SUFFIXES = {"video/mp4": ".mp4", "video/quicktime": ".mov", "video/webm": ".webm",
@@ -91,6 +92,8 @@ class TelegramEvent:
     facts: Optional[list[str]] = None
     # Repost custody needs the exact contact, not the ordinary ingress summary.
     forward_contact: Optional[Dict[str, Any]] = None
+    # An edited article can retarget a name without changing any of its visible words.
+    forward_mentions: Tuple[Tuple[int, int, str], ...] = ()
 
     def in_thread(self, thread_id: str) -> TelegramEvent:
         """Keep all three route projections of a resolved topic in sync."""
@@ -103,8 +106,17 @@ class TelegramEvent:
     def to_dict(self) -> Dict[str, Any]:
         result = asdict(self)
         result.pop("forward_contact")
+        result.pop("forward_mentions")
         if self.facts is None:
             result.pop("facts")
+        # This describes the reply in the room, not the content a repost would repeat.
+        message = result["message"]
+        quote = message.get("quote")
+        if isinstance(quote, dict) and quote.get("rich_text_incomplete"):
+            message.setdefault(NON_TEXT_KEY, []).append({"kind": "article_quote", "description": "Incomplete quote."})
+        location = article_quote_location(message.get("reply_to_message"), quote)
+        if location:
+            message.setdefault(NON_TEXT_KEY, []).append({"kind": "article_quote", "description": location})
         return result
 
 
@@ -170,7 +182,8 @@ def parse_telegram_update(
     bot_id = str(bot_account_id or "unknown").strip() or "unknown"
     topic_key = str(topic_id) if topic_id is not None else "0"
     conversation_key = f"telegram:{bot_id}:{chat_id}:{topic_key}"
-    text = str(message.get("text") or message.get("caption") or "")
+    rich = extract_rich_message(message.get("rich_message"))
+    text = message_text(message, rich=rich)
 
     actor_fact = {
         "platform": "telegram",
@@ -199,8 +212,8 @@ def parse_telegram_update(
         "supergroup",
     }:
         conversation_fact["configured_room"] = "management_group"
-    attachments = _attachments(message, download_limit)
-    described = _non_text(message)
+    attachments = _attachments(message, download_limit, rich=rich)
+    described = _non_text(message, rich=rich, attachments=attachments)
     message_fact = {
         "event_kind": event_kind,
         "message_id": message_id,
@@ -216,6 +229,16 @@ def parse_telegram_update(
                 "has_protected_content"):
         if key in message:
             message_fact[key] = deepcopy(message[key])
+    if rich is not None:
+        _mark_article(message_fact, message, rich)
+    quote = message_fact.get("quote")
+    if isinstance(quote, dict) and not quote.get("text") and "rich_texts" in quote:
+        # A quote chosen from a rich message may arrive with empty text and its words in rich_texts.
+        quoted_rich, incomplete = render_rich_texts_quote(quote["rich_texts"])
+        if quoted_rich:
+            quote["text"] = quoted_rich
+        if incomplete:
+            quote["rich_text_incomplete"] = True
     if described:
         message_fact[NON_TEXT_KEY] = described
     reply = message.get("reply_to_message")
@@ -223,7 +246,8 @@ def parse_telegram_update(
         message_fact["reply_to_message"] = _reply_context(reply)
     if not text.strip() and not attachments and not described:
         return None
-    if (event_kind.startswith("edited_") and not text.strip() and not attachments and described[0]["kind"] == "location"
+    if (event_kind.startswith("edited_") and not text.strip() and not attachments
+            and isinstance(message.get("location"), dict) and described[0]["kind"] == "location"
             and not position_refresh):
         return None  # a live location's position refresh edits the message that already arrived
 
@@ -238,13 +262,55 @@ def parse_telegram_update(
         conversation=conversation_fact,
         message=message_fact,
         text=text,
-        facts=telegram_wake_facts(message, bot_id, bot_username, words) if places else None,
+        facts=telegram_wake_facts(message, bot_id, bot_username, words, rich=rich) if places else None,
         forward_contact=_contact_facts(message) if not group_only else None,
+        forward_mentions=rich.mentions if rich is not None and not group_only else (),
     )
 
 
-def telegram_wake_facts(message: Dict[str, Any], bot_id: str, username: str, words: Sequence[str] = ()) -> list[str]:
-    """Provider entities establish mentions; literal owner words are a separate signal."""
+def message_text(message: Mapping[str, Any], *, rich: Optional[RichMessageContent] = None) -> str:
+    """Sender's words: text, caption, or a rich message's text (the plain text its quotes count in)."""
+    raw = str(message.get("text") or message.get("caption") or "")
+    if raw:
+        return raw
+    parsed = rich if rich is not None else extract_rich_message(message.get("rich_message"))
+    return parsed.text if parsed is not None else ""
+
+
+def message_entities(message: Mapping[str, Any], *, rich: Optional[RichMessageContent] = None) -> list:
+    """The entities of message_text's words, in UTF-16 code units: the text's, the caption's, or a rich message's
+    links (text_link entities, the only link destinations an article's words carry)."""
+    if message.get("text"):
+        entities = message.get("entities")
+    elif message.get("caption"):
+        entities = message.get("caption_entities")
+    else:
+        parsed = rich if rich is not None else extract_rich_message(message.get("rich_message"))
+        entities = list(parsed.entities) if parsed is not None else []
+    return deepcopy(entities) if isinstance(entities, list) else []
+
+
+def _mark_article(fact: Dict[str, Any], message: Mapping[str, Any], rich: RichMessageContent) -> None:
+    """Always protect embedded media from caption edits, even if a separate text takes precedence."""
+    fact["is_rich_message"] = True
+    if message.get("text") or message.get("caption"):
+        fact["rich_text_incomplete"] = True  # positions in the article do not apply to this text
+        return
+    if rich.incomplete:
+        fact["rich_text_incomplete"] = True
+    entities = message_entities(message, rich=rich)
+    fact.pop("entities", None)
+    fact.pop("caption_entities", None)
+    if entities:
+        fact["entities"] = entities
+
+
+def telegram_wake_facts(
+    message: Dict[str, Any], bot_id: str, username: str, words: Sequence[str] = (),
+    *, rich: Optional[RichMessageContent] = None,
+) -> list[str]:
+    """Provider entities establish mentions; literal owner words are a separate signal. Both count only in the words
+    of event.text: the text's, the caption's, or an article's when it comes without them."""
     facts = ["any_message"]
     if (message.get("chat") or {}).get("type") == "private":
         # A private bot chat exists only after that person opened it with the bot.
@@ -254,24 +320,36 @@ def telegram_wake_facts(message: Dict[str, Any], bot_id: str, username: str, wor
     reply = message.get("reply_to_message") or {}
     if str((reply.get("from") or {}).get("id") or "") == bot_id:
         facts.append("reply_to_me")
-    # Telegram entity offsets are UTF-16.
-    for text_key, entities_key in (("text", "entities"), ("caption", "caption_entities")):
-        wire = str(message.get(text_key) or "").encode("utf-16-le")
-        for entity in message.get(entities_key) or []:
-            if entity.get("type") == "text_mention" and str((entity.get("user") or {}).get("id") or "") == bot_id:
-                if "mention" not in facts:
-                    facts.append("mention")
-            if entity.get("type") == "mention" and username:
-                start, length = entity.get("offset"), entity.get("length")
-                if type(start) is int and type(length) is int and start >= 0 and length > 0:
-                    token = wire[2 * start:2 * (start + length)].decode("utf-16-le", errors="replace")
-                    if token.casefold() == "@" + username.lstrip("@").casefold() and "mention" not in facts:
-                        facts.append("mention")
+    parsed_rich = rich if rich is not None else extract_rich_message(message.get("rich_message"))
+    if _mentions_bot(message, parsed_rich, bot_id, username):
+        facts.append("mention")
     if words:
-        text = str(message.get("text") or message.get("caption") or "").casefold()
+        text = message_text(message, rich=parsed_rich).casefold()
         if any(re.search(r"(?<!\w)" + re.escape(word.casefold()) + r"(?!\w)", text) for word in words if word):
             facts.append("signal.words")
     return facts
+
+
+def _mentions_bot(message: Mapping[str, Any], rich: Optional[RichMessageContent], bot_id: str, username: str) -> bool:
+    """Whether the words of event.text mention this bot: the text's or the caption's own entities (UTF-16 offsets
+    into that same text), or what an article's visible words name; never another source the message carries."""
+    name = username.lstrip("@").casefold()
+    raw = str(message.get("text") or message.get("caption") or "")
+    if not raw:
+        return rich is not None and any(target == bot_id or (name and target.casefold() == "@" + name)
+                                        for _, _, target in rich.mentions)
+    wire = raw.encode("utf-16-le", "surrogatepass")
+    for entity in message_entities(message):
+        if not isinstance(entity, dict):
+            continue
+        user, start, length = entity.get("user"), entity.get("offset"), entity.get("length")
+        if entity.get("type") == "text_mention" and isinstance(user, dict) and str(user.get("id") or "") == bot_id:
+            return True
+        if (entity.get("type") == "mention" and name and type(start) is int and type(length) is int
+                and start >= 0 and length > 0
+                and wire[2 * start:2 * (start + length)].decode("utf-16-le", "replace").casefold() == "@" + name):
+            return True
+    return False
 
 
 def _parse_reaction_update(
@@ -402,7 +480,24 @@ def _time_facts(sent_epoch: Optional[int], edited_epoch: Optional[int] = None) -
     return {key: value for key, epoch in times if epoch and (value := _iso_time(epoch))}
 
 
-def _attachments(message: Dict[str, Any], limit: int = CLOUD_DOWNLOAD_LIMIT) -> Tuple[TelegramAttachment, ...]:
+def _document(document: Dict[str, Any], limit: int) -> TelegramAttachment:
+    size = _integer(document.get("file_size")) or 0
+    return TelegramAttachment(
+        kind="document",
+        file_id=str(document.get("file_id")),
+        file_unique_id=str(document.get("file_unique_id") or ""),
+        file_name=str(document.get("file_name") or "document"),
+        mime_type=str(document.get("mime_type") or "application/octet-stream"),
+        file_size=size,
+        **too_large_marks(size, limit),
+    )
+
+
+def _attachments(
+    message: Dict[str, Any],
+    limit: int = CLOUD_DOWNLOAD_LIMIT,
+    *, rich: Optional[RichMessageContent] = None,
+) -> Tuple[TelegramAttachment, ...]:
     result = []
     photo = _photo(message.get("photo"), limit)
     if photo is not None:
@@ -410,17 +505,7 @@ def _attachments(message: Dict[str, Any], limit: int = CLOUD_DOWNLOAD_LIMIT) -> 
     document = message.get("document")
     # Telegram repeats an animation as document for older clients: the same file, staged once as animation.
     if isinstance(document, dict) and document.get("file_id") and not _file(message.get("animation")):
-        result.append(
-            TelegramAttachment(
-                kind="document",
-                file_id=str(document.get("file_id")),
-                file_unique_id=str(document.get("file_unique_id") or ""),
-                file_name=str(document.get("file_name") or "document"),
-                mime_type=str(document.get("mime_type") or "application/octet-stream"),
-                file_size=_integer(document.get("file_size")) or 0,
-                **too_large_marks(_integer(document.get("file_size")) or 0, limit),
-            )
-        )
+        result.append(_document(document, limit))
     for kind in ("voice", "audio"):
         item = message.get(kind)
         if isinstance(item, dict) and item.get("file_id"):
@@ -433,6 +518,19 @@ def _attachments(message: Dict[str, Any], limit: int = CLOUD_DOWNLOAD_LIMIT) -> 
         attachment = _paid(item, limit) if isinstance(item, dict) else None
         if attachment is not None:
             result.append(attachment)
+    parsed_rich = rich if rich is not None else extract_rich_message(message.get("rich_message"))
+    if parsed_rich is not None:
+        for kind, item in parsed_rich.media_specs:
+            if kind == "photo":
+                att = _photo(item, limit)
+                if att is not None:
+                    result.append(att)
+            elif kind == "document" and _file(item):
+                result.append(_document(item, limit))
+            elif kind in ("voice", "audio") and _file(item):
+                result.append(_sound(kind, item, limit))
+            elif kind in ("video", "animation") and _file(item):
+                result.append(_moving(kind, item, limit))
     return tuple(result)
 
 
@@ -535,7 +633,11 @@ def _contact_facts(message: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
             if key in contact}
 
 
-def _non_text(message: Dict[str, Any]) -> list:
+def _non_text(
+    message: Dict[str, Any],
+    *, rich: Optional[RichMessageContent] = None,
+    attachments: Optional[Tuple[TelegramAttachment, ...]] = None,
+) -> list:
     """What a message holds besides its words and files, as Telegram reports it, in plain words (core contract).
 
     A poll's question or a contact's name are the sender's, kept here and never as event text.
@@ -594,6 +696,22 @@ def _non_text(message: Dict[str, Any]) -> list:
     if isinstance(checklist, dict):
         tasks = "; ".join(_quoted(task.get("text")) for task in checklist.get("tasks") or [] if isinstance(task, dict))
         add("checklist", _join("checklist", _quoted(checklist.get("title")), f"tasks: {tasks}" if tasks else ""))
+    parsed_rich = rich if rich is not None else extract_rich_message(message.get("rich_message"))
+    if parsed_rich is not None:
+        if message.get("text") or message.get("caption"):
+            # Telegram sends an article without text; should both come, the words stay and the article's text is
+            # described here, without a layout that would point at lines of another text.
+            if parsed_rich.text.strip():
+                add("rich_message", parsed_rich.text)
+        else:
+            for description in (parsed_rich.layout, *parsed_rich.tables_apart):
+                add("rich_message", description)
+        for kind, description in parsed_rich.non_text:
+            add(kind, description)
+        resolved_attachments = attachments if attachments is not None else _attachments(message, rich=parsed_rich)
+        if (not parsed_rich.text.strip() and not resolved_attachments and not parsed_rich.non_text
+                and not parsed_rich.layout):
+            add("rich_message", "Telegram rich message (empty)")
     for field in _OTHER_CONTENT:
         if field in message:
             add("other", f"Telegram {field.replace('_', ' ')} (not described by this connector)")
@@ -647,10 +765,15 @@ def _reply_context(reply: Dict[str, Any]) -> Dict[str, Any]:
         "forward_origin",
     )
     snapshot = {key: deepcopy(reply[key]) for key in fields if key in reply}
-    attachments = _attachments(reply)
+    rich = extract_rich_message(reply.get("rich_message"))
+    if rich is not None:
+        if rich.text and not (reply.get("text") or reply.get("caption")):
+            snapshot["text"] = rich.text
+        _mark_article(snapshot, reply, rich)
+    attachments = _attachments(reply, rich=rich)
     if attachments:
         snapshot["attachments"] = [item.to_dict() for item in attachments]
-    described = _non_text(reply)
+    described = _non_text(reply, rich=rich, attachments=attachments)
     if described:
         snapshot[NON_TEXT_KEY] = described
     return snapshot
@@ -661,5 +784,5 @@ def _integer(value: Any) -> Optional[int]:
         return None
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None

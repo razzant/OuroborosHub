@@ -100,7 +100,7 @@ NON_TEXT = [
                   "prize_description": "A book"}, "giveaway", "giveaway 3 winners prize: A book"),
     ("checklist", {"title": "Trip", "tasks": [{"id": 1, "text": "Tickets"}, {"id": 2, "text": "Hotel"}]},
      "checklist", 'checklist "Trip" tasks: "Tickets"; "Hotel"'),
-    ("rich_message", {"blocks": []}, "other", "Telegram rich message (not described by this connector)"),
+    ("rich_message", {"blocks": []}, "rich_message", "Telegram rich message (empty)"),
 ]
 
 
@@ -111,6 +111,27 @@ def test_each_non_file_kind_is_described_and_text_stays_empty(field, value, kind
     assert event.message[NON_TEXT_KEY] == [{"kind": kind, "description": description}]
     assert event.message["attachments"] == []  # a sticker is described, not fetched
     assert event.facts == ["any_message"]
+
+
+RICH_SHELLS = [
+    ("divider", [{"type": "divider"}],
+     "rich_message", "article layout (Ln is line n of the text): divider at the start"),
+    ("unsupported", [{"type": "unsupported"}],
+     "other", "Telegram rich message block unsupported at the start (not described by this connector)"),
+    ("thinking", [{"type": "thinking", "text": "Thinking…"}], "rich_message", "Telegram rich message (empty)"),
+    ("hidden_link", [{"type": "paragraph", "text": [{"type": "url", "text": "", "url": "https://t.me/presence_bot"}]}],
+     "rich_message", "Telegram rich message (empty)"),
+    ("malformed", [{"type": ["paragraph"], "text": "words"}],
+     "rich_message", "Telegram rich message not read in full: 1 malformed part not shown"),
+]
+
+
+@pytest.mark.parametrize("blocks,kind,description", [row[1:] for row in RICH_SHELLS], ids=[row[0] for row in RICH_SHELLS])
+def test_an_article_without_words_is_described_and_text_stays_empty(blocks, kind, description):
+    event = _event(_update(rich_message={"blocks": blocks}))
+    assert event.text == "" and event.message["attachments"] == [] and event.message["is_rich_message"] is True
+    assert event.message[NON_TEXT_KEY] == [{"kind": kind, "description": description}]
+    assert event.facts == ["any_message"]  # a link's destination naming this bot is no mention
 
 
 def test_paid_media_describes_a_preview_and_stages_what_telegram_gives_as_a_file():

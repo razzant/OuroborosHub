@@ -22,7 +22,7 @@ import re
 from datetime import datetime
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
-from .events import _AUDIO_SUFFIXES, _VIDEO_SUFFIXES, _attachments, _contact_facts, _non_text, _time_facts
+from . import events
 from .formatting import _telegram_html_to_plain
 
 FORWARD_KIND = "forward"
@@ -87,7 +87,8 @@ def _given_name(item: Mapping[str, Any]) -> str:
     handles = [str(item.get(key) or "") for key in ("file_unique_id", "file_id")]
     if any(handle and name.startswith(f"{kind}-{handle}") for handle in handles):
         return ""
-    suffixes = _AUDIO_SUFFIXES if kind == "audio" else _VIDEO_SUFFIXES if kind in ("video", "animation") else {}
+    suffixes = (events._AUDIO_SUFFIXES if kind == "audio" else events._VIDEO_SUFFIXES
+                if kind in ("video", "animation") else {})
     suffix = suffixes.get(str(item.get("mime_type") or "").split(";", 1)[0].strip().lower(), "")
     return "" if suffix and name.lower().endswith(suffix) else name
 
@@ -111,13 +112,19 @@ def _media(attachments: Any) -> list:
 
 
 def _snapshot(*, known_as: str, sender: Dict[str, Any], times: Mapping[str, Any], text: str, entities: Any,
-              media: list, other: Any, contact: Optional[Dict[str, Any]], message: Mapping[str, Any]) -> Dict[str, Any]:
+              media: list, other: Any, contact: Optional[Dict[str, Any]], message: Mapping[str, Any],
+              is_rich: bool, mentions: Sequence[tuple]) -> Dict[str, Any]:
     # ``sender`` posted it in this chat; on a forward, ``forward_origin`` names whose words they first were.
     snapshot: Dict[str, Any] = {"v": _VERSION, "known_as": known_as, "sender": sender}
     snapshot.update({key: times[key] for key in ("sent_at", "edited_at") if times.get(key)})
     # Telegram sets has_protected_content only when true; a description recorded by this version always says.
     snapshot["protected"] = message.get("has_protected_content") is True
     snapshot["text"] = str(text or "")
+    if is_rich:
+        snapshot["is_rich_message"] = True
+    if mentions:
+        # Bind the revision to the targets and their positions, not the users' mutable profiles.
+        snapshot["mention_targets"] = _digest(mentions)
     if isinstance(entities, list) and entities:
         snapshot["entities"] = entities
     if media:
@@ -153,7 +160,14 @@ def snapshot_from_event(event: Any) -> Dict[str, Any]:
     entities = message.get("entities") if message.get("entities") else message.get("caption_entities")
     return _snapshot(known_as=RECEIVED, sender=sender, times=message, text=event.text, entities=entities,
                      media=_media(message.get("attachments")), other=message.get("non_text"),
-                     contact=event.forward_contact, message=message)
+                     contact=event.forward_contact, message=message, is_rich=message.get("is_rich_message") is True,
+                     mentions=event.forward_mentions)
+
+
+def is_full_message(answer: Mapping[str, Any]) -> bool:
+    """Tell a provider Message from a MessageId, which attests to no content."""
+    chat = answer.get("chat")
+    return isinstance(chat, Mapping) and bool(chat) and type(answer.get("date")) is int
 
 
 def snapshot_from_message(result: Mapping[str, Any], account_id: str, known_as: str) -> Dict[str, Any]:
@@ -176,11 +190,15 @@ def snapshot_from_message(result: Mapping[str, Any], account_id: str, known_as: 
         sender["is_bot"] = True
     date = result.get("date") if type(result.get("date")) is int else None
     edited = result.get("edit_date") if type(result.get("edit_date")) is int else None
-    entities = result.get("entities") if result.get("entities") else result.get("caption_entities")
-    return _snapshot(known_as=known_as, sender=sender, times=_time_facts(date, edited),
-                     text=str(result.get("text") or result.get("caption") or ""), entities=entities,
-                     media=_media([item.to_dict() for item in _attachments(dict(result))]),
-                     other=_non_text(dict(result)), contact=_contact_facts(result), message=result)
+    message = dict(result)
+    rich = events.extract_rich_message(message.get("rich_message")) if "rich_message" in message else None
+    attachments = events._attachments(message, rich=rich)
+    return _snapshot(known_as=known_as, sender=sender, times=events._time_facts(date, edited),
+                     text=events.message_text(message, rich=rich), entities=events.message_entities(message, rich=rich),
+                     media=_media([item.to_dict() for item in attachments]),
+                     other=events._non_text(message, rich=rich, attachments=attachments),
+                     contact=events._contact_facts(message), message=result, is_rich=rich is not None,
+                     mentions=rich.mentions if rich is not None else ())
 
 
 def snapshot_json(snapshot: Mapping[str, Any]) -> str:
@@ -283,7 +301,7 @@ def caption_target_refusal(record: Mapping[str, Any]) -> Optional[tuple[str, str
 
 def confirms_media_send(snapshot: Any) -> bool:
     """A whole ordinary send answer, or the send proof carried forward from one."""
-    return isinstance(snapshot, Mapping) and (
+    return isinstance(snapshot, Mapping) and snapshot.get("is_rich_message") is not True and (
         snapshot.get("confirmed_media_send") is True
         or (snapshot.get("known_as") == SENT and bool(CAPTIONED.intersection(_snapshot_media_kinds(snapshot))))
     )
@@ -329,6 +347,8 @@ def caption_media_refusal(snapshot: Mapping[str, Any]) -> Optional[tuple[str, st
         return "forwarded_message", "An attributed forward's caption is never rewritten."
     if snapshot.get("protected") is not False:
         return "source_protected", "This record does not show that the content is unprotected."
+    if snapshot.get("is_rich_message") is True:
+        return "caption_not_supported", "An article's embedded media do not give the message a caption."
     kinds = _snapshot_media_kinds(snapshot)
     if not kinds:
         return "no_media", "This message has no retained media; edit a text message with editMessageText."
@@ -358,7 +378,7 @@ def origin_facts(origin: Any) -> Optional[Dict[str, Any]]:
     if origin.get("author_signature"):
         fact["signature"] = str(origin["author_signature"])
     if type(origin.get("date")) is int:
-        fact.update({"sent_at": value for value in [_time_facts(origin["date"]).get("sent_at")] if value})
+        fact.update({"sent_at": value for value in [events._time_facts(origin["date"]).get("sent_at")] if value})
     return fact
 
 
@@ -385,7 +405,7 @@ def _shown(message_id: int, snapshot: Mapping[str, Any], revision_id: str) -> Di
     (``forward_origin``)."""
     shown: Dict[str, Any] = {"message_id": int(message_id)}
     for key, value in snapshot.items():
-        if key in ("v", "album", "media", "forward_origin", "confirmed_media_send"):
+        if key in ("v", "album", "media", "forward_origin", "confirmed_media_send", "mention_targets"):
             continue
         shown[key] = ({k: v for k, v in value.items() if k != "id"} if key == "sender" and isinstance(value, dict)
                       else value)
@@ -468,16 +488,16 @@ def assess(account_id: str, from_chat_id: str, from_topic_id: str, message_ids: 
             message_ids=protected)
     change = caption_change(mode, caption)
     if change is not None and change["action"] != "keep":
-        media = {mid: [item.get("kind") for item in records[mid]["snapshot"].get("media") or []]
-                 for mid in message_ids}
-        captionless = [mid for mid in message_ids if not CAPTIONED & set(media[mid])]
+        captionless = [mid for mid in message_ids if records[mid]["snapshot"].get("is_rich_message") is True
+                       or not CAPTIONED & _snapshot_media_kinds(records[mid]["snapshot"])]
         if change["action"] == "replace" and len(message_ids) != 1:
             raise ForwardRefused(
                 "caption_per_message",
                 "Telegram replaces a caption only when one message is copied (copyMessage); copyMessages can keep or "
                 "remove captions. Copy one message at a time to give each a new caption, or pass caption=\"\" to "
                 "remove them.")
-        if len(captionless) == len(message_ids):
+        if (len(captionless) == len(message_ids)
+                or any(records[mid]["snapshot"].get("is_rich_message") is True for mid in captionless)):
             raise ForwardRefused(
                 "no_caption",
                 f"Message(s) {_ids(captionless)} carry no media with a caption, so there is no caption to replace or "
@@ -606,45 +626,40 @@ def recorded_end(payload: Mapping[str, Any], *, call_open: bool) -> tuple[str, A
     if REFUSED_KEY in payload:
         return "failed", refused_words(payload)
     if end == "delivered":
-        return "delivered", forward_receipt(payload, messages)
+        return "delivered", forward_receipt(payload, [receipt_message(message) for message in messages])
     if end:
         return "failed", outcome_words(payload, end, len(messages))
     return "", None
 
 
-def receipt_message(answer: Mapping[str, Any], *, words: bool = False) -> Dict[str, Any]:
+def receipt_message(answer: Mapping[str, Any], *, words: bool = False,
+                    snapshot: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     """One message a repeat created, as Telegram's answer names it: its id, and from a whole Message (forwardMessage)
     its time, album, forward_origin (origin_facts) and media, never a file id; with ``words``, also what it says
     (``repeated``: its words, entities and other content, which are its origin's). copyMessage(s) and forwardMessages
     answer only ids, so nothing more is known of what they created."""
     message: Dict[str, Any] = {"message_id": answer["message_id"]}
-    if type(answer.get("date")) is int:
-        message["date"] = answer["date"]
-    if isinstance(answer.get("forward_origin"), Mapping):
-        message["forward_origin"] = origin_facts(answer["forward_origin"])
-    if answer.get("media_group_id"):
-        message["media_group_id"] = str(answer["media_group_id"])
-    if isinstance(answer.get("chat"), Mapping):
-        media = _media([item.to_dict() for item in _attachments(dict(answer))])
-        if media:
-            message["media"] = [{key: value for key, value in item.items() if key != "file_unique_id"}
-                                for item in media]
-        if words:
-            entities = answer.get("entities") if answer.get("entities") else answer.get("caption_entities")
-            repeated: Dict[str, Any] = {"text": str(answer.get("text") or answer.get("caption") or "")}
-            if isinstance(entities, list) and entities:
-                repeated["entities"] = entities
-            other = _non_text(dict(answer))
-            if other:
-                repeated["other_content"] = other
-            contact = _contact_facts(answer)
-            if contact is not None:
-                repeated["contact"] = contact
-            message["repeated"] = repeated
+    if not is_full_message(answer):
+        return message
+    if snapshot is None:  # A separate read of a stored provider answer; the live delivery already has its snapshot.
+        snapshot = snapshot_from_message(answer, "", FORWARDED)
+    message["date"] = answer["date"]
+    if snapshot.get("forward_origin"):
+        message["forward_origin"] = origin_facts(snapshot["forward_origin"])
+    if snapshot.get("album"):
+        message["media_group_id"] = snapshot["album"]
+    if snapshot.get("is_rich_message") is True:
+        message["is_rich_message"] = True
+    if snapshot.get("media"):
+        message["media"] = [{key: value for key, value in item.items() if key != "file_unique_id"}
+                            for item in snapshot["media"]]
+    if words:
+        message["repeated"] = {key: snapshot[key] for key in ("text", "entities", "other_content", "contact")
+                               if key in snapshot}
     return message
 
 
-def report_message(payload: Mapping[str, Any], receipt: Mapping[str, Any], part_id: Any) -> Dict[str, Any]:
+def report_message(payload: Mapping[str, Any], reposted: Optional[Mapping[str, Any]], part_id: Any) -> Dict[str, Any]:
     """A repeat's ``message`` in a Host delivery report (delivery.delivery_report): what Telegram's answer says appeared,
     and nothing else. ``kind`` forward and its mode; the new message (receipt_message): a single forward's whole Message
     with what it says and whose words they are, a bare MessageId (a copy, several messages) only its id; a copy's
@@ -652,8 +667,8 @@ def report_message(payload: Mapping[str, Any], receipt: Mapping[str, Any], part_
     not matched to each other. The chosen messages' own words, senders and addresses stay in custody."""
     mode = str(payload.get("mode") or "forward")
     message: Dict[str, Any] = {"kind": FORWARD_KIND, "mode": mode}
-    if isinstance(receipt, Mapping) and type(receipt.get("message_id")) is int:
-        message.update(receipt_message(receipt, words=True))
+    if reposted is not None:
+        message.update(reposted)
     change = payload.get("caption")
     if mode == "copy" and isinstance(change, Mapping) and change.get("action"):
         message["caption"] = {"action": str(change["action"])}
@@ -664,14 +679,14 @@ def report_message(payload: Mapping[str, Any], receipt: Mapping[str, Any], part_
 
 
 def forward_receipt(payload: Mapping[str, Any], messages: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
-    """The local provider receipt of a repeat Telegram confirmed: the new messages and what they repeat."""
+    """The local provider receipt of a repeat: projected messages without their repeated words."""
     source = payload.get(SOURCE_KEY) if isinstance(payload.get(SOURCE_KEY), Mapping) else {}
     receipt: Dict[str, Any] = {
         "kind": FORWARD_KIND,
         "mode": str(payload.get("mode") or "forward"),
         "chat_id": str(payload.get("chat_id") or ""),
         **({"topic_id": str(payload["topic_id"])} if payload.get("topic_id") not in (None, "") else {}),
-        "messages": [receipt_message(message) for message in messages],
+        "messages": [{key: value for key, value in message.items() if key != "repeated"} for message in messages],
         "repeated_from": {
             "chat_id": str(payload.get("from_chat_id") or ""),
             **({"topic_id": str(payload["from_topic_id"])} if payload.get("from_topic_id") not in (None, "") else {}),

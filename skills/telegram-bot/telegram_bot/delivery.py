@@ -99,7 +99,7 @@ def typed_reaction_report(report):
     return {**report, "message": {**message, "reaction": fact}}
 
 
-def delivery_report(delivery_id, payload, *, part_id, state, receipt=None, text="", fmt="", error=""):
+def delivery_report(delivery_id, payload, *, part_id, state, receipt=None, text="", fmt="", error="", reposted=None):
     reporting = payload.get("_reporting") or {}
     if reporting.get("version") != 1:
         return None
@@ -108,15 +108,15 @@ def delivery_report(delivery_id, payload, *, part_id, state, receipt=None, text=
         # A Host without it may count this receipt as speech and drop the later answer. The
         # provider receipt stays local; edits and sends keep reporting as they always have.
         return None
-    receipt = receipt or {}
-    wire = receipt.get("_delivery") or {}
     if payload.get("kind") == forwarding.FORWARD_KIND:
-        # What a repost put there is what Telegram's answer names (forwarding.report_message); its ``text`` is only
-        # what this bot itself wrote there (a copy's new caption), "" otherwise.
-        message = forwarding.report_message(payload, receipt, part_id)
+        # The outbox has projected Telegram's answer once; ``text`` is only what this bot itself wrote there
+        # (a copy's new caption), "" otherwise.
+        message = forwarding.report_message(payload, reposted, part_id)
         if error:
             message.update(error=error, confirmed_parts=len(forwarding.confirmed_messages(payload)))
         return _report(delivery_id, payload, reporting, part_id, state, text, fmt if text else "", message)
+    receipt = receipt or {}
+    wire = receipt.get("_delivery") or {}
     message = {"kind": payload.get("kind", "message")}
     for key in ("message_id", "date", "entities", "caption_entities", "photo", "document", "video", "audio", "voice",
                 "animation", "media_group_id"):

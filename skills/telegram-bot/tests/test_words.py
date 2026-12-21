@@ -179,7 +179,13 @@ def test_poll_persists_words_before_submission_and_negotiates_the_host(plugin, t
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("text,wakes,is_bot,decision,matched", [
+def _article_with_link(label):
+    return {"blocks": [{"type": "paragraph", "text": [
+        {"type": "url", "text": label, "url": "https://example.invalid/Joseph"},
+    ]}]}
+
+
+@pytest.mark.parametrize("body,wakes,is_bot,decision,matched", [
     ("Joseph", [], False, "silent", []),
     ("Joseph", ["signal.words"], False, "focus", ["signal.words"]),
     ("Josephine", ["signal.words"], False, "silent", []),
@@ -187,8 +193,11 @@ def test_poll_persists_words_before_submission_and_negotiates_the_host(plugin, t
     ("Joseph", ["signal.words"], True, "silent", []),
     ("Joseph", ["signal.words", "from_bot"], True, "focus", ["signal.words", "from_bot"]),
     ("Someone else", ["signal.words", "from_bot"], True, "focus", ["from_bot"]),
+    pytest.param(_article_with_link("Joseph"), ["signal.words"], False, "focus", ["signal.words"],
+                 id="article-visible-word"),
+    pytest.param(_article_with_link("Menu"), ["signal.words"], False, "silent", [], id="article-hidden-url-word"),
 ])
-def test_word_fact_through_silent_place_intake(tmp_path, monkeypatch, text, wakes, is_bot, decision, matched):
+def test_word_fact_through_silent_place_intake(tmp_path, monkeypatch, body, wakes, is_bot, decision, matched):
     places = pytest.importorskip("ouroboros.places")
     from ouroboros.contracts.skill_manifest import parse_skill_manifest_text
     from ouroboros.extension_contributions import project_contributions
@@ -208,7 +217,9 @@ def test_word_fact_through_silent_place_intake(tmp_path, monkeypatch, text, wake
     place = places.connect_place(tmp_path, connector="telegram-bot", provider="telegram", account_id="9",
                                  conversation_id="-42", state="silent", wakes=declarations[0]["wakes"])
     places.edit_place(tmp_path, place.place_id, "set_wakes", author="owner", wakes=wakes)
-    parsed = parse_telegram_update(update(text, is_bot=is_bot), bot_account_id="9", places=True, words=["Joseph"])
+    wire = update(body, field="rich_message" if isinstance(body, dict) else "text", is_bot=is_bot)
+    parsed = parse_telegram_update(wire, bot_account_id="9", places=True, words=["Joseph"])
+    assert parsed is not None and parsed.text
     event = PresenceTurnEvent(**parsed.to_dict())
     admission = admit_presence_turn(drive_root=tmp_path, authenticated_transport_skill="telegram-bot",
                                     provider="telegram", account_id="9", conversation_id="-42")

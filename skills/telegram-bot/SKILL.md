@@ -2,7 +2,7 @@
 name: telegram-bot
 description: Durable Telegram transport for generic Ouroboros presences, with exact actor and conversation
   provenance, media staging, and provider receipts.
-version: 0.16.0
+version: 0.17.0
 type: extension
 plugin_api: '2.5'
 runtime: python3
@@ -175,7 +175,8 @@ does not deliver bot-authored reactions as user reactions. See
 
 ## Incoming content (0.12.0)
 
-An admitted message becomes an event; `event.text` is the sender's words or caption.
+An admitted message becomes an event. `event.text` carries the sender's words or caption,
+including the plain text of a [Telegram article](#telegram-articles-0170).
 Files are `message.attachments` records (`kind`, `file_id`, `file_name`, `mime_type`, `file_size`, 0 if
 unknown, `duration_sec` for sound and video): photo, document, voice, audio, video, video_note and animation
 (a GIF, not also as a document), captioned or not, downloaded unchanged and staged; nothing is cut,
@@ -196,19 +197,59 @@ a sleeping Mac fails no file. After 6 counted failures and 30 minutes since the 
 and the chat moves on. Settled records and fetched files are kept, so a retry, a Host's too, submits the same
 event and asks Telegram only about the rest.
 
-Anything else is `message.non_text`: `[{"kind", "description"}]`, plain words as Telegram reports them, up to
+Other message content is described in `message.non_text`: `[{"kind", "description"}]`, up to
 4000 characters: sticker (emoji and set; not fetched), poll, location, venue, contact, dice, story, paid_media
-(paid files Telegram gives are attachments), game, invoice, giveaway,
-checklist, and `other` for a live photo (its photo is an attachment), rich message, shared users or chats and
-web app data. A live location's later positions are edits, not events: they only refresh its description for
-reposts. `forward_origin`, `is_automatic_forward`, `quote` and `reply_to_message` stay as Telegram sent them. An
-album member keeps `media_group_id` and a 1-based `media_group_position` counted from the members this bot retained
-(one update each, in message order, even across getUpdates batches).
+(paid files Telegram gives are attachments), game, invoice, giveaway, checklist, and `other` for a live photo
+(its photo is an attachment), shared users or chats and web app data. A live location's later positions are edits
+that only refresh its description for reposts. `forward_origin`, `is_automatic_forward`, `quote` and
+`reply_to_message` stay separate from the current message text. An album member keeps `media_group_id` and a
+1-based `media_group_position` counted from the members this bot retained (one update each, in message order,
+even across getUpdates batches).
 
 Voice and audio keep a suffix the Host recognizes (`.ogg` for voice) and are not transcribed here. Nothing
 but text can be a mention or a word signal. Storage: admitted files are staged before the Host decides attention,
 up to 20 MiB each in this skill's staging folder until the Host takes the event, and the Host keeps its own
 copy with the event whether or not it wakes a turn.
+
+### Telegram articles (0.17.0)
+
+When Telegram sends a `rich_message`, the connector sets `message.is_rich_message: true`. Its plain,
+quotable text goes in `event.text` or, for a replied-to article, `message.reply_to_message.text`. It joins
+nonempty fields in Telegram's quote order with one line feed between them, preserving line breaks inside
+each field. It adds no Markdown or list markers that would shift Telegram's UTF-16 quote positions.
+`TextQuote.rich_texts` supplies plain text when `message.quote.text` is empty. Telegram calls the position
+approximate. For a manual quote an `article_quote` entry in `message.non_text` can give the line number and
+say whether the words occur at the reported position or are the nearest match. Equidistant matches stay
+unresolved. `rich_text_incomplete: true` on `message`, `message.reply_to_message` or `message.quote` means
+the corresponding text may be incomplete; the connector then omits any location based on that text.
+
+Link labels stay in the text. Their destinations are stored separately in `message.entities` as `text_link`
+entries with UTF-16 offsets and lengths. `signal.words` searches the same quotable text, including the source
+of formulas: `alpha` matches `\alpha` even if the client displays α. A `mention` requires an actual Telegram
+mention of the bot. Changing the target of a mention changes the repost revision even if its label
+stays the same. Compact `message.non_text` entries describe tables, checkbox states, maps (`map`), buttons
+and other structure, and flag incomplete extraction. Button rows, list labels and dividers are outside the
+quotable text. Thinking blocks are skipped. Inline styling such as strikethrough is flattened. If only the
+styling changes within the same edit timestamp, the repost preview may look unchanged and a queued repost
+can still go through. Check the original in Telegram when the styling matters.
+
+Embedded photos, videos, animations, audio, voice messages and documents are queued in article order,
+including inside collages and slideshows, under the usual attachment rules. Media from replied-to or
+quoted messages stays as metadata. Parsing is limited to 32,768 text characters before joining, 500 blocks (including
+list items and table rows), 16 levels of nesting, 20 table columns and 50 embedded attachments per article.
+The [sender filter](#sender-filter-0160) runs before fetching; on the cloud Bot API, staging up to 50 files
+of up to 20 MiB each can temporarily use 1,000 MiB before the Host makes its own copy. Large batches may
+hold up the rest of the conversation while they download. The connector renews its claim during long
+downloads and before handing the event to the Host. The owner bot's group feed requests smaller pages if a
+Host response exceeds 2 MiB. If even a single update exceeds that limit, intake stops at its offset and retries.
+Let pending downloads finish before switching the separate bot to a different bot account: the new bot
+may reject the old bot's file IDs, leaving those attachments marked `failed`.
+
+To share an existing article, use the separate bot's [Reposting](#reposting-0150) flow. Allow room for the
+source description in both the preview and the confirmation. For example, a test article with 32,768 ASCII
+characters and 50 photos needed about 37 KB of compact JSON for the source alone. A dense table with 499 rows
+and 20 three-letter cells per row took about 50 KB. Empty and multiline cells require more layout detail:
+499 rows with one empty cell and 19 single letters each took about 114 KB. Compose new articles in Telegram.
 
 ## Outgoing media and typing (0.12.0)
 
@@ -699,10 +740,11 @@ How I decide each event fact:
 - `reply_to_me`: the replied-to message's sender id is this bot's id.
 - `from_bot`: Telegram identifies the sender as a bot. Own bot echoes are ignored.
 - `signal.words`: at least one configured plain string in `words` matches a whole
-  word or phrase in the message text or caption, case-insensitively, with non-word
-  boundaries on each side. Punctuation is literal, never a pattern. The settings
-  form takes one entry per line and stores a list; an empty list reports no word
-  signal. Sender names, chat titles and replied-to text are not searched.
+  word or phrase in the message text, caption or [quotable article text](#telegram-articles-0170),
+  case-insensitively, with non-word boundaries on each side. Punctuation is literal,
+  never a pattern. The settings form takes one entry per line and stores a list;
+  an empty list reports no word signal. Hidden link destinations, sender names,
+  chat titles and replied-to text are not searched.
   Reactions have no message text and report no word signal.
 
 The signal's manifest label is "Words you chose appear (connector setting)";
@@ -970,7 +1012,8 @@ is downloaded or uploaded: a video above the 20 MiB a bot can download still goe
 asked for, uses `copyMessage`/`copyMessages`, which repeat without the "Forwarded from" header: an omitted `caption`
 keeps captions, `""` removes them, other text replaces the caption of one copied media message as plain text
 (`copyMessages` can only keep or remove). A forward takes no caption. One mode never stands in for the other, and a
-refused forward is never tried as a copy.
+refused forward is never tried as a copy. Leave `caption` unset when copying an article: the connector keeps
+the article intact and refuses attempts to replace or remove a caption within it.
 
 **What the bot knows.** For each message the separate bot received or put into a chat itself, its custody file keeps
 the description Telegram last showed it: who posted it there (`sender`), time, words and entities, media (kind, type,
@@ -1020,6 +1063,7 @@ what Telegram delivered. The Host's history gets only what Telegram's answer say
 per new message `message.kind: forward`, its mode and id; from one `forwardMessage` also what it says (`repeated`) and
 whose words they are (`forward_origin`, names only), including contact fields if present in that full answer; for a copy
 its caption action; for several chosen messages `chosen_parts` and `confirmed_parts`, counted and never matched.
+For an article, the full answer's description includes quotable text, entities, structure and media descriptors.
 `text` is "" except a copy's replacement caption,
 the bot's only own words. The chosen messages' recorded descriptions and addresses stay in this custody file. A
 forwarded message is recorded as the bot's own without words, so no reaction excerpt quotes another's words as the

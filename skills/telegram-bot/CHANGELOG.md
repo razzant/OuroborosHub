@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.17.0 — 2026-12-21
+
+- Read incoming Telegram articles (`rich_message`) as plain, quotable text alongside compact structural facts.
+  Replies use the same text, and rich quotes fill an empty quote field. Link destinations stay in separate
+  entities with UTF-16 offsets. Word matching uses the quotable text, including formula source, and mentions
+  follow Telegram's own mention facts.
+- Stage embedded media, including files inside collages and slideshows, in article order. The 0.16.0 sender filter
+  applies before downloads; replied-to media stays as metadata. See [Telegram articles](SKILL.md#telegram-articles-0170)
+  for the extraction limits. Renew the inbox claim during long batches and before Host submission.
+- Accept standalone `getUpdates` pages up to Telegram's 4 MiB budget so a batch of long articles can reach
+  the inbox. The response limits for individual calls stay the same.
+- The separate bot can repost a known article through Telegram. Full forward responses describe the article;
+  copies keep it as-is, with no caption override.
+
+Rich-message support started with [@suprasteen's PR #410](https://github.com/razzant/OuroborosHub/pull/410).
+
 ## 0.16.0
 
 - An optional [sender allowlist](SKILL.md#sender-filter-0160) admits only listed individual users in private
