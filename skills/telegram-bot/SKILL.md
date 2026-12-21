@@ -229,7 +229,9 @@ of formulas: `alpha` matches `\alpha` even if the client displays α. A `mention
 mention of the bot. Changing the target of a mention changes the repost revision even if its label
 stays the same. Compact `message.non_text` entries describe tables, checkbox states, maps (`map`), buttons
 and other structure, and flag incomplete extraction. Button rows, list labels and dividers are outside the
-quotable text. Thinking blocks are skipped.
+quotable text. Thinking blocks are skipped. Inline styling such as strikethrough is flattened. If only the
+styling changes within the same edit timestamp, the repost preview may look unchanged and a queued repost
+can still go through. Check the original in Telegram when the styling matters.
 
 Embedded photos, videos, animations, audio, voice messages and documents are queued in article order,
 including inside collages and slideshows, under the usual attachment rules. Media from replied-to or
@@ -240,6 +242,8 @@ of up to 20 MiB each can temporarily use 1,000 MiB before the Host makes its own
 hold up the rest of the conversation while they download. The connector renews its claim during long
 downloads and before handing the event to the Host. The owner bot's group feed requests smaller pages if a
 Host response exceeds 2 MiB. If even a single update exceeds that limit, intake stops at its offset and retries.
+Let pending downloads finish before switching the separate bot to a different bot account: the new bot
+may reject the old bot's file IDs, leaving those attachments marked `failed`.
 
 To share an existing article, use the separate bot's [Reposting](#reposting-0150) flow. Allow room for the
 source description in both the preview and the confirmation. For example, a test article with 32,768 ASCII

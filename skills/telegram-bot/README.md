@@ -28,8 +28,8 @@ before rolling back to a version earlier than 0.16.0: those versions do not enfo
 
 Send a Telegram article to a connected chat and Ouroboros can read its text and stage its embedded media,
 such as the photos in a recipe. When you quote a passage in a reply, Ouroboros sees the quote too.
-**Words to notice** checks the text readers see, so a word found only in a link's destination doesn't count
-as a match. See [Telegram articles](SKILL.md#telegram-articles-0170) for file handling and limits.
+**Words to notice** checks the article's quotable text, including formula source and link labels. A word found
+only in a link's destination doesn't count. See [Telegram articles](SKILL.md#telegram-articles-0170) for limits.
 
 The separate bot can repost messages it knows (it received them, or sent them itself) with Telegram's own
 forward, files above a bot's 20 MiB download limit included, or copy them when asked: see
