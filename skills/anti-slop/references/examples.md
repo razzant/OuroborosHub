@@ -80,6 +80,18 @@ After: 'The export failed because the disk was full. We freed space, and the ret
 
 Use 'because' only if the brief establishes that cause; if these are merely four observations, preserve the uncertainty rather than infer causality from sequence.
 
+## Mirrored pair: say what happens
+
+Fact sheet: the team rebuilt a search index with a new tokenizer and did not change the documents. A query for 'email' now also finds 'e-mail' because the new tokenizer treats them as one word.
+
+Before: 'Same documents, new index. Old query, new matches.'
+
+After: 'We rebuilt the search index with a new tokenizer, leaving the documents unchanged. It treats "email" and "e-mail" as one word, so a query for "email" now finds both.'
+
+The pair never says what was done or why the matches changed. If the fact sheet gave no reason for the new matches, report the two changes without linking them. A flourish that adds nothing, such as 'New index, fresh start' after the rebuild has been described, can simply go.
+
+No change: 'Same price, twice the storage: 200 GB instead of 100 GB.' The form is mirrored, but the reader can see what stayed and what changed.
+
 ## Citation alignment: existence is not support
 
 Input fact sheet: 'Paper A reports a vocabulary shift in a corpus of abstracts. It cannot identify individual AI-written abstracts.' Draft: 'Paper A proves this paragraph was written by AI.'

@@ -3,7 +3,7 @@
     "writing"
   ],
   "description": "Evidence-informed writing prompt and checklist for substantive, calibrated prose that preserves voice and fits the reader, genre, and requested language.",
-  "digest": "c22d40aeb5ea6232370242584ca48a8ac069161f8b5bbed6a3f9a99d184b710b",
+  "digest": "e240b64bfad1efb94eace16bdfbe0411d0b106b153817b50cbdc28da00446ac8",
   "mark": "",
   "name": "anti-slop",
   "needs": "",
@@ -16,7 +16,7 @@
   },
   "title": "Better writing",
   "type": "instruction",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "when_to_use": "Drafting or revising human-facing prose, including scientific or technical writing, documentation, posts, slides, speeches, and correspondence; or when asked to audit writing for slop.",
   "withdrawn": null
 }
