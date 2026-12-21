@@ -11,8 +11,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import ops
 from model import (CALDAV_PROVIDERS, DAV_REPLACED, PROVIDER_GOOGLE, PROVIDER_LOCAL, TOOL_RESULT_LIMIT, caldav_partstat,
-                   calendar_time, effective_response, event_field_value, event_time_kind, get_tz, has_recurrence, held_series, iso_utc, json_dumps, now_utc,
-                   recurrence_time_delta, shift_recurrence_time, shifted_rrule)
+                   calendar_time, effective_response, event_field_value, event_time_kind, get_tz, has_recurrence, held_series, instance_slot, iso_utc,
+                   json_dumps, now_utc, native_instance, recurrence_time_delta, shift_recurrence_time, shifted_rrule)
 from store import Store
 
 FRESH_FOR = timedelta(minutes=10)
@@ -298,6 +298,101 @@ def _bound_delta(view, cal, row, clock):
         raise
 
 
+def _retired_instances(view, series_id, slots):
+    """Google instance IDs of this series' copies at these slots that the sync retired."""
+    with view._conn() as conn:
+        rows = conn.execute("SELECT DISTINCT external_id FROM events WHERE master_id=? AND deleted_at IS NOT NULL"
+                            " AND external_id!='' AND recurrence_id IN (" + ','.join('?' for _ in slots) + ")",
+                            (series_id, *slots)).fetchall()
+    return [row[0] for row in rows]
+
+
+def _shown_elsewhere(view, calendar_id, external_ids, away):
+    """How another stored copy of these Google instances shows the date, now that Google's split moved it away from
+    ``away`` (google_split retired that copy): 'unsettled' while the owner's work on such a copy is not confirmed (a
+    pending cancellation included, and a deletion or truncation of its series, which hides the copy before Google
+    confirms it), 'live', 'cancelled', or '' without such evidence. Retirement alone does not prove cancellation."""
+    rows, closing, deleted = [], [], False
+    with view._conn() as conn:
+        for external_id in filter(None, external_ids):
+            rows.extend(dict(row) for row in conn.execute(
+                "SELECT e.* FROM events e LEFT JOIN events m ON m.id=e.master_id WHERE e.calendar_id=? AND e.external_id=?"
+                " AND e.recurrence_id!='' AND e.deleted_at IS NULL AND e.id!=? AND e.master_id!=? AND e.kept_master!=?"
+                " AND (e.master_id='' OR (m.id IS NOT NULL AND m.deleted_at IS NULL))",
+                (calendar_id, external_id, away, away, away)))
+            # A following-delete stages an update on the master, not a delete. _truncate_series uses the same
+            # canonical slot comparison. A change after this slot cannot be what hid this exception.
+            masters = conn.execute(
+                "SELECT DISTINCT m.*, EXISTS (SELECT 1 FROM intents i WHERE i.event_id=m.id AND i.scope='following'"
+                " AND i.state NOT IN ('done','resolved') AND json_extract(i.payload_json,'$.truncate_before')<=e.recurrence_id) AS cut"
+                " FROM events e JOIN events m ON m.id=e.master_id WHERE e.calendar_id=? AND e.external_id=?"
+                " AND e.recurrence_id!='' AND e.deleted_at IS NOT NULL AND e.id!=? AND m.id!=? AND m.deleted_at IS NULL",
+                (calendar_id, external_id, away, away)).fetchall()
+            closing.extend(dict(m) for m in masters if m['cut'] or Store._series_closed(conn, m['id']))
+            # A whole-series delete hides its dates before the send and removes the master on ACK.
+            # Its last intent must show this very instance among the dates it took away.
+            if not deleted:
+                deleted = conn.execute("""
+                    SELECT 1 FROM events e JOIN intents i ON i.rowid=(
+                        SELECT max(rowid) FROM intents WHERE event_id=e.master_id AND state!='resolved')
+                    JOIN json_each(i.payload_json, '$.restore_rows') AS prior ON json_extract(prior.value, '$.id')=e.id
+                        AND json_extract(prior.value, '$.external_id')=e.external_id
+                        AND json_extract(prior.value, '$.recurrence_id')=e.recurrence_id
+                    WHERE e.calendar_id=? AND e.external_id=? AND e.recurrence_id!='' AND e.deleted_at IS NOT NULL
+                      AND e.id!=? AND e.master_id!=? AND e.kept_master!=? AND i.calendar_id=e.calendar_id
+                      AND i.kind='delete' AND i.scope='all' AND i.state='done'
+                      AND NOT EXISTS (SELECT 1 FROM events m WHERE m.id=e.master_id)
+                    LIMIT 1
+                """, (calendar_id, external_id, away, away, away)).fetchone() is not None
+    if view.unsettled_work_events([*rows, *closing]):
+        return 'unsettled'
+    statuses = {row['status'] for row in rows}
+    return 'live' if statuses - {'cancelled'} else 'cancelled' if statuses or deleted else ''
+
+
+def _rebind_if_shown(shown, text):
+    """The selected date stands elsewhere now: bind it there (``text``), or wait while the owner's work there settles."""
+    if shown == 'unsettled':
+        raise Unavailable('This date is being settled under another record; try again after the next sync')
+    if shown == 'live':
+        raise RebindRequired(text)
+
+
+def _ambiguous(view, row, zone, selected=()):
+    """Google names another stored series for this date than the one it stands in, and that series holds a copy of
+    the same instance: until the sync settles which copy is the meeting, this one cannot be confirmed as the date. The
+    same holds when that series is ``selected`` too and still generates the date itself, with no stored row in its slot:
+    the selection would hold the meeting under both series. Google's IDs and slots decide, never time or title."""
+    eid, home = row.get('external_id') or '', row.get('master_id') or row.get('kept_master') or ''
+    parent = native_instance(row)[0] if eid and row.get('recurrence_id') else ''
+    if not parent:
+        return False
+    with view._conn() as conn:
+        named = conn.execute("SELECT * FROM events WHERE calendar_id=? AND external_id=? AND master_id='' AND recurrence_id=''"
+                             " AND deleted_at IS NULL", (row['calendar_id'], parent)).fetchone()
+        if named is None or named['id'] == home:
+            return False
+        named = dict(named)
+        copies = [dict(copy) for copy in conn.execute(
+            "SELECT * FROM events WHERE calendar_id=? AND external_id=? AND recurrence_id!='' AND deleted_at IS NULL"
+            " AND id!=?", (row['calendar_id'], eid, row['id']))]
+        if any(named['id'] in (copy['master_id'], copy['kept_master']) for copy in copies):
+            # Even when the former and native addresses are cancelled, a third copy can still hold the meeting.
+            if row['status'] != 'cancelled' or any(copy['status'] != 'cancelled' for copy in copies):
+                return True
+            homes = view.live_series(copy['master_id'] or copy['kept_master'] for copy in copies)
+            return view.unsettled_work_events([named, *copies, *homes])
+        if named['id'] not in selected or not has_recurrence(named):
+            return False
+        slot = instance_slot(row, named)
+        if not slot or slot in ops.excluded_slots(named) or conn.execute(
+                "SELECT 1 FROM events WHERE calendar_id=? AND recurrence_id=? AND deleted_at IS NULL"
+                " AND (master_id=? OR (master_id='' AND kept_master=?)) LIMIT 1",
+                (row['calendar_id'], slot, named['id'], named['id'])).fetchone() is not None:
+            return False
+    return _generated_slot(named, slot, zone)
+
+
 def _google_waiting(view, cal, row, slot, current, left, right, delta):
     if cal['provider'] != PROVIDER_GOOGLE:
         return {}
@@ -323,6 +418,7 @@ def _project(view, selected, timing, now, *, key='', preview=False):
     windows, has_future = {}, False
     checks, valid_until = {}, now + FRESH_FOR
     external_starts = []
+    series = {row['id'] for row, _, _ in selected if row is not None}   # what the selection holds (_ambiguous)
     for row, slot, clock in selected:
         if row is None:
             continue  # a settled delete tells us why this exact ID is absent
@@ -338,6 +434,13 @@ def _project(view, selected, timing, now, *, key='', preview=False):
                 current = _translated_slot(clock, row, slot, delta)
                 if any(ops.kept_slot(date, row) in (slot, current) for date in view.dates_left_by_series(row)):
                     raise RebindRequired('This date survives outside its series; preview and bind its own event')
+                # The series left with its copy of the date, while another series still holds that meeting.
+                _rebind_if_shown(_shown_elsewhere(view, cid, _retired_instances(view, row['id'], (slot, current)), row['id']),
+                                 'This date now stands under another series; preview and bind it again')
+            elif (not slot and row['deleted_at'] and cal['provider'] == PROVIDER_GOOGLE and row['recurrence_id']
+                  and not any(i['kind'] == 'delete' for i in view.intents_for_event(row['id']))):
+                _rebind_if_shown(_shown_elsewhere(view, cid, [row['external_id']], row['id']),
+                                 'This date now stands under another record; preview and bind it again')
             continue
         external = cal['provider'] != PROVIDER_LOCAL
         exact = not clock or bool(slot)
@@ -370,9 +473,18 @@ def _project(view, selected, timing, now, *, key='', preview=False):
                 if relevant:
                     members.append(exc)
             _check_provider_writes(view, cal, members)
+            # Before any key filter, so that a lookup by key meets the same wait.
+            if cal['provider'] == PROVIDER_GOOGLE and any(_ambiguous(view, m, zone, series) for m in members if m is not master):
+                raise Unavailable('This date stands under two series until the sync settles it; try again after the next sync')
         if master and row['recurrence_id'] in ops.excluded_slots(master):
             continue
         by_slot = {exc['recurrence_id']: exc for exc in overrides}
+        if (slot and cal['provider'] == PROVIDER_GOOGLE and current not in by_slot and current not in ops.excluded_slots(row)
+                and not _generated_slot(row, current, zone)):
+            shown = _shown_elsewhere(view, cid, _retired_instances(view, row['id'], (slot, current)), row['id'])
+            _rebind_if_shown(shown, 'This date now stands under another series; preview and bind it again')
+            if shown == 'cancelled':
+                continue   # Google cancelled the date; the series it names keeps it cancelled
         for original, start, event_id, current_slot, all_day, response in _occurrences(
                 row, slot, clock, overrides, left, right, zone, login, external, delta):
             if start is None:

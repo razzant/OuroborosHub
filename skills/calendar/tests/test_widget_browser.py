@@ -720,7 +720,9 @@ class LinksBrowserTests(SkillCase):
         box.get_by_role('button', name='Следовать источнику', exact=True).click()
         box.get_by_role('button', name='Применить').click()
         expect(self.page.locator('.card')).to_have_count(0)
-        self.assertEqual([c['body'] for c in self.sent('event/link')], [{'id': 'cp', 'action': 'follow', 'scope': 'all'}])
+        # a single-date card names the date itself: the server refuses it once a sync made that date part of a series
+        self.assertEqual([c['body'] for c in self.sent('event/link')],
+                         [{'id': 'cp', 'action': 'follow', 'scope': 'all', 'expected_series_id': 'cp'}])
         expect(self.page.locator('.linkissues')).to_have_count(0)   # the list was read again
         expect(self.page.locator('.status', has_text='Personal: queued')).to_be_visible()   # delivery is not claimed as done
 
@@ -802,7 +804,8 @@ class LinksBrowserTests(SkillCase):
         card.get_by_role('button', name='Отвязать').click()
         card.get_by_role('button', name='Применить').click()
         expect(card).to_have_count(0)
-        self.assertEqual(self.sent('event/link')[-1]['body'], {'id': 'cp', 'action': 'detach', 'scope': 'all'})
+        # a single-date card names the date itself for every link action
+        self.assertEqual(self.sent('event/link')[-1]['body'], {'id': 'cp', 'action': 'detach', 'scope': 'all', 'expected_series_id': 'cp'})
 
 
 # The agenda route for Day and Week, answering like routes.agenda_payload: occurrences overlapping the range, service

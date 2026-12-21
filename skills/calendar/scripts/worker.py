@@ -29,9 +29,10 @@ import ops  # noqa: E402
 import links  # noqa: E402
 import reminders as rem  # noqa: E402
 import google_host  # noqa: E402
+import google_split  # noqa: E402
 from host_sign_in import HostSignIn  # noqa: E402
-from model import (PROVIDER_GOOGLE, PROVIDER_LOCAL, CALDAV_PROVIDERS, SCOPE_ALL, SECRET_KEYS, caldav_can_exclude_attendance,  # noqa: E402
-                   caldav_has_mail_addresses, caldav_partstat, civil_in_basis, get_tz, has_recurrence, held_series,
+from model import (AVAIL_BUSY, AVAIL_SOFT, PROVIDER_GOOGLE, PROVIDER_LOCAL, CALDAV_PROVIDERS, SCOPE_ALL, SECRET_KEYS,  # noqa: E402
+                   caldav_can_exclude_attendance, caldav_has_mail_addresses, caldav_partstat, civil_in_basis, get_tz, has_recurrence, held_series,
                    instance_slot, iso_utc, now_utc, own_reminders, parse_stored)
 from providers import Providers, sync_window  # noqa: E402
 from store import Store, require_intent  # noqa: E402
@@ -197,11 +198,14 @@ def reconcile_calendar(store: Store, providers: Providers, adapter, cal: Dict[st
         for row in rows:
             if row.get('master_external_id') and row.get('recurrence_id') and row.get('status') != 'cancelled':
                 received.setdefault(row['master_external_id'], []).append(row)
+    # Copies a past split left in the wrong series heal even when the delta is empty (a full listing shows them).
+    twin_reads = (google_split.exact_reads(store, adapter, cal, basis, {row['external_id'] for row in rows} | cancelled)
+                  if kind == 'google_sync_token' and cursor else {})
     complete_hrefs = getattr(adapter, 'complete_report_hrefs', None)
     addresses = _dav_sync_addresses(store, cal, adapter, rows, basis, complete_hrefs) if cal['provider'] in CALDAV_PROVIDERS else ()
     result = ops._finish_command(store, providers, _stage_feed, 'companion',
                                  cal, rows, basis, awaiting, kind, next_cursor, connection, cancelled, received,
-                                 addresses, complete_hrefs)
+                                 addresses, complete_hrefs, twin_reads=twin_reads)
     if result.get('disconnected'):
         return 0, 0, 0, None, 'disconnected'
     upserts, deleted, propagated = result['upserts'], result['deleted'], result['propagated']
@@ -210,19 +214,27 @@ def reconcile_calendar(store: Store, providers: Providers, adapter, cal: Dict[st
     if result.get('temporal_gaps'):
         adapter.parse_errors = list(getattr(adapter, 'parse_errors', []) or []) + result['temporal_gaps']
     explicit = {r['external_id'] for r in rows} | cancelled
+    delivered = {}   # Google instance ID → this read's last word on it, while that is a live date of some series
+    for row in rows:
+        if row.get('recurrence_id') and row.get('master_external_id') and row.get('external_id'):
+            delivered[row['external_id']] = row
+    delivered = {eid: row for eid, row in delivered.items() if row.get('status') != 'cancelled'}
+    cascade_gaps = []   # what a leaving series could not settle in this read (_stage_absent_cascade)
+    google_read = {'delivered': delivered, 'gaps': cascade_gaps} if kind == 'google_sync_token' else {}
     def confirmed(local):
         nonlocal retry_required, upserts
         keep, absent = received.get(local['external_id'], []), []
         if kind == 'google_sync_token' and has_recurrence(local) and not store.delete_requested(local['id']):
-            keep, absent = _parent_date_observations(adapter, cal, local, basis, keep, explicit)
+            keep, absent = _parent_date_observations(adapter, cal, local, basis, keep, explicit, delivered)
         if local['id'] in basis and (keep or absent) and not store.delete_requested(local['id']):
             result = ops._finish_command(store, providers, _stage_absent_cascade, 'companion', local['id'],
-                                         basis[local['id']], basis, connection, keep, absent)
+                                         basis[local['id']], basis, connection, keep, absent, **google_read)
             count = int(result['status'] == 'ok')
             upserts += result.get('kept', 0)
             retry_required |= result.get('stale', False)
         else:
-            count = _confirmed_deletion(store, providers, local, basis.get(local['id']), basis, connection) if local['id'] in basis else 0
+            count = (_confirmed_deletion(store, providers, local, basis.get(local['id']), basis, connection, **google_read)
+                     if local['id'] in basis else 0)
         if not count:
             retry_required = True
         return count
@@ -232,8 +244,9 @@ def reconcile_calendar(store: Store, providers: Providers, adapter, cal: Dict[st
         # A held instance record settled its cancellation in the feed stage and stays as a hidden record.
         retiring = {r['id'] for r in basis.values() if r['calendar_id'] == cal['id']
                     and r['external_id'] in cancelled and has_recurrence(r)}
+        # A retired copy under such a series is history (google_split): the instance's live record is not the series'.
         handled_with_parent = {r['external_id'] for r in basis.values() if r['calendar_id'] == cal['id']
-                               and (r['master_id'] or r['kept_master']) in retiring}
+                               and not r['deleted_at'] and (r['master_id'] or r['kept_master']) in retiring}
         for ext_id in extra:
             if ext_id in result['instances'] or ext_id in handled_with_parent:
                 continue
@@ -280,7 +293,7 @@ def reconcile_calendar(store: Store, providers: Providers, adapter, cal: Dict[st
         return upserts, deleted, propagated, None, 'disconnected'
     if kind == "google_sync_token":
         # After the read's deletions, a date cancelled in this read can only join as cancelled.
-        gaps = _attach_held_instances(store, cal["id"], connection)
+        gaps = cascade_gaps + _attach_held_instances(store, cal["id"], connection)
         if gaps:
             adapter.parse_errors = list(getattr(adapter, 'parse_errors', []) or []) + gaps
     if retry_required:
@@ -288,8 +301,12 @@ def reconcile_calendar(store: Store, providers: Providers, adapter, cal: Dict[st
     return upserts, deleted, propagated, next_cursor, kind
 
 
-def _parent_date_observations(adapter, calendar, master, basis, received, explicit):
-    """Only days independently received as instances have an identity to check after their parent leaves."""
+def _parent_date_observations(adapter, calendar, master, basis, received, explicit, delivered=None):
+    """Only days independently received as instances have an identity to check after their parent leaves.
+
+    A date that this read (``delivered``: its last live word per instance ID) or an exact lookup still gives live, under
+    this series or another one Google split it into, is kept: it stays one meeting with its ID and its own copies.
+    """
     kept, absent = list(received), []
     live_ids = {r['external_id'] for r in received}
     for event in basis.values():
@@ -300,6 +317,9 @@ def _parent_date_observations(adapter, calendar, master, basis, received, explic
         if not event['kept_master']:
             continue  # an ordinary override is not a separately received date: it retires with its series (2.1.0)
         observed = event
+        if eid not in live_ids and eid in (delivered or {}):
+            kept.append(delivered[eid])   # this read gives it live under the series Google now names
+            continue
         if eid not in explicit:
             try:
                 current = adapter.read_current(calendar, event)
@@ -312,7 +332,7 @@ def _parent_date_observations(adapter, calendar, master, basis, received, explic
                 if current.get('cancelled') or (observed or {}).get('status') == 'cancelled':
                     observed = None
                 elif (not observed or observed.get('external_id') != eid
-                      or observed.get('master_external_id') != master['external_id'] or not observed.get('recurrence_id')):
+                      or not observed.get('master_external_id') or not observed.get('recurrence_id')):
                     raise ops.ProviderError('parse', 'Google did not identify the retained series date')
                 if observed is not None:
                     kept.append(observed)
@@ -322,11 +342,12 @@ def _parent_date_observations(adapter, calendar, master, basis, received, explic
 
 
 def _stage_feed(store, cal, rows, basis, awaiting, kind, next_cursor, connection, cancelled=frozenset(), received=None,
-                attendee_addresses=(), complete_hrefs=None):
+                attendee_addresses=(), complete_hrefs=None, twin_reads=None):
     """Commit accepted source snapshots and their copy intents together, with no network.
 
     A failure anywhere before commit retains the old source ETag, so the next
     fetch can replay the observation. After commit, durable intents own delivery.
+    ``twin_reads``: exact Google reads (google_split.exact_reads) of instances this feed does not carry.
     """
     if not store.connection_is_current(connection):
         return {'disconnected': True, 'assignments': []}
@@ -496,7 +517,10 @@ def _stage_feed(store, cal, rows, basis, awaiting, kind, next_cursor, connection
             _readdress_kept_dates(store, existing, row, received or {}, copy_commands, basis)
     instances = set()   # Google instance IDs handled without the root-deletion path
     sparse = []
+    seen = None   # one Google instance ID, one stored meeting (google_split)
     if kind == 'google_sync_token':
+        seen = google_split.Read(cal, rows, basis, protected_masters, cancelled, temporal_gaps,
+                                 apply_held=_stage_held_instance, copy_commands=copy_commands)
         unresolved = cancelled - {r['external_id'] for r in rows}
         for previous in store.overrides_by_external(cal['id'], unresolved):
             parent = store.get_event(previous['master_id'])
@@ -512,13 +536,18 @@ def _stage_feed(store, cal, rows, basis, awaiting, kind, next_cursor, connection
             # An instance that already has its own record keeps it; the record joins the series below.
             series = row.get("master_external_id") or ""
             master = store.find_by_external(cal["id"], external_id=series) if series else None
-            held = store.find_by_external(cal["id"], external_id=row["external_id"])
+            settled = True if row.get('_addressed_cancellation') else google_split.rebind(store, row, master, seen)
+            if settled is False:
+                continue
+            # A successful join must project the final hour once, even when the only change was the parent.
+            held = settled if isinstance(settled, dict) else store.find_by_external(cal["id"], external_id=row["external_id"])
             live = master is not None and not master.get("deleted_at")
             if live and series in cancelled:
                 continue   # the retiring series' transaction owns the fate of all its observed dates
             if held is not None or not live:
                 instances.add(row["external_id"])
-                outcome = _stage_held_instance(store, cal, row, held, basis, copy_commands)
+                outcome = _stage_held_instance(store, cal, row, held, basis, copy_commands,
+                                               joined=live and isinstance(settled, dict))
                 if outcome == "protected":
                     next_cursor = ''
                 elif outcome == "changed":
@@ -612,12 +641,7 @@ def _stage_feed(store, cal, rows, basis, awaiting, kind, next_cursor, connection
                     next_cursor = ''
         upserts += 1
         if changed and materially:   # a mere resource etag bump (any PUT of the series) is not a change of this occurrence
-            master_row = store.get_event(master_id)
-            if master_row and master_row.get('link_group_id') and not links.source_is(store, master_row):
-                store.update_event(master_id, {'link_state': links.DIVERGED})
-                child = next((event for event in store.exceptions_for(master_id) if event['recurrence_id'] == row['recurrence_id']), None)
-                if child:
-                    store.update_event(child['id'], {'link_state': links.DIVERGED})
+            master_row = links.diverge_date(store, master_id, row['recurrence_id'])
             if master_row and master_row.get("link_group_id") and links.source_is(store, master_row):
                 key = row["recurrence_id"]
                 for sib in links.followers(store, master_row):
@@ -628,6 +652,15 @@ def _stage_feed(store, cal, rows, basis, awaiting, kind, next_cursor, connection
                         for field in ('rrule', 'rdates', 'exdates'):
                             projected.pop(field, None)
                         copy_commands.setdefault(sib['id'], []).append(('update', f"{sib['id']}@{key}", projected, 'this'))
+    if seen is not None:
+        # One instance ID, one stored meeting: copies a split left with an older series settle.
+        google_split.settle(store, rows, twin_reads, seen)
+        if rows or twin_reads:
+            # An orphan's native address (or its destination series) may have arrived in this feed.
+            # Source commands see it through waiting_instances as soon as we commit, before attachment.
+            loose = (r for r in store.held_instances(cal['id']) if not r['kept_master'])
+            for record, destination, _ in ops.held_with_series(store, loose):
+                _diverge_orphan_destination(store, record, destination)
     for master_id, uid in refreshed.items():
         # A CalDAV series is one resource read whole: an override VEVENT the server no longer holds (its date
         # cancelled by EXDATE, or the move undone) is not a local exception any more. Our own unsent writes stay.
@@ -723,7 +756,7 @@ def _kept_dates_in_series(store, master_id):
     return [e for e in store.exceptions_for(master_id) if e['kept_master'] == master_id] + store.kept_dates([master_id])
 
 
-def _stage_held_instance(store, cal, row, held, basis, copy_commands):
+def _stage_held_instance(store, cal, row, held, basis, copy_commands, *, joined=False):
     """Keep one Google instance whose series this calendar does not hold (or not yet joined) as its own record.
 
     No other date of the series is generated for it. A cancellation keeps the record hidden with its content, so a
@@ -751,6 +784,8 @@ def _stage_held_instance(store, cal, row, held, basis, copy_commands):
     row = civil_in_basis(row, held)
     if held.get("kept_master"):
         row = {k: v for k, v in row.items() if k != "recurrence_id"}   # bound: the slot it holds in its series is local
+    # A join can change the record that owns the slot without a new version for the series' followers.
+    slot_current = held.get('_same_slot_version', False)
     if cancelled:
         if held.get("status") == "cancelled" and held.get("etag") == row.get("etag"):
             return "same"
@@ -760,13 +795,15 @@ def _stage_held_instance(store, cal, row, held, basis, copy_commands):
     elif held.get("etag") == row["etag"] and held.get("sync_state") == "synced":
         fields = {k: row[k] for k in ("status", "raw_payload") if row.get(k) and row[k] != held.get(k)}
         if not fields:
+            if joined and not slot_current:
+                _queue_kept_slot(store, held, ops.kept_series_of(store, held), held, copy_commands, False)
             return "same"
     else:
         fields = {k: row[k] for k in ("title", "description", "location", "start_utc", "end_utc", "tz", "time_kind", "all_day", "recurrence_id",
                                       "status", "organizer", "attendees_json", "my_response", "etag", "raw_payload") if k in row}
         if held.get("origin") == "external":
             fields["reminders_json"] = _imported_reminders(held, row["reminders_json"], cal["provider"], bool((store.get_setting(rem.MODE_KEY) or {}).get(cal["id"])))
-            fields["availability"] = row.get("availability") or held.get("availability")
+            fields["availability"] = _google_instance_availability(held.get("availability"), row.get("availability"))
         fields["sync_state"] = "synced"
     released, commands = _split_slot_release(store, held) if cancelled and not held.get('master_id') else (False, ())
     if released:
@@ -787,9 +824,16 @@ def _stage_held_instance(store, cal, row, held, basis, copy_commands):
             links.observe_projection(store, held, row)
             if not held.get('deleted_at'):
                 _queue_source_delta(store, held, row, copy_commands)
-    if meaningful:   # an ETag-only or native-only observation re-sends nothing to the series' copies
+    if not slot_current and meaningful and current.get('master_id'):
+        links.diverge_date(store, current['master_id'], current['recurrence_id'])   # as an ordinary changed date
+    if not slot_current and (meaningful or joined):   # an unchanged record may be new to this series' copies
         _queue_kept_slot(store, current, ops.kept_series_of(store, current), current, copy_commands, cancelled)
     return "changed"
+
+
+def _google_instance_availability(previous, observed):
+    # Both busy and soft are opaque in Google; an observed free hour remains authoritative.
+    return previous if previous == AVAIL_SOFT and observed == AVAIL_BUSY else observed or previous
 
 
 def _split_slot_release(store, date):
@@ -835,19 +879,27 @@ def _keep_orphaned_instances(store, cal, master, rows, basis, copy_commands):
     """
     kept, stale = [], False
     for row in rows:
-        with store._conn() as c:
-            active = store.find_by_external(cal['id'], external_id=row['external_id'])
-            if active and not active.get('deleted_at'):
-                outcome = _stage_held_instance(store, cal, row, active, basis, copy_commands)
-                stale |= outcome == 'protected'
-                active = store.get_event(active['id'])
-                kept.append((active, ops.kept_slot(active, master)))
-                continue
-            retired = c.execute("SELECT * FROM events WHERE master_id=? AND external_id=? ORDER BY deleted_at DESC LIMIT 1",
-                                (master["id"], row["external_id"])).fetchone()
+        live = google_split._instance_copies(store, cal['id'], row['external_id'])
+        active = (next((copy for copy in live if not copy['master_id']), None)
+                  or store.find_by_external(cal['id'], external_id=row['external_id']))
+        if active and not active.get('deleted_at'):
+            slot = ops.kept_slot(active, master)
+            outcome = _stage_held_instance(store, cal, row, active, basis, copy_commands)
+            stale |= outcome == 'protected'
+            if outcome != 'protected' and active.get('kept_master') == master['id']:
+                google_split.remember_slot(store, active, master['id'])
+                if (row.get('master_external_id') or '') != master['external_id']:
+                    # Google split the series: the date is another series' now and joins it by that series' ID.
+                    store.update_event(active['id'], {'kept_master': '', 'recurrence_id': row['recurrence_id']})
+            active = store.get_event(active['id'])
+            kept.append((active, slot))
+            continue
+        if any(google_split._received_copy(copy) for copy in live):
+            continue   # this read already gave the date's own record its place in the series Google names
+        retired, last = _retired_date(store, master, row['external_id'], basis)
         payload = {k: v for k, v in row.items() if k != "master_external_id"}
         before = basis.get(retired["id"]) if retired else None
-        if retired is not None and store.owner_cancelled_received_date(retired['id']):
+        if last is not None and store.owner_cancelled_received_date(last['id']):
             continue
         if retired is not None and retired['etag'] != row['etag'] and (
                 before is None or any(retired[k] != before.get(k) for k in _KEPT_CONTENT)):
@@ -858,11 +910,14 @@ def _keep_orphaned_instances(store, cal, master, rows, basis, copy_commands):
             mode = bool((store.get_setting(rem.MODE_KEY) or {}).get(cal['id']))
             payload['reminders_json'] = _imported_reminders(previous, row['reminders_json'], cal['provider'], mode)
             payload['visibility'] = previous['visibility']
-            payload['availability'] = row.get('availability') or previous['availability']
+            payload['availability'] = (_google_instance_availability((before or {}).get('availability'), row.get('availability'))
+                                       or master['availability'])
         if before and before['kept_master'] == master['id'] and not active:
             # This date already has an owner-facing address. Keep it across the retirement of its series.
             store.update_event(before['id'], {**payload, 'master_id': '', 'kept_master': '', 'link_group_id': '',
                                              'is_primary': True, 'link_state': links.FOLLOWING, 'deleted_at': None})
+            # This GET can still name the leaving series; keep its slot for a later observation that names a new one.
+            google_split.remember_slot(store, before, master['id'])
             saved = store.get_event(before['id'])
         else:
             saved = store.insert_provider_instance(payload)
@@ -875,8 +930,31 @@ def _keep_orphaned_instances(store, cal, master, rows, basis, copy_commands):
     return kept, stale
 
 
-def _keep_existing_followers(view, siblings, kept):
-    """Keep only copies on destinations that actually carried this date before the series left."""
+def _retired_date(store, master, external_id, basis):
+    """(the copy of this date under ``master`` that the series' retirement just retired, the newest retired copy the
+    read began with, for the owner's cancellation).
+
+    That copy was live when the read began, or this pass wrote it with a version (an owner edit Google accepted). The
+    address google_split.remember_slot leaves when a date moves on is neither: it holds no content or settings of the
+    date, and taken for it, it would revive as an empty meeting beside the moved one."""
+    with store._conn() as c:
+        history = [dict(r) for r in c.execute("SELECT * FROM events WHERE master_id=? AND external_id=? AND deleted_at IS NOT NULL"
+                                               " ORDER BY deleted_at DESC, rowid DESC", (master['id'], external_id))]
+    known = [r for r in history if r['id'] in basis]
+    current = [r for r in history if (not basis[r['id']]['deleted_at'] if r['id'] in basis else bool(r['etag']))]
+    # The received record keeps the date's address and copies; a twin override beside it does not.
+    retired = next((r for r in current if r['kept_master'] == master['id']), current[0] if current else None)
+    return retired, retired or (known[0] if known else None)
+
+
+def _keep_existing_followers(view, siblings, kept, master=None, gaps=None):
+    """Keep only copies on destinations that actually carried this date before the series left.
+
+    A date that stands in another live series now (Google split it off) is that series' date, so its copies follow
+    google_split's rule for them: its own copy replaces the leaving series' one only in a local calendar of Calendar,
+    and not where that series' source copy is, since the series' copy there stops showing the date
+    (ops._withdraw_series_slot). Another account's calendar or that source keeps what it has, with a gap; nothing is
+    sent from here."""
     assignments, predecessors = [], {}
     if not kept or not siblings:
         return assignments, predecessors
@@ -894,11 +972,48 @@ def _keep_existing_followers(view, siblings, kept):
                 carried_here.append(member['calendar_id'])
         if not set(carried_here) - own:
             continue
+        series = ops.kept_series_of(view, date)
+        if master is not None and series is not None and series['id'] != master['id']:
+            carried_here = _local_destinations(view, date, series, master, sorted(set(carried_here) - own), gaps)
+            if not carried_here:
+                continue
         result = ops._stage_reassign_event(view, date, [date['calendar_id'], *sorted(own), *carried_here], scope='this')
         for assignment in result.get('added', []):
             predecessors.setdefault(assignment['calendar_id'], []).extend(assignment.get('_intent_ids', []))
             assignments.append(assignment)
     return assignments, predecessors
+
+
+def _local_destinations(view, date, series, master, calendars, gaps):
+    """Of ``calendars``, where copies of ``master`` carried the date, those where it gets its own copy now that it stands
+    in ``series``: a local calendar of Calendar that does not hold that series' source copy."""
+    source = links.source(view, series)
+    reach = []
+    for cid in calendars:
+        if (view.get_calendar(cid) or {}).get('provider') == PROVIDER_LOCAL and (source is None or source['calendar_id'] != cid):
+            reach.append(cid)
+        elif gaps is not None:
+            gaps.append(f"Google instance {date['external_id']}: record {date['id']} stands in series {series['id']} now;"
+                        f" calendar {cid} carried it with a copy of series {master['id']}, which leaves. Nothing is sent from here.")
+    return reach
+
+
+def _diverge_orphan_destination(view, record, master):
+    """A live date from another retired series is a new provider date here, even if it cannot attach yet."""
+    if (master is None or master['calendar_id'] != record['calendar_id'] or not master['link_group_id']
+            or master['link_state'] != links.FOLLOWING or record['kept_master'] or not record['external_id']
+            or ops._withdrawn(record)):
+        return
+    # The leaving series keeps a retired slot (remember_slot), including when its date's new series arrives later.
+    with view._conn() as c:
+        prior = c.execute("SELECT 1 FROM events e JOIN events m ON m.id=e.master_id"
+                          " WHERE e.calendar_id=? AND e.external_id=? AND e.recurrence_id!='' AND e.deleted_at IS NOT NULL"
+                          " AND m.calendar_id=e.calendar_id AND m.deleted_at IS NOT NULL"
+                          " AND m.external_id NOT IN ('', ?) LIMIT 1",
+                          (record['calendar_id'], record['external_id'], master['external_id'])).fetchone()
+    if prior:
+        # There is no attached child to mark yet. It inherits the series state on attach; a waiting record keeps its links.
+        links.diverge_date(view, master['id'], '')
 
 
 def _attach_held_instances(store, calendar_id, connection=None):
@@ -907,7 +1022,8 @@ def _attach_held_instances(store, calendar_id, connection=None):
     Only the exact recurringEventId selects the series the first time; the record then stays bound to it
     (``kept_master``). The record becomes that series' override in place, and a notice already delivered for it
     stays delivered under its new series key. One that cannot join (removed, its own copies, unsettled owner work)
-    is bound with its slot and waits; the series reads that slot as the record's (ops.waiting_instances).
+    is bound with its slot and waits; the series reads that slot as the record's (ops.waiting_instances). One the
+    owner's open card holds stays as the card shows it until the card closes.
     """
     gaps = []
     candidates = store.held_instances(calendar_id, include_removed='unbound')
@@ -918,6 +1034,10 @@ def _attach_held_instances(store, calendar_id, connection=None):
             record = view.get_event(candidate['id'])
             master = ops.kept_series_of(view, record) if record and not record.get('master_id') else None
             if master is None or master['calendar_id'] != calendar_id:
+                continue
+            _diverge_orphan_destination(view, record, master)
+            if google_split._drafted(view, record):   # a save of that card must not reach the whole series
+                gaps.append(f"Google instance {record['id']} holds the owner's open card; it joins series {master['id']} once the card is closed.")
                 continue
             slot = {**civil_in_basis(record, master), 'recurrence_id': ops.kept_slot(record, master)}
             reason = view.attach_instance(record['id'], master['id'], fields=slot)
@@ -1061,11 +1181,13 @@ def _bind_source_intents(store, assignments, connection):
                 c.execute('UPDATE intents SET payload_json=? WHERE id=?', (json.dumps(payload), iid))
 
 
-def _confirmed_deletion(store: Store, providers: Providers, local: Dict[str, Any], observed=None, basis=None, connection=None) -> int:
+def _confirmed_deletion(store: Store, providers: Providers, local: Dict[str, Any], observed=None, basis=None, connection=None,
+                        *, delivered=None, gaps=None) -> int:
     """The provider answered that this resource is gone; apply it only if no accepted owner write says otherwise *now*.
 
     ``local`` is the caller's earlier snapshot: it names the row and the identity the answer was about, nothing more.
-    The provider call already happened outside SQLite; every protection check is repeated inside the write transaction."""
+    The provider call already happened outside SQLite; every protection check is repeated inside the write transaction.
+    ``delivered`` and ``gaps``: the Google read's live instances and its gap list (_stage_absent_cascade)."""
     connection = connection or store.calendar_connection(local['calendar_id'])
     if not store.connection_is_current(connection):
         return 0
@@ -1075,16 +1197,56 @@ def _confirmed_deletion(store: Store, providers: Providers, local: Dict[str, Any
         return int(store.confirm_pending_delete(local["id"], observed))
     observed = observed if observed is not None else local
     basis = basis if basis is not None else store.sync_basis(local['calendar_id'])
-    staged = ops._finish_command(store, providers, _stage_absent_cascade, "companion", local["id"], observed, basis, connection)
+    staged = ops._finish_command(store, providers, _stage_absent_cascade, "companion", local["id"], observed, basis, connection,
+                                 delivered=delivered, gaps=gaps)
     return int(staged.get("status") == "ok")
 
 
-def _stage_absent_cascade(view, event_id: str, observed: Dict[str, Any], basis, connection=None, still_received=(), absent_dates=()) -> Dict[str, Any]:
-    """Runs inside ops._finish_command's write transaction: the guard and the linked-copy cascade commit together or not at all."""
+def _dates_outliving(view, series, delivered):
+    """Gaps for dates of a leaving Google series whose stored copy must outlive this read; [] when it may retire now.
+
+    Such a date lives on: this read gives it live under another series, or a copy of it stands outside this series.
+    Its copy here would retire with the series, so the series waits for a later read while the owner's open card holds
+    that copy, or while the other series has not accepted a replacement (for example, an incomplete observation or a
+    slot occupied by a different event). A received record normally keeps its own ID in _keep_orphaned_instances;
+    only a draft plus a competing copy that will survive the cascade can hold its series here."""
+    gaps = []
+    for date in view.exceptions_for(series['id']):
+        eid = date.get('external_id') or ''
+        if not eid:
+            continue
+        received = google_split._received_copy(date)
+        row = delivered.get(eid)
+        moved = not received and row is not None and (row.get('master_external_id') or '') != series['external_id']
+        drafted = google_split._drafted(view, date)
+        if not moved and not drafted:
+            continue
+        others = [c for c in google_split._instance_copies(view, series['calendar_id'], eid)
+                  if c['master_id'] != series['id'] and (received or c['kept_master'] != series['id'])]
+        if drafted and (moved or others):
+            gaps.append(f"Google instance {eid}: copy {date['id']} of series {series['id']} holds the owner's open card;"
+                        " the series leaves once the card is closed.")
+        elif moved and not any(c['status'] != 'cancelled' for c in others):
+            gaps.append(f"Google instance {eid}: the date under {row['master_external_id']} has not been imported;"
+                        f" series {series['id']} keeps its copy {date['id']} until a complete read.")
+    return gaps
+
+
+def _stage_absent_cascade(view, event_id: str, observed: Dict[str, Any], basis, connection=None, still_received=(), absent_dates=(),
+                          *, delivered=None, gaps=None) -> Dict[str, Any]:
+    """Runs inside ops._finish_command's write transaction: the guard and the linked-copy cascade commit together or not at all.
+
+    ``delivered`` (a Google read: instance ID → its last live word) lets a series wait for a later read when its retirement
+    would take a date that lives on (_dates_outliving); ``gaps`` collects what this read could not settle."""
     row = view.get_event(event_id)
     connection = connection or (view.calendar_connection(row['calendar_id']) if row else None)
     if not view.connection_is_current(connection) or view.provider_absence_blocker(event_id, observed):
         return {"status": "protected", "assignments": []}
+    waiting = _dates_outliving(view, row, delivered) if row is not None and delivered is not None else []
+    if waiting:
+        if gaps is not None:
+            gaps.extend(waiting)
+        return {'status': 'protected', 'assignments': []}
     was_source = links.source_is(view, row)
     siblings = links.followers(view, row)
     if any(not _copy_unchanged(view, sibling['id'], basis)
@@ -1107,13 +1269,15 @@ def _stage_absent_cascade(view, event_id: str, observed: Dict[str, Any], basis, 
             assignments.extend(removed['assignments'])
     copy_commands = {}
     kept, stale = _keep_orphaned_instances(view, view.get_calendar(row['calendar_id']), row, still_received, basis, copy_commands) if still_received else ([], False)
+    for date, _ in kept:
+        _diverge_orphan_destination(view, date, ops.kept_series_of(view, date))
     for root, commands in copy_commands.items():
         result = _stage_sync_copy(view, basis, root, commands)
         stale |= result.get('status') != 'ok'
         assignments.extend(result.get('assignments', []))
     if row.get('link_group_id') and not was_source:
         view.update_event(event_id, {'link_state': links.MISSING})
-    kept_copies, replacements = _keep_existing_followers(view, siblings, kept)
+    kept_copies, replacements = _keep_existing_followers(view, siblings, kept, row, gaps)
     assignments.extend(kept_copies)
     for sibling in siblings:
         removed = ops._stage_delete_event(view, sibling['id'], scope=SCOPE_ALL, cascade=False, from_source=True).get('assignments', [])

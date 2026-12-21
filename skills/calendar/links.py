@@ -46,6 +46,18 @@ def changed(previous, incoming, *, provider_observation=False):
                for field in fields if field in incoming)
 
 
+def diverge_date(store, master_id, slot):
+    """A provider date new or changed in a series that follows another calendar: the series and that date no longer
+    follow their source there, so neither rewrites it. Returns the series."""
+    master = store.get_event(master_id)
+    if master and master.get('link_group_id') and not source_is(store, master):
+        store.update_event(master_id, {'link_state': DIVERGED})
+        child = next((event for event in store.exceptions_for(master_id) if event['recurrence_id'] == slot), None)
+        if child:
+            store.update_event(child['id'], {'link_state': DIVERGED})
+    return master
+
+
 def observe_projection(store, previous, incoming):
     """Keep the observed relation separate from its next delivery acknowledgement."""
     if not previous.get('link_group_id') or source_is(store, previous):

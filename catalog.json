@@ -1,7 +1,7 @@
 {
   "description": "Official Ouroboros skills catalog.",
   "name": "OuroborosHub",
-  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/3f927f91d8ca086d28367745e993bc84243bc43a",
+  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/608aa2693050ae5e7323b41698777e88e1a86fec",
   "schema_version": 1,
   "skills": [
     {
@@ -574,8 +574,8 @@
       "files": [
         {
           "path": "SKILL.md",
-          "sha256": "0cb524d0ea68273276a5b721d52782321bc230c88ce6cfb0764e06e960cdb3c1",
-          "size": 84317
+          "sha256": "060b372fa21caffda1b6c62bb9f5940718881111d03af0dd2facc886ca56dba8",
+          "size": 87192
         },
         {
           "path": "accounts.py",
@@ -598,14 +598,19 @@
           "size": 71680
         },
         {
+          "path": "google_split.py",
+          "sha256": "8a27e9b45389e0cdcab7cb1419f18cab8bdd4b6f914ee4d346f68461c0da203d",
+          "size": 63452
+        },
+        {
           "path": "host_sign_in.py",
           "sha256": "4d115ae524a8e8a0ef841dbed974762d57cb3c3e8d8cf638f7ff39904848aef1",
           "size": 7086
         },
         {
           "path": "links.py",
-          "sha256": "bf506b58cd68919756b9928761fbcaa729e5946c8b069c120d8b6b691cde7b8d",
-          "size": 6305
+          "sha256": "370b1a94e9e4d81b1b4291d1a998ba3f80cc0d35b75fec5cbdb952d736c9af69",
+          "size": 6948
         },
         {
           "path": "management.py",
@@ -619,13 +624,13 @@
         },
         {
           "path": "ops.py",
-          "sha256": "f069c3f5ef315801b45923fe67ce01ff2c7c86044244d81a85db53fd5afaa232",
-          "size": 154338
+          "sha256": "eca68cbc057db02c1404f41a4cd3ca456f4930ca330091e45224f983981b0f42",
+          "size": 159213
         },
         {
           "path": "plugin.py",
-          "sha256": "8865d9ecd12ed39928c1a88c86e4ba9d0f8b54ce59b26a9833c409d918e5accb",
-          "size": 20336
+          "sha256": "f62d5def69f86703fe9538e7739e8e480237c6175c77652b3172ab3000ea2931",
+          "size": 21813
         },
         {
           "path": "providers.py",
@@ -634,28 +639,28 @@
         },
         {
           "path": "providers_google.py",
-          "sha256": "2d7182208b61c0b80ae382aa219ea03a8aff150548ec4b2942a950dd1211a271",
-          "size": 58296
+          "sha256": "d6d012edcf9d8a50fe1d3d0803e4e81536ba4efc4128348027c2144e20d65ce9",
+          "size": 58474
         },
         {
           "path": "reminders.py",
-          "sha256": "d9c5529c9d101d8ec6c25f5a92d5ec14c9130f164d5abac3327cfe25d031a641",
-          "size": 27078
+          "sha256": "44a3713f6f8ff38d8fc078eeaf4588161f836fefc09c87d7b7d4a565bfc3d97c",
+          "size": 27138
         },
         {
           "path": "routes.py",
-          "sha256": "c5c85e8893899950922a4c89a79b780dfaed7497f3b77628fcfaa2ac34e9e90d",
-          "size": 21469
+          "sha256": "6697066993a413081315afda57cf98336cd123cddf834b3591827ceec4ce568c",
+          "size": 23404
         },
         {
           "path": "scripts/worker.py",
-          "sha256": "83de9b02fbd0324446e7bedb0fe582c33372540ef5a79938ffe75200bb3b859d",
-          "size": 73324
+          "sha256": "73c3b47c43bd174f7484c1d84efc1fe3118544968ef1ea3d7851f810363cff79",
+          "size": 85112
         },
         {
           "path": "store.py",
-          "sha256": "d2a555c2f6045db2ec1563dcbf4aa68657b564e8763bb0202660947b8ea38995",
-          "size": 104020
+          "sha256": "aba226dec4658c06f310921976325744b9d659ab8d7d6cc0eedd562f8f74033d",
+          "size": 109407
         },
         {
           "path": "tests/conftest.py",
@@ -863,14 +868,39 @@
           "size": 85600
         },
         {
+          "path": "tests/test_google_split_card_binding.py",
+          "sha256": "8c87fe350fc530a8233263690d35633ddd14b5bdb18de053b2d2064951801ac4",
+          "size": 20134
+        },
+        {
+          "path": "tests/test_google_split_orphans.py",
+          "sha256": "a2fb7a20e5c45308f618df4c823f869915aa81a5c6dd17a9df841bff8cd01afc",
+          "size": 23899
+        },
+        {
+          "path": "tests/test_google_split_projection.py",
+          "sha256": "9d6ead1d2c6d0b63029639ff86f43edb1ce3629f3856dd6c328c1e340ea8b13b",
+          "size": 13465
+        },
+        {
+          "path": "tests/test_google_split_tool_binding.py",
+          "sha256": "a762ba27126e74b8cf086f3114ecab05d12560886b1cbf9ff0be675e3e40e391",
+          "size": 18707
+        },
+        {
+          "path": "tests/test_google_split_twins.py",
+          "sha256": "71994b0e79a65294be2afe290ddb0e99a2ceffea9a3713ea4f8616943319a155",
+          "size": 99525
+        },
+        {
           "path": "tests/test_google_vault.py",
           "sha256": "c4b9dec5578ecccf8fe1dc10eedd1852b621209fde3f966fbffef5b62c514eb6",
           "size": 6438
         },
         {
           "path": "tests/test_held_google_instances.py",
-          "sha256": "f5a83e802f7f5557b2ced2c5d78b7839e6b20b98bdb5b992d49bd17db79c17f6",
-          "size": 71225
+          "sha256": "3b344e5a714708e349ecf2ceb88e98940c61443c7be52f0d03d904d85db8b07e",
+          "size": 71632
         },
         {
           "path": "tests/test_host_sign_in.py",
@@ -954,8 +984,8 @@
         },
         {
           "path": "tests/test_widget_browser.py",
-          "sha256": "99f751a1d6a8972bf0e3115625176a8cd5bc46d03ac6e1c521d8beb7f344e797",
-          "size": 66421
+          "sha256": "093522d5c84860dc457ddce4020a2d112075e730b17e0450b8be126edb3d8006",
+          "size": 66693
         },
         {
           "path": "tests/test_widget_state_browser.py",
@@ -979,18 +1009,18 @@
         },
         {
           "path": "tests/test_work_source.py",
-          "sha256": "606ecff096aebd47d06dba11ece56536f14a9e47a4554179261220898316d4f7",
+          "sha256": "c0ebb247269043db80dcdf83cb6877c6ed208b386a3e416724b7bd26d3460ee7",
           "size": 108936
         },
         {
           "path": "tools.py",
-          "sha256": "01f803a8a26a167c0caa8ec83ce3fd8ae0fc6df2b974467b6b481304888f77aa",
-          "size": 64201
+          "sha256": "71c4684809369456692c9e0a1e008396be5a2bd5d5fc02c4c38fd087b705dcd7",
+          "size": 68501
         },
         {
           "path": "widget.js",
-          "sha256": "8571a7b4aa1e1c0e04cfe7fcc5273dab745b7af8dd3e06f70375b7b8f89eed9d",
-          "size": 116516
+          "sha256": "7b113f0f507d52b3d3be43f57bb7d42876dc3d40c74800bcc536921866a8a2e8",
+          "size": 117525
         },
         {
           "path": "work_google.py",
@@ -1004,8 +1034,8 @@
         },
         {
           "path": "work_source.py",
-          "sha256": "74a1314220b44cdc40f5a1b648adde4fa003170c6173074dea662d92bd7f679d",
-          "size": 28054
+          "sha256": "0471004116d0c969a92f35606f1955b858617469869c129835423a084a006188",
+          "size": 36542
         }
       ],
       "install_specs": [
@@ -1016,7 +1046,7 @@
       "name": "calendar",
       "slug": "calendar",
       "type": "extension",
-      "version": "2.2.0",
+      "version": "2.2.1",
       "when_to_use": "Владелец говорит «что у меня сегодня / завтра / на неделе», «поставь / создай / забей встречу, обед, тренировку на 16», «найди окно на час», «перенеси … на 17», «отмени …», «напомни о …», «покажи мою занятость в рабочем календаре», «обычно я завтракаю в 6:30» (служебное событие-распорядок), «подключи Яндекс / Google», «подготовь меня перед этой встречей»."
     },
     {
