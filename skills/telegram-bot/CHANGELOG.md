@@ -1,12 +1,37 @@
 # Changelog
 
-## 0.15.3
+## 0.17.0 — 2026-12-21
 
-- Incoming Bot API `rich_message` messages are now parsed instead of collapsed into a generic `other` marker:
-  structured blocks (paragraphs, headings, lists, blockquotes, pull quotes, preformatted code, tables, formulas,
-  details, footers, media captions) render into `event.text` and `reply_to_message.text`; embedded media blocks
-  stage as `message.attachments`; `TextQuote.rich_texts` fills an empty `quote.text`; mentions and words inside
-  rich messages feed wake signals (`mention`, `signal.words`); and forwarding snapshots/receipts preserve rich text.
+- Read incoming Telegram articles (`rich_message`) as plain, quotable text alongside compact structural facts.
+  Replies use the same text, and rich quotes fill an empty quote field. Link destinations stay in separate
+  entities with UTF-16 offsets. Word matching uses visible text, and mentions follow Telegram's own mention facts.
+- Stage embedded media, including files inside collages and slideshows, in article order. The 0.16.0 sender filter
+  applies before downloads; replied-to media stays as metadata. See [Telegram articles](SKILL.md#telegram-articles-0170)
+  for the extraction limits. Renew the inbox claim during long batches and before Host submission.
+- Accept standalone `getUpdates` pages up to Telegram's 4 MiB budget so a batch of long articles can reach
+  the inbox. The response limits for individual calls stay the same.
+- The separate bot can repost a known article through Telegram. Full forward responses describe the article;
+  copies keep it as-is, with no caption override.
+
+Rich-message support started with [@suprasteen's PR #410](https://github.com/razzant/OuroborosHub/pull/410).
+
+## 0.16.0
+
+- An optional [sender allowlist](SKILL.md#sender-filter-0160) admits only listed individual users in private
+  chats and groups, including the owner's group feed. It checks updates before capture and queued input before
+  submission. Chat discovery still works. The built-in owner-control bridge and Panic are unchanged.
+- The sender form saves separately from Words and the management group. Existing settings keep all-senders mode
+  until you choose an allowlist. Skipped input stays skipped after a settings change.
+- In either mode, an unreadable `settings.json` pauses intake. The settings forms refuse to overwrite it;
+  restore a valid file before resuming.
+- Rechecks source-linked replies before dispatch and suppresses cached text from unlisted authors in reaction
+  context. Existing Host history and in-flight calls stay as they are. The status card shows the active mode,
+  stored inbox skips and how to repair invalid settings.
+- An ignored edit invalidates the old repost and caption description, even if an earlier send receipt arrives
+  later. Interrupted group edits with no known result stay uncertain when a retry is withheld.
+- On upgrade, the edit index is rebuilt once to match numeric chat IDs with or without leading zeroes.
+  Both bots retain topic IDs on skipped posts and edits for reactions and, on the owner's bot, deletions. See
+  [Earlier upgrades](SKILL.md#earlier-upgrades) before updating from 0.13.0/0.13.1 or rolling back.
 
 ## 0.15.2
 

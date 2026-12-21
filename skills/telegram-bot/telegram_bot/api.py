@@ -16,7 +16,7 @@ import socket
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple
+from typing import Any, Awaitable, Callable, Dict, Iterator, List, Optional, Protocol, Sequence, Tuple
 
 from .formatting import prepare_text, prepare_caption, _telegram_html_to_plain
 
@@ -95,6 +95,57 @@ class TelegramRequestNotSent(TelegramApiError):
     """
 
 
+class CallWithheld(TelegramRequestNotSent):
+    """The sender's own check right before a new request raised (``__cause__``): that request was not made, so nothing
+    of it left this machine. Its preparation (reading and hashing the files, for instance) may have taken a while: the
+    check runs after it, with nothing awaited between it and the request."""
+
+
+class RetryWithheld(CallWithheld):
+    """Telegram refused a part's HTML version and its plain retry was not made: the sender's check before that new call
+    raised (``__cause__``). Nothing of this part was sent."""
+
+
+def withhold_unless(endpoint: str, gate: Optional[Callable[[], None]]) -> None:
+    """Run the sender's ``gate`` right before a request; a refusal from it becomes ``CallWithheld``."""
+    if gate is None:
+        return
+    try:
+        gate()
+    except Exception as exc:
+        raise CallWithheld(endpoint, f"call withheld: {exc}") from exc
+
+
+def _method_of(url: str) -> str:
+    """The Bot API method a request's URL names, its last path segment: never the token before it."""
+    return str(url).rsplit("/", 1)[-1].split("?", 1)[0] or "request"
+
+
+def keyword_if_accepted(call: Any, name: str, value: Any) -> Dict[str, Any]:
+    """``{name: value}`` when ``call`` takes that keyword, else ``{}``: an optional observer or check is never forced on
+    a transport or client that predates it (an unreadable signature takes none)."""
+    if value is None:
+        return {}
+    try:
+        signature = inspect.signature(call)
+        # A catch-all **kwargs does not promise to run a sender check. Keep that check at the caller.
+        if name in ("gate", "before_download") and name not in signature.parameters:
+            return {}
+        signature.bind_partial(**{name: value})
+    except (TypeError, ValueError):
+        return {}
+    return {name: value}
+
+
+async def _before_plain_retry(endpoint: str, before_retry: Optional[Callable[[], Awaitable[None]]]) -> None:
+    if before_retry is None:
+        return
+    try:
+        await before_retry()
+    except Exception as exc:
+        raise RetryWithheld(endpoint, f"plain retry withheld: {exc}") from exc
+
+
 def _file_refusal(exc: TelegramApiError) -> Optional[TelegramApiError]:
     """getFile's refusal as a final answer about this one file, or ``None`` when another attempt may pass."""
     if not exc.error_code:
@@ -128,7 +179,8 @@ class UploadProgress(Protocol):
 
 
 class TelegramTransport(Protocol):
-    """A transport may opt into observing multipart sends by accepting a ``progress`` keyword."""
+    """A transport may opt into observing multipart sends by accepting a ``progress`` keyword, and into running the
+    sender's last check right before a POST by accepting ``gate`` (withhold_unless)."""
 
     async def post_json(
         self, url: str, payload: Dict[str, Any], timeout_sec: float
@@ -153,16 +205,20 @@ class TelegramTransport(Protocol):
 
 
 class UrllibTelegramTransport:
+    """Each POST may take ``gate``, the sender's last check (withhold_unless): it runs in the worker thread, after the
+    request is built (a file request's files opened and its ``progress.begin`` stored) and right before the request is
+    opened, so nothing the request waited for (the thread pool, SQLite, the disk) comes between them."""
+
     async def post_json(
-        self, url: str, payload: Dict[str, Any], timeout_sec: float
+        self, url: str, payload: Dict[str, Any], timeout_sec: float, gate: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
-        return await asyncio.to_thread(self._post_json, url, payload, timeout_sec)
+        return await asyncio.to_thread(self._post_json, url, payload, timeout_sec, False, gate)
 
     async def post_json_strict(
-        self, url: str, payload: Dict[str, Any], timeout_sec: float
+        self, url: str, payload: Dict[str, Any], timeout_sec: float, gate: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
         """A conditional send's POST, read like a file send's: only Telegram's own whole answer says what happened."""
-        return await asyncio.to_thread(self._post_json, url, payload, timeout_sec, True)
+        return await asyncio.to_thread(self._post_json, url, payload, timeout_sec, True, gate)
 
     async def post_multipart(
         self,
@@ -172,6 +228,7 @@ class UrllibTelegramTransport:
         file_path: pathlib.Path,
         timeout_sec: float,
         progress: Optional[UploadProgress] = None,
+        gate: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
         return await asyncio.to_thread(
             self._post_multipart,
@@ -181,20 +238,23 @@ class UrllibTelegramTransport:
             file_path,
             timeout_sec,
             progress,
+            gate,
         )
 
-    async def get_bytes(self, url: str, timeout_sec: float, max_bytes: int) -> bytes:
-        return await asyncio.to_thread(self._get_bytes, url, timeout_sec, max_bytes)
+    async def get_bytes(self, url: str, timeout_sec: float, max_bytes: int, *,
+                        before_download: Optional[Callable[[], None]] = None) -> bytes:
+        return await asyncio.to_thread(self._get_bytes, url, timeout_sec, max_bytes, before_download)
 
     async def post_multipart_files(
         self, url: str, fields: Dict[str, str], files: Sequence[Tuple[str, pathlib.Path]], timeout_sec: float,
-        progress: Optional[UploadProgress] = None,
+        progress: Optional[UploadProgress] = None, gate: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
-        return await asyncio.to_thread(self._post_multipart_files, url, fields, files, timeout_sec, progress)
+        return await asyncio.to_thread(self._post_multipart_files, url, fields, files, timeout_sec, progress, gate)
 
     @staticmethod
     def _post_json(
-        url: str, payload: Dict[str, Any], timeout_sec: float, strict: bool = False
+        url: str, payload: Dict[str, Any], timeout_sec: float, strict: bool = False,
+        gate: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         request = urllib.request.Request(
@@ -203,6 +263,7 @@ class UrllibTelegramTransport:
             method="POST",
             headers={"Content-Type": "application/json", "Accept": "application/json"},
         )
+        withhold_unless(_method_of(url), gate)
         return _open_json(request, timeout_sec, strict=strict)
 
     @staticmethod
@@ -213,20 +274,22 @@ class UrllibTelegramTransport:
         file_path: pathlib.Path,
         timeout_sec: float,
         progress: Optional[UploadProgress] = None,
+        gate: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
         return UrllibTelegramTransport._post_multipart_files(
-            url, fields, [(file_field, file_path)], timeout_sec, progress)
+            url, fields, [(file_field, file_path)], timeout_sec, progress, gate)
 
     @staticmethod
     def _post_multipart_files(
         url: str, fields: Dict[str, str], files: Sequence[Tuple[str, pathlib.Path]], timeout_sec: float,
-        progress: Optional[UploadProgress] = None,
+        progress: Optional[UploadProgress] = None, gate: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
         """One multipart request, its files streamed from disk under a fixed Content-Length.
 
         Each file is open and within the limit before any connection, so an unreadable or oversized one sends nothing.
         Each body write has its own socket timeout of ``timeout_sec``. Reading the answer uses the same value as an
-        inactivity timeout, not a deadline for receiving the whole reply.
+        inactivity timeout, not a deadline for receiving the whole reply. ``gate`` runs after ``progress.begin``, right
+        before the connection: its refusal (CallWithheld) ends the request with no answer read (``ended("none")``).
         """
         boundary = f"----ouroboros-{secrets.token_hex(12)}"
         with contextlib.ExitStack() as opened:
@@ -249,6 +312,7 @@ class UrllibTelegramTransport:
             )
             answer, code = "none", 0
             try:
+                withhold_unless(_method_of(url), gate)
                 payload = _open_json(request, timeout_sec, strict=True)
                 answer, code = ("ok", 0) if payload.get("ok") is True else ("refused", payload["error_code"])
                 return payload
@@ -257,8 +321,11 @@ class UrllibTelegramTransport:
                     progress.ended(answer, code)
 
     @staticmethod
-    def _get_bytes(url: str, timeout_sec: float, max_bytes: int) -> bytes:
+    def _get_bytes(url: str, timeout_sec: float, max_bytes: int,
+                   before_download: Optional[Callable[[], None]] = None) -> bytes:
         request = urllib.request.Request(url, method="GET")
+        if before_download is not None:
+            before_download()
         try:
             with urllib.request.urlopen(request, timeout=timeout_sec) as response:
                 data = response.read(max_bytes + 1)
@@ -331,17 +398,24 @@ class TelegramClient:
             else []
         )
 
-    async def get_file(self, file_id: str) -> Dict[str, Any]:
-        result = await self._call("getFile", {"file_id": str(file_id)})
+    async def get_file(self, file_id: str, *, gate: Optional[Callable[[], None]] = None) -> Dict[str, Any]:
+        result = await self._call("getFile", {"file_id": str(file_id)}, gate=gate)
         if not isinstance(result, dict) or not result.get("file_path"):
             raise TelegramApiError("getFile", "response has no file_path")
         return result
 
     async def download_file(
-        self, file_id: str, destination: pathlib.Path
+        self, file_id: str, destination: pathlib.Path, *,
+        before_download: Optional[Callable[[], None]] = None,
     ) -> pathlib.Path:
+        """Check admission after the worker waits before each request, and again before staging the returned bytes."""
         try:
-            metadata = await self.get_file(file_id)
+            metadata = await self.get_file(file_id, gate=before_download)
+        except CallWithheld as exc:
+            # A local admission refusal is not a Telegram download error and must not consume retries.
+            if exc.__cause__ is not None:
+                raise exc.__cause__ from None
+            raise
         except TelegramApiError as exc:
             final = _file_refusal(exc)  # "file is too big", or a file_id Telegram cannot read
             if final is not None:
@@ -357,7 +431,13 @@ class TelegramClient:
             )
         file_path = str(metadata["file_path"]).lstrip("/")
         url = f"{self._api_server}/file/bot{self._token}/{file_path}"
-        data = await self._transport.get_bytes(url, 35.0, self.download_limit)
+        reader = self._transport.get_bytes
+        check = keyword_if_accepted(reader, "before_download", before_download)
+        if not check and before_download is not None:
+            before_download()
+        data = await reader(url, 35.0, self.download_limit, **check)
+        if before_download is not None:
+            before_download()  # a replacement claim or a changed sender list may have superseded this download
         if declared_size > 0 and len(data) != declared_size:
             # Not the file getFile described, even in a whole HTTP answer: a lost answer, before anything is written.
             raise TelegramApiError("download", f"received {len(data)} bytes, getFile said {declared_size}")
@@ -399,8 +479,12 @@ class TelegramClient:
         perform_post=None,
         topic_id: Optional[int] = None,
         reply_to_message_id: Optional[int] = None,
+        before_retry: Optional[Callable[[], Awaitable[None]]] = None,
+        gate: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
-        """Send one already prepared chunk; never split or render it again."""
+        """Send one already prepared chunk; never split or render it again. ``before_retry`` runs before the plain
+        retry after Telegram refused HTML, a new call; if it raises, no retry is made (RetryWithheld). ``gate`` is the
+        sender's last check before each POST, the retry's included (_call); its refusal is ``CallWithheld``."""
         payload: Dict[str, Any] = {"chat_id": str(chat_id), "text": text}
         if topic_id is not None:
             payload["message_thread_id"] = int(topic_id)
@@ -416,8 +500,8 @@ class TelegramClient:
         async def post():
             async def request():
                 if perform_post:
-                    return await self._call("sendMessage", payload, strict=True)
-                return await self._call("sendMessage", payload)
+                    return await self._call("sendMessage", payload, strict=True, gate=gate)
+                return await self._call("sendMessage", payload, gate=gate)
             return await perform_post(request) if perform_post else await request()
 
         try:
@@ -427,6 +511,7 @@ class TelegramClient:
             # or unknown response never triggers a second physical send here.
             if parse_mode != "HTML" or exc.error_code != 400:
                 raise
+            await _before_plain_retry("sendMessage", before_retry)
             payload.pop("parse_mode", None)
             payload["text"] = _telegram_html_to_plain(text)
             result = await post()
@@ -484,7 +569,7 @@ class TelegramClient:
 
     async def edit_message_text(
         self, chat_id: str, message_id: int, text: str, *,
-        parse_mode: str = "", topic_id: Optional[int] = None,
+        parse_mode: str = "", topic_id: Optional[int] = None, gate: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
         parameters: Dict[str, Any] = {
             "chat_id": str(chat_id), "message_id": int(message_id), "text": str(text),
@@ -493,11 +578,12 @@ class TelegramClient:
             parameters["parse_mode"] = str(parse_mode)
         if topic_id is not None:
             parameters["message_thread_id"] = int(topic_id)
-        result = await self._call("editMessageText", parameters)
+        result = await self._call("editMessageText", parameters, gate=gate)
         return result if isinstance(result, dict) else {"result": result}
 
     async def edit_message_caption(
         self, chat_id: str, message_id: int, caption: str, *, parse_mode: str = "",
+        gate: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
         """Replace (or, with "", remove) the caption of one media message; the caption is sent exactly as given."""
         if not callable(getattr(self._transport, "post_json_strict", None)):
@@ -505,31 +591,32 @@ class TelegramClient:
         parameters: Dict[str, Any] = {"chat_id": str(chat_id), "message_id": int(message_id), "caption": str(caption)}
         if parse_mode:
             parameters["parse_mode"] = str(parse_mode)
-        result = await self._call("editMessageCaption", parameters, strict=True)
+        result = await self._call("editMessageCaption", parameters, strict=True, gate=gate)
         return result if isinstance(result, dict) else {"result": result}
 
     async def set_message_reaction(
         self, chat_id: str, message_id: int, reaction: List[Dict[str, Any]],
-        *, is_big: bool = False,
+        *, is_big: bool = False, gate: Optional[Callable[[], None]] = None,
     ) -> bool:
         parameters: Dict[str, Any] = {
             "chat_id": str(chat_id), "message_id": int(message_id),
             "reaction": reaction, "is_big": bool(is_big),
         }
-        return bool(await self._call("setMessageReaction", parameters))
+        return bool(await self._call("setMessageReaction", parameters, gate=gate))
 
-    async def operation(self, method: str, parameters: Dict[str, Any]) -> Dict[str, Any]:
-        """Run one explicitly supported model-selected message operation."""
+    async def operation(self, method: str, parameters: Dict[str, Any], *,
+                        gate: Optional[Callable[[], None]] = None) -> Dict[str, Any]:
+        """Run one explicitly supported model-selected message operation. ``gate`` as for send_text_chunk."""
         if method == "editMessageText":
             result = await self.edit_message_text(
                 str(parameters["chat_id"]), int(parameters["message_id"]),
-                str(parameters["text"]), parse_mode=str(parameters.get("parse_mode") or ""),
+                str(parameters["text"]), parse_mode=str(parameters.get("parse_mode") or ""), gate=gate,
             )
             return result
         if method == "editMessageCaption":
             return await self.edit_message_caption(
                 str(parameters["chat_id"]), int(parameters["message_id"]),
-                str(parameters["caption"]), parse_mode=str(parameters.get("parse_mode") or ""),
+                str(parameters["caption"]), parse_mode=str(parameters.get("parse_mode") or ""), gate=gate,
             )
         if method == "setMessageReaction":
             value = parameters.get("reaction")
@@ -537,18 +624,19 @@ class TelegramClient:
                 raise ValueError("reaction must be a list of Telegram reaction objects")
             return {"ok": await self.set_message_reaction(
                 str(parameters["chat_id"]), int(parameters["message_id"]), value,
-                is_big=bool(parameters.get("is_big", False)),
+                is_big=bool(parameters.get("is_big", False)), gate=gate,
             )}
         raise ValueError("unsupported Telegram operation")
 
-    async def repost(self, method: str, fields: Dict[str, Any]) -> Any:
+    async def repost(self, method: str, fields: Dict[str, Any], *, gate: Optional[Callable[[], None]] = None) -> Any:
         """One forwardMessage(s) or copyMessage(s) call with exactly ``fields`` (forwarding.provider_fields), read
-        strictly: only Telegram's own whole answer says what it did. Nothing is downloaded or uploaded."""
+        strictly: only Telegram's own whole answer says what it did. Nothing is downloaded or uploaded. ``gate`` as for
+        send_text_chunk."""
         if method not in REPOST_METHODS:
             raise ValueError(f"unsupported Telegram repost method: {method}")
         if not callable(getattr(self._transport, "post_json_strict", None)):
             raise TelegramRequestNotSent(method, "this transport cannot read a repost's answer strictly")
-        return await self._call(method, dict(fields), strict=True)
+        return await self._call(method, dict(fields), strict=True, gate=gate)
 
     async def send_media(
         self,
@@ -561,10 +649,14 @@ class TelegramClient:
         reply_to_message_id: Optional[int] = None,
         progress: Optional[UploadProgress] = None,
         video_size: Optional[Tuple[int, int]] = None,
+        before_retry: Optional[Callable[[], Awaitable[None]]] = None,
+        gate: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
         """Send one file of a ``MEDIA_METHODS`` kind with a frozen caption and exact reply provenance.
 
-        ``progress`` observes each request: the first, and the plain-caption one after Telegram refused HTML.
+        ``progress`` observes each request: the first, and the plain-caption one after Telegram refused HTML, which
+        ``before_retry`` (as for text) may withhold. ``gate`` is the sender's last check before each request, after
+        everything the request waits for (_gated); its refusal is ``CallWithheld``.
         """
         endpoint = MEDIA_METHODS.get(kind)
         if endpoint is None:
@@ -588,8 +680,10 @@ class TelegramClient:
         url = self._endpoint(endpoint)
         transport_post = self._transport.post_multipart
         observed = _observed(transport_post, progress)
+        gated, check = _gated(transport_post, endpoint, gate)
 
         async def post() -> Dict[str, Any]:
+            check()
             response = await transport_post(
                 url,
                 fields,
@@ -597,6 +691,7 @@ class TelegramClient:
                 pathlib.Path(file_path),
                 60.0,
                 **observed,
+                **gated,
             )
             return self._result(endpoint, response, self._token)
 
@@ -605,6 +700,7 @@ class TelegramClient:
         except TelegramApiError as exc:
             if not caption or parse_mode != "HTML" or exc.error_code != 400:
                 raise
+            await _before_plain_retry(endpoint, before_retry)
             fields.pop("parse_mode", None)
             fields["caption"] = _telegram_html_to_plain(caption)
             result = await post()
@@ -620,12 +716,14 @@ class TelegramClient:
         reply_to_message_id: Optional[int] = None,
         progress: Optional[UploadProgress] = None,
         video_sizes: Optional[Dict[int, Tuple[int, int]]] = None,
+        before_retry: Optional[Callable[[], Awaitable[None]]] = None,
+        gate: Optional[Callable[[], None]] = None,
     ) -> List[Dict[str, Any]]:
         """One album: each item ``{kind, file_path, caption: {text, parse_mode}}`` attached as ``attach://fileN``.
 
         Telegram answers with one Message per item, in order; each carries the caption it was sent with. Every entry of
         the answer keeps its place: one that is not an object comes back as ``{}``, which names no message, so the
-        outbox sees the answer's own length and which item each message is for.
+        outbox sees the answer's own length and which item each message is for. ``gate`` as for ``send_media``.
         """
         media: List[Dict[str, Any]] = []
         files: List[Tuple[str, pathlib.Path]] = []
@@ -649,11 +747,13 @@ class TelegramClient:
         url = self._endpoint("sendMediaGroup")
         transport_post = self._transport.post_multipart_files
         observed = _observed(transport_post, progress)
+        gated, check = _gated(transport_post, "sendMediaGroup", gate)
 
         async def post(entries: List[Dict[str, Any]]) -> Any:
+            check()
             response = await transport_post(
                 url, {**fields, "media": json.dumps(entries, ensure_ascii=False)},
-                files, 120.0, **observed)
+                files, 120.0, **observed, **gated)
             return self._result("sendMediaGroup", response, self._token)
 
         try:
@@ -662,6 +762,7 @@ class TelegramClient:
             # As for one file: only Telegram's definite 400 to an HTML caption permits a plain resend.
             if exc.error_code != 400 or not any(entry.get("parse_mode") == "HTML" for entry in media):
                 raise
+            await _before_plain_retry("sendMediaGroup", before_retry)
             media = [{**{key: value for key, value in entry.items() if key != "parse_mode"},
                       **({"caption": _telegram_html_to_plain(entry["caption"])} if "caption" in entry else {})}
                      for entry in media]
@@ -676,12 +777,13 @@ class TelegramClient:
                              "format": "html" if entry.get("parse_mode") == "HTML" else "plain"}})
         return observed
 
-    async def send_chat_action(self, chat_id: str, action: str = "typing", *, topic_id: Optional[int] = None) -> bool:
+    async def send_chat_action(self, chat_id: str, action: str = "typing", *, topic_id: Optional[int] = None,
+                               gate: Optional[Callable[[], None]] = None) -> bool:
         """A passing status such as "typing…"; Telegram shows it for about 5 seconds or until the bot's next message."""
         payload: Dict[str, Any] = {"chat_id": str(chat_id), "action": str(action)}
         if topic_id is not None:
             payload["message_thread_id"] = int(topic_id)
-        return bool(await self._call("sendChatAction", payload, timeout_sec=10.0))
+        return bool(await self._call("sendChatAction", payload, timeout_sec=10.0, gate=gate))
 
     async def _call(
         self,
@@ -690,15 +792,20 @@ class TelegramClient:
         *,
         timeout_sec: float = 35.0,
         strict: bool = False,
+        gate: Optional[Callable[[], None]] = None,
     ) -> Any:
+        """One JSON call. ``gate``, the sender's last check, goes to a transport that takes it, to run right before
+        its request (UrllibTelegramTransport); for any other it runs here, right before the transport is called."""
         if not self._token:
             raise TelegramApiError(
                 endpoint, "TELEGRAM_PUBLIC_BOT_TOKEN is not configured"
             )
         try:
             post_json = self._transport.post_json_strict if strict else self._transport.post_json
+            gated, check = _gated(post_json, endpoint, gate)
+            check()
             response = await post_json(
-                self._endpoint(endpoint), payload, timeout_sec
+                self._endpoint(endpoint), payload, timeout_sec, **gated
             )
         except TelegramApiError:
             raise
@@ -753,10 +860,12 @@ def _open_json(request: urllib.request.Request, timeout_sec: float, *, strict: b
     nothing about what Telegram did, so it is an error without a code: never a refusal that permits another request.
     """
     open_request = _open_multipart if strict else urllib.request.urlopen
+    # Telegram's JsonUpdates batches updates with a 4 MiB budget (telegram-bot-api Client.cpp).
+    max_bytes = (4 if _method_of(request.full_url) == "getUpdates" else 2) * 1024 * 1024
     malformed = ""
     try:
         with open_request(request, timeout=timeout_sec) as response:
-            data = _read_answer(response, 2 * 1024 * 1024, require_whole=strict)
+            data = _read_answer(response, max_bytes, require_whole=strict)
     except urllib.error.HTTPError as exc:
         try:
             with exc:
@@ -816,15 +925,17 @@ def _bot_api_refusal(payload: Any, status: int) -> bool:
 
 
 def _observed(post: Any, progress: Optional[UploadProgress]) -> Dict[str, Any]:
-    """Bind the optional keyword before sending; never retry a POST after a ``TypeError`` from the transport."""
-    if progress is not None:
-        try:
-            inspect.signature(post).bind_partial(progress=progress)
-        except (TypeError, ValueError):
-            pass  # legacy transport (or an unreadable signature): the ordinary call still works, without progress
-        else:
-            return {"progress": progress}
-    return {}
+    """Bind the optional keyword before sending; never retry a POST after a ``TypeError`` from the transport. A legacy
+    transport (or an unreadable signature) still works, without progress."""
+    return keyword_if_accepted(post, "progress", progress)
+
+
+def _gated(post: Any, endpoint: str, gate: Optional[Callable[[], None]]) -> Tuple[Dict[str, Any], Callable[[], None]]:
+    """Where the sender's ``gate`` runs for one request: inside a transport that takes it (one that prepares its request
+    before sending it: the owner's relay hashes the files, UrllibTelegramTransport opens them and waits for a worker
+    thread), right before that request; else here, right before the transport is asked."""
+    inner = keyword_if_accepted(post, "gate", gate)
+    return inner, (lambda: None) if inner or gate is None else (lambda: withhold_unless(endpoint, gate))
 
 
 def _declared_length(response: Any) -> Optional[int]:

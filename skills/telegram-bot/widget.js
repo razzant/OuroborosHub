@@ -682,6 +682,10 @@ var TransportKit = (function () {
             if (error) out.error = { label: 'Last error', text: error.text, at: error.at };
         } else if (item.kind === 'connect') {
             out.lines = ['Places can\u2019t offer this bot\u2019s chats to connect right now.'];
+        } else if (item.kind === 'senders') {
+            out.lines = [item.detail === 'unreadable_file'
+                ? 'Restore a valid settings.json from backup. The settings form cannot save over the unreadable file.'
+                : 'Open Telegram Transport in Extensions, check every Telegram user ID, then choose Save allowed senders.'];
         } else if (item.kind === 'outcome_unknown') {
             out.atLabel = 'last';
             // partial: how many of them Telegram confirmed in part (an album's incomplete answer, a long message's
@@ -800,6 +804,17 @@ var TransportKit = (function () {
     }
     function rawText(text) { return { raw: String(text) }; }
     function row(label, value, title) { return value === undefined || value === null || value === '' ? null : [label, value, title]; }
+
+    function senderFilterRow(mode) {
+        var words = { all: 'Everyone', allowlist: 'Only listed people',
+            invalid_list: 'Invalid list', unreadable_file: 'Settings file unreadable' };
+        return row('Allowed senders', Object.prototype.hasOwnProperty.call(words, mode) ? words[mode] : null);
+    }
+
+    function sendersFilteredRow(data) {
+        return row('Skipped by sender filter', K.known(data.senders_filtered)
+            ? num(count(data.senders_filtered)) + ' from the stored inbox' : null);
+    }
 
     /* Details › State words the link as the first line judges it (the route's `link`, status_summary.link_state),
      * never a second reading of runtime_state; the raw runtime state stays in the row's title. */
@@ -986,7 +1001,8 @@ var TransportKit = (function () {
                 .forEach(function (key) { if (!K.known(view[key])) view[key] = 0; });
         }
         ['host_checked', 'host_checked_at', 'host_unasked', 'delivery_reporting', 'reaction_context', 'reaction_history',
-            'places_version', 'presence_continuation_version', 'binding_state'].forEach(function (key) { view[key] = data[key]; });
+            'places_version', 'presence_continuation_version', 'binding_state', 'sender_filter']
+            .forEach(function (key) { view[key] = data[key]; });
         view.owner_view = true;
         return view;
     }
@@ -997,7 +1013,8 @@ var TransportKit = (function () {
         // The card's own line over both bots when the route gives one (status_summary.card_summary); Places keeps text.
         var line = data.card && typeof data.card === 'object' ? data.card : data;
         var ownerOnly = !!owner && data.link === 'waiting_for_token';
-        var separate = ownerOnly && line.separate_history === true ? data : null;
+        // Some status versions omit separate_history if the old store contains only sender skips.
+        var separate = ownerOnly && (line.separate_history === true || count(data.senders_filtered)) ? data : null;
         var items = (Array.isArray(line.attention) ? line.attention : []).map(function (item) {
             var fromOwner = owner && ((ownerOnly && item.bot !== 'separate') || item.bot === 'owner');
             return itemFor(item, fromOwner ? owner.link : data.link, !fromOwner && data.ready_wait);
@@ -1019,6 +1036,8 @@ var TransportKit = (function () {
         var anyTraffic = count(data.inbox_submitted) + count(data.inbox_waiting) + count(data.inbox_leased)
             + count(data.inbox_failed) + count(data.reactions_withheld) + count(data.outbox_delivered)
             + count(data.outbox_waiting) + count(data.outbox_leased) + count(data.outbox_failed) + count(data.outbox_uncertain);
+        var hasSkipped = count(data.senders_filtered) || (separate && count(separate.senders_filtered))
+            || (owner && count(owner.senders_filtered));
         if (!countsKnown) facts.push(['Totals', 'unknown: the custody counts were not read']);
         if (countsKnown && anyTraffic) {
             var inWaiting = count(data.inbox_waiting) + count(data.inbox_leased);
@@ -1048,7 +1067,8 @@ var TransportKit = (function () {
             status: { text: line.text || 'Status unknown', tone: line.tone || 'muted' },
             items: items,
             facts: facts,
-            factsNote: !countsKnown ? '' : anyTraffic ? 'Totals since install; waiting, sending and held are the queue now.' : 'No messages received or sent yet.',
+            factsNote: !countsKnown ? '' : anyTraffic ? 'Totals since install; waiting, sending and held are the queue now.'
+                : hasSkipped ? 'Some stored updates were skipped by the sender filter. See Details.' : 'No messages received or sent yet.',
             // The management group marks rooms of the standalone bot only: the owner's own bot has none.
             extra: ownerOnly ? null : groupForm(kit, data, true, state),
             details: { title: 'Details', groups: ownerOnly ? ownerOnlyGroups(data, now, separate) : detailGroups(data, now, owner) }
@@ -1056,7 +1076,7 @@ var TransportKit = (function () {
     }
 
     /* The owner's own bot in groups, as Details shows it beside or instead of the standalone bot. */
-    function ownerGroup(owner, now) {
+    function ownerGroup(owner, now, filterMode) {
         var sendsAs = owner.identity && owner.identity.sends_as ? owner.identity.sends_as : null;
         var known = owner.store !== 'unreadable';
         return {
@@ -1069,12 +1089,14 @@ var TransportKit = (function () {
                 row('Last answer from Ouroboros', K.clock(owner.provider_ok_at, now), K.exact(owner.provider_ok_at)),
                 row('Last update', K.clock(owner.last_event_at, now) || (known ? 'none yet' : '—'), K.exact(owner.last_event_at)),
                 row('Last delivery', K.clock(owner.last_delivery_at, now) || (known ? 'none yet' : '—'), K.exact(owner.last_delivery_at)),
+                senderFilterRow(filterMode),
                 owner.store === 'none' ? row('Queues', 'nothing received or sent yet') : row('Incoming updates', counts([
                     [owner.inbox_waiting, 'waiting'], [owner.inbox_leased, 'being passed on'],
                     [owner.inbox_retained, 'following a reply'], [owner.inbox_submitted, 'passed to Ouroboros'],
                     [owner.inbox_failed, 'refused by Ouroboros'], [owner.reactions_withheld, 'reactions skipped']
                 // Updates of a bot that is no longer your connected one end unanswered; they were never refused.
                 ].concat(K.known(owner.inbox_retired) ? [[owner.inbox_retired, 'left with your earlier bot']] : []))),
+                sendersFilteredRow(owner),
                 owner.store === 'none' ? null : row('Outgoing', counts([
                     [owner.outbox_waiting, 'waiting'], [owner.outbox_held, 'of them held'], [owner.outbox_leased, 'sending'],
                     [owner.outbox_delivered, 'delivered'], [owner.outbox_failed, 'not delivered'],
@@ -1090,12 +1112,13 @@ var TransportKit = (function () {
         + 'Its group messages and sends pass through Ouroboros on this computer.';
 
     function ownerOnlyGroups(view, now, separate) {
-        var groups = [ownerGroup(view, now)];
+        var groups = [ownerGroup(view, now, view.sender_filter)];
         // The two bots' queues stay separate; Ouroboros's capabilities apply to both.
         detailGroups(view, now, null).forEach(function (group) {
             if (group.title === 'Ouroboros') groups.push(group);
         });
-        groups.push({ title: 'A separate bot', rows: separate ? separateQueueRows(separate) : [],
+        groups.push({ title: 'A separate bot', rows: separate ? separateQueueRows(separate)
+            .concat([sendersFilteredRow(separate)].filter(Boolean)) : [],
             note: separate ? 'Retained records from the separate bot. No token is set for it now.' : SEPARATE_NOTE });
         return groups;
     }
@@ -1165,6 +1188,8 @@ var TransportKit = (function () {
         groups.push({
             title: 'Queues',
             rows: separateQueueRows(data).concat([
+                senderFilterRow(data.sender_filter),
+                sendersFilteredRow(data),
                 row('Ouroboros work', counts([
                     [data.work_waiting, 'waiting'], [data.work_leased, 'being read'], [data.work_terminal, 'finished']
                 ])),

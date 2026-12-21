@@ -25,6 +25,17 @@ TOKEN = "fixture-skill-token"
 BOT = "9"
 ALBUM = "13981234567890123"
 OLD_NOTE = "Not staged: larger than the Bot API's 20 MiB download limit. The Telegram message reference is retained."
+SENDER_CASES = ("queued before restriction", "unlisted forward in group", "listed message in group")
+# Bot API rich messages (PR #410) under the same sender policy: modes "sender-all-rich" / "sender-allowlist-rich".
+MENU, WORD = "https://example.com/pasta", "Соль"
+# The empty amount has a slot in the table description, but only nonempty parts enter the quote surface.
+RICH_TEXT = f"🍝 Ужин\nОткрой Меню сегодня\n{WORD}\n{WORD}\nСостав\nЧто\nСколько\nПаста\n200 г\nТоматы\nГотовое блюдо"
+STRANGER, REPLY_TEXT = "рассылка постороннего", "Сколько соли?"
+JPEG = b"\xff\xd8\xff\xe0" + bytes(60)  # core's byte detection reads this signature as image/jpeg
+
+
+def _u16(text):
+    return len(text.encode("utf-16-le")) // 2  # entity offsets and quote positions count UTF-16 units: 🍝 is two
 
 
 def _run(tmp_path, mode):
@@ -98,20 +109,96 @@ def test_a_0_10_6_shaped_event_still_passes_and_is_never_fetched(tmp_path):
     assert facts["get_file"] == ["small"]
 
 
+@pytest.mark.parametrize("mode", ["sender-all", "sender-allowlist"])
+def test_mixed_group_sender_policy_at_the_real_host_boundary(tmp_path, mode):
+    facts = _run(tmp_path, mode)
+    restricted = mode == "sender-allowlist"
+    admitted = [3] if restricted else [1, 2, 3]
+    assert facts["statuses"] == {f"telegram:{BOT}:{n}": 200 for n in admitted}
+    assert set(facts["turns"]) == set(facts["posted"]) == set(facts["statuses"])
+    assert facts["sender_inbox_before_claim"] == (2 if restricted else 3)
+    assert facts["sender_next_offset"] == 4
+    assert facts["inbox_submitted"] == len(admitted) and facts["inbox_failed"] == 0
+    expected_files = ["small"] if restricted else ["queued", "unlisted", "small"]
+    assert facts["get_file"] == facts["downloaded"] == expected_files
+
+    allowed = facts["turns"][f"telegram:{BOT}:3"]
+    assert allowed["actor_id"] == "55"
+    assert allowed["observed_text"] == SENDER_CASES[2]
+    assert [row["status"] for row in allowed["manifest"]] == ["staged"]
+    for index, marker in enumerate(SENDER_CASES, start=1):
+        assert (marker in allowed["room"]) == (index in admitted)
+    if not restricted:
+        forwarded = facts["turns"][f"telegram:{BOT}:2"]
+        assert forwarded["actor_id"] == "66"
+        assert forwarded["message"]["forward_origin"]["sender_user"]["id"] == 55
+
+
+@pytest.mark.parametrize("mode", ["sender-all-rich", "sender-allowlist-rich"])
+def test_rich_message_words_link_quote_and_photo_under_the_sender_policy_at_the_real_host_boundary(tmp_path, mode):
+    facts = _run(tmp_path, mode)
+    restricted = "allowlist" in mode
+    admitted = [2, 3] if restricted else [1, 2, 3]
+    assert facts["statuses"] == {f"telegram:{BOT}:{n}": 200 for n in admitted}
+    assert set(facts["turns"]) == set(facts["posted"]) == set(facts["statuses"])
+    assert facts["sender_inbox_before_claim"] == 3 and facts["sender_next_offset"] == 4
+    assert facts["inbox_submitted"] == len(admitted) and facts["inbox_failed"] == 0
+    # One fetch per admitted photo: the reply never fetches it again; a stranger's is fetched only when admitted.
+    assert facts["get_file"] == facts["downloaded"] == (["dish"] if restricted else ["outsider", "dish"])
+
+    article, reply = (facts["turns"][f"telegram:{BOT}:{n}"] for n in (2, 3))
+    # The model reads the visible words, one LF between texts; the address stays an entity (UTF-16 offset and length).
+    assert article["actor_id"] == "55" and article["observed_text"] == RICH_TEXT
+    link = {"type": "text_link", "offset": _u16(RICH_TEXT[:RICH_TEXT.index("Меню")]), "length": 4, "url": MENU}
+    assert link in article["message"]["entities"]
+    assert [(row["status"], row["mime"]) for row in article["manifest"]] == [("staged", "image/jpeg")]
+
+    # The reply carries the same visible words and the photo's record (nothing staged), and quotes the second «Соль».
+    sent = reply["message"]
+    cited = sent["reply_to_message"]
+    assert reply["observed_text"] == REPLY_TEXT and reply["manifest"] == []
+    assert cited["message_id"] == 12 and cited["text"] == RICH_TEXT
+    assert [item["file_id"] for item in cited["attachments"]] == ["dish"]
+    quote = sent["quote"]
+    assert quote["text"] == WORD and quote["position"] == _u16(RICH_TEXT[:RICH_TEXT.rindex(WORD)])
+    start = 2 * quote["position"]
+    text_bytes = cited["text"].encode("utf-16-le")
+    assert text_bytes[start:start + 2 * _u16(quote["text"])].decode("utf-16-le") == WORD
+
+    # What the room shows the model: the address behind the words, the reply with its photo, the quoted part.
+    room, name = reply["room"], cited["attachments"][0]["file_name"]
+    assert f'Link behind "Меню": "{MENU}".' in room
+    assert (f'Replies to message 12 by "Ann" (id 55): {json.dumps(RICH_TEXT, ensure_ascii=False)}; '
+            f'it carried "{name}".') in room
+    assert f'Quotes from it: "{WORD}".' in room
+    assert "Quoted article: occurrence 2 on line 4, at the reported position." in room
+    assert "L3-4 list (checked L3; unchecked L4)" in room
+    assert "row 1 header: L6 | L7; row 2: L8 | L9; row 3: L10 | –" in room
+    assert "photo after L10 (caption L11)" in room
+    assert (STRANGER in room) == (not restricted)
+    if not restricted:
+        stranger = facts["turns"][f"telegram:{BOT}:1"]
+        assert stranger["actor_id"] == "66" and stranger["observed_text"] == STRANGER
+        assert [(row["status"], row["mime"]) for row in stranger["manifest"]] == [("staged", "image/jpeg")]
+
+
 # --------------------------------------------------------------------------- subprocess side
 
 
-def _core(root):
+def _core(root, *, inspect_room=False):
     from types import SimpleNamespace
 
     import httpx
 
-    from ouroboros import places as p, presence_admission, presence_context
+    from ouroboros import memory_view, places as p, presence_admission, presence_context
+    from ouroboros.chronicle_store import ChronicleStore
     from ouroboros.gateway import host_service
     from ouroboros.presence_runner import run_presence_turn
     from ouroboros.task_results import write_task_result
 
     data, repo = root / "data", root / "repo"
+    if inspect_room:
+        ChronicleStore(data).ensure_activated()
     p.connect_place(data, connector="telegram-bot", provider="telegram", account_id=BOT, conversation_id="",
                     wakes=["any_message"])
     presence_admission.focus_enabled = lambda _root: True
@@ -138,6 +225,10 @@ def _core(root):
                 "actor_id": (event.get("actor") or {}).get("platform_actor_id"),
                 "manifest": [{key: row.get(key) for key in ("status", "label", "mime", "size")} for row in manifest],
             }
+            if inspect_room:
+                spec = memory_view.view_spec_for_task(task, data)
+                world.turns[event["source_event_id"]]["room"] = memory_view.render_room(
+                    memory_view.capture_memory_view(data, task, spec))
             write_task_result(data, task["id"], "completed", metadata=metadata, result="")
             return [{"type": "presence_result", "outcome": "silent", "text": "", "work_ref": ""}]
 
@@ -161,6 +252,48 @@ def _core(root):
     return world
 
 
+def _rich_updates(update):
+    """Rich bodies under the sender policy: an unlisted person's article with a photo (stored before the restriction),
+    the listed person's article, and her reply quoting the second «Соль» of it."""
+    def collage(file_id, *, caption=None):  # only the last PhotoSize is downloaded
+        photo = {"type": "photo", "photo": [
+            {"file_id": f"{file_id}-thumb", "file_unique_id": f"u-{file_id}-thumb",
+             "width": 16, "height": 16, "file_size": 9},
+            {"file_id": file_id, "file_unique_id": f"u-{file_id}",
+             "width": 64, "height": 64, "file_size": len(JPEG)},
+        ]}
+        if caption is not None:
+            photo["caption"] = {"text": caption}
+        return {"type": "collage", "blocks": [photo]}
+
+    def cell(text, *, header=False):
+        node = {"text": text, "align": "left", "valign": "top"}
+        if header:
+            node["is_header"] = True
+        return node
+
+    unlisted = {"id": 66, "is_bot": False, "first_name": "Other"}
+    stranger = update(1, **{"from": unlisted}, rich_message={"blocks": [
+        {"type": "paragraph", "text": STRANGER}, collage("outsider")]})
+    article = update(2, rich_message={"blocks": [
+        {"type": "heading", "size": 2, "text": "🍝 Ужин"},
+        {"type": "paragraph", "text": ["Открой ", {"type": "url", "text": "Меню", "url": MENU}, " сегодня"]},
+        {"type": "list", "items": [
+            {"label": "", "has_checkbox": True, "is_checked": True, "blocks": [{"type": "paragraph", "text": WORD}]},
+            {"label": "", "has_checkbox": True, "blocks": [{"type": "paragraph", "text": WORD}]},
+        ]},
+        {"type": "table", "caption": "Состав", "cells": [
+            [cell("Что", header=True), cell("Сколько", header=True)],
+            [cell("Паста"), cell("200 г")],
+            [cell("Томаты"), cell("")],  # absent text would describe an invisible cell
+        ]},
+        collage("dish", caption="Готовое блюдо"),
+    ]})
+    position = _u16(RICH_TEXT[:RICH_TEXT.rindex(WORD)])  # the second «Соль», counted in UTF-16 units
+    quote = {"text": "", "rich_texts": [WORD], "position": position, "is_manual": True}
+    return [stranger, article, update(3, text=REPLY_TEXT, reply_to_message=article["message"], quote=quote)]
+
+
 def _bot(root, mode):
     import asyncio
 
@@ -172,10 +305,12 @@ def _bot(root, mode):
     from telegram_bot.host import PresenceHostClient, PresenceHostHTTPError
     from telegram_bot.runtime import TelegramTransportRuntime
 
-    world = _core(root)
+    sender_case = mode.startswith("sender-")
+    world = _core(root, inspect_room=sender_case)
     mp4 = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2mp41" + bytes(64)
     files = {"vid": mp4, "note": mp4, "gif": mp4, "zip-small": bytes(4_000_000), "small": b"%PDF-1.4\n" + bytes(64)}
     get_file = []
+    downloaded = []
 
     class Provider:
         async def post_json(self, url, payload, timeout_sec):
@@ -186,7 +321,9 @@ def _bot(root, mode):
             return {"ok": True, "result": {"file_id": payload["file_id"], "file_path": f"media/{payload['file_id']}"}}
 
         async def get_bytes(self, url, timeout_sec, max_bytes):
-            return files[url.rsplit("/", 1)[-1]]
+            file_id = url.rsplit("/", 1)[-1]
+            downloaded.append(file_id)
+            return files[file_id]
 
     class HostTransport:
         async def request_json(self, method, url, *, headers, payload, timeout_sec):
@@ -217,7 +354,47 @@ def _bot(root, mode):
 
     video = {"file_id": "vid", "file_unique_id": "uv", "duration": 3, "width": 64, "height": 64,
              "mime_type": "video/mp4", "file_name": "clip.mp4", "file_size": len(mp4)}
-    if mode == "new":
+    sender_facts = {}
+    if sender_case:
+        files.update(queued=files["small"], unlisted=files["small"])
+        unlisted = {"id": 66, "is_bot": False, "first_name": "Other"}
+        updates = [
+            update(1, **{"from": unlisted}, caption=SENDER_CASES[0],
+                   document=document("queued", len(files["queued"]), "queued.pdf")),
+            update(2, **{"from": unlisted}, caption=SENDER_CASES[1],
+                   document=document("unlisted", len(files["unlisted"]), "unlisted.pdf"),
+                   forward_origin={"type": "user", "date": 1_699_000_000,
+                                   "sender_user": {"id": 55, "is_bot": False, "first_name": "Ann"}}),
+            update(3, caption=SENDER_CASES[2], document=document("small", len(files["small"]), "listed.pdf")),
+        ]
+        if mode.endswith("-rich"):  # the same people and policy, with Bot API rich_message bodies
+            files.update(outsider=JPEG, dish=JPEG)
+            updates = _rich_updates(update)
+
+        async def ingest_and_drain():
+            await client.discover_delivery_support()
+
+            def capture(item):
+                runtime._commit_raw_update(item, account=BOT, username="fixture_bot",
+                                           download_limit=runtime._client.download_limit, group_only=False)
+
+            capture(updates[0])  # already in custody when the operator enables the restriction
+            assert runtime.store.status_snapshot()["inbox_waiting"] == 1
+            policy = ({"sender_filter_mode": "allowlist", "allowed_sender_ids": ["55"]}
+                      if "allowlist" in mode else {"sender_filter_mode": "all", "allowed_sender_ids": []})
+            (state / "settings.json").write_text(json.dumps(policy), encoding="utf-8")
+            for item in updates[1:]:
+                capture(item)
+            sender_facts["sender_inbox_before_claim"] = runtime.store.status_snapshot()["inbox_waiting"]
+            sender_facts["sender_next_offset"] = runtime.store.telegram_offset()
+            for _ in range(len(updates)):
+                if not await runtime.process_one_inbox():
+                    break
+            assert not await runtime.process_one_inbox()
+
+        asyncio.run(ingest_and_drain())
+        events = []
+    elif mode == "new":
         updates = [
             update(1, video=video, caption="watch this"),
             update(2, video_note={"file_id": "note", "file_unique_id": "un", "duration": 2, "length": 240,
@@ -252,9 +429,11 @@ def _bot(root, mode):
             runtime.store.commit_update(number, event)
         for _ in events:
             assert await runtime.process_one_inbox()
-    asyncio.run(work())
+    if not sender_case:
+        asyncio.run(work())
     snapshot = runtime.store.status_snapshot()
     return {"statuses": world.statuses, "turns": world.turns, "get_file": get_file, "posted": world.posted,
+            "downloaded": downloaded, **sender_facts,
             "sent_text": {event.source_event_id: event.text for event in events},
             "inbox_submitted": snapshot["inbox_submitted"], "inbox_failed": snapshot["inbox_failed"]}
 

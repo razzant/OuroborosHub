@@ -9,7 +9,7 @@ import re
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 from .api import CLOUD_DOWNLOAD_LIMIT
-from .rich_message import RichMessageContent, extract_rich_message, render_rich_texts_quote
+from .rich_message import RichMessageContent, article_quote_location, extract_rich_message, render_rich_texts_quote
 
 
 # Chats a bot can be part of. A private chat is one person who started the bot.
@@ -106,6 +106,14 @@ class TelegramEvent:
         result.pop("forward_contact")
         if self.facts is None:
             result.pop("facts")
+        # This describes the reply in the room, not the content a repost would repeat.
+        message = result["message"]
+        quote = message.get("quote")
+        if isinstance(quote, dict) and quote.get("rich_text_incomplete"):
+            message.setdefault(NON_TEXT_KEY, []).append({"kind": "article_quote", "description": "Incomplete quote."})
+        location = article_quote_location(message.get("reply_to_message"), quote)
+        if location:
+            message.setdefault(NON_TEXT_KEY, []).append({"kind": "article_quote", "description": location})
         return result
 
 
@@ -218,11 +226,16 @@ def parse_telegram_update(
                 "has_protected_content"):
         if key in message:
             message_fact[key] = deepcopy(message[key])
+    if rich is not None:
+        _mark_article(message_fact, message, rich)
     quote = message_fact.get("quote")
-    if isinstance(quote, dict) and not str(quote.get("text") or "").strip():
-        quoted_rich = render_rich_texts_quote(quote.get("rich_texts"))
+    if isinstance(quote, dict) and not quote.get("text") and "rich_texts" in quote:
+        # A quote chosen from a rich message may arrive with empty text and its words in rich_texts.
+        quoted_rich, incomplete = render_rich_texts_quote(quote["rich_texts"])
         if quoted_rich:
             quote["text"] = quoted_rich
+        if incomplete:
+            quote["rich_text_incomplete"] = True
     if described:
         message_fact[NON_TEXT_KEY] = described
     reply = message.get("reply_to_message")
@@ -252,7 +265,7 @@ def parse_telegram_update(
 
 
 def message_text(message: Mapping[str, Any], *, rich: Optional[RichMessageContent] = None) -> str:
-    """Sender's words: text, caption, or structured text extracted from a Bot API rich_message."""
+    """Sender's words: text, caption, or a rich message's text (the plain text its quotes count in)."""
     raw = str(message.get("text") or message.get("caption") or "")
     if raw:
         return raw
@@ -260,11 +273,40 @@ def message_text(message: Mapping[str, Any], *, rich: Optional[RichMessageConten
     return parsed.text if parsed is not None else ""
 
 
+def message_entities(message: Mapping[str, Any], *, rich: Optional[RichMessageContent] = None) -> list:
+    """The entities of message_text's words, in UTF-16 code units: the text's, the caption's, or a rich message's
+    links (text_link entities, the only link destinations an article's words carry)."""
+    if message.get("text"):
+        entities = message.get("entities")
+    elif message.get("caption"):
+        entities = message.get("caption_entities")
+    else:
+        parsed = rich if rich is not None else extract_rich_message(message.get("rich_message"))
+        entities = list(parsed.entities) if parsed is not None else []
+    return deepcopy(entities) if isinstance(entities, list) else []
+
+
+def _mark_article(fact: Dict[str, Any], message: Mapping[str, Any], rich: RichMessageContent) -> None:
+    """Always protect embedded media from caption edits, even if a separate text takes precedence."""
+    fact["is_rich_message"] = True
+    if message.get("text") or message.get("caption"):
+        fact["rich_text_incomplete"] = True  # positions in the article do not apply to this text
+        return
+    if rich.incomplete:
+        fact["rich_text_incomplete"] = True
+    entities = message_entities(message, rich=rich)
+    fact.pop("entities", None)
+    fact.pop("caption_entities", None)
+    if entities:
+        fact["entities"] = entities
+
+
 def telegram_wake_facts(
     message: Dict[str, Any], bot_id: str, username: str, words: Sequence[str] = (),
     *, rich: Optional[RichMessageContent] = None,
 ) -> list[str]:
-    """Provider entities establish mentions; literal owner words are a separate signal."""
+    """Provider entities establish mentions; literal owner words are a separate signal. Both count only in the words
+    of event.text: the text's, the caption's, or an article's when it comes without them."""
     facts = ["any_message"]
     if (message.get("chat") or {}).get("type") == "private":
         # A private bot chat exists only after that person opened it with the bot.
@@ -274,31 +316,36 @@ def telegram_wake_facts(
     reply = message.get("reply_to_message") or {}
     if str((reply.get("from") or {}).get("id") or "") == bot_id:
         facts.append("reply_to_me")
-    # Telegram entity offsets are UTF-16.
-    for text_key, entities_key in (("text", "entities"), ("caption", "caption_entities")):
-        wire = str(message.get(text_key) or "").encode("utf-16-le")
-        for entity in message.get(entities_key) or []:
-            if entity.get("type") == "text_mention" and str((entity.get("user") or {}).get("id") or "") == bot_id:
-                if "mention" not in facts:
-                    facts.append("mention")
-            if entity.get("type") == "mention" and username:
-                start, length = entity.get("offset"), entity.get("length")
-                if type(start) is int and type(length) is int and start >= 0 and length > 0:
-                    token = wire[2 * start:2 * (start + length)].decode("utf-16-le", errors="replace")
-                    if token.casefold() == "@" + username.lstrip("@").casefold() and "mention" not in facts:
-                        facts.append("mention")
     parsed_rich = rich if rich is not None else extract_rich_message(message.get("rich_message"))
-    if parsed_rich is not None and "mention" not in facts:
-        target_uname = username.lstrip("@").casefold() if username else ""
-        if bot_id in parsed_rich.mention_user_ids or (
-            target_uname and any(u.casefold() == target_uname for u in parsed_rich.mention_usernames)
-        ):
-            facts.append("mention")
+    if _mentions_bot(message, parsed_rich, bot_id, username):
+        facts.append("mention")
     if words:
         text = message_text(message, rich=parsed_rich).casefold()
         if any(re.search(r"(?<!\w)" + re.escape(word.casefold()) + r"(?!\w)", text) for word in words if word):
             facts.append("signal.words")
     return facts
+
+
+def _mentions_bot(message: Mapping[str, Any], rich: Optional[RichMessageContent], bot_id: str, username: str) -> bool:
+    """Whether the words of event.text mention this bot: the text's or the caption's own entities (UTF-16 offsets
+    into that same text), or what an article's visible words name; never another source the message carries."""
+    name = username.lstrip("@").casefold()
+    raw = str(message.get("text") or message.get("caption") or "")
+    if not raw:
+        return rich is not None and (bot_id in rich.mention_user_ids
+                                     or bool(name) and any(u.casefold() == name for u in rich.mention_usernames))
+    wire = raw.encode("utf-16-le", "surrogatepass")
+    for entity in message_entities(message):
+        if not isinstance(entity, dict):
+            continue
+        user, start, length = entity.get("user"), entity.get("offset"), entity.get("length")
+        if entity.get("type") == "text_mention" and isinstance(user, dict) and str(user.get("id") or "") == bot_id:
+            return True
+        if (entity.get("type") == "mention" and name and type(start) is int and type(length) is int
+                and start >= 0 and length > 0
+                and wire[2 * start:2 * (start + length)].decode("utf-16-le", "replace").casefold() == "@" + name):
+            return True
+    return False
 
 
 def _parse_reaction_update(
@@ -647,13 +694,19 @@ def _non_text(
         add("checklist", _join("checklist", _quoted(checklist.get("title")), f"tasks: {tasks}" if tasks else ""))
     parsed_rich = rich if rich is not None else extract_rich_message(message.get("rich_message"))
     if parsed_rich is not None:
-        has_plain_text = bool(str(message.get("text") or message.get("caption") or "").strip())
-        if has_plain_text and parsed_rich.text.strip():
-            add("rich_message", parsed_rich.text)
+        if message.get("text") or message.get("caption"):
+            # Telegram sends an article without text; should both come, the words stay and the article's text is
+            # described here, without a layout that would point at lines of another text.
+            if parsed_rich.text.strip():
+                add("rich_message", parsed_rich.text)
+        else:
+            for description in (parsed_rich.layout, *parsed_rich.tables_apart):
+                add("rich_message", description)
         for kind, description in parsed_rich.non_text:
             add(kind, description)
         resolved_attachments = attachments if attachments is not None else _attachments(message, rich=parsed_rich)
-        if not parsed_rich.text.strip() and not resolved_attachments and not parsed_rich.non_text:
+        if (not parsed_rich.text.strip() and not resolved_attachments and not parsed_rich.non_text
+                and not parsed_rich.layout):
             add("rich_message", "Telegram rich message (empty)")
     for field in _OTHER_CONTENT:
         if field in message:
@@ -709,8 +762,10 @@ def _reply_context(reply: Dict[str, Any]) -> Dict[str, Any]:
     )
     snapshot = {key: deepcopy(reply[key]) for key in fields if key in reply}
     rich = extract_rich_message(reply.get("rich_message"))
-    if "text" not in snapshot and "caption" not in snapshot and rich is not None and rich.text:
-        snapshot["text"] = rich.text
+    if rich is not None:
+        if rich.text and not (reply.get("text") or reply.get("caption")):
+            snapshot["text"] = rich.text
+        _mark_article(snapshot, reply, rich)
     attachments = _attachments(reply, rich=rich)
     if attachments:
         snapshot["attachments"] = [item.to_dict() for item in attachments]
@@ -725,5 +780,5 @@ def _integer(value: Any) -> Optional[int]:
         return None
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None

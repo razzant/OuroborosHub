@@ -794,14 +794,15 @@ def test_the_inbox_worker_records_where_an_attempt_stopped(tmp_path):
                                                        submitter=host)
         _hello(runtime.store, 41)
 
-        async def refused_download(_lease):
+        async def refused_download(_lease, *, place_binding, keep_lease):
             raise TelegramApiError("getFile", "Too Many Requests", 429)
         runtime._stage_attachments = refused_download
         assert await runtime.process_one_inbox()
         waiting = runtime.store.card_snapshot()["handoff_retrying"]
         assert host.calls == 0 and (waiting["download"], waiting["submit"]) == (1, 0)
+        assert waiting["last_error"] == "TelegramApiError: Telegram getFile failed (429): Too Many Requests"
 
-        async def nothing(_lease):
+        async def nothing(_lease, *, place_binding, keep_lease):
             return []
         runtime._stage_attachments = nothing
         with sqlite3.connect(tmp_path / "custody.sqlite3") as conn:
@@ -810,6 +811,7 @@ def test_the_inbox_worker_records_where_an_attempt_stopped(tmp_path):
         assert await runtime.process_one_inbox()
         waiting = runtime.store.card_snapshot()["handoff_retrying"]
         assert host.calls == 1 and (waiting["download"], waiting["submit"]) == (0, 1)
+        assert waiting["last_error"] == "PresenceHostError: Host answered 500"
         with sqlite3.connect(tmp_path / "custody.sqlite3") as conn:
             conn.execute("UPDATE inbox SET available_at=0")
         host.answer = PresenceHostHTTPError(429, "busy", {"ok": False, "code": "presence_capacity_full",
@@ -817,7 +819,7 @@ def test_the_inbox_worker_records_where_an_attempt_stopped(tmp_path):
                                                            "retry_after": 1})
         assert host.answer.busy_retry_after == 1.0
         assert await runtime.process_one_inbox()
-        assert runtime.store.card_snapshot()["handoff_retrying"]["count"] == 0  # deferred: waiting, not failing
+        assert host.calls == 2 and runtime.store.card_snapshot()["handoff_retrying"]["count"] == 0
         runtime.store.close()
 
     asyncio.run(run())
