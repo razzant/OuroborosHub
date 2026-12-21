@@ -1005,6 +1005,55 @@ class ContinuationTests(Case):
         self.assertEqual(first.blocks_of("OBJECTIVE")[0].body, "(nothing shown)")
         self.assertEqual(second.blocks_of("OBJECTIVE")[0].body, "Full assignment.")
 
+    def test_a_cut_off_objective_with_no_read_permission_stays_partial(self):
+        work = fx.make_work(text="давай", objective="Translate the caption, except…",
+                            objective_truncated=True, objective_available=False)
+
+        def evaluate(view):
+            objective, = view.blocks_of("OBJECTIVE")
+            self.assertEqual((objective.body, objective.attrs, view.readable),
+                             (work["objective"], {"cut_off": True, "full_text_available": False}, []))
+            self.assertEqual(view.blocks_of("MESSAGE")[0].body, "давай")
+            return ABSTAIN
+
+        api, result = self.route(fx.make_request(work=work), Script(evaluate), grants=("model_router", "ask_model"))
+        self.assertEqual((result, api.read_refs, len(api.asks)), (None, [], 1))
+
+    def test_a_note_summary_and_its_body_can_be_read_independently(self):
+        summary, body = "Synopsis, including the archived milestone.", "Separate discussion of the final layout."
+        row = dict(fx.note("n1", "Plan", "Synopsis…", truncated=True), summary_ref="s1")
+        sources = {"n1": fx.source(body, kind="memory"), "s1": fx.source(summary, kind="memory_summary"),
+                   "more": fx.source(json.dumps([row]), kind="memory_index", refs=["n1", "s1"])}
+        open_summary = read(lambda v: v.handle_for("MEMORY_SUMMARY"))
+
+        def open_body(view):
+            summary_block, = view.blocks_of("MEMORY_SUMMARY")
+            body_block, = view.blocks_of("MEMORY")
+            self.assertEqual((summary_block.body, body_block.body), (summary, "(nothing shown)"))
+            self.assertNotIn(summary_block.handle, view.readable)
+            return read(body_block.handle)(view)
+
+        for paged in (False, True):
+            with self.subTest(paged=paged):
+                request = fx.make_request(memory=[] if paged else [row], memory_next="more" if paged else None)
+                steps = [read(lambda v: v.handle_for("MORE_MEMORY"))] if paged else []
+                api, result = self.route(request, Script(*steps, open_summary, open_body, choose("Deep")), sources)
+                self.assertEqual((result["option"], api.read_refs), (DEEP, (["more"] if paged else []) + ["s1", "n1"]))
+                before, after = api.prompts()[-3], api.prompts()[-1]
+                self.assertEqual(before.text_of("MEMORY_SUMMARY"), "Synopsis…")
+                self.assertNotEqual(before.handle_for("MEMORY"), before.handle_for("MEMORY_SUMMARY"))
+                for label, text in (("MEMORY_SUMMARY", summary), ("MEMORY", body)):
+                    self.assertEqual((after.text_of(label), after.handle_for(label)), (text, before.handle_for(label)))
+                self.assertEqual(after.readable, [])
+
+        sources["more"]["refs"] = ["n1"]
+        api, result = self.route(fx.make_request(memory_next="more"),
+                                 Script(read(lambda v: v.handle_for("MORE_MEMORY")), ABSTAIN), sources)
+        view = api.prompts()[-1]
+        preview, = view.blocks_of("MEMORY_SUMMARY")
+        self.assertEqual((preview.body, preview.handle, preview.attrs["cut_off"]), ("Synopsis…", None, True))
+        self.assertEqual((result, view.readable, api.read_refs), (None, [view.handle_for("MEMORY")], ["more"]))
+
     def test_later_corrections_follow_the_message_in_order_and_can_be_read(self):
         corrections = [fx.row("c-1", "Actually, make it formal.", author="Owner", ts="2026-01-01T10:05:00Z"),
                        fx.row("c-2", "A long correction that starts", author="Owner", truncated=True)]
@@ -1029,6 +1078,40 @@ class ContinuationTests(Case):
         self.assertEqual([(b.body, b.attrs.get("replies_to_previous")) for b in (first, second)],
                          [("Proceed", True), ("And keep it short.", None)])
         self.assertEqual(view.blocks_of("REPLY_EXCERPT"), [])
+
+    def test_reading_a_correction_does_not_duplicate_its_reply_or_nest_a_selection_in_its_quote(self):
+        outer = fx.row("outer", "Published options. Outer selection.", has_reply=True)
+        inner = fx.row("inner", "Earlier exchange with its own selection.")
+        correction = fx.row("c1", "Use that…", author="Owner", after_order=1, truncated=True,
+                            has_reply=True, reply_to="outer", reply_excerpt="Outer selection.")
+        full = "Use that option and keep all forty rows."
+        sources = {"outer": fx.source(outer["text"], refs=["inner"], reply_excerpt="its own selection."),
+                   "c1": fx.source(full, refs=["outer"], reply_excerpt=correction["reply_excerpt"])}
+
+        for listed in (True, False):
+            with self.subTest(listed=listed):
+                request = fx.make_request(work=fx.make_work(text="давай"), corrections=[correction],
+                                          conversation={"rows": [inner, outer] if listed else []})
+                picks = [lambda v: v.handle_of(outer["text"], "ROW")] if listed else []
+                api, result = self.route(request, Script(read(*picks, lambda v: v.handle_for("CORRECTION")),
+                                                         deep_if(full, "CORRECTION")), sources)
+                self.assertEqual((result["option"], api.read_refs, len(api.asks)), (DEEP, ["outer", "c1"], 2))
+                first, settled = api.prompts()
+                quote, passage, owner = settled.blocks[-3:]
+                self.assertEqual((quote.label, quote.body, quote.attrs["quoted"]), ("REPLY_TARGET", outer["text"], True))
+                self.assertEqual((passage.label, passage.body), ("REPLY_EXCERPT", correction["reply_excerpt"]))
+                self.assertEqual((owner.label, owner.body, owner.attrs["replies_to_previous"]), ("CORRECTION", full, True))
+                self.assertEqual(first.handle_for("CORRECTION"), owner.handle)
+                self.assertFalse(any("replies_to" in b.attrs for b in (quote, passage, owner)))
+                selections = settled.blocks_of("REPLY_EXCERPT")
+                self.assertEqual([b.body for b in selections],
+                                 (["its own selection."] if listed else []) + ["Outer selection."])
+                self.assertEqual(len(settled.blocks_of("REPLY_TARGET")), 1)
+                if listed:
+                    earlier, exact = settled.blocks_of("ROW")
+                    self.assertEqual((exact.attrs["replies_to"], selections[0].attrs["replies_to"]),
+                                     (earlier.handle, earlier.handle))
+                self.assertEqual(settled.readable, [])
 
     def test_a_card_answer_given_after_the_opening_is_marked_and_quoted_beside_its_reply(self):
         past = dict(fx.decision("d-past", "Which theme?\n1. Light", "The owner pressed option 1."), after_opening=False)
@@ -1138,6 +1221,38 @@ class ContinuationTests(Case):
         self.assertEqual((result, api.read_refs), (None, []))
         self.assertNotIn("Unasked text", view.user)
 
+    def test_files_from_later_owner_input_keep_their_own_positions_and_event_order(self):
+        work = fx.make_work(text="давай", attachments=[fx.attachment("opening", "Plan.txt")], later_attachments=[
+            dict(fx.attachment("file-only", "Plan.txt"), after_order=2),
+            dict(fx.attachment(None, "slide.png", "image/png"), after_order=1),
+            dict(fx.attachment("later", "Plan.txt"), after_order=1),
+        ])
+
+        def choose_file(view):
+            opening, = view.blocks_of("ATTACHMENT")
+            late = view.blocks_of("LATER_ATTACHMENT")
+            self.assertEqual((opening.attrs["position"], opening.attrs["total"]), (1, 1))
+            self.assertNotIn("after_order", opening.attrs)
+            self.assertEqual([(b.attrs["position"], b.attrs["total"], b.attrs["after_order"]) for b in late],
+                             [(2, 3, 1), (3, 3, 1), (1, 3, 2)])
+            self.assertEqual((late[0].attrs["text_available"], late[0].handle), (False, None))
+            owner, = view.blocks_of("CORRECTION")
+            self.assertLess(view.blocks.index(owner), view.blocks.index(late[0]))
+            self.assertEqual(view.blocks_of("MESSAGE")[0].body, "давай")
+            return read(late[-1].handle)(view)
+
+        sources = {"opening": fx.source("Original plan", kind="attachment"),
+                   "file-only": fx.source("Replacement: review all the files.", kind="attachment"),
+                   "later": fx.source("Intermediate plan", kind="attachment")}
+        request = fx.make_request(work=work, corrections=[fx.row("c1", "See the new plan.", after_order=1)])
+        api, result = self.route(request, Script(choose_file, deep_if("Replacement:", "LATER_ATTACHMENT")), sources)
+        self.assertEqual((result["option"], api.read_refs), (DEEP, ["file-only"]))
+        first, last = api.prompts()
+        self.assertEqual(last.blocks_of("LATER_ATTACHMENT")[-1].attrs["position"], 1)
+        self.assertEqual(last.blocks_of("LATER_ATTACHMENT")[-1].handle, first.blocks_of("LATER_ATTACHMENT")[-1].handle)
+        self.assertNotIn("Original plan", last.user)
+        self.assertNotIn("Intermediate plan", last.user)
+
     def test_a_file_whose_bytes_hold_no_text_reads_as_unavailable_and_routing_goes_on(self):
         request = fx.make_request(work=fx.make_work(attachments=[fx.attachment("f-1", "dump", mime="application/octet-stream")]))
         for gap, unavailable in (({"kind": "attachments", "code": "text_unavailable", "ref": "f-1"}, False),
@@ -1152,6 +1267,9 @@ class ContinuationTests(Case):
                                  (unavailable, "(nothing shown)", []))
                 self.assertEqual([(b.attrs["kind"], b.attrs["code"]) for b in after.blocks_of("GAP")],
                                  [("attachments", "text_unavailable")])
+                gap_block, = after.blocks_of("GAP")
+                self.assertEqual(gap_block.attrs.get("source_handle"), file.handle if unavailable is False else None)
+                self.assertNotIn("f-other", after.user)
 
     def test_a_crlf_split_across_two_slices_matches_the_whole_attachment(self):
         request = fx.make_request(work=fx.make_work(attachments=[fx.attachment("f-1", "notes.txt")]))
@@ -1227,11 +1345,61 @@ class HistoricalReplyTests(Case):
         self.assertTrue(target.attrs["out_of_page"])
         self.assertFalse(view.blocks_of("REPLY_TARGET"))
 
+    def test_equal_timestamp_late_decision_discovered_by_reply_uses_its_slot_on_either_side(self):
+        ts = "2026-01-01T10:00:00Z"
+        near = fx.row("near", "We discussed the audit.", ts=ts, has_reply=True)
+        correction = fx.row("c1", "Only translate the caption.", author="Owner", ts=ts, after_order=1)
+        request = fx.make_request(work=fx.make_work(text="давай", ts=ts), corrections=[correction],
+                                  conversation={"rows": [near], "next": "unopened"})
+
+        def evaluate(view):
+            acts = [b for b in view.blocks if b.label in {"CORRECTION", "DECISION"}]
+            if "after_opening" not in next(b for b in acts if b.label == "DECISION").attrs:
+                return ABSTAIN
+            return choose("Deep" if acts[-1].label == "DECISION" else "Fast")(view)
+
+        for slot, expected in ((0, FAST), (1, DEEP)):
+            with self.subTest(slot=slot):
+                sources = {"near": fx.source(near["text"], ts=ts, refs=["distant"]),
+                           "distant": fx.decision_source("Audit all forty rows?", "The owner chose the audit.",
+                                                         ts=ts, after_opening=True, after_slot=slot)}
+                api, result = self.route(request, Script(read(lambda v: v.handle_for("ROW")),
+                                                         read(lambda v: v.handle_for("REPLY_TARGET")), evaluate), sources)
+                first, linked, last = api.prompts()
+                decision, = last.blocks_of("DECISION")
+                change, = last.blocks_of("CORRECTION")
+                self.assertEqual((result["option"], api.read_refs), (expected, ["near", "distant"]))
+                self.assertEqual([v.text_of("MESSAGE") for v in (first, linked, last)], ["давай"] * 3)
+                self.assertEqual((decision.attrs["ts"], change.attrs["ts"]), (ts, ts))
+                self.assertEqual((decision.attrs["after_opening"], decision.attrs["after_slot"],
+                                  decision.attrs["out_of_page"], change.attrs["after_order"]), (True, slot, True, 1))
+                self.assertNotIn("after_order", decision.attrs)
+                self.assertEqual((decision.handle, last.blocks_of("ROW")[0].attrs["replies_to"]),
+                                 (linked.handle_for("REPLY_TARGET"), decision.handle))
+                self.assertFalse(last.blocks_of("REPLY_TARGET"))
+
+    def test_unindexed_discovered_decisions_keep_only_their_proved_slot(self):
+        near = [fx.row(f"m{i}", f"Discussion {i}", has_reply=True) for i in range(3)]
+        correction = fx.row("c1", "Final clarification.", after_order=1)
+        request = fx.make_request(corrections=[correction], conversation={"rows": near})
+        sources = {row["ref"]: fx.source(row["text"], refs=[f"d{i}"]) for i, row in enumerate(near)}
+        for i, placement in enumerate(({"after_slot": 0}, {"after_slot": 0}, {"after_slot": True})):
+            sources[f"d{i}"] = fx.decision_source(f"Choice {i}?", f"Choice {i} recorded.", after_opening=True, **placement)
+        api, result = self.route(request, Script(read(*(lambda v, i=i: v.handle_for("ROW", i) for i in range(3))),
+                                                 read(*(lambda v, i=i: v.handle_for("REPLY_TARGET", i) for i in range(3))),
+                                                 ABSTAIN), sources)
+        view = api.prompts()[-1]
+        decisions = view.blocks_of("DECISION")
+        self.assertEqual((result, api.read_refs), (None, ["m0", "m1", "m2", "d0", "d1", "d2"]))
+        self.assertEqual({json.loads(b.body)["question"]: b.attrs.get("after_slot") for b in decisions},
+                         {"Choice 0?": 0, "Choice 1?": 0, "Choice 2?": None})
+        self.assertTrue(all(b.attrs.get("after_opening") is True and "after_order" not in b.attrs for b in decisions))
+
     def test_the_link_flag_does_not_force_a_read_or_substitute_for_a_denied_target(self):
         near = fx.row("near", "We chose the one at p-text.", has_reply=True)
         request = fx.make_request(conversation={"rows": [near]})
         sources = {"near": fx.source(near["text"], reply_excerpt="Unbound excerpt",
-                                     gaps=[{"kind": "reply", "code": "not_permitted", "ref": "near"}]),
+                                     gaps=[{"kind": "decisions", "code": "not_permitted", "ref": "near"}]),
                    "p-text": fx.source("Unrelated source")}
         for opening_reply in (None, "near"):
             with self.subTest(opening_reply=opening_reply):
@@ -1241,9 +1409,12 @@ class HistoricalReplyTests(Case):
         api, result = self.route(request, Script(read(lambda v: v.handle_for("ROW")), ABSTAIN), sources)
         view = api.prompts()[-1]
         self.assertEqual((result, api.read_refs, view.readable), (None, ["near"], []))
-        self.assertNotIn("replies_to", view.blocks_of("ROW")[0].attrs)
-        self.assertEqual([b.attrs["code"] for b in view.blocks_of("GAP")], ["not_permitted"])
+        row, = view.blocks_of("ROW")
+        self.assertNotIn("replies_to", row.attrs)
+        self.assertEqual([b.attrs for b in view.blocks_of("GAP")],
+                         [{"kind": "decisions", "code": "not_permitted", "source_handle": row.handle}])
         self.assertFalse(view.blocks_of("REPLY_TARGET") or view.blocks_of("REPLY_EXCERPT"))
+        self.assertNotIn("Unrelated source", view.user)
 
     def test_a_page_placing_a_discovered_target_keeps_its_handle_without_a_duplicate_read(self):
         proposal = fx.row("proposal", "Audit the report.")
