@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.16.0
+
+- An optional [sender allowlist](SKILL.md#sender-filter-0160) admits only listed individual users in private
+  chats and groups, including the owner's group feed. It checks updates before capture and queued input before
+  submission. Chat discovery still works. The built-in owner-control bridge and Panic are unchanged.
+- The sender form saves separately from Words and the management group. Existing settings keep all-senders mode
+  until you choose an allowlist. Skipped input stays skipped after a settings change.
+- In either mode, an unreadable `settings.json` pauses intake. The settings forms refuse to overwrite it;
+  restore a valid file before resuming.
+- Rechecks source-linked replies before dispatch and suppresses cached text from unlisted authors in reaction
+  context. Existing Host history and in-flight calls stay as they are. The status card shows the active mode,
+  stored inbox skips and how to repair invalid settings.
+- An ignored edit invalidates the old repost and caption description, even if an earlier send receipt arrives
+  later. Interrupted group edits with no known result stay uncertain when a retry is withheld.
+- On upgrade, the edit index is rebuilt once to match numeric chat IDs with or without leading zeroes.
+  Both bots retain topic IDs on skipped posts and edits for reactions and, on the owner's bot, deletions. See
+  [Earlier upgrades](SKILL.md#earlier-upgrades) before updating from 0.13.0/0.13.1 or rolling back.
+
 ## 0.15.2
 
 - The separate bot now sends the display width and height of each supported MP4 video, alone or in an album.

@@ -2,7 +2,7 @@
 name: telegram-bot
 description: Durable Telegram transport for generic Ouroboros presences, with exact actor and conversation
   provenance, media staging, and provider receipts.
-version: 0.15.2
+version: 0.16.0
 type: extension
 plugin_api: '2.5'
 runtime: python3
@@ -112,6 +112,7 @@ the bundled owner-control Telegram bridge.
 It provides:
 
 - exact Telegram actor, chat, topic, message, reply, and attachment provenance;
+- an optional [sender allowlist](#sender-filter-0160) checked before messages reach Ouroboros;
 - a SQLite inbox/outbox with stable event ids, leases, deduplication, bounded
   delivery retries, terminal failure state, and an offset committed in the same
   transaction as each accepted update; leases left by a stopped runtime return
@@ -174,7 +175,7 @@ does not deliver bot-authored reactions as user reactions. See
 
 ## Incoming content (0.12.0)
 
-Every message a person sends is an event; `event.text` is only their words or caption, never made up.
+An admitted message becomes an event; `event.text` is the sender's words or caption.
 Files are `message.attachments` records (`kind`, `file_id`, `file_name`, `mime_type`, `file_size`, 0 if
 unknown, `duration_sec` for sound and video): photo, document, voice, audio, video, video_note and animation
 (a GIF, not also as a document), captioned or not, downloaded unchanged and staged; nothing is cut,
@@ -205,7 +206,7 @@ album member keeps `media_group_id` and a 1-based `media_group_position` counted
 (one update each, in message order, even across getUpdates batches).
 
 Voice and audio keep a suffix the Host recognizes (`.ogg` for voice) and are not transcribed here. Nothing
-but text can be a mention or a word signal. Storage: every file is fetched before the Host decides attention,
+but text can be a mention or a word signal. Storage: admitted files are staged before the Host decides attention,
 up to 20 MiB each in this skill's staging folder until the Host takes the event, and the Host keeps its own
 copy with the event whether or not it wakes a turn.
 
@@ -369,7 +370,7 @@ The list records what the bot has observed and does not check current membership
 - Additions, removals, renames and migrations only update this list and the
   offset; they never become events, turns or places. Nothing is connected
   automatically, and the list never asks Telegram about members.
-- Messages from a chat that has no place yet stay queued in custody while the
+- Admitted messages from a chat that has no place yet stay queued in custody while the
   Host refuses them, and reach Ouroboros after you connect the chat. The retry
   back-off is unchanged, so the first of them can wait up to about four minutes.
 - A group from which the bot captured no message before 0.9.0 appears after the
@@ -471,9 +472,8 @@ With version 2:
   backoff, as described below.
 
 The transport status shows the negotiated `presence_continuation_version`
-(`2`, or `0` for completed-only requests). The transport adds no scheduler,
-debounce, digest, drop or forced reply: which events wake, which author hears
-them and whether to speak remain the Host's decisions.
+(`2`, or `0` for completed-only requests). For events admitted by the connector,
+the Host decides which wake a turn, who hears them and whether to speak.
 
 ## Delivery history
 
@@ -556,7 +556,7 @@ is the owner's choice; this connector never asks for or changes it. Delivery in
 private chats is not established by Telegram's documentation.
 
 **Incoming.** With a Host whose `/identity` says `presence_reaction_context: 1`
-(strictly that integer, read when the transport meets the Host), each update
+(strictly that integer, read when the transport meets the Host), each admitted update
 becomes an event with empty `text`, no attachments, Telegram's raw
 `old_reaction`/`new_reaction` or `reaction_counts`, `message.sent_at` from its
 `date`, and `event.message.reaction` (contract version 1):
@@ -581,8 +581,9 @@ becomes an event with empty `text`, no attachments, Telegram's raw
 - A retained record also adds `target.author` (with `is_self`, set only from the
   exact receipt of this bot's own send) and `target.excerpt`: up to 500 characters
   with `truncated: true` whenever words were cut; the full words stay in
-  `message.target_lookup`. A record keeps the newest words this bot received, so its
-  own later edits are not reflected.
+  `message.target_lookup`, subject to the [sender filter](#sender-filter-0160).
+  A record keeps the newest words this bot received, so its own later edits are
+  not reflected.
 
 The record is an exact-key table of messages this bot received or sent from this
 version on, in the custody database. Earlier messages stay unknown.
@@ -685,7 +686,7 @@ that does not state them stays held and is never sent.
 
 The place's connector settings open the Telegram section. `words` is empty by
 default; its form takes one entry per line and stores a list of plain strings.
-Surrounding whitespace and empty lines are removed. Settings apply to newly
+Surrounding whitespace and empty lines are removed. Word settings apply to newly
 captured updates without a restart; queued events keep their captured facts.
 
 How I decide each event fact:
@@ -712,8 +713,88 @@ this signal under "What calls it here" on that place's sheet. Suggested wakes
 remain direct messages, mentions and replies. A matching event can wake a
 Silent place through ordinary intake, while Silent still holds replies and
 writes. Bot events still require the owner's `from_bot` wake choice; that
-choice itself can wake on bots.
-Every supported event is reported whether or not words match.
+choice itself can wake on bots when the sender filter admits them.
+An admitted event is reported whether or not words match.
+
+## Sender filter (0.16.0)
+
+Open the **telegram-bot** settings in **Extensions** or use **Open connector
+settings** on the place. Under **Whose messages to accept**, choose **Only the
+people listed below**, enter one numeric Telegram **user ID** per line, then
+choose **Save allowed senders**. Include your own ID if you want the connector
+to receive your messages. Use positive ASCII digits without leading zeroes,
+such as `7001`. For the separate bot, look for the person's **private chat**
+in the [chat picker](#connecting-groups-090) after they open it and message
+the bot. Verify their identity before using that number. For a group-only
+contact, verify the numeric user ID on a message they sent as themselves
+(`message.from.id` in a Telegram update). A username, a group ID or the
+original author of a forward won't work. To restore ordinary intake, choose
+**Everyone**, clear the list and save.
+
+Save and reopen the form to verify the list **before** connecting a group or
+making its place Active. The filter applies across this extension's private
+chats and groups, including groups served by the owner's bot. Chat discovery and
+membership still work separately. Telegram must still deliver the update, and
+the place's rules still decide when the bot wakes or speaks. Everyone with
+access to a group's conversation can see replies there. Listing a user gives
+them no owner, administrator or chat permissions. The built-in owner-control
+chat, commands and Panic are unchanged.
+
+In allowlist mode, the filter admits messages, edits and individual reactions
+from listed people. It skips bots, posts and reactions in channels, messages sent as a chat
+(including anonymous admins), automatic channel forwards and aggregate reaction
+counts. A listed person's reply, quote or manual forward may still carry someone
+else's words, with Telegram's attribution. A reaction includes cached words
+and attribution only for the bot's own messages or a verified listed person.
+Earlier versions' cached message records lack proof of a person; those records
+alone cannot supply reaction context or establish a reply target under a list.
+When an ignored edit makes a repost description stale,
+the connector drops the description, even for the bot's own channel post.
+It keeps a marker with the edit time if known, without the new content.
+An earlier delivery receipt cannot restore the description or authorize a
+caption edit. Reposting or changing that caption requires a newer description
+with a strictly later Telegram timestamp.
+
+The filter runs before capture and again when queued input is claimed. Skipped
+updates do not reach the Host and are not replayed if you later change the list
+or switch to all senders. Old group rows from hosts without Places are skipped
+if they lack proof of the sender. Changing the list leaves existing Host history,
+running work and requests already in flight in place. Queued, unsent automatic
+replies and tool responses to that turn's chat (any topic) or the sender's
+private chat are checked before dispatch. A queued response that names a bot
+event no longer in either bot's records cannot establish who asked for it
+and is withheld. The same applies to explicit replies queued by early
+versions without any record of who requested them. When replying to or
+reacting on another message, the connector also checks the recorded target author. A
+withheld answer appears as a failed send with a **Not sent** reason. Prior
+confirmed parts and uncertain attempts keep their outcomes. For example, a
+group edit interrupted on 0.13.1 may have reached Telegram. If the list
+prevents a retry, its outcome remains **uncertain**. The connector marks
+independent destinations when a tool queues a send. Independent sends and
+moderation keep their usual rules. For a skipped message or edit in a topic
+(including private topics on the separate bot), the connector keeps the chat,
+message and topic IDs without the text. Reactions on either bot and deletions
+through the owner's bot use this route to check the right topic's permissions.
+
+In **Widgets → Telegram Transport → Details**, check **Allowed senders** and
+each bot's **Skipped by sender filter** count (`senders_filtered`). It counts
+updates skipped from the stored inbox. Fresh updates refused before capture
+do not enter this count.
+
+The connector's `GET` and `POST` routes at `settings/senders` use
+`sender_filter_mode` (`all` or `allowlist`) and `allowed_sender_ids` (newline-separated
+text; empty in `all`, at least one ID in `allowlist`). The latter is stored as an
+array of strings in `settings.json`; older settings with neither key use `all`.
+If the saved policy is invalid or unreadable, intake and source-linked replies
+wait for valid settings instead of falling back to `all`. An answer on hold
+can delay later sends and moderation in the same chat and topic. A queued
+input can take several minutes to retry after a repair. If the sender fields
+were damaged, check every ID and save the list again. If the file itself
+cannot be read, restore a valid settings file from backup before resuming.
+Both settings routes return HTTP 409 for an unreadable file. The status
+route reports `sender_filter` as `all`, `allowlist`, `invalid_list` or
+`unreadable_file`. For an invalid list, replace the warning on the first
+line of the form and check the entire list before saving.
 
 ## Configured room and selected actions
 
@@ -807,8 +888,8 @@ A group can talk to Ouroboros through the owner's own Telegram bot (**A**, the b
 bridge), through this skill's separate bot (**B**, `TELEGRAM_PUBLIC_BOT_TOKEN`), or through both when they are
 different bots. The choice changes the name people see; topics, photos, documents and replies work the same.
 
-- **What stays.** B works as in 0.13.1, also on an Ouroboros without `telegram_group_feed: 1`: no
-  `/telegram/feed/*` request, no `owner_bot/` folder, the same `GET status` keys. The manifest keeps its one
+- **Standalone support.** B can run on a compatible Ouroboros without `telegram_group_feed: 1`; the owner's group
+  feed stays unavailable there. The manifest keeps its one
   `place` declaration; a new Ouroboros projects the `owner_bot` place while this skill serves `GET
   owner_bot_status`. A's private chat, commands, callbacks and Panic stay with the bridge, which alone holds A's
   token and reads its updates: this skill never calls `getUpdates`, `deleteWebhook` or `getMe` for A.
@@ -1009,6 +1090,26 @@ evidence that Telegram was asked.
 
 ## Earlier upgrades
 
+- From 0.13.0 or 0.13.1 to 0.16.0: use the existing skill's **Update** on
+  Ouroboros 7.11.0 or newer (PluginAPI 2.5). Back up the connector's state
+  including the queue and files while it is stopped. Keep the bot token, connected places
+  and custody state. If the updated skill requests permissions, use **Grant
+  access**. Verify the installed version and that the transport is running.
+  The separate bot waits for Ouroboros to answer its
+  identity check before contacting Telegram; its chat picker also waits for
+  Telegram to confirm the current token's bot. Configure the allowlist before
+  exposing the connector to group traffic: older settings start in `all`. If
+  intake must be restricted from the first start, keep the extension off and
+  merge `"sender_filter_mode": "allowlist", "allowed_sender_ids": ["7001"]`
+  into its `settings.json` with your real user IDs before starting the new
+  version. Preserve all other keys. Check the full list in the form, choose
+  **Save allowed senders**, then reopen it and verify the saved IDs.
+  Versions before 0.16.0 do not enforce the sender filter. Before rolling back,
+  stop the connector and leave it stopped while the filter is required; a Silent
+  place alone still accepts input. Starting an older version can process
+  pending inputs and send queued answers without checking the list. Keep a
+  copy of the allowlist and verify it before bringing the filtered connector
+  back online.
 - 0.5.0: a reply chain once keyed by its `message_thread_id` became the chat's conversation; a binding pinned
   to such a thread no longer matches.
 - 0.7.0: private chats are captured with `direct_message` (add it to a place's wakes to be woken); earlier

@@ -26,11 +26,22 @@ from .telegram_bot.owner_feed import (
     owner_state_dir,
 )
 from .telegram_bot.runtime import BOT_NOT_RUNNING, BOT_UNCONFIRMED, OWNER_DM, TelegramTransportRuntime
+from .telegram_bot.senders import (
+    IDS_KEY as SENDER_IDS_KEY,
+    MODE_KEY as SENDER_MODE_KEY,
+    PolicyUnreadable,
+    normalize_policy,
+    parse_ids,
+    policy_of,
+    policy_state,
+    read_settings,
+)
 from .telegram_bot.settings import load_settings, normalize_words
 from .telegram_bot.status_summary import card_summary, link_state, summarize as summarize_status, summarize_owner
 from .telegram_bot.tools import (
     ACCOUNT_ID_SCHEMA,
     album_items,
+    answered_event,
     discard_files,
     discard_unqueued,
     enforce_source_chat_policy,
@@ -41,6 +52,7 @@ from .telegram_bot.tools import (
     make_react_tool,
     make_receipt_tool,
     make_typing_tool,
+    mark_answered,
     queue_file,
     resolve_tool_source,
     turn_place_or_bind,
@@ -111,6 +123,9 @@ def _status_payload() -> Dict[str, Any]:
             _load_local_settings().get("management_group_id") or ""
         ),
         "binding_state": "configured" if binding_id else "missing",
+        # The owner's list of senders as saved now (senders.policy_state): a list or a settings file that holds
+        # everything back shows while nothing arrives. Absent while the connector has no folder.
+        **({"sender_filter": policy_state(_STATE_DIR)} if _STATE_DIR is not None else {}),
         "connect": groups,
         **({"connect_unavailable": unavailable} if groups is None else {}),
         # The bot named here is not the one getMe confirmed for the token set now (yet): a flag, so readers never
@@ -270,17 +285,20 @@ def _make_telegram_send(
                 topic_id=clean_topic,
                 owner_place_binder=owner_place_binder,
             )
+            # A send to this turn's chat or its sender's direct chat answers the turn's event: it goes only while that
+            # event's sender is allowed. Other destinations are independent of it.
+            answered = answered_event(ctx, target)
         except SendRefused as refusal:
             return refusal.answer()
         reporting: Dict[str, Any] = {"version": -1, "origin": tool_origin(ctx)}
         if source.pin_account:
             reporting["account_id"] = source.account_id
-        payload: Dict[str, Any] = {
+        payload: Dict[str, Any] = mark_answered({
             "kind": selected_kind,
             "chat_id": target,
             "markdown": markdown,
             "_reporting": reporting,
-        }
+        }, answered)
         if source.pin_account:
             payload["account_id"] = source.account_id
         if place_binding is not None:
@@ -373,10 +391,11 @@ def _make_telegram_send(
 def _save_local_settings(changes: Dict[str, Any]) -> None:
     """Merge the form's fields into the saved settings and replace the file atomically.
 
-    One save at a time, as when each ran whole on the HTTP loop: none drops another's fields.
+    One save at a time, as when each ran whole on the HTTP loop: none drops another's fields. A file that cannot be
+    read is never replaced by a guess (senders.PolicyUnreadable): the other settings in it would be lost.
     """
     with _SETTINGS_SAVE:
-        settings = {**_load_local_settings(), **changes}
+        settings = {**read_settings(_STATE_DIR), **changes}
         path = _STATE_DIR / "settings.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_name(f"{path.name}.tmp.{uuid.uuid4().hex}")
@@ -390,7 +409,11 @@ def _save_local_settings(changes: Dict[str, Any]) -> None:
 async def _settings_save_route(request: Any) -> JSONResponse:
     # The settings file is read and written beside the Host's HTTP loop, never on it.
     if request.method == "GET":
-        settings = await asyncio.to_thread(_load_local_settings)
+        try:
+            settings = await asyncio.to_thread(read_settings, _STATE_DIR) if _STATE_DIR is not None else {}
+        except PolicyUnreadable as exc:
+            # A file that cannot be read is said so, never shown as empty settings that a save would then write.
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
         return JSONResponse({
             "management_group_id": settings.get("management_group_id") or "",
             "words": "\n".join(settings.get("words", [])),
@@ -440,8 +463,65 @@ async def _settings_save_route(request: Any) -> JSONResponse:
         changes["management_group_id"] = group_id
     if "binding_id" in body:
         changes["binding_id"] = binding_id
-    await asyncio.to_thread(_save_local_settings, changes)
+    try:
+        await asyncio.to_thread(_save_local_settings, changes)
+    except PolicyUnreadable as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
     return JSONResponse({"ok": True, **({"binding_id": binding_id} if "binding_id" in body else {})})
+
+
+# The first line of the sender form while the saved list is not valid: no ID, so the form cannot be saved as shown.
+INVALID_LIST_LINE = "Invalid saved list: replace this line and check all IDs"
+
+
+def _sender_form_values(settings: Dict[str, Any]) -> Dict[str, Any]:
+    """The sender form as saved. A saved setting that is not valid shows as a list (nothing is let in meanwhile) that
+    visibly needs repair: INVALID_LIST_LINE first, then those of its IDs that are valid, to be checked. It never reads
+    as a valid list, and nothing that is not a valid ID is repeated."""
+    try:
+        allowed = policy_of(settings)
+    except PolicyUnreadable:
+        saved = settings.get(SENDER_IDS_KEY)
+        valid = []
+        for line in saved if isinstance(saved, list) else []:
+            try:
+                valid += parse_ids([line])
+            except ValueError:
+                continue
+        return {SENDER_MODE_KEY: "allowlist",
+                SENDER_IDS_KEY: "\n".join([INVALID_LIST_LINE, *dict.fromkeys(valid)])}
+    if allowed is None:
+        return {SENDER_MODE_KEY: "all", SENDER_IDS_KEY: ""}
+    # policy_of accepts only the list exactly as the form saved it: its order is the owner's.
+    return {SENDER_MODE_KEY: "allowlist", SENDER_IDS_KEY: "\n".join(settings[SENDER_IDS_KEY])}
+
+
+async def _settings_senders_route(request: Any) -> JSONResponse:
+    """Who may wake Ouroboros through this connector (senders.py): GET the saved choice, POST both fields at once."""
+    if _STATE_DIR is None:
+        return JSONResponse({"ok": False, "error": "Telegram transport state is unavailable"}, status_code=503)
+    if request.method == "GET":
+        try:
+            settings = await asyncio.to_thread(read_settings, _STATE_DIR)
+        except PolicyUnreadable as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
+        return JSONResponse(_sender_form_values(settings))
+    try:
+        body = await request.json()
+    except Exception:
+        body = None
+    if not isinstance(body, dict) or set(body) != {SENDER_MODE_KEY, SENDER_IDS_KEY}:
+        return JSONResponse({"ok": False, "error": "Expected who may wake Ouroboros and the list of IDs"},
+                            status_code=400)
+    try:
+        policy = normalize_policy(body[SENDER_MODE_KEY], body[SENDER_IDS_KEY])
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+    try:
+        await asyncio.to_thread(_save_local_settings, policy)
+    except PolicyUnreadable as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
+    return JSONResponse({"ok": True})
 
 
 def register(api: Any) -> None:
@@ -713,11 +793,23 @@ def register(api: Any) -> None:
     )
     api.register_route("status", _status_route, methods=("GET",))
     api.register_route("settings/save", _settings_save_route, methods=("GET", "POST"))
+    api.register_route("settings/senders", _settings_senders_route, methods=("GET", "POST"))
     api.register_route("owner_bot_status", _owner_bot_status_route, methods=("GET",))
     api.register_settings_section("transport", title="Telegram", schema={"components": [
         {"type": "form", "route": "settings/save", "method": "POST",
          "submit_label": "Save transport settings", "fields": [
              {"name": "words", "label": "Words to notice (one per line)", "type": "textarea"},
+         ]},
+        {"type": "form", "route": "settings/senders", "method": "POST",
+         "submit_label": "Save allowed senders", "fields": [
+             {"name": SENDER_MODE_KEY, "label": "Whose messages to accept", "type": "select", "options": [
+                 {"value": "all", "label": "Everyone"},
+                 {"value": "allowlist", "label": "Only the people listed below"},
+             ]},
+             {"name": SENDER_IDS_KEY, "label": "Allowed Telegram user IDs (one per line)", "type": "textarea",
+              "help": ("Include your own ID. The list covers the separate bot’s private chats and both bots’ groups. "
+                       "Everyone in a group can still see replies. To turn the filter off, choose Everyone and clear "
+                       "the list.")},
          ]},
     ]})
     api.register_ui_tab(

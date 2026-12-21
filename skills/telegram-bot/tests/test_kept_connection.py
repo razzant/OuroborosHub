@@ -267,59 +267,77 @@ def test_status_and_settings_routes_do_their_reads_and_writes_beside_the_http_lo
     module.register(api)
     loop_free, threads = threading.Event(), []
 
-    def blocking(real):
+    def blocking(label, real):
         def call(*args, **kwargs):
-            threads.append(threading.get_ident())
+            threads.append((label, threading.get_ident()))
             assert loop_free.wait(5), "the HTTP loop was blocked while the route read its files"
             return real(*args, **kwargs)
         return call
 
-    monkeypatch.setattr(module, "_status_payload", blocking(module._status_payload))
-    monkeypatch.setattr(module, "_load_local_settings", blocking(module._load_local_settings))
-    monkeypatch.setattr(module, "_save_local_settings", blocking(module._save_local_settings))
+    monkeypatch.setattr(module, "_status_payload", blocking("status", module._status_payload))
+    monkeypatch.setattr(module, "read_settings", blocking("read", module.read_settings))
+    monkeypatch.setattr(module, "_save_local_settings", blocking("write", module._save_local_settings))
 
-    async def served(call):
+    async def served(call, *expected):
+        threads.clear()
         loop_free.clear()
         route = asyncio.ensure_future(call)
-        await asyncio.sleep(0.05)  # the loop keeps turning while the route waits on its read
+        await asyncio.sleep(0)  # a synchronous file operation would block even this turn
         loop_free.set()
-        return await route
+        result = await route
+        assert [label for label, _ in threads] == list(expected)
+        assert all(thread != threading.get_ident() for _, thread in threads)
+        return result
 
     async def run():
-        status = json.loads((await served(module._status_route(None))).body)
-        saved = await served(module._settings_save_route(FakeRequest({"management_group_id": "-42"})))
-        current = json.loads((await served(module._settings_save_route(FakeRequest(method="GET")))).body)
-        return threading.get_ident(), status, saved, current
+        status = json.loads((await served(module._status_route(None), "status")).body)
+        assert status["title"] == "Telegram transport" and status["inbox_waiting"] == 0
+        for handler, body in (
+            (module._settings_save_route, {"management_group_id": "-42"}),
+            (module._settings_senders_route, {"sender_filter_mode": "allowlist", "allowed_sender_ids": "41\n42"}),
+        ):
+            assert (await served(handler(FakeRequest(body)), "write", "read")).status_code == 200
+            current = await served(handler(FakeRequest(method="GET")), "read")
+            assert current.status_code == 200
+            assert all(json.loads(current.body)[key] == value for key, value in body.items())
 
-    loop_thread, status, saved, current = asyncio.run(run())
-    assert status["title"] == "Telegram transport" and status["inbox_waiting"] == 0
-    assert saved.status_code == 200 and current["management_group_id"] == "-42"
-    assert json.loads((tmp_path / "settings.json").read_text())["management_group_id"] == "-42"
-    assert threads and loop_thread not in threads
-    api.unload()
+    try:
+        asyncio.run(run())
+        assert json.loads((tmp_path / "settings.json").read_text()) == {
+            "management_group_id": "-42", "sender_filter_mode": "allowlist", "allowed_sender_ids": ["41", "42"]}
+    finally:
+        api.unload()
 
 
-def test_two_settings_saves_at_once_both_keep_their_fields(tmp_path, monkeypatch):
+def test_concurrent_settings_saves_each_keep_the_others_fields(tmp_path, monkeypatch):
     module = _plugin()
     api = FakeApi(tmp_path)
     module.register(api)
-    load = module._load_local_settings
+    load, reads = module.read_settings, []
 
-    def slow_load():
-        value = load()
+    def slow_load(state_dir):
+        value = load(state_dir)
+        reads.append(value)
         time.sleep(0.1)  # long enough for the other save to read the same file meanwhile
         return value
 
-    monkeypatch.setattr(module, "_load_local_settings", slow_load)
+    monkeypatch.setattr(module, "read_settings", slow_load)
 
     async def run():
-        return await asyncio.gather(module._settings_save_route(FakeRequest({"management_group_id": "-42"})),
-                                    module._settings_save_route(FakeRequest({"words": "invoice"})))
+        return await asyncio.gather(
+            module._settings_save_route(FakeRequest({"management_group_id": "-42"})),
+            module._settings_save_route(FakeRequest({"words": "invoice"})),
+            module._settings_senders_route(FakeRequest({"sender_filter_mode": "allowlist", "allowed_sender_ids": "41\n42"})),
+        )
 
-    assert [response.status_code for response in asyncio.run(run())] == [200, 200]
-    saved = json.loads((tmp_path / "settings.json").read_text())
-    assert saved["management_group_id"] == "-42" and saved["words"] == ["invoice"]
-    api.unload()
+    try:
+        assert [response.status_code for response in asyncio.run(run())] == [200, 200, 200]
+        assert len(reads) == 3 and reads.count({}) == 1
+        assert json.loads((tmp_path / "settings.json").read_text()) == {
+            "management_group_id": "-42", "words": ["invoice"],
+            "sender_filter_mode": "allowlist", "allowed_sender_ids": ["41", "42"]}
+    finally:
+        api.unload()
 
 
 def test_a_shared_store_is_released_when_nothing_holds_it(tmp_path):

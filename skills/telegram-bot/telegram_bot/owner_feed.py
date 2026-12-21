@@ -37,6 +37,7 @@ from .api import (
     TelegramRequestNotSent,
     _bot_api_refusal,
     _declared_length,
+    withhold_unless,
 )
 from .host import (
     HOLD_BINDING_CHANGED,
@@ -47,6 +48,7 @@ from .host import (
     PresenceHostUnreachable,
     UrllibPresenceHostTransport,
     _open_host,
+    _post_prepared_json,
     _whole,
 )
 
@@ -374,9 +376,14 @@ class RelayDownloadTimeout(TelegramApiError):
         super().__init__("download", "timed out waiting for file bytes (cause unknown)")
 
 
-def _relay_get_bytes(url: str, headers: Dict[str, str], timeout_sec: float, max_bytes: int) -> bytes:
+def _relay_get_bytes(
+    url: str, headers: Dict[str, str], timeout_sec: float, max_bytes: int,
+    *, before_download: Optional[Callable[[], None]] = None,
+) -> bytes:
     """Bounded GET of raw bytes from ``/telegram/feed/file``, from that address only (no redirect is followed)."""
     request = urllib.request.Request(url, method="GET", headers=dict(headers))
+    if before_download is not None:
+        before_download()  # the inbox settles its own admission errors, not a failed file read
     try:
         with _open_host(request, timeout_sec) as response:  # noqa: S310 - fixed loopback URL
             data = response.read(max_bytes + 1)
@@ -758,7 +765,10 @@ class RelayTelegramTransport:
             raise TelegramRequestNotSent("relay", "presence skill token is unavailable")
         return {"X-Skill-Token": token}
 
-    async def _post_relay(self, route: str, body: Dict[str, Any], timeout_sec: float, endpoint: str) -> Dict[str, Any]:
+    async def _post_relay(
+        self, route: str, body: Dict[str, Any], timeout_sec: float, endpoint: str,
+        *, gate: Optional[Callable[[], None]] = None,
+    ) -> Dict[str, Any]:
         """One relay POST through the Host transport every other Host call of this skill uses.
 
         A typed refusal or Telegram's own answer is read by ``_parse_relay_error``. A connection to the Host that never
@@ -767,9 +777,14 @@ class RelayTelegramTransport:
         """
         headers = self._headers()
         transport = self.host_transport or UrllibPresenceHostTransport()
+
+        def prepare() -> Dict[str, Any]:
+            withhold_unless(endpoint, gate)
+            return body
+
         try:
-            response = await transport.request_json(
-                "POST", f"{self.host_base}{route}", headers=headers, payload=body, timeout_sec=timeout_sec,
+            response = await _post_prepared_json(
+                transport, f"{self.host_base}{route}", headers=headers, timeout_sec=timeout_sec, prepare=prepare,
             )
         except PresenceHostHTTPError as exc:
             return _parse_relay_error(endpoint, exc.status_code, exc.payload if isinstance(exc.payload, dict) else {})
@@ -785,7 +800,10 @@ class RelayTelegramTransport:
             raise TelegramApiError(endpoint, "relay success status without an ok Bot API answer", error_code=0)
         return response
 
-    async def post_json(self, url: str, payload: Dict[str, Any], timeout_sec: float) -> Dict[str, Any]:
+    async def post_json(
+        self, url: str, payload: Dict[str, Any], timeout_sec: float,
+        *, gate: Optional[Callable[[], None]] = None,
+    ) -> Dict[str, Any]:
         match = _RELAY_METHOD_RE.fullmatch(str(url or ""))
         if match is None:
             raise TelegramRequestNotSent("relay", "invalid relay endpoint URL")
@@ -810,6 +828,7 @@ class RelayTelegramTransport:
             {**sideband, "method": method, "params": params},
             max(timeout_sec, _RELAY_GET_FILE_TIMEOUT) if method == "getFile" else timeout_sec,
             method,
+            gate=gate,
         )
 
     async def post_multipart(
@@ -819,8 +838,9 @@ class RelayTelegramTransport:
         file_field: str,
         file_path: pathlib.Path,
         timeout_sec: float,
+        gate: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
-        return await self.post_multipart_files(url, fields, [(file_field, file_path)], timeout_sec)
+        return await self.post_multipart_files(url, fields, [(file_field, file_path)], timeout_sec, gate=gate)
 
     async def post_multipart_files(
         self,
@@ -828,7 +848,9 @@ class RelayTelegramTransport:
         fields: Dict[str, str],
         files: Sequence[Tuple[str, pathlib.Path]],
         timeout_sec: float,
+        gate: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
+        """The relay POST runs ``gate`` (api.CallWithheld) after hashing and its Host transport's worker wait."""
         match = _RELAY_METHOD_RE.fullmatch(str(url or ""))
         if match is None:
             raise TelegramRequestNotSent("upload", "invalid relay endpoint URL")
@@ -853,9 +875,13 @@ class RelayTelegramTransport:
             },
             max(timeout_sec, _RELAY_UPLOAD_TIMEOUT),
             method,
+            gate=gate,
         )
 
-    async def get_bytes(self, url: str, timeout_sec: float, max_bytes: int) -> bytes:
+    async def get_bytes(
+        self, url: str, timeout_sec: float, max_bytes: int,
+        *, before_download: Optional[Callable[[], None]] = None,
+    ) -> bytes:
         match = _RELAY_FILE_RE.fullmatch(str(url or ""))
         if match is None:
             raise TelegramApiError("download", "invalid relay file URL", error_code=0)
@@ -874,6 +900,8 @@ class RelayTelegramTransport:
         target_url = f"{self.host_base}/telegram/feed/file?{query}"
         timeout_sec = max(timeout_sec, _RELAY_DOWNLOAD_TIMEOUT)
         if self.bytes_transport is not None:
+            if before_download is not None:
+                before_download()
             result = self.bytes_transport(target_url, headers, timeout_sec, max_bytes)
             data = await result if asyncio.iscoroutine(result) else result
             if not isinstance(data, (bytes, bytearray)):
@@ -881,7 +909,9 @@ class RelayTelegramTransport:
             if len(data) > max_bytes:
                 raise TelegramFileTooLarge("download", f"file exceeds {max_bytes} bytes")
             return bytes(data)
-        return await asyncio.to_thread(_relay_get_bytes, target_url, headers, timeout_sec, max_bytes)
+        return await asyncio.to_thread(
+            _relay_get_bytes, target_url, headers, timeout_sec, max_bytes, before_download=before_download,
+        )
 
 
 __all__ = [

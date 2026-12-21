@@ -12,7 +12,7 @@ import sys
 import pytest
 
 from test_plugin import FakeApi
-from telegram_bot.status_summary import card_summary, summarize_owner
+from telegram_bot.status_summary import card_summary, summarize, summarize_owner
 
 SKILL = pathlib.Path(__file__).resolve().parents[1]
 WIDGET = SKILL / "widget.js"
@@ -35,30 +35,38 @@ def test_widget_parses():
     subprocess.run([NODE, "--check", str(WIDGET)], check=True)
 
 
-@pytest.mark.skipif(not NODE or not pathlib.Path(NODE).exists(), reason="node is not installed")
-def test_owner_only_widget_keeps_separate_delivery_records_in_card_and_details():
-    owner = {"runtime_state": "polling", "poll_result": "ok", "store": "none", "bot_label": "@personal"}
-    owner = {**owner, **summarize_owner(owner)}
-    clean = {"link": "waiting_for_token", "runtime_state": "waiting_for_token", "owner_bot": owner,
-             "connect": None, "connect_unavailable": "Bot token missing", **dict.fromkeys(
-                 ("inbox_waiting", "inbox_leased", "inbox_retained", "inbox_submitted", "inbox_failed",
-                  "reactions_withheld", "outbox_waiting", "outbox_held", "outbox_leased", "outbox_delivered",
-                  "outbox_failed", "outbox_uncertain"), 0)}
-    old = {**clean, "outbox_failed": 2, "outbox_waiting": 1, "outbox_uncertain": 3}
-    for payload in (clean, old):
-        payload["card"] = card_summary(payload, owner)
+def _project(*payloads):
     script = r"""
 const fs = require('node:fs');
 const vm = require('node:vm');
 const src = fs.readFileSync(process.argv[1], 'utf8');
 const end = src.lastIndexOf('    var kit = K.mount({');
 if (end < 0) process.exit(1);
-const project = vm.runInNewContext(src.slice(0, end) + 'return toModel; })()');
+const project = vm.runInNewContext(src.slice(0, end) + 'groupForm = () => null; return toModel; })()');
 process.stdout.write(JSON.stringify(JSON.parse(fs.readFileSync(0, 'utf8')).map(data => project(data, {}, {}))));
 """
-    result = subprocess.run([NODE, "-e", script, str(WIDGET)], input=json.dumps([clean, old]), text=True,
+    result = subprocess.run([NODE, "-e", script, str(WIDGET)], input=json.dumps(payloads), text=True,
                             capture_output=True, check=True)
-    alone, retained = json.loads(result.stdout)
+    return json.loads(result.stdout)
+
+
+EMPTY_QUEUES = dict.fromkeys(("inbox_waiting", "inbox_leased", "inbox_retained", "inbox_submitted", "inbox_failed",
+                             "reactions_withheld", "outbox_waiting", "outbox_held", "outbox_leased", "outbox_delivered",
+                             "outbox_failed", "outbox_uncertain"), 0)
+
+
+def _with_owner(payload, owner):
+    owner = {**owner, **summarize_owner(owner)}
+    return {**payload, "owner_bot": owner, "card": card_summary(payload, owner)}
+
+
+@pytest.mark.skipif(not NODE or not pathlib.Path(NODE).exists(), reason="node is not installed")
+def test_owner_only_widget_keeps_separate_delivery_records_in_card_and_details():
+    owner = {"runtime_state": "polling", "poll_result": "ok", "store": "none", "bot_label": "@personal"}
+    clean = {**EMPTY_QUEUES, "link": "waiting_for_token", "runtime_state": "waiting_for_token",
+             "connect": None, "connect_unavailable": "Bot token missing"}
+    old = {**clean, "outbox_failed": 2, "outbox_waiting": 1, "outbox_uncertain": 3}
+    alone, retained = _project(_with_owner(clean, owner), _with_owner(old, owner))
     assert alone["items"] == [] and alone["facts"] == [["Bot", "@personal"]]
     assert alone["details"]["groups"][-1]["rows"] == []
     assert retained["items"] == []  # old totals, not a new failure or a request to set a token
@@ -67,6 +75,49 @@ process.stdout.write(JSON.stringify(JSON.parse(fs.readFileSync(0, 'utf8')).map(d
     separate = retained["details"]["groups"][-1]
     assert separate["title"] == "A separate bot" and separate["rows"][1][:2] == ["Outgoing", summary]
     assert "2 not delivered" not in json.dumps(retained["details"]["groups"][0])
+
+
+@pytest.mark.skipif(not NODE or not pathlib.Path(NODE).exists(), reason="node is not installed")
+def test_widget_explains_sender_policy_attention_and_keeps_lane_counters_separate():
+    clean = {**EMPTY_QUEUES, "link": "connected", "runtime_state": "polling", "poll_result": "ok",
+             "host_checked": True, "places_version": 1, "reaction_context": "available", "recent_problems": {}}
+    owner = {**EMPTY_QUEUES, "runtime_state": "polling", "poll_result": "ok", "store": "read",
+             "senders_filtered": 4}
+    filtered = {**clean, "sender_filter": "allowlist", "senders_filtered": 2}
+    tokenless = {**filtered, "link": "waiting_for_token", "runtime_state": "waiting_for_token"}
+    invalid = {**clean, "sender_filter": "invalid_list"}
+    unreadable = {**tokenless, "sender_filter": "unreadable_file"}
+    standalone, both, owner_led, invalid_ui, unreadable_ui, all_senders, legacy, owner_skips = _project(
+        {**filtered, **summarize(filtered)}, _with_owner(filtered, owner),
+        _with_owner(tokenless, owner), {**invalid, **summarize(invalid)}, _with_owner(unreadable, owner),
+        {**clean, **summarize(clean), "sender_filter": "all", "senders_filtered": 0},
+        {**clean, **summarize(clean)},
+        _with_owner({**filtered, "senders_filtered": 0}, owner),
+    )
+
+    def rows(model, title):
+        return {row[0]: row[1] for group in model["details"]["groups"] if group["title"] == title
+                for row in group["rows"]}
+
+    for active in (standalone, both, owner_led, owner_skips):
+        assert active["items"] == []  # expected sender skips do not ask for attention
+        assert "sender filter" in active["factsNote"] and active["factsNote"] != legacy["factsNote"]
+    assert rows(standalone, "Queues")["Allowed senders"] == "Only listed people"
+    assert rows(both, "Queues")["Skipped by sender filter"] == "2 from the stored inbox"
+    assert rows(both, "Your own bot in groups")["Skipped by sender filter"] == "4 from the stored inbox"
+    assert rows(owner_led, "Your own bot in groups")["Allowed senders"] == "Only listed people"
+    assert rows(owner_led, "A separate bot")["Skipped by sender filter"] == "2 from the stored inbox"
+    assert rows(owner_led, "Your own bot in groups")["Skipped by sender filter"] == "4 from the stored inbox"
+    assert rows(all_senders, "Queues")["Allowed senders"] == "Everyone"
+    assert rows(all_senders, "Queues")["Skipped by sender filter"] == "0 from the stored inbox"
+    assert "Allowed senders" not in rows(legacy, "Queues") and "Skipped by sender filter" not in rows(legacy, "Queues")
+    assert legacy["factsNote"] and legacy["factsNote"] == all_senders["factsNote"]
+    for model, detail, actions in ((invalid_ui, "invalid_list", ("Save allowed senders",)),
+                                   (unreadable_ui, "unreadable_file", ("settings.json", "backup"))):
+        item = model["items"][0]
+        assert (item["kind"], item["detail"], item["tone"]) == ("senders", detail, "warn")
+        assert item["headline"].lower() in model["status"]["text"].lower()  # rendered as explanation only
+        assert all(action in " ".join(item["lines"]) for action in actions)
 
 
 def test_widget_follows_the_module_contract():

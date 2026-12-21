@@ -729,8 +729,12 @@ def test_edits_and_moderation_keep_their_earlier_handling(tmp_path, wire):
     assert len(wire.sent("editMessageText")) == 3
     assert runtime.store.delivery_receipt("telegram-operation:edit-502")["state"] == "delivered"
     assert runtime.store.delivery_receipt("telegram-operation:edit-lost")["state"] == "uncertain"
-    stored = [runtime.store.outbox_payload(key) for key in ("telegram-moderate:del", "telegram-operation:edit-502")]
-    assert all("_call_started" not in payload and "_attempts_marked" not in payload for payload in stored)
+    moderation = runtime.store.outbox_payload("telegram-moderate:del")
+    assert "_call_started" not in moderation and "_attempts_marked" not in moderation
+    # A group text edit keeps its retry semantics, but stamps claims to distinguish older unjournaled attempts.
+    edit = runtime.store.outbox_payload("telegram-operation:edit-502")
+    assert "_call_started" not in edit
+    assert edit["_attempts_marked"] == runtime.store.delivery_receipt("telegram-operation:edit-502")["attempts"] == 2
 
 
 # -- Classification and records (0.12.1 names) -----------------------------------------------------------------------

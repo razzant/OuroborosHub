@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import sqlite3
 import subprocess
 import sys
 import time
@@ -1246,6 +1247,80 @@ def test_concurrent_a_and_b_in_same_group_and_b_upload_progress_unchanged(tmp_pa
         finally:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+            api.unload_cb()
+
+    asyncio.run(run_case())
+
+
+@pytest.mark.parametrize("kind", ["message", "edited_message"])
+def test_ignored_owner_feed_message_keeps_topic_for_delete_place_check(tmp_path, kind):
+    class TopicHost(_ScriptedHostTransport):
+        async def request_json(self, method, url, **kwargs):
+            result = await super().request_json(method, url, **kwargs)
+            parsed = urllib.parse.urlsplit(url)
+            if parsed.path == "/presence/place" and urllib.parse.parse_qs(parsed.query).get("thread_id") == ["77"]:
+                return {**result, "allowed": False, "state": "paused", "code": "place_paused"}
+            return result
+
+    async def run_case():
+        account, chat = "1001", "-100500"
+        api = _FakeApi(tmp_path / "state")
+        plugin.register(api)
+        host = TopicHost(
+            identity_caps={"presence_delivery_version": 1, "places_version": 1, "telegram_group_feed": 1},
+            feed_identity=_v2_identity(account),
+            owner_places={(account, chat): {"place_id": "p-team", "connected_revision": 2, "state": "active"}},
+        )
+        rt = plugin._OWNER_RUNTIME
+        try:
+            rt.submitter.transport = plugin._RUNTIME.submitter.transport = host
+            rt._activate_owner_client(await rt.owner_feed.identity())
+            (api.state_dir / "settings.json").write_text(json.dumps({
+                "sender_filter_mode": "allowlist", "allowed_sender_ids": ["67"],
+            }), encoding="utf-8")
+            for feed_id, message_id, topic, place_thread in ((21, 88, 77, ""), (22, 89, None, ""),
+                                                             (23, 90, 77, "78")):
+                message = {"message_id": message_id, "date": 1800000000, "text": "Ignored words",
+                           "from": {"id": 51, "is_bot": False, "first_name": "Ignored sender"},
+                           "chat": {"id": int(chat), "type": "supergroup", "is_forum": True}}
+                if topic is not None:
+                    message.update(message_thread_id=topic, is_topic_message=True)
+                if kind == "edited_message":
+                    message["edit_date"] = message["date"] + 1
+                rt._commit_feed_item({
+                    "feed_id": feed_id, "account_id": account,
+                    "place": {"place_id": "p-team", "connected_revision": 2, "thread_id": place_thread},
+                    "update": {"update_id": feed_id, kind: message},
+                }, account=account, username="owner_bot", download_limit=0)
+            assert rt.store.owner_feed_offset(account) == 24
+            assert all(rt.store.inbox_event(f"telegram:{account}:{n}") is None for n in (21, 22, 23))
+            assert not await rt.process_one_inbox()
+            assert host.turns == []
+
+            moderate = api.tools["telegram_moderate"][0]
+            for message_id, request in ((88, "ignored-topic"), (89, "ignored-general")):
+                result = moderate(account_id=account, chat_id=chat, action="delete_message",
+                                  message_id=message_id, request_id=request)
+                assert result.get("state") == "queued", result
+                assert await rt.process_one_outbox()
+            assert [(q["operation"], q["thread_id"]) for q in host.place_queries] == [
+                ("bind", "77"), ("check", "77"), ("bind", ""), ("check", ""),
+            ]
+            assert [(c["method"], c["thread_id"], c["params"]["message_id"]) for c in host.feed_calls] == [
+                ("deleteMessage", "", 89),
+            ]
+            assert rt.store.delivery_receipt("telegram-moderate:ignored-topic")["state"] == "held"
+            assert rt.store.delivery_receipt("telegram-moderate:ignored-general")["state"] == "delivered"
+            # A mismatched feed binding cannot mint a topic route, even for filtered data.
+            assert not rt.store.reaction_target(account, chat, 90)["retained"]
+            with sqlite3.connect(rt.store.path) as db:
+                records = {row[0]: row[1:] for row in db.execute(
+                    "SELECT message_id, topic_id, author_id, author_name, text, source_json, author_is_person "
+                    "FROM telegram_messages WHERE account_id=? AND chat_id=?", (account, chat),
+                )}
+            assert records[88][0] == "77"
+            assert all(record[1:] == ("", "", "", "", None) for record in records.values())
+        finally:
             api.unload_cb()
 
     asyncio.run(run_case())

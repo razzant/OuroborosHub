@@ -13,12 +13,14 @@ from types import SimpleNamespace
 import pytest
 
 from test_forward import (
-    BOT, BOT_USER, DM, FORUM, Wire, drain, forward_tool, heard, own_id, queue, reports, said, video, worker,
+    BOT, BOT_USER, CHANNEL, DM, FORUM, Wire, allow_individual_senders, drain, forward_tool, heard, own_id,
+    process_at_http_worker, queue, receive_filtered_channel_edit, reports, said, video, worker,
 )
 from test_formatted_delivery import send_tool
 from test_reactions import valid_receipt
-from telegram_bot import forwarding
+from telegram_bot import forwarding, senders
 from telegram_bot.api import TelegramApiError
+from telegram_bot.custody import CALL_STARTED
 from telegram_bot.tools import make_operation_tool, make_receipt_tool
 
 
@@ -310,22 +312,27 @@ def test_the_bot_and_the_forum_topic_must_be_the_recorded_ones(tmp_path):
 
 # -- Requests, pending edits and failures ---------------------------------------------------------------------------
 
-def test_the_same_request_is_answered_from_its_row_and_a_different_one_is_refused(tmp_path):
+@pytest.mark.parametrize("first_chat", [DM, f"0{DM}"], ids=["canonical", "padded"])
+def test_the_same_request_is_answered_from_its_row_and_a_different_one_is_refused(tmp_path, first_chat):
     wire = Wire()
     value = worker(tmp_path, wire)
     message = own_video(tmp_path, value)
     edit = edit_tool(tmp_path)
-    assert edit(**call(message, text="one"))["state"] == "queued"
+    first = call(message, chat_id=first_chat, text="one")
+    assert edit(**first)["state"] == "queued"
     # Still queued: the retry is not refused as a second pending edit.
-    again = edit(**call(message, text="one"))
+    again = edit(**first)
     assert again["state"] == "already_queued" and again["previous_media"] == ["video"]
-    assert edit(**call(message, text="two"))["code"] == "request_id_conflict"
+    assert edit(**{**first, "text": "two"})["code"] == "request_id_conflict"
     other = edit(**call(message, text="two", request_id="other"))
     assert other["code"] == "edit_pending" and "Nothing was queued" in other["error"]
+    assert value.store.outbox_request_record("telegram-operation:other") is None
     drain(value)
-    assert edit(**call(message, text="one"))["state"] == "already_queued"
+    assert edit(**first)["state"] == "already_queued"
     assert len(wire.sent("editMessageCaption")) == 1
-    assert edit(**call(message, text="two", request_id="other"))["state"] == "queued"
+    assert value.store.delivery_receipt("telegram-operation:cap")["state"] == "delivered"
+    other = edit(**call(message, text="two", request_id="other"))
+    assert other["state"] == "queued" and other["previous_caption"] == "one"
 
 
 @pytest.mark.parametrize("code", [400, 403])
@@ -346,20 +353,23 @@ def test_telegrams_refusal_ends_the_row_failed_and_no_new_post_is_made(tmp_path,
     assert shown["status"] == "needs_arguments"
 
 
-def test_a_lost_answer_ends_uncertain_is_not_repeated_after_a_restart_and_holds_reposts(tmp_path):
+@pytest.mark.parametrize("edit_chat", [DM, f"0{DM}"], ids=["canonical", "padded"])
+def test_a_lost_answer_ends_uncertain_is_not_repeated_after_a_restart_and_holds_reposts(tmp_path, edit_chat):
     from test_forward import restart
     wire = Wire()
     value = worker(tmp_path, wire)
     message = own_video(tmp_path, value, caption="before")
     wire.answer("editMessageCaption", TelegramApiError("editMessageCaption", "ConnectionResetError"))
-    assert edit_tool(tmp_path)(**call(message, text="after"))["state"] == "queued"
+    assert edit_tool(tmp_path)(**call(message, chat_id=edit_chat, text="after"))["state"] == "queued"
     drain(value)
     assert value.store.delivery_receipt("telegram-operation:cap")["state"] == "uncertain"
     later = restart(tmp_path, wire)
     drain(later)
-    assert len(wire.sent("editMessageCaption")) == 1
     assert forward_tool(tmp_path)(account_id=BOT, chat_id="-200", from_chat_id=DM, message_ids=[message],
                                   request_id="f")["code"] == "source_content_unknown"
+    assert later.store.outbox_request_record("telegram-forward:f") is None
+    drain(later)
+    assert [method for method, _ in wire.calls] == ["sendVideo", "editMessageCaption"]
     # A later edit still shows that the old caption can no longer be named.
     follow = edit_tool(tmp_path)(**call(message, text="again", request_id="again"))
     assert follow["state"] == "queued" and follow["previous_caption_unknown"] is True
@@ -501,6 +511,39 @@ def test_a_caption_target_changed_after_queueing_is_not_edited(tmp_path):
     assert value.store.delivery_receipt("telegram-operation:cap")["state"] == "failed"
 
 
+@pytest.mark.parametrize("edited", [False, True], ids=["unchanged", "filtered-edit"])
+def test_independent_caption_edit_checks_revision_after_http_worker_wait(tmp_path, monkeypatch, edited):
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    channel_id = str(CHANNEL["id"])
+    post = {"message_id": 7, "date": 1_700_000_000, "chat": CHANNEL, "sender_chat": CHANNEL,
+            "caption": "Original", "video": video(1, 7)["message"]["video"]}
+    wire.answer("sendVideo", post)
+    message = own_video(tmp_path, value, chat=channel_id, caption="Original")
+    allow_individual_senders(tmp_path)
+    assert edit_tool(tmp_path)(**call(message, chat_id=channel_id, text="Queued caption",
+                                     markdown=False))["state"] == "queued"
+    delivery_id = "telegram-operation:cap"
+    assert not value.store.outbox_payload(delivery_id).get(senders.ANSWERS)
+
+    def receive():
+        if edited:
+            receive_filtered_channel_edit(value, post, caption="New edition")
+            assert value.store.forward_sources(BOT, channel_id, [message])[message]["snapshot"] is None
+
+    requests = process_at_http_worker(value, monkeypatch, "editMessageCaption", during_wait=receive,
+                                      result={**post, "edit_date": post["date"] + 1, "caption": "Queued caption"})
+    receipt = value.store.delivery_receipt(delivery_id)
+    if edited:
+        assert requests == []
+        assert receipt["state"] == "failed" and not receipt["provider_receipt"]
+        assert CALL_STARTED not in value.store.outbox_payload(delivery_id)
+    else:
+        assert requests == [("editMessageCaption", {"chat_id": channel_id, "message_id": message,
+                                                    "caption": "Queued caption"})]
+        assert receipt["state"] == "delivered"
+
+
 def test_an_open_caption_call_left_by_a_rollback_still_has_unknown_outcome(tmp_path):
     from telegram_bot.custody import CALL_STARTED
     wire = Wire()
@@ -518,14 +561,19 @@ def test_an_open_caption_call_left_by_a_rollback_still_has_unknown_outcome(tmp_p
     assert value.store.forward_sources(BOT, DM, [message])[message]["edits"] == "unknown"
 
 
-def test_upgrade_replaces_the_text_only_index_and_uses_it_for_exact_edit_reads(tmp_path):
-    from telegram_bot.custody import CustodyStore, _EDITS_OF_MESSAGES, _OUTBOX_EDITS_INDEX
+@pytest.mark.parametrize("text_only", [True, False], ids=["0.15.0", "0.15.2"])
+def test_upgrade_replaces_the_legacy_index_and_uses_it_for_exact_edit_reads(tmp_path, text_only):
+    from telegram_bot.custody import CustodyStore, _EDITS_OF_MESSAGES, _OUTBOX_EDITS_INDEX, _EDIT_CHAT_KEY, _EDIT_CHAT
     path = tmp_path / "custody.sqlite3"
     CustodyStore(path).close()
     with sqlite3.connect(path) as db:
         db.execute("DROP INDEX outbox_text_caption_edits")
-        db.execute(_OUTBOX_EDITS_INDEX.replace("outbox_text_caption_edits", "outbox_message_edits")
-                   .replace(f"IN {forwarding.EDIT_METHODS}", "='editMessageText'"))
+        legacy = _OUTBOX_EDITS_INDEX.replace(_EDIT_CHAT_KEY, _EDIT_CHAT)
+        if text_only:
+            legacy = (legacy.replace("outbox_text_caption_edits", "outbox_message_edits")
+                      .replace(f"IN {forwarding.EDIT_METHODS}", "='editMessageText'"))
+        assert "ltrim(" not in legacy
+        db.execute(legacy)
     CustodyStore(path).close()
     with sqlite3.connect(path) as db:
         indexes = {row[1] for row in db.execute("PRAGMA index_list(outbox)")}
@@ -598,6 +646,114 @@ def test_legacy_channel_post_with_exact_send_receipt_can_be_edited_and_reposted(
     assert [method for method, _ in wire.calls] == ["sendVideo", "editMessageCaption", "forwardMessage"]
 
 
+@pytest.mark.parametrize("timing", ["unchanged", "queued", "in_flight"])
+def test_legacy_channel_caption_edit_respects_a_filtered_revision(tmp_path, monkeypatch, timing):
+    from test_forward import CHANNEL
+
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    channel_id = str(CHANNEL["id"])
+    post = {"message_id": 7, "date": 1_700_000_000, "chat": CHANNEL, "sender_chat": CHANNEL,
+            "caption": "Original", "video": video(1, 7)["message"]["video"]}
+    wire.answer("sendVideo", post)
+    message = own_video(tmp_path, value, chat=channel_id, caption="Original")
+    with sqlite3.connect(value.store.path) as db:
+        # A genuine old send receipt remains, but this older index never stored its description.
+        db.execute("UPDATE telegram_messages SET source_json='',source_recorded_at=0")
+    send_id = "telegram-send:own"
+    original = value.store.delivery_receipt(send_id)["provider_receipt"]["message"]
+    assert original["caption"] == post["caption"] and original["message_id"] == message
+    edit = edit_tool(tmp_path)
+    args = call(message, chat_id=channel_id, text="Queued caption", original_delivery_id=send_id)
+    assert edit(**args)["state"] == "queued"
+
+    def receive_filtered_edit():
+        (tmp_path / "settings.json").write_text(json.dumps({"sender_filter_mode": "allowlist",
+                                                            "allowed_sender_ids": ["55"]}), encoding="utf-8")
+        value._commit_raw_update({"update_id": 20, "edited_channel_post": {
+            **post, "edit_date": post["date"] + 2, "caption": "Filtered newer caption"}},
+            account=BOT, username="presence_bot", download_limit=20 * 1024**2, group_only=False)
+        assert value.store.telegram_offset() == 21
+        assert value.store.inbox_event(f"telegram:{BOT}:20") is None
+        assert value.store.forward_sources(BOT, channel_id, [message])[message]["snapshot"] is None
+
+    wire.answer("editMessageCaption", {**post, "edit_date": post["date"] + 1, "caption": "Queued caption"})
+    if timing == "queued":
+        receive_filtered_edit()
+    elif timing == "in_flight":
+        answer = wire._answer
+
+        def arrive_late(method, fields):
+            result = answer(method, fields)
+            if method == "editMessageCaption":
+                receive_filtered_edit()
+            return result
+
+        monkeypatch.setattr(wire, "_answer", arrive_late)
+    drain(value)
+    receipt = value.store.delivery_receipt("telegram-operation:cap")
+    assert len(wire.sent("editMessageCaption")) == (timing != "queued")
+    source = value.store.forward_sources(BOT, channel_id, [message])[message]["snapshot"]
+    if timing == "unchanged":
+        assert receipt["state"] == "delivered" and source["text"] == "Queued caption"
+    else:
+        assert source is None
+        if timing == "queued":
+            assert receipt["state"] == "failed"
+        else:
+            assert receipt["state"] == "delivered" and receipt["provider_receipt"]["result"]["caption"] == "Queued caption"
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["current-send", "old-index-and-receipt"])
+@pytest.mark.parametrize("edited", [False, True], ids=["unchanged", "filtered-edit"])
+def test_padded_channel_media_send_shares_canonical_caption_revision(tmp_path, legacy, edited):
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    channel = {**CHANNEL, "id": -100500}
+    padded = "-0100500"
+    post = {"message_id": 7, "date": 1_700_000_000, "chat": channel, "sender_chat": channel,
+            "caption": "Original", "video": video(1, 7)["message"]["video"]}
+    wire.answer("sendVideo", post)
+    message = own_video(tmp_path, value, chat=padded, caption="Original")
+    send_id = "telegram-send:own"
+    sent = value.store.delivery_receipt(send_id)
+    assert sent["state"] == "delivered" and sent["provider_receipt"]["message"]["chat"]["id"] == channel["id"]
+    if legacy:
+        # The old writer used the supplied spelling in its index and outbox; Telegram still returned a numeric ID.
+        with sqlite3.connect(value.store.path) as db:
+            db.execute("UPDATE telegram_messages SET chat_id=?,source_json='',source_recorded_at=0 "
+                       "WHERE account_id=? AND message_id=?", (padded, BOT, message))
+            db.execute("UPDATE outbox SET payload_json=json_set(payload_json,'$.chat_id',?) WHERE delivery_id=?",
+                       (padded, send_id))
+    allow_individual_senders(tmp_path)
+    edit = edit_tool(tmp_path)
+    args = call(message, chat_id=padded, text="Queued caption", markdown=False,
+                **({"original_delivery_id": send_id} if legacy else {}))
+    queued = edit(**args)
+    assert queued["state"] == "queued", queued
+    if legacy:
+        assert queued["previous_caption_unknown"] and "previous_caption" not in queued
+    if edited:
+        receive_filtered_channel_edit(value, post, caption="New edition")
+    wire.answer("editMessageCaption", {**post, "edit_date": post["date"] + 1, "caption": "Queued caption"})
+    drain(value)
+
+    delivery_id = "telegram-operation:cap"
+    receipt = value.store.delivery_receipt(delivery_id)
+    if edited:
+        assert wire.sent("editMessageCaption") == []
+        assert receipt["state"] == "failed" and not receipt["provider_receipt"]
+        assert CALL_STARTED not in value.store.outbox_payload(delivery_id)
+        assert not edit(**{**args, "request_id": "fresh"})["ok"]
+        assert [name for name, _ in wire.calls] == ["sendVideo"]
+    else:
+        (request,) = wire.sent("editMessageCaption")
+        assert int(request["chat_id"]) == channel["id"]
+        assert (request["message_id"], request["caption"]) == (message, "Queued caption")
+        assert receipt["state"] == "delivered"
+    assert value.store.delivery_receipt(send_id)["provider_receipt"] == sent["provider_receipt"]
+
+
 def test_a_changed_client_during_target_lookup_holds_without_a_provider_call(tmp_path, monkeypatch):
     import asyncio
 
@@ -617,6 +773,40 @@ def test_a_changed_client_during_target_lookup_holds_without_a_provider_call(tmp
     assert not wire.sent("editMessageCaption")
     receipt = value.store.delivery_receipt("telegram-operation:cap")
     assert receipt["state"] == "held" and receipt["attempts"] == 0
+
+
+@pytest.mark.parametrize("replacement", [None, "rotated-token", ""], ids=["unchanged", "rotated", "withdrawn"])
+def test_caption_edit_checks_bot_after_the_final_http_worker_revision_read(tmp_path, monkeypatch, replacement):
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    message = own_video(tmp_path, value, caption="before")
+    assert edit_tool(tmp_path)(**call(message, text="after", markdown=False))["state"] == "queued"
+    delivery_id = "telegram-operation:cap"
+    lookup = value.store.caption_edit_target
+    worker_reads = []
+
+    def read_then_change_bot(*args, **kwargs):
+        target = lookup(*args, **kwargs)
+        worker_reads.append(kwargs.get("queued"))
+        if replacement is not None:
+            value.token_provider = lambda: replacement
+        return target
+
+    def during_wait():
+        # The earlier revision checks have passed; the real HTTP worker is poised to repeat the lookup.
+        monkeypatch.setattr(value.store, "caption_edit_target", read_then_change_bot)
+
+    fields = {"chat_id": DM, "message_id": message, "caption": "after"}
+    requests = process_at_http_worker(value, monkeypatch, "editMessageCaption", during_wait=during_wait,
+                                      result=wire._result("editMessageCaption", fields))
+    assert worker_reads == [delivery_id]
+    receipt = value.store.delivery_receipt(delivery_id)
+    if replacement is None:
+        assert requests == [("editMessageCaption", fields)] and receipt["state"] == "delivered"
+    else:
+        assert requests == [] and not receipt["provider_receipt"]
+        assert receipt["state"] == "held" and receipt["attempts"] == 0
+        assert CALL_STARTED not in value.store.outbox_payload(delivery_id)
 
 
 def test_not_modified_with_different_retained_words_invalidates_repost_until_a_confirmed_edit(tmp_path):

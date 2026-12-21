@@ -2,8 +2,8 @@
 
 ``summarize(payload)`` returns ``{"text", "tone", "attention"}``. ``text``/``tone`` are the route's existing Places
 keys (the skill contributes a place, no composer chip); ``attention`` lists only what is wrong or needs the owner
-now, in the order of consequence: the link, outcomes nobody knows, what was not delivered or not passed on, what is
-held, then capability notes. Every item comes from a fact the payload reports; problems older than the custody's
+now, in the order of consequence: the link, a saved list of senders that holds everything back, outcomes nobody
+knows, what was not delivered or not passed on, what is held, then capability notes. Every item comes from a fact the payload reports; problems older than the custody's
 recent window are history in the card's totals, not attention.
 """
 from __future__ import annotations
@@ -62,6 +62,13 @@ _OWNER_WAIT = {
     "connector_mismatch": "Ouroboros refused this skill's access",
 }
 _OWNER_RUNNING = frozenset({"connected", "connecting", "local_error", "waiting"})
+
+# The owner's list of senders, shared by both bots (the status's sender_filter, senders.policy_state): while it cannot be
+# read, nothing new is passed to Ouroboros and no answer to a Telegram message is sent, until the step named here.
+_SENDER_ITEM = {
+    "invalid_list": "Allowed senders are not valid: incoming messages and replies wait until the list is saved again",
+    "unreadable_file": "settings.json cannot be read: incoming messages and replies wait until a valid copy is restored",
+}
 
 # States in which the runtime's workers run and retry by themselves.
 _RUNNING = frozenset({"connected", "connecting", "provider_error", "local_error", "waiting_for_token"})
@@ -214,6 +221,14 @@ def _handoff_item(payload: Mapping[str, Any]) -> List[Dict[str, Any]]:
     return [handoff]
 
 
+def _sender_items(payload: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """The saved list of senders, when it holds everything back: the owner's move, whatever the link's state."""
+    state = payload.get("sender_filter")
+    if state not in _SENDER_ITEM:
+        return []
+    return [{"kind": "senders", "detail": state, "tone": "warn", "headline": _SENDER_ITEM[state]}]
+
+
 def _by_tone(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     # The worst tone leads, so the first line names what colours it; the order of consequence breaks ties.
     return sorted(items, key=lambda item: -TONE_RANK[item["tone"]])
@@ -239,6 +254,7 @@ def attention_items(payload: Mapping[str, Any]) -> List[Dict[str, Any]]:
         items.append(item)
     elif link in ("not_started", "connecting") and payload.get("ready_wait"):
         items.append({"kind": "link", "detail": link, "tone": "muted", "headline": str(payload["ready_wait"])})
+    items += _sender_items(payload)
 
     # A working link whose chats Places still cannot offer (the skill's own fixed reasons). A missing token is the
     # link's own item; a bot not confirmed yet ends by itself.
@@ -365,14 +381,16 @@ def card_summary(payload: Mapping[str, Any], owner: Mapping[str, Any] | None) ->
             "inbox_waiting", "inbox_leased", "inbox_retained", "inbox_failed", "outbox_waiting", "outbox_held",
             "outbox_leased", "outbox_failed", "outbox_uncertain",
         ))
-        if not has_history:
+        # The list of senders holds the owner's bot in groups too: said once, for neither bot alone.
+        senders = _sender_items(payload)
+        if not has_history and not senders:
             return {"text": owner["text"], "tone": owner["tone"], "attention": list(owner["attention"])}
         extra = [{**item, "bot": "separate", "headline": f"Separate bot: {_sentence_tail(item['headline'])}"}
                  for item in extra]
         link = owner["link"]
         phrase, tone = _OWNER_PHRASE.get(link, ("Status unknown", "muted"))
-        return {**_line(phrase, tone, _by_tone(list(owner["attention"]) + extra), link == "connected"),
-                "separate_history": True}
+        return {**_line(phrase, tone, _by_tone(senders + list(owner["attention"]) + extra), link == "connected"),
+                **({"separate_history": True} if has_history else {})}
     label = str(owner.get("bot_label") or "")
     who = f"Your bot {label}" if label.startswith("@") else "Your own bot"
     optional = {"feed_off"}

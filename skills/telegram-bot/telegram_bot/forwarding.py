@@ -209,10 +209,67 @@ def supersedes(new: Any, old: Any) -> bool:
     return then is None or now is None or now >= then
 
 
+# What custody keeps in place of a description an ignored edit made stale (senders.py): Telegram's time of that edit
+# (``None`` when the update gave none) and the proof of this bot's own media send the description carried; nothing of
+# the edit itself. It has no "v", so read_snapshot, in this version and earlier ones, reads no description from it.
+STALE_SINCE = "stale_since"
+
+
+def stale_json(since: Optional[int], *, media_send: bool = False) -> str:
+    mark: Dict[str, Any] = {STALE_SINCE: since if type(since) is int else None}
+    if media_send:
+        mark["confirmed_media_send"] = True
+    return _canonical(mark)
+
+
+def read_stale(value: Any) -> Optional[Dict[str, Any]]:
+    """A stored stale mark (stale_json), else ``None``. A mark whose time cannot be read counts as of unknown time."""
+    if not value:
+        return None
+    try:
+        mark = json.loads(value)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(mark, dict) or STALE_SINCE not in mark:
+        return None
+    return {**mark, STALE_SINCE: mark[STALE_SINCE] if type(mark[STALE_SINCE]) is int else None}
+
+
+def replaces(new: Mapping[str, Any], retained: Any) -> bool:
+    """Whether a description may take the place of what custody retains for the message (its stored text): a
+    description it supersedes, or a stale mark only when Telegram's own times show it later than the ignored edit. The
+    same second, or a time not known, leaves the mark: which of the two came first cannot be told."""
+    mark = read_stale(retained)
+    if mark is None:
+        return supersedes(new, read_snapshot(retained))
+    since, now = mark[STALE_SINCE], observed_at(new)
+    return since is not None and now is not None and now > since
+
+
+def as_own(retained: Any, *, media_send: bool) -> str:
+    """What custody retains for a message (a description or a stale mark), once this bot's own send of it is confirmed
+    after it: shown as this bot's own, with that send's proof of an ordinary media send, as _remember_event carries
+    them. Anything else is kept as it is."""
+    snapshot = read_snapshot(retained)
+    if snapshot is not None:
+        snapshot["sender"] = {**(snapshot.get("sender") or {}), "self": True}
+        if media_send:
+            snapshot["confirmed_media_send"] = True
+        return snapshot_json(snapshot)
+    mark = read_stale(retained)
+    if mark is not None:
+        return stale_json(mark[STALE_SINCE], media_send=media_send or confirms_media_send(mark))
+    return str(retained or "")
+
+
 def caption_target_refusal(record: Mapping[str, Any]) -> Optional[tuple[str, str]]:
     """Whether this record proves the target is this bot's own unprotected captionable media."""
     if not record.get("own"):
         return "not_own_message", "A bot edits only its own messages."
+    if record.get("stale"):
+        return "caption_target_unknown", ("An ignored edit (from outside the allowed senders) changed this message "
+                                          "after this bot recorded it, so its current media and caption are unknown "
+                                          "here; an earlier send receipt cannot stand in for them.")
     snapshot = record.get("snapshot")
     if isinstance(snapshot, Mapping):
         refusal = caption_media_refusal(snapshot)
@@ -369,8 +426,9 @@ def assess(account_id: str, from_chat_id: str, from_topic_id: str, message_ids: 
         raise ForwardRefused(
             "source_unknown",
             f"This bot has no current record of message(s) {_ids(unknown)} in chat {from_chat_id}: it never received "
-            "them, they arrived before forwarding was added (0.15.0), or an older version replaced their record. To "
-            "repost such a message, have it forwarded or sent to this bot first, then repost that one.",
+            "them, they arrived before forwarding was added (0.15.0), an older version replaced their record, or an "
+            "ignored edit (from outside the allowed senders) made it stale. To repost such a message, have it "
+            "forwarded or sent to this bot first, then repost that one.",
             message_ids=unknown)
     wanted = str(from_topic_id or "")
     elsewhere = {mid: str(records[mid]["topic_id"] or "") for mid in message_ids
