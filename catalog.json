@@ -1,7 +1,7 @@
 {
   "description": "Official Ouroboros skills catalog.",
   "name": "OuroborosHub",
-  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/c5affc32c09f42eaf0062ad3ef2aedca3917c752",
+  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/8f37efdee576924979c6b9e415759a5266c008e6",
   "schema_version": 1,
   "skills": [
     {
@@ -3371,44 +3371,54 @@
       "when_to_use": "The user mentions their Portable Context library or shared memory, wants the current version of a note, decision or file another connected agent also uses, asks what the library says, or asks to save or change something there."
     },
     {
-      "description": "Account credit, key limits and provider-reported usage for configured provider keys.",
+      "description": "Account credit, key limits and provider-reported usage. A Read only OpenRouter management key adds API keys across workspaces, visible BYOK credentials and spend by provider.",
       "files": [
         {
           "path": "SKILL.md",
-          "sha256": "d791a4bb2a95c1f24a3637414a687c461e8504500393b95128b1841e013453f7",
-          "size": 4654
+          "sha256": "efb8fbd2b5df5f34418b9b92c84a199d656b64e50e5cc17e0b2ae646afefedda",
+          "size": 15060
+        },
+        {
+          "path": "keys_accounts.py",
+          "sha256": "4f8a125b34cbfe1c3c68464e555d0b9d050012068dd67e35c0b4595ecbfb75f8",
+          "size": 23809
         },
         {
           "path": "keys_adapters.py",
-          "sha256": "36bae8eb913621042123e4b82acd5c7cbeddcc5d521296f4d9d2739ea6ad03e8",
-          "size": 25056
+          "sha256": "2e47c1bf465a52ff92a6c450ec0eeed599f32e6b185388d303474b8338f294de",
+          "size": 27475
+        },
+        {
+          "path": "keys_management.py",
+          "sha256": "ea08414b1d8e58c93e5d374b6e87d8210aac88857b7f7ceb2ab29ceda48f95fd",
+          "size": 30532
         },
         {
           "path": "keys_settings.py",
-          "sha256": "185acce9d561bfc5227ec798b58c2f8960f808eb56052e8f74b2f482969a9024",
-          "size": 9397
+          "sha256": "c5fe7c0c4bd7668a67a27d4ee81f57ccb5fe530b2ee47bbcad82dda8726e8e8d",
+          "size": 19616
         },
         {
           "path": "keys_snapshot.py",
-          "sha256": "cdf5f6dd7431cb193821f3802017cc3526c33bdf57614f0756d716d7e125c81f",
-          "size": 13016
+          "sha256": "8614d478bbbc01a0ba69892b6d97a511512b3a014ad735a6772a957ff1bffd06",
+          "size": 21214
         },
         {
           "path": "plugin.py",
-          "sha256": "9cd221052262c0cfe08807c05d82e7d8c88d359b1491b23c81f4a9c1c9272b68",
-          "size": 12003
+          "sha256": "98a6c7a4ab98101e0a038eb1d3cedcf4dea61b9a0edd775769036ab1925db8c8",
+          "size": 17963
         },
         {
           "path": "widget.js",
-          "sha256": "cfdea7f6ac0dcf80f2f5e00d2d0e20e7090bf0248b4dee17ce746804495249db",
-          "size": 54590
+          "sha256": "37e77ae47d2dab46dd4049f51cbd683f65581b9bda19133846af66bd519ab96d",
+          "size": 91964
         }
       ],
       "name": "provider_keys",
       "slug": "provider_keys",
       "title": "Provider keys",
       "type": "extension",
-      "version": "1.0.4",
+      "version": "1.1.6",
       "when_to_use": "Open Widgets to compare balances and spending limits for configured API connections."
     },
     {
