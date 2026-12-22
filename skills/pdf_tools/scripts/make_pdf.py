@@ -91,11 +91,10 @@ def build_table(block: markup.Block, styles, swaps: dict[int, str], width: float
         if sum(least) <= width:
             break
     else:
-        fitting = sum(total <= width for total in accumulate(least))
         common.fail(
-            f"line {block.line}: this table is too wide for the page, its {len(least)} columns do not fit side by side "
-            "even in the smallest type",
-            hint=f"split it into narrower tables of at most {fitting} columns, the first column repeated in each",
+            f"line {block.line}: this table is too wide for the page even in the smallest type",
+            hint="shorten the longest words in its cells, or split it into smaller tables with fewer columns each; "
+                 "repeat a column that names the rows only where it fits",
             status="table_error", line=block.line, row=" | ".join(plain(cell) for cell in block.rows[0])[:200],
         )
     widths = share(words if sum(words) <= width else least, lines, width)
@@ -188,9 +187,9 @@ def build_pdf(raw: str, title_text: str, font_path: str, page_size: str, out_pat
         common.fail("nothing to render: the input text is empty")
     title = markup.parse_inline(markup.clean(title_text).replace("\n", " ").strip(), bold=True)
     if title:
-        heading = next((block for block in blocks if block.level == 1), None)
-        if heading and plain(heading.runs) == plain(title):
-            blocks.remove(heading)  # the text brings its own title along: print it once
+        # A text that opens with its own title gets it once. The same words further down head a section and stay.
+        if blocks[0].level == 1 and plain(blocks[0].runs) == plain(title):
+            del blocks[0]
         blocks.insert(0, markup.Block("title", title))
 
     drawn = [run for block in blocks for run in block.drawn()]

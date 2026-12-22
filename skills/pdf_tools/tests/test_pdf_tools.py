@@ -15,6 +15,7 @@ import pytest
 import reportlab
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.units import mm
+from reportlab.pdfbase import ttfonts
 from reportlab.pdfbase.pdfmetrics import stringWidth
 
 
@@ -191,6 +192,20 @@ def test_a_russian_page_with_a_table_needs_no_system_font(make):
     assert {"•", "1."} <= set(at)
 
 
+def test_only_a_leading_heading_is_merged_with_the_title(make, tmp_path):
+    source = tmp_path / "source.md"
+    source.write_text("Вступление.\n\n## Склад\n\n| Семена | Пачек |\n|---|---:|\n| Укроп | 7 |\n\n"
+                      "# Журнал теплицы\n\n| Культура | Ящиков |\n|---|---:|\n| Томат | 12 |\n", encoding="utf-8")
+    result = make("", "--in", str(source), "--title", "Журнал теплицы")
+    drawn = pieces(result)
+    assert result["pages"] == 1 and [piece.text for piece in drawn] == [
+        "Журнал теплицы", "Вступление.", "Склад", "Семена", "Пачек", "Укроп", "7",
+        "Журнал теплицы", "Культура", "Ящиков", "Томат", "12"]
+    title, intro, store, *_, section, crop, _, _, _ = drawn
+    assert title.y > intro.y > store.y > drawn[3].y > drawn[5].y > section.y > crop.y > drawn[10].y
+    assert title.size > section.size > store.size
+
+
 def test_the_example_in_skill_md_runs_the_way_the_app_runs_it(tmp_path):
     skill_md = (SKILL / "SKILL.md").read_text(encoding="utf-8")
     example = re.search(r"^skill_exec\(\n.*?^\)$", skill_md, re.S | re.M)
@@ -224,13 +239,37 @@ def test_long_tables_and_tall_rows_go_on_under_a_repeated_header(make):
     assert [word for word in text if word.startswith("образец")] == names
 
 
+@pytest.mark.parametrize("encoding", ["ascii", "cp1251", "cp1252", "utf-8"])
+def test_the_answer_is_the_same_json_in_every_output_encoding(tmp_path, encoding):
+    env = {**os.environ, "PYTHONUTF8": "0", "PYTHONIOENCODING": encoding, "OUROBOROS_SKILL_STATE_DIR": str(tmp_path)}
+
+    def answer(text):
+        done = subprocess.run([sys.executable, "-B", "scripts/make_pdf.py", "--out", "отчёт.pdf", "--text", text],
+                              cwd=SKILL, env=env, capture_output=True)
+        return done.returncode, json.loads(done.stdout.decode("utf-8"))
+
+    code, result = answer("Готово ✅")
+    assert (code, result["status"], result["name"]) == (0, "ok", "отчёт.pdf")
+    assert result["substitutions"] == [{"from": "✅", "to": "✔", "count": 1}]
+    code, result = answer("Ура \U0001f389")
+    assert code == 4 and result["missing"] == ["\U0001f389 U+1F389 PARTY POPPER"]
+
+
 def one_row(names, values):
     return "\n".join(f"|{'|'.join(row)}|" for row in (names, ["---:"] * len(names), values))
 
 
 def units(texts):
     """Words, and numbers with all their groups."""
-    return sorted(unit for text in texts for unit in re.findall(r"\d[\d ]*\d|[^\s*]+", text))
+    return sorted(unit for text in texts for unit in re.findall(r"\d[\d ]*\d|\S+", text))
+
+
+def printed_lines(drawn):
+    """The text of every line in every cell: fragments of one line, bold or not, share its start and baseline."""
+    lines = {}
+    for piece in drawn:
+        lines.setdefault((piece.page, piece.x, piece.y), []).append(piece.text)
+    return ["".join(texts) for texts in lines.values()]
 
 
 WEEKS = [f"Неделя {number}" for number in range(1, 16)]
@@ -246,7 +285,7 @@ def test_a_wide_table_gets_smaller_type_and_no_word_or_number_is_cut(make, names
     drawn = pieces(make(one_row(names, values)))
     assert min(piece.x for piece in drawn) >= 20 * mm
     assert max(piece.right for piece in drawn) <= A4[0] - 20 * mm
-    assert units(piece.text for piece in drawn) == units(names + values)
+    assert units(printed_lines(drawn)) == units(text.replace("**", "") for text in names + values)
     assert {round(piece.size, 1) for piece in drawn} == {size}
 
 
@@ -298,7 +337,11 @@ def test_a_table_that_cannot_be_drawn_whole_is_refused_by_line(make):
     assert (result["status"], result["line"], result["row"]) == ("table_error", 2, "|---|")
     result = make("\n" + one_row(WEEKS, ["1"] * 15))  # one column more than the smallest type can hold
     assert (result["status"], result["line"], result["row"]) == ("table_error", 2, " | ".join(WEEKS))
-    assert "narrower tables of at most 14 columns" in result["hint"]
+    for names in (WEEKS, ["\u2031" * 30] * 2):  # of the second table only one column would fit
+        result = make(one_row(names, ["1"] * len(names)))
+        assert result["status"] == "table_error"
+        assert "shorten the longest words" in result["hint"] and "fewer columns" in result["hint"]
+        assert not re.search(r"\d", result["hint"])  # how many columns fit depends on which ones
 
 
 @pytest.mark.parametrize("text, expected", [
@@ -350,7 +393,7 @@ def test_the_font_is_explicit_then_bundled_then_system(make, monkeypatch, tmp_pa
     pieces(result)
     result = make("Русский текст", "--font", str(VERA))  # refused, never replaced
     assert result["status"] == "missing_glyphs" and VERA.name in result["error"]
-    assert make("Plain text", "--font", str(tmp_path / "absent.ttf"))["status"] == "font_missing"
+    assert "never drop letters" in result["hint"] and "leave --font out" in result["hint"]
 
     bundled = common.BUNDLED_FONT
     monkeypatch.setattr(common, "BUNDLED_FONT", (VERA, VERA.with_name("VeraBd.ttf")))
@@ -364,6 +407,21 @@ def test_the_font_is_explicit_then_bundled_then_system(make, monkeypatch, tmp_pa
     monkeypatch.setattr(common, "BUNDLED_FONT", (damaged, damaged))
     monkeypatch.setattr(common, "FONT_CANDIDATES", ())
     assert make("Plain text")["status"] == "font_missing"
+
+
+@pytest.mark.parametrize("kind", ["absent", "folder", "pipe"])
+def test_a_font_that_is_no_regular_file_is_refused_before_it_is_opened(make, monkeypatch, tmp_path, kind):
+    path, opened = tmp_path / "given.ttf", []
+    if kind == "folder":
+        path.mkdir()
+    elif kind == "pipe":
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("no named pipes here")
+        os.mkfifo(path)
+    monkeypatch.setattr(ttfonts, "TTFont", lambda *args: opened.append(args))  # a real one would wait for the pipe
+    result = make("Plain text", "--font", str(path))
+    assert result["status"] == "font_missing" and str(path) in result["error"] and result["hint"]
+    assert not opened
 
 
 def test_the_bundled_fonts_are_the_published_files():

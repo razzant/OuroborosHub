@@ -54,7 +54,8 @@ skill_exec(
 )
 ```
 
-Then hand it over: `send_file(file_path="<the file value from the result>")`.
+If `status` is `ok`, hand the file over:
+`send_file(file_path="<the file value from the result>")`.
 
 Use `--in <file>` instead of `--text` for a text or Markdown file, and
 `--page-size letter` for US paper. Pass `--font <file>` only when the user
@@ -64,23 +65,29 @@ What the text may contain:
 
 - `#`, `##` and `###` headings, paragraphs separated by a blank line, `- `
   bullets, `1. ` numbered items, `---` for a rule, and `**bold**`. `*Italic*`
-  is accepted and printed upright.
+  is accepted and printed upright. A `# ` heading at the very start that repeats
+  `--title` is printed once.
 - Tables: a header row, then a row such as `|---|:---:|---:|` with the same
   number of cells, where colons set the alignment. `<br>` starts a new line
   inside a cell and `\|` is a pipe. A long table continues on the next page
   under a repeated header. A wide one gets smaller type, enough for ten to
   fourteen narrow columns. Words and numbers are never cut (strings of more
   than 30 characters, such as links, may be), so split a table that is wider
-  still into several that repeat the first column.
+  still into smaller ones.
 - Almost no emoji: ✅ ❌ ⭐ ❗ ❓ are printed as ✔ ✘ ★ ! ? and listed under
   `substitutions`. Leave other emoji out.
 
-Any status other than `ok` means that no file was made:
+This is light Markdown. Links, images, code, quotes and HTML are printed with
+their markup, code loses its line breaks, and nested lists come out flat, so
+rewrite such parts first.
 
-- `missing_glyphs`: replace or remove the characters listed in `missing` and run
-  the script again.
-- `table_error`: follow `hint` for the table at `line`: correct that row, or
-  split a table that is too wide. Then run the script again.
+Any status other than `ok` means that no file was made. Correct the input and run
+the script again. If that does not help, tell the user what failed; do not send
+an older file or announce a PDF that does not exist.
+
+- `missing_glyphs`: `missing` lists what the font cannot draw. Replace emoji and
+  ornaments, but never drop letters: follow `hint` to a font that has them.
+- `table_error`: follow `hint` for the table at `line`.
 - `font_missing`: the font file cannot be used. Follow `hint`.
 
 Ask a clarifying question only when the requested structure or scope is
@@ -104,5 +111,8 @@ After the file is created, deliver it to the user yourself with `send_file`
   directory. Writing is confined to the skill state directory (`outputs/`).
 - Arabic, Hebrew and other scripts that run right to left or join their letters
   are not laid out correctly. Say so instead of sending such a page.
+- Characters above U+FFFF that the font has, such as mathematical letters (𝖠),
+  look right on the page but get lost or garbled when text is copied, searched or
+  read back with `read_pdf.py`. Use ordinary letters if that matters.
 - The bundled font is DejaVu Sans Condensed 2.37 under the Bitstream Vera and
   Arev licenses, see `assets/fonts/LICENSE`.

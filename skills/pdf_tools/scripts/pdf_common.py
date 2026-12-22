@@ -18,7 +18,9 @@ from typing import NamedTuple, NoReturn
 
 def emit(payload: dict) -> None:
     """Print one JSON object on stdout (the skill's only output channel)."""
-    json.dump(payload, sys.stdout, ensure_ascii=False, indent=2)
+    # Other encodings, such as a Windows code page, lack some characters or garble them for a reader of UTF-8.
+    utf8 = (sys.stdout.encoding or "").lower() in ("utf-8", "utf8")
+    json.dump(payload, sys.stdout, ensure_ascii=not utf8, indent=2)
     sys.stdout.write("\n")
 
 
@@ -218,6 +220,8 @@ def _examine(source: str, regular: pathlib.Path, bold: pathlib.Path | None, need
     """Load a typeface and look up every needed character in the face that will draw it."""
     from reportlab.pdfbase.ttfonts import TTFont
 
+    if not regular.is_file():  # opening a named pipe or a device could wait forever
+        raise ValueError(f"no regular file at {regular}")
     bold = bold if bold and os.path.isfile(bold) else None
     # Named after its file: reportlab keeps the first font registered under a name and ignores later ones.
     faces = {False: TTFont(str(regular), str(regular))}
@@ -262,7 +266,8 @@ def choose_font(needed: dict[bool, set[str]], explicit: str = "") -> Font:
     if not fonts:
         fail(
             f"cannot use the {candidates[0][0]} font: {problems[0]}",
-            hint=("leave --font out: this skill brings its own font with Cyrillic" if explicit else
+            hint=("ask for a working font file, or leave --font out if the user accepts the bundled font, which has "
+                  "Cyrillic" if explicit else
                   "reinstall or update pdf_tools, its own font is damaged; do not search for or install fonts"),
             status="font_missing", code=4,
         )
@@ -270,10 +275,10 @@ def choose_font(needed: dict[bool, set[str]], explicit: str = "") -> Font:
     fail(
         f"{closest.regular.name} has no glyph for {len(closest.missing)} of the characters in this text"
         + ("" if explicit else ", and no other font here has them all"),
-        hint="replace or remove these characters and run the script again" + (
-            ", or leave --font out to use the bundled font" if explicit else
-            "; do not search for or install fonts. For a whole text in a script the bundled font lacks, "
-            "such as Chinese, ask the user for a font file and pass it with --font"),
+        hint="replace emoji and ornaments with words or plain signs, but never drop letters. For letters " + (
+            "leave --font out to try the bundled font if the user accepts another one, or ask for a font that has them"
+            if explicit else
+            "ask the user for a font file that has them and pass it with --font; do not search for or install fonts"),
         status="missing_glyphs", code=4,
         missing=[f"{char if char.isprintable() else ''} U+{ord(char):04X} {unicodedata.name(char, '')}".strip()
                  for char in closest.missing[:50]],
