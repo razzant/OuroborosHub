@@ -1,7 +1,8 @@
 # Preparing pdf_tools in advance
 
-For whoever runs Ouroboros in a container or on a machine with restricted network access. After these steps the first
-request for a PDF needs neither network nor fonts on the system: the font is a part of the skill.
+For whoever runs Ouroboros in a container or on a machine with restricted network access. After these steps the PDF
+script needs neither network access nor system fonts: it reads the font from the skill. The chat model still uses its
+configured provider.
 
 ## Install while the machine is online
 
@@ -25,6 +26,12 @@ The skill, its packages and its settings live in the Ouroboros data folder (`OUR
 a volume, or carry a prepared copy of it over: the skill works from there without network. Stay on the operating system,
 processor type and Python minor version (3.12, for example) it was prepared on. Another Python minor version makes
 Ouroboros download the packages again.
+
+If an administrator configured a separate execution container, dependency installation uses that container's Python
+and pip. Make the Python packages available there during preparation and keep the mapped `execution.staging_root`
+(prepared payload and packages) and `execution.skill_state_root` (outputs) on persistent volumes as well. After
+restricting network access, check one PDF job in that container. Use `--text` for inline Markdown, or pass `--in`
+a file in a mapped directory the skill can read.
 
 ## Update while online, too
 

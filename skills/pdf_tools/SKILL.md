@@ -68,8 +68,10 @@ What the text may contain:
 - Tables: a header row, then a row such as `|---|:---:|---:|` with the same
   number of cells, where colons set the alignment. `<br>` starts a new line
   inside a cell and `\|` is a pipe. A long table continues on the next page
-  under a repeated header. Pages are upright, so split a table with more than
-  about ten columns.
+  under a repeated header. A wide one gets smaller type, enough for ten to
+  fourteen narrow columns. Words and numbers are never cut (strings of more
+  than 30 characters, such as links, may be), so split a table that is wider
+  still into several that repeat the first column.
 - Almost no emoji: ✅ ❌ ⭐ ❗ ❓ are printed as ✔ ✘ ★ ! ? and listed under
   `substitutions`. Leave other emoji out.
 
@@ -77,7 +79,8 @@ Any status other than `ok` means that no file was made:
 
 - `missing_glyphs`: replace or remove the characters listed in `missing` and run
   the script again.
-- `table_error`: correct the table row at `line` and run the script again.
+- `table_error`: follow `hint` for the table at `line`: correct that row, or
+  split a table that is too wide. Then run the script again.
 - `font_missing`: the font file cannot be used. Follow `hint`.
 
 Ask a clarifying question only when the requested structure or scope is

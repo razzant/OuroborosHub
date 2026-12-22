@@ -224,20 +224,47 @@ def test_long_tables_and_tall_rows_go_on_under_a_repeated_header(make):
     assert [word for word in text if word.startswith("образец")] == names
 
 
-@pytest.mark.parametrize("columns, note, size", [
-    (4, "длинная заметка из многих слов " * 6, 9.5),  # the long text wraps, all other words stay whole
-    (14, "1234567", 8),  # too many for whole words: they break, nothing is lost
+def one_row(names, values):
+    return "\n".join(f"|{'|'.join(row)}|" for row in (names, ["---:"] * len(names), values))
+
+
+def units(texts):
+    """Words, and numbers with all their groups."""
+    return sorted(unit for text in texts for unit in re.findall(r"\d[\d ]*\d|[^\s*]+", text))
+
+
+WEEKS = [f"Неделя {number}" for number in range(1, 16)]
+
+
+@pytest.mark.parametrize("names, values, size", [
+    (["Вид", "Сумма", "Заметка"], ["**Перво**цвет", "1 250 000", "длинная заметка из многих слов " * 20], 9.5),
+    (WEEKS[:14], [str(12345 * number) for number in range(1, 15)], 7),
+    (list("ABCDEFGHIJ"), ["1 250 000"] * 10, 8),
+    (["Код", "До", "После", "Итог"], ["550e8400-e29b-41d4-a716-446655440000"] + ["заметка из слов " * 9] * 3, 9.5),
 ])
-def test_tables_stay_inside_the_margins(make, columns, note, size):
-    names = [f"Показатель{number}" for number in range(columns)]
-    rows = names, ["---"] * columns, [note] + ["7"] * (columns - 1)
-    drawn = pieces(make("\n".join("|".join(row) for row in rows)))
+def test_a_wide_table_gets_smaller_type_and_no_word_or_number_is_cut(make, names, values, size):
+    drawn = pieces(make(one_row(names, values)))
     assert min(piece.x for piece in drawn) >= 20 * mm
     assert max(piece.right for piece in drawn) <= A4[0] - 20 * mm
+    assert units(piece.text for piece in drawn) == units(names + values)
     assert {round(piece.size, 1) for piece in drawn} == {size}
-    assert (set(names) <= {piece.text for piece in drawn}) is (size > 8)
-    letters = sorted("".join(names) + note.replace(" ", "") + "7" * (columns - 1))
-    assert sorted("".join(piece.text for piece in drawn).replace(" ", "")) == letters
+
+
+@pytest.mark.parametrize("names, size", [(["Сумма", "Ссылка"], 9.5), (["Сумма"] * 10 + [""], 8.5)])
+def test_a_long_link_may_be_cut_but_not_into_crumbs(make, names, size):
+    link = "https://example.org/" + "0123456789" * 8
+    drawn = pieces(make(one_row(names, ["123456"] * (len(names) - 1) + [link])))
+    assert max(piece.right for piece in drawn) <= A4[0] - 20 * mm
+    assert {round(piece.size, 1) for piece in drawn} == {size}
+    texts = [piece.text for piece in drawn]
+    parts = [text for text in texts if text not in ("Сумма", "Ссылка", "123456")]
+    assert texts.count("123456") == len(names) - 1 and "".join(parts) == link and min(map(len, parts[:-1])) >= 10
+
+
+def test_where_a_line_may_end():
+    assert markup.clean("1 250 000 и 12 345,5") == "1\u00a0250\u00a0000 и 12\u00a0345,5"
+    assert markup.clean("2026 100 A12 345 67") == "2026 100 A12 345 67"  # these are not groups of one number
+    assert make_pdf.WORD_RE.findall("1\u00a0250 кг 重量") == ["1\u00a0250", "кг", "重", "量"]
 
 
 @pytest.mark.parametrize("text, align, rows", [
@@ -269,8 +296,9 @@ def test_a_table_that_cannot_be_drawn_whole_is_refused_by_line(make):
     assert (result["status"], result["line"], result["row"]) == ("table_error", 6, "| 3 | 4 | 5 |")
     result = make("| A | B |\n|---|\n| 1 | 2 |")
     assert (result["status"], result["line"], result["row"]) == ("table_error", 2, "|---|")
-    result = make("\n" + "|x" * 60 + "|\n" + "|-" * 60 + "|")
-    assert (result["status"], result["line"]) == ("table_error", 2)
+    result = make("\n" + one_row(WEEKS, ["1"] * 15))  # one column more than the smallest type can hold
+    assert (result["status"], result["line"], result["row"]) == ("table_error", 2, " | ".join(WEEKS))
+    assert "narrower tables of at most 14 columns" in result["hint"]
 
 
 @pytest.mark.parametrize("text, expected", [

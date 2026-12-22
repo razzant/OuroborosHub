@@ -12,13 +12,20 @@ from __future__ import annotations
 
 import argparse
 import html
+import re
 import sys
+from itertools import accumulate
 
 import pdf_common as common
 import pdf_markup as markup
 
-# Type size and side padding of table cells; the first pair that keeps every word whole is used.
-CELL_STEPS = ((9.5, 6), (9, 5), (8.5, 4), (8, 3))
+# Type size and side padding of table cells; the first pair that leaves every word and number in one piece is used.
+CELL_STEPS = ((9.5, 6), (9, 5), (8.5, 4), (8, 3), (7.5, 2.5), (7, 2.5))
+# In characters. Only something longer than a word gets, such as a link or a hash, may be cut at the end of a line,
+# and its column always has room for a piece of the second length.
+LONGEST_WORD, SHORTEST_PIECE = 30, 10
+# Words end at a space. Chinese and Japanese have none, there a line may end after any character.
+WORD_RE = re.compile("[^ \n\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef]+|[^ \n]")
 FRAME_PADDING = 6  # what reportlab leaves free on each side of the text column
 
 
@@ -49,6 +56,23 @@ def share(least: list[float], wanted: list[float], available: float) -> list[flo
     return [min(max(low, a), b) for a, b in zip(least, wanted)]
 
 
+def measure(cell: list[markup.Run], swaps: dict[int, str], fonts: dict[bool, str]) -> tuple[float, float, float]:
+    """Widths of a cell in type of size 1: its longest line, its longest word, and the least it can do with."""
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+
+    chars = [(char, fonts[run.bold]) for run in cell for char in run.text.translate(swaps)]
+    text = "".join(char for char, _ in chars)
+    ends = [0.0, *accumulate(stringWidth(char, font, 1) for char, font in chars)]
+
+    def width(match: re.Match) -> float:
+        return ends[match.end()] - ends[match.start()]
+
+    words = [(width(word), len(word[0])) for word in WORD_RE.finditer(text)]
+    return (max(width(line) for line in re.finditer("[^\n]+", text)),
+            max(wide for wide, _ in words),
+            max(wide if long <= LONGEST_WORD else wide * SHORTEST_PIECE / long for wide, long in words))
+
+
 def build_table(block: markup.Block, styles, swaps: dict[int, str], width: float, height: float):
     """A table inside the text column (*width* by *height*): cells wrap, long tables and rows go on overleaf."""
     from reportlab.lib.colors import HexColor
@@ -56,38 +80,30 @@ def build_table(block: markup.Block, styles, swaps: dict[int, str], width: float
     from reportlab.lib.styles import ParagraphStyle
     from reportlab.platypus import Paragraph, Table, TableStyle
 
-    codes = {"left": TA_LEFT, "center": TA_CENTER, "right": TA_RIGHT}
-
-    def typeset(size: float) -> list[list[Paragraph]]:
-        looks = [ParagraphStyle("PdfCell", parent=styles["PdfBody"], fontSize=size, leading=size * 1.37,
-                                spaceAfter=0, alignment=codes[align]) for align in block.align]
-        # An empty cell gets a space, so that a row left blank to be filled in by hand keeps its height.
-        return [[Paragraph(to_xml(cell, swaps) or "\u00a0", look) for cell, look in zip(row, looks)]
-                for row in block.rows]
-
-    def line_width(cell: Paragraph) -> float:
-        cell.wrap(100_000, 100_000)
-        return max(cell.getActualLineWidths0())
-
-    full_size = CELL_STEPS[0][0]
-    rows = typeset(full_size)
-    words = [max(cell.minWidth() for cell in column) for column in zip(*rows)]
-    lines = [max(line_width(cell) for cell in column) for column in zip(*rows)]
+    # An empty cell gets a space, so that a row left blank to be filled in by hand keeps its height.
+    cells = [[cell or [markup.Run("\u00a0")] for cell in row] for row in block.rows]
+    fonts = {False: styles["PdfBody"].fontName, True: styles["PdfTitle"].fontName}
+    columns = [[measure(cell, swaps, fonts) for cell in column] for column in zip(*cells)]
+    needs = [[max(widths) for widths in zip(*column)] for column in columns]
     for size, padding in CELL_STEPS:
         edges = 2 * padding + 0.5  # half a point against rounding
-        least = [word * size / full_size + edges for word in words]
+        lines, words, least = ([need * size + edges for need in kind] for kind in zip(*needs))
         if sum(least) <= width:
             break
-    wanted = [line * size / full_size + edges for line in lines]
-    if sum(least) > width:  # even the smallest type does not keep every word whole: break the longest ones
-        wanted, least = least, [min(value, size + edges) for value in least]
-        if sum(least) > width:
-            common.fail(f"line {block.line}: a table with {len(least)} columns does not fit the page width",
-                        hint="split it into tables with fewer columns", status="table_error", line=block.line)
-    widths = share(least, wanted, width)
-    if size != full_size:
-        rows = typeset(size)
+    else:
+        fitting = sum(total <= width for total in accumulate(least))
+        common.fail(
+            f"line {block.line}: this table is too wide for the page, its {len(least)} columns do not fit side by side "
+            "even in the smallest type",
+            hint=f"split it into narrower tables of at most {fitting} columns, the first column repeated in each",
+            status="table_error", line=block.line, row=" | ".join(plain(cell) for cell in block.rows[0])[:200],
+        )
+    widths = share(words if sum(words) <= width else least, lines, width)
 
+    codes = {"left": TA_LEFT, "center": TA_CENTER, "right": TA_RIGHT}
+    looks = [ParagraphStyle("PdfCell", parent=styles["PdfBody"], fontSize=size, leading=size * 1.37,
+                            spaceAfter=0, alignment=codes[align]) for align in block.align]
+    rows = [[Paragraph(to_xml(cell, swaps), look) for cell, look in zip(row, looks)] for row in cells]
     header_height = max(cell.wrap(column - edges, height)[1] for cell, column in zip(rows[0], widths))
     # A header that fills half a page would leave no room for the rows if every page repeated it.
     table = Table(rows, colWidths=widths, repeatRows=int(header_height < height / 2), splitInRow=1,

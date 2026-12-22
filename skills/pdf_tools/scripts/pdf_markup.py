@@ -25,6 +25,7 @@ _EMPHASIS_RE = re.compile(r"""
     | (?<!\*) \*{2} (?=[^\s*])          (?P<bold>.+?   (?<=[^\s*]) \*??)        \*{2} (?!\*)
     | (?<![\w*]) \* (?=(?:\*\*)?[^\s*]) (?P<italic>.+? (?<=[^\s*]) (?:\*\*)??) \*    (?!\*)
     """, re.DOTALL | re.VERBOSE)
+_GROUPED_NUMBER_RE = re.compile(r"(?<!\w)\d{1,3}(?: \d{3}){1,4}(?!\d)")  # 1 250 000
 _ORDERED_RE = re.compile(r"^(\d+)[.)]\s+(.*)$")
 _DELIMITER_RE = re.compile(r":?-+:?")
 _BREAK_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
@@ -54,10 +55,14 @@ class Block:
 
 
 def clean(text: str) -> str:
-    """Drop what cannot be seen, compose letters (NFC), and leave two kinds of space: breaking and no-break."""
+    """Drop what cannot be seen, compose letters (NFC), and leave two kinds of space: breaking and no-break.
+
+    The groups of a number such as 1 250 000 get the second kind, or a line break would make two numbers of it.
+    """
     text = _INVISIBLE_RE.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
     text = re.sub("[\u2007\u202f]", "\u00a0", unicodedata.normalize("NFC", text))
-    return re.sub("[^\\S\n\u00a0]", " ", text)
+    text = re.sub("[^\\S\n\u00a0]", " ", text)
+    return _GROUPED_NUMBER_RE.sub(lambda number: number[0].replace(" ", "\u00a0"), text)
 
 
 def parse_inline(text: str, bold: bool = False, italic: bool = False) -> list[Run]:
