@@ -12,6 +12,8 @@ import os
 import pathlib
 import sys
 import tempfile
+import unicodedata
+from typing import NamedTuple, NoReturn
 
 
 def emit(payload: dict) -> None:
@@ -20,8 +22,9 @@ def emit(payload: dict) -> None:
     sys.stdout.write("\n")
 
 
-def fail(message: str, *, hint: str = "", status: str = "error", code: int = 2) -> None:
-    payload = {"status": status, "error": message}
+def fail(message: str, *, hint: str = "", status: str = "error", code: int = 2,
+         **details) -> NoReturn:
+    payload = {"status": status, "error": message, **details}
     if hint:
         payload["hint"] = hint
     emit(payload)
@@ -177,6 +180,10 @@ def require(module: str, package: str):
         )
 
 
+_FONTS = skill_dir() / "assets" / "fonts"
+BUNDLED_FONT = (_FONTS / "DejaVuSansCondensed.ttf", _FONTS / "DejaVuSansCondensed-Bold.ttf")
+
+# System fonts, tried in this order for text the bundled font cannot draw, for example Chinese.
 FONT_CANDIDATES = (
     ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
      "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
@@ -192,29 +199,82 @@ FONT_CANDIDATES = (
     ("C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/seguisb.ttf"),
 )
 
+# Emoji that generated text is full of, and the plain sign to draw when the font has no such glyph.
+LOOKALIKES = {"\u2705": "\u2714", "\u274c": "\u2718", "\u2b50": "\u2605", "\u2757": "!", "\u2753": "?"}
 
-def find_font(explicit: str = "") -> tuple[pathlib.Path, pathlib.Path | None]:
-    """Return (regular, bold_or_None) TrueType paths for Unicode text.
 
-    An explicit ``--font`` path wins. Otherwise the first existing candidate is
-    used. Callers must treat a failure here as an honest refusal, not a
-    fallback to a Latin-only core font (which would render Cyrillic as boxes).
+class Font(NamedTuple):
+    """One typeface, checked against the text it has to draw."""
+
+    source: str  # "explicit", "bundled" or "system"
+    regular: pathlib.Path
+    bold: pathlib.Path | None  # None: the regular face draws bold text too
+    faces: dict  # reportlab fonts by weight, True for bold
+    swaps: dict  # characters to draw as their look-alike
+    missing: list  # characters it cannot draw
+
+
+def _examine(source: str, regular: pathlib.Path, bold: pathlib.Path | None, needed: dict[bool, set[str]]) -> Font:
+    """Load a typeface and look up every needed character in the face that will draw it."""
+    from reportlab.pdfbase.ttfonts import TTFont
+
+    bold = bold if bold and os.path.isfile(bold) else None
+    # Named after its file: reportlab keeps the first font registered under a name and ignores later ones.
+    faces = {False: TTFont(str(regular), str(regular))}
+    faces[True] = TTFont(str(bold), str(bold)) if bold else faces[False]
+    swaps, missing = {}, []
+    for char in sorted(needed[False] | needed[True]):
+        maps = [faces[weight].face.charToGlyph for weight in faces if char in needed[weight]]
+        drawable = [sign for sign in (char, LOOKALIKES.get(char, char))
+                    if all(glyphs.get(ord(sign)) for glyphs in maps)]
+        if not drawable:
+            missing.append(char)
+        elif drawable[0] != char:
+            swaps[char] = drawable[0]
+    return Font(source, regular, bold, faces, swaps, missing)
+
+
+def choose_font(needed: dict[bool, set[str]], explicit: str = "") -> Font:
+    """Pick the font for a document that needs these characters, by weight (True for bold).
+
+    The user's own font is used or refused, never replaced. Otherwise the bundled font comes first, then the first
+    system font that has everything. Without a glyph a character prints as a box or not at all while the PDF's text
+    layer still looks complete, so what no font can draw is an honest refusal here.
     """
-    if explicit.strip():
-        regular = pathlib.Path(explicit).expanduser()
-        if not regular.is_file():
-            fail(f"font file not found: {regular}")
-        return regular.resolve(), None
-    for regular_raw, bold_raw in FONT_CANDIDATES:
-        regular = pathlib.Path(regular_raw)
-        if not regular.is_file():
+    explicit = explicit.strip()
+    if explicit:
+        candidates = [("explicit", pathlib.Path(explicit).expanduser().resolve(), None)]
+    else:
+        candidates = [("bundled", *BUNDLED_FONT)]
+        candidates += [("system", pathlib.Path(regular), pathlib.Path(bold) if bold else None)
+                       for regular, bold in FONT_CANDIDATES if os.path.isfile(regular)]
+    fonts, problems = [], []
+    for candidate in candidates:
+        try:
+            font = _examine(*candidate, needed)
+        except Exception as exc:  # noqa: BLE001 — whatever is wrong with a font file, the next one may do
+            problems.append(str(exc))
             continue
-        bold = pathlib.Path(bold_raw) if bold_raw else None
-        return regular, (bold if bold and bold.is_file() else None)
+        if not font.missing:
+            return font
+        fonts.append(font)
+
+    if not fonts:
+        fail(
+            f"cannot use the {candidates[0][0]} font: {problems[0]}",
+            hint=("leave --font out: this skill brings its own font with Cyrillic" if explicit else
+                  "reinstall or update pdf_tools, its own font is damaged; do not search for or install fonts"),
+            status="font_missing", code=4,
+        )
+    closest = min(fonts, key=lambda font: len(font.missing))
     fail(
-        "no Unicode TrueType font found on this host",
-        hint="pass --font /path/to/Font.ttf (a font covering Cyrillic, e.g. DejaVuSans.ttf)",
-        status="font_missing",
-        code=4,
+        f"{closest.regular.name} has no glyph for {len(closest.missing)} of the characters in this text"
+        + ("" if explicit else ", and no other font here has them all"),
+        hint="replace or remove these characters and run the script again" + (
+            ", or leave --font out to use the bundled font" if explicit else
+            "; do not search for or install fonts. For a whole text in a script the bundled font lacks, "
+            "such as Chinese, ask the user for a font file and pass it with --font"),
+        status="missing_glyphs", code=4,
+        missing=[f"{char if char.isprintable() else ''} U+{ord(char):04X} {unicodedata.name(char, '')}".strip()
+                 for char in closest.missing[:50]],
     )
-    raise AssertionError("unreachable")  # pragma: no cover
