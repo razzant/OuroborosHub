@@ -8,8 +8,10 @@ import asyncio
 import copy
 import json
 import threading
+from pathlib import Path
 
 import pytest
+import yaml
 
 import plugin
 import quota_summary as qs
@@ -97,6 +99,27 @@ def test_a_fresh_tool_worker_uses_the_same_get_with_its_own_timeout(tmp_path, mo
     answer = plugin.tool_answer(_Host(tmp_path), plugin.LatestRead(), now=NOW)
     assert calls == [("GET", "/api/claudexor/status?view=quota", plugin.TOOL_STATUS_TIMEOUT_SEC)]
     assert answer["passive_read"]["mode"] == "quota"
+
+
+def test_the_tool_declared_as_a_read_sends_a_get_and_changes_no_file(tmp_path, monkeypatch):
+    def files():  # SQLite's own sidecars aside
+        return {path.name: path.read_bytes() for path in tmp_path.iterdir() if not path.name.endswith(("-wal", "-shm"))}
+
+    manifest = yaml.safe_load(Path(plugin.__file__).with_name("SKILL.md").read_text(encoding="utf-8").split("---", 2)[1])
+    calls = stub(monkeypatch, [(None, "timeout", -1), (envelope(), "", 200)])
+    host = _Host(tmp_path)
+    plugin.register(host)
+    assert manifest["tools"] == [{"name": name, "effect": "read"} for name in host.tools]
+    store = plugin.history_store(host)
+    plugin.persist_sweep(store, envelope(), "", NOW)
+    before = files()
+    for args in ({}, {"harness": "codex", "detail": True}, {"harness": "nobody"}):
+        host.tools["quota_summary"]["handler"](None, **args)
+    assert files() == before and before
+    assert {method for method, *_ in calls} == {"GET"}
+    # The collector's publication of the same reading is what writes the snapshot file.
+    assert plugin.publish_snapshot(host, store, envelope(), "", NOW, plugin.LatestRead()) == "written"
+    assert files() != before
 
 
 def test_registered_collector_uses_the_same_get_and_its_result_is_reused(tmp_path, monkeypatch):
