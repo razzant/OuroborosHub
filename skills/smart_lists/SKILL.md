@@ -1,12 +1,16 @@
 ---
 name: smart_lists
 description: "Personal lists in one skill-local store: a free group tree, verbatim entries captured from clear owner intent in chat, completion, moves and an undoable trash, a read-only subtree selection, checksummed export/restore with typed refusals for a missing store, and an agent-maintained commitment board with tags, whose turn, next step and source references. No network, purchases or reminders."
-version: 0.6.3
+version: 0.7.0
 type: extension
 runtime: python3
 entry: plugin.py
 plugin_api: "2.0"
 permissions: [tool, route, widget]
+tools:  # the tools that change no list whatever their arguments; every other one is a write
+  - {name: read, effect: read}
+  - {name: entry, effect: read}
+  - {name: select, effect: read}
 env_from_settings: []
 when_to_use: The owner clearly intends to capture a list note (even without saying 'add'), check or change list entries, mark items done, delete or restore entries, reorganise list groups, gather the open entries of a group (for example before a shopping run), or maintain commitments under an explicit standing owner instruction. Read this skill before automatic capture, reconciliation or digest updates. Do not infer capture from passing conversation or trigger purchase, ordering, reminder or other action skills.
 model_experience:
@@ -241,7 +245,8 @@ never breaks the widget later. Checked:
 
 Tools are namespaced by the host (`ext_<n>_smart_lists_<name>`) and return
 JSON: `{"ok": true, ...}` or `{"ok": false, "error": {"code", "message"}}`.
-Unknown arguments are refused rather than ignored.
+Unknown arguments are refused rather than ignored. `read`, `entry` and `select`
+change nothing and are declared as reads in the manifest; every other tool is a write.
 
 | Tool | Purpose |
 | --- | --- |

@@ -414,6 +414,48 @@ class RegistrationTests(SkillCase):
         self.assertEqual(front["ui_tab"]["tab_id"], "lists")
         self.assertEqual(front["ui_tab"]["render"], self.api.tabs["lists"]["render"])
 
+    @unittest.skipIf(yaml is None, "PyYAML not installed")
+    def test_the_tools_declared_as_reads_are_exactly_those_that_never_write(self):
+        self.make_tree()
+        entry_id = self.add("Home", "milk")[0]
+        ids = {"entry_ids": [entry_id]}
+        calls = {
+            "read": [{}, {"group": "Home", "subtree": False, "status": "all", "archive": "active", "tags": ["x"],
+                          "tag_mode": "any", "turn": "owner", "query": "milk", "limit": 1, "offset": 1},
+                     {"group": "Nowhere"}, {"limit": 0}],
+            "entry": [{"entry_id": entry_id}, {"entry_id": "e_0000000000"}, {"entry_id": entry_id, "field": "bad"},
+                      *({"entry_id": entry_id, "field": field, "offset": 1} for field in ("overview", "text", "references"))],
+            "select": [{"group": "Home"}, {"group": "Home", "limit": 1, "offset": 1}, {"group": "Nowhere"}],
+            "add": [{"group": "Home", "items": [{"text": "bread"}], "request_id": "again"}],
+            "update": [{"entry_id": entry_id, "text": "oat milk"}],
+            "complete": [ids],
+            "archive": [{"entry_id": entry_id, "archived": True, "expected": {"archived_at": None}, "request_id": "shelf"}],
+            "move": [{**ids, "to_group": "Work"}],
+            "group": [{"action": "create", "name": "Garden"}],
+            "delete": [ids],
+            "store": [{"action": "status"}, {"action": "export"}],
+        }
+        self.assertEqual(set(calls), set(self.api.tools))
+
+        def files():
+            return {path: path.read_bytes() for path in self.state_dir.rglob("*") if path.is_file()}
+
+        writers = set()
+        for name, variants in calls.items():
+            before = files()
+            for args in variants:
+                self.tool(name, **args)
+            if files() != before:
+                writers.add(name)
+        front = yaml.safe_load(manifest_text().split("---", 2)[1])
+        self.assertEqual({row["name"]: row["effect"] for row in front["tools"]},
+                         dict.fromkeys(set(self.api.tools) - writers, "read"))
+        # Before the first save a read leaves only its folder and the empty lock file.
+        fresh = self.fresh_api(self.state_dir.parent / "fresh")
+        self.assertEqual(fresh.call_tool("read")["error"]["code"], "store_not_initialized")
+        self.assertEqual([(path.name, path.read_bytes()) for path in (self.state_dir.parent / "fresh").iterdir()],
+                         [("store.lock", b"")])
+
     @unittest.skipUnless(os.environ.get("OUROBOROS_CORE_ROOT"), "set OUROBOROS_CORE_ROOT to use the core validator")
     def test_core_validator_accepts_both_widget_declarations(self):
         sys.path.insert(0, os.environ["OUROBOROS_CORE_ROOT"])
