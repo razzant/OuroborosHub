@@ -109,6 +109,7 @@ class SelectionTests(unittest.TestCase):
             'google-workspace': {'google-workspace'},
             'chrome_browser': {'chrome-browser'}, 'freshdesk': {'freshdesk'},
             'anime_studio': {'anime-studio'}, 'provider_keys': {'provider-keys'}, 'whisper-voice': {'whisper-voice'},
+            'model-router': {'model-router'},
             'amberkeep': {'amberkeep'}, 'a2a': {'a2a'},
             'table_tools': {'table-tools'}, 'confluence': {'confluence'},
             'telephony': {'telephony'}, 'slides': {'widgets'}, 'vkusvill': {'vkusvill'},
@@ -153,6 +154,15 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(widgets['core_env'], 'OUROBOROS_THEME_CORE_ROOT')
         self.assertIn('tests/slides', widgets['tests'])
         self.assertEqual(ci.selected_suites({'tests/slides/test_editor_browser.py'}), ['widgets'])
+
+    def test_model_router_selects_the_whole_payload_suite_without_a_core(self):
+        suite = ci.SUITES['model-router']
+        self.assertEqual(suite['tests'], ['skills/model-router/tests'])
+        self.assertEqual(ci.core_envs(suite), ())
+        self.assertFalse(suite.get('dependencies'))
+        for path in ('contextual_router.py', 'SKILL.md', 'tests/model_router_fakes.py', 'tests/test_contextual_router.py'):
+            with self.subTest(path=path):
+                self.assertEqual(ci.selected_suites({f'skills/model-router/{path}'}), ['model-router'])
 
     def test_git_diff_includes_both_sides_of_a_cross_skill_rename(self):
         with tempfile.TemporaryDirectory(prefix='hub-paths-') as tmp:
