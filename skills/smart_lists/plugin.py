@@ -363,7 +363,13 @@ TOOLS = (
                 "details": _DETAILS,
                 "stage": {"type": "string", "enum": list(lists_core.STAGES)},
                 "description": {"type": "string", "maxLength": lists_core.MAX_DESCRIPTION_CHARS},
-                "expected": {"type": "object", "description": "Optional prior values for exactly the updated fields, as read: text, description and stage as text; due as null, the raw text or the stored {raw, at?} object (\"\" from an entry page also means unset); details.<field> as stored. A value that differs from the store is a field_conflict; a malformed one is invalid_input. Use for replacing metadata after a fresh full entry read."},
+                "expected": {"type": "object", "description":
+                    "Optional prior values that must still hold, as read: text, description and stage as text; due as "
+                    "null, the raw text or the stored {raw, at?} object (\"\" also means unset); details fields as "
+                    "details.<field> or inside details. Every named value is checked before anything is written, also "
+                    "for a field this call does not change: a different one refuses the whole update (field_conflict). "
+                    "When you give expected, a field you set without naming its prior value is written unchecked and "
+                    "listed in unguarded."},
                 "request_id": _REQUEST_ID,
             },
             "required": ["entry_id"],

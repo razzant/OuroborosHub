@@ -1162,6 +1162,20 @@ def _expected_due(value: Any) -> Optional[str]:
     raise _invalid("expected.due must be null, the raw due text or the stored {raw, at?} object")
 
 
+def _nested_expected(expected: Any) -> Dict[str, Any]:
+    """One spelling for the check and the replay fingerprint: ``details.note`` means ``{"details": {"note": …}}``."""
+    if not isinstance(expected, dict):
+        raise _invalid("expected must be an object of prior values")
+    nested = {key: value for key, value in expected.items() if not key.startswith("details.")}
+    dotted = {key.partition(".")[2]: value for key, value in expected.items() if key.startswith("details.")}
+    if dotted:
+        inner = nested.get("details", {})
+        if not isinstance(inner, dict) or set(inner) & set(dotted):
+            raise _invalid("expected names a details field twice, or details is not an object")
+        nested["details"] = {**inner, **dotted}
+    return nested
+
+
 def _check_expected(entry: Dict[str, Any], expected: Dict[str, Any]) -> None:
     if not isinstance(expected, dict) or set(expected) - _EDIT_FIELDS - {"archived_at"}:
         raise _invalid("expected has unsupported fields")
@@ -2009,13 +2023,7 @@ class SmartLists:
         if new_text is None and new_due is None and not clear_due and new_details is None and new_stage is None and new_description is None:
             raise _invalid("nothing to change: give text, due, clear_due, details, stage or description")
         if expected is not None:
-            proposed = {key for key, value in (("text", new_text), ("due", new_due if not clear_due else None),
-                       ("stage", new_stage), ("description", new_description), ("details", new_details)) if value is not None}
-            if clear_due:
-                proposed.add("due")
-            if not isinstance(expected, dict) or set(expected) != proposed or ("details" in proposed and
-                    (not isinstance(expected["details"], dict) or set(expected["details"]) != set(new_details))):
-                raise _invalid("expected must match updated fields")
+            expected = _nested_expected(expected)
         request_id = clean_request_id(request_id)
         params = {"entry_id": entry_ids[0], "text": new_text, "due": new_due["raw"] if new_due else None,
                   "clear_due": clear_due}
@@ -2051,7 +2059,15 @@ class SmartLists:
                     changed.append("details")
             return {"op": "update", "entry": _full_entry(_entry(doc, entry_ids[0]), _paths(doc)), "changed": changed}
 
-        return self.store.mutate("update", params, apply, request_id)
+        result = self.store.mutate("update", params, apply, request_id)
+        if expected is not None:
+            plain = {"text": new_text, "due": new_due or clear_due or None, "stage": new_stage,
+                     "description": new_description}
+            unguarded = [name for name, value in plain.items() if value is not None and name not in expected]
+            unguarded += [f"details.{name}" for name in new_details or {} if name not in expected.get("details", {})]
+            if unguarded:  # in the answer only: the stored replay record has a fixed shape
+                result["unguarded"] = unguarded
+        return result
 
     def complete(self, entry_ids: Any, *, done: Any = True, request_id: Any = "") -> Dict[str, Any]:
         ids = clean_entry_ids(entry_ids)

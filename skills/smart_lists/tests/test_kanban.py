@@ -188,6 +188,39 @@ class KanbanTests(SkillCase):
             "field_conflict")
         self.assertEqual(self.ok("entry", entry_id=eid, field="references")["value"], links)
 
+    def test_an_agent_update_checks_every_named_value_and_lists_the_fields_it_did_not_name(self):
+        eid = self.create("guarded", description="old", due="Friday",
+                          details={"next_step": "call", "note": "first", "turn": "owner"})
+        change = {"entry_id": eid, "request_id": "once", "description": "new",
+                  "details": {"next_step": "wait", "note": "second"}}
+        done = self.ok("update", **change, expected={"description": "old", "details.next_step": "call",
+                                                     "details": {"turn": "owner"}})
+        self.assertEqual(done["unguarded"], ["details.note"])
+        self.assertEqual([done["entry"]["description"], *(done["entry"]["details"][key] for key in ("next_step", "note"))],
+                         ["new", "wait", "second"])
+        # The nested spelling of the same values is the same request, and the store loads with its replay record.
+        again = self.ok("update", **change, expected={"description": "old",
+                                                      "details": {"next_step": "call", "turn": "owner"}})
+        self.assertEqual((again["replayed"], again["unguarded"]), (True, ["details.note"]))
+        self.assertEqual(self.fresh_api().call_tool("entry", entry_id=eid)["entry"], done["entry"])
+        self.assertNotIn("unguarded", self.ok("update", entry_id=eid, stage="review", expected={"stage": "todo"}))
+        self.assertNotIn("unguarded", self.ok("update", entry_id=eid, stage="todo"), "nothing was asked to be checked")
+        self.assertEqual(self.ok("update", entry_id=eid, clear_due=True, expected={})["unguarded"], ["due"])
+        before = self.store_bytes()
+        for stale in ({"details.turn": "agent"}, {"details": {"turn": "agent"}}, {"due": "Friday"},
+                      {"description": "new", "details.note": "first"}):
+            self.refused("update", "field_conflict", entry_id=eid, description="third", expected=stale)
+        for unknown in ({"next_step": "wait"}, {"details.color": "red"}, {"details.capture_key": ""}, {"due": 5}, "new",
+                        {"details.note": "second", "details": {"note": "second"}}, {"details.note": "second", "details": "x"}):
+            self.refused("update", "invalid_input", entry_id=eid, description="third", expected=unknown)
+        # The widget's own edit still needs the prior value of every changed field, nested.
+        for expected in ({"description": "new"}, {"description": "new", "details.note": "second"}):
+            strict = self.api.call_route("edit", "POST", {
+                "entry_id": eid, "expected": expected, "request_id": "widget",
+                "changes": {"description": "third", "details": {"note": "third"}}})
+            self.assertEqual(strict["code"], "invalid_input", strict)
+        self.assertEqual(self.store_bytes(), before)
+
     def test_store_size_refuses_write_before_touching_state(self):
         before = self.store_bytes()
         with mock.patch.object(self.module.lists_core, "MAX_STORE_BYTES", len(before)):
