@@ -2,8 +2,8 @@
   "category": [
     "ouroboros"
   ],
-  "description": "Account credit, key limits and provider-reported usage for configured provider keys.",
-  "digest": "82b2c7b7be3dca028238b537bbc41ebe71d03622724a219451cb404e9e92ed41",
+  "description": "Account credit, key limits and provider-reported usage. A Read only OpenRouter management key adds API keys across workspaces, visible BYOK credentials and spend by provider.",
+  "digest": "90506d3eb6510ac5432e69ba100582b57f1755a31b99f6f98bb8c76e43caab3f",
   "mark": "provider key",
   "name": "provider_keys",
   "needs": "needs an API key already configured for a supported provider",
@@ -16,7 +16,7 @@
   },
   "title": "Provider balances",
   "type": "extension",
-  "version": "1.0.4",
+  "version": "1.1.6",
   "when_to_use": "Open Widgets to compare balances and spending limits for configured API connections.",
   "withdrawn": null
 }
