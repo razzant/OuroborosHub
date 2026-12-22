@@ -279,13 +279,15 @@ WEEKS = [f"Неделя {number}" for number in range(1, 16)]
     (["Вид", "Сумма", "Заметка"], ["**Перво**цвет", "1 250 000", "длинная заметка из многих слов " * 20], 9.5),
     (WEEKS[:14], [str(12345 * number) for number in range(1, 15)], 7),
     (list("ABCDEFGHIJ"), ["1 250 000"] * 10, 8),
+    (list("ABCDE"), ["12 345 678 901 234 567", "12 345\u00a0678 901\u00a0234 567"] * 2 + ["7"], 9),
     (["Код", "До", "После", "Итог"], ["550e8400-e29b-41d4-a716-446655440000"] + ["заметка из слов " * 9] * 3, 9.5),
 ])
 def test_a_wide_table_gets_smaller_type_and_no_word_or_number_is_cut(make, names, values, size):
     drawn = pieces(make(one_row(names, values)))
     assert min(piece.x for piece in drawn) >= 20 * mm
     assert max(piece.right for piece in drawn) <= A4[0] - 20 * mm
-    assert units(printed_lines(drawn)) == units(text.replace("**", "") for text in names + values)
+    assert units(printed_lines(drawn)) == units(text.replace("**", "").replace("\u00a0", " ")
+                                                for text in names + values)
     assert {round(piece.size, 1) for piece in drawn} == {size}
 
 
@@ -302,6 +304,9 @@ def test_a_long_link_may_be_cut_but_not_into_crumbs(make, names, size):
 
 def test_where_a_line_may_end():
     assert markup.clean("1 250 000 и 12 345,5") == "1\u00a0250\u00a0000 и 12\u00a0345,5"
+    longest = "123 456 789 012 345 678 901"
+    assert markup.clean(longest) == longest.replace(" ", "\u00a0")
+    assert markup.clean(longest + " 234") == longest + " 234"  # over 30 characters it breaks between groups
     assert markup.clean("2026 100 A12 345 67") == "2026 100 A12 345 67"  # these are not groups of one number
     assert make_pdf.WORD_RE.findall("1\u00a0250 кг 重量") == ["1\u00a0250", "кг", "重", "量"]
 
@@ -335,13 +340,14 @@ def test_a_table_that_cannot_be_drawn_whole_is_refused_by_line(make):
     assert (result["status"], result["line"], result["row"]) == ("table_error", 6, "| 3 | 4 | 5 |")
     result = make("| A | B |\n|---|\n| 1 | 2 |")
     assert (result["status"], result["line"], result["row"]) == ("table_error", 2, "|---|")
-    result = make("\n" + one_row(WEEKS, ["1"] * 15))  # one column more than the smallest type can hold
-    assert (result["status"], result["line"], result["row"]) == ("table_error", 2, " | ".join(WEEKS))
-    for names in (WEEKS, ["\u2031" * 30] * 2):  # of the second table only one column would fit
-        result = make(one_row(names, ["1"] * len(names)))
-        assert result["status"] == "table_error"
+    weeks = make("\n" + one_row(WEEKS, ["1"] * 15))  # one column more than the smallest type can hold
+    assert (weeks["status"], weeks["line"], weeks["row"]) == ("table_error", 2, " | ".join(WEEKS))
+    broad = make(one_row(["\u2031" * 30] * 2, ["1"] * 2))  # only one of these columns would fit
+    assert broad["status"] == "table_error"
+    for result in (weeks, broad):
         assert "shorten the longest words" in result["hint"] and "fewer columns" in result["hint"]
-        assert not re.search(r"\d", result["hint"])  # how many columns fit depends on which ones
+        # How many columns fit depends on which ones, so the hint must not name a number of them.
+        assert not re.search(r"\d+\W+(\w+\W+){0,2}columns?|columns?\W+(\w+\W+){0,2}\d", result["hint"])
 
 
 @pytest.mark.parametrize("text, expected", [

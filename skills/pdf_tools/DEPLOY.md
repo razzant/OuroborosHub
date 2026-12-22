@@ -4,6 +4,9 @@ For whoever runs Ouroboros in a container or on a machine with restricted networ
 script needs neither network access nor system fonts: it reads the font from the skill. The chat model still uses its
 configured provider.
 
+The commands and fields below exist in Ouroboros 7.7.1 and later. The bundled font needs at least 7.1.0: skill review in
+earlier versions refuses binary files.
+
 ## Install or update while the machine is online
 
 Run the commands where the Ouroboros server runs, inside the container if there is one. First look at the offer:
@@ -24,6 +27,10 @@ need) from PyPI. If the answer has a `job_id`, repeat `ouroboros skills queue` u
 `succeeded`, `failed` or `cancelled`, and read its `message` and `error`: a job can succeed and still say
 `its packages did not install`. An answer with `already_installed` or an empty `job_id` gives nothing to wait for: go on
 to the check.
+
+The queue lives in the server's memory and keeps only its latest jobs. If the `id` is no longer there, for example after
+a restart, do not wait for it: search again, compare the `installed` version, run install or update if it is still
+missing or old, and go on to the check, which also covers the packages.
 
 In every case finish with this check:
 

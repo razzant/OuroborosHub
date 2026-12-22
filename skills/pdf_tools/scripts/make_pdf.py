@@ -21,9 +21,8 @@ import pdf_markup as markup
 
 # Type size and side padding of table cells; the first pair that leaves every word and number in one piece is used.
 CELL_STEPS = ((9.5, 6), (9, 5), (8.5, 4), (8, 3), (7.5, 2.5), (7, 2.5))
-# In characters. Only something longer than a word gets, such as a link or a hash, may be cut at the end of a line,
-# and its column always has room for a piece of the second length.
-LONGEST_WORD, SHORTEST_PIECE = 30, 10
+# The column of something that may be cut always has room for a piece of this many characters.
+SHORTEST_PIECE = 10
 # Words end at a space. Chinese and Japanese have none, there a line may end after any character.
 WORD_RE = re.compile("[^ \n\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef]+|[^ \n]")
 FRAME_PADDING = 6  # what reportlab leaves free on each side of the text column
@@ -70,7 +69,7 @@ def measure(cell: list[markup.Run], swaps: dict[int, str], fonts: dict[bool, str
     words = [(width(word), len(word[0])) for word in WORD_RE.finditer(text)]
     return (max(width(line) for line in re.finditer("[^\n]+", text)),
             max(wide for wide, _ in words),
-            max(wide if long <= LONGEST_WORD else wide * SHORTEST_PIECE / long for wide, long in words))
+            max(wide if long <= markup.LONGEST_WORD else wide * SHORTEST_PIECE / long for wide, long in words))
 
 
 def build_table(block: markup.Block, styles, swaps: dict[int, str], width: float, height: float):

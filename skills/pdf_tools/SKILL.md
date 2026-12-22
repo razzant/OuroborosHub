@@ -70,7 +70,8 @@ What the text may contain:
 - Tables: a header row, then a row such as `|---|:---:|---:|` with the same
   number of cells, where colons set the alignment. `<br>` starts a new line
   inside a cell and `\|` is a pipe. A long table continues on the next page
-  under a repeated header. A wide one gets smaller type, enough for ten to
+  under a repeated header; a header that takes up half of the usable page height
+  or more is printed only once. A wide table gets smaller type, enough for ten to
   fourteen narrow columns. Words and numbers are never cut (strings of more
   than 30 characters, such as links, may be), so split a table that is wider
   still into smaller ones.
