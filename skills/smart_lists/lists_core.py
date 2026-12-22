@@ -93,6 +93,7 @@ MAX_DUE_CHARS = 120
 MAX_REQUESTS = 500
 MAX_REQUESTS_ACCEPTED = 5000  # validation bound; saves trim to MAX_REQUESTS
 MAX_READ_LIMIT = 500
+DEFAULT_READ_LIMIT = 20  # whole cards: shows what is there without filling the reader's context
 MAX_DUPLICATE_IDS = 5
 MAX_IMPORT_BYTES = 256 * 1024 * 1024
 MAX_STORE_BYTES = 128 * 1024 * 1024  # Keeps a complete indented export below the import bound.
@@ -2332,7 +2333,7 @@ class SmartLists:
 
     # -- reads ---------------------------------------------------------------
 
-    def read(self, *, group: Any = "", status: Any = "open", subtree: Any = True, limit: Any = 100,
+    def read(self, *, group: Any = "", status: Any = "open", subtree: Any = True, limit: Any = DEFAULT_READ_LIMIT,
              offset: Any = 0, tags: Any = None, tag_mode: str = "all", turn: str = "", query: str = "",
              archive: str = "all") -> Dict[str, Any]:
         ref = _optional_ref(group, field="group")

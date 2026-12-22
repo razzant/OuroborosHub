@@ -198,6 +198,16 @@ class SkillCase(unittest.TestCase):
         self.assertEqual(result["error"]["code"], code, result)
         return result
 
+    def answer(self, tool_name, /, **args):
+        """An accepted answer that also fits a child process: the host writes it as
+        ``{"ok": true, "result": <text>}`` and refuses more than 512 KiB of that."""
+        text = self.api.tools[tool_name]["handler"](None, **args)
+        wire = json.dumps({"ok": True, "result": text}, ensure_ascii=False).encode("utf-8")
+        self.assertLessEqual(len(wire), 512 * 1024, tool_name)
+        result = json.loads(text)
+        self.assertTrue(result["ok"], result)
+        return result
+
     def make_tree(self):
         home = self.ok("group", action="create", name="Home")["group"]["id"]
         groceries = self.ok("group", action="create", name="Groceries", parent="Home")["group"]["id"]
@@ -760,15 +770,11 @@ class ToolFlowTests(SkillCase):
                     items=[{"text": f"item {batch * 100 + index}"} for index in range(100)])
         before = self.store_bytes()
         selection = self.ok("select", group="Home")
-        self.assertEqual(selection["total"], 600)
-        self.assertTrue(selection["truncated"])
-        self.assertLess(len(selection["entries"]), 500)
-        self.assertEqual(selection["count"], len(selection["entries"]))
-        self.assertEqual(selection["result_counts"]["entries"],
-                         {"total": 500, "shown": selection["count"], "truncated": True})
-        self.assertEqual(selection["next_offset"], selection["count"])
+        self.assertEqual((selection["total"], selection["truncated"]), (600, True))
+        self.assertEqual((len(selection["entries"]), selection["count"], selection["next_offset"]), (500, 500, 500))
         later = self.ok("select", group="Home", offset=selection["next_offset"])
-        self.assertEqual(later["entries"][0]["text"], f"item {selection['count']}")
+        self.assertEqual([entry["text"] for entry in later["entries"]], [f"item {number}" for number in range(500, 600)])
+        self.assertFalse(later["truncated"])
         widget = self.api.call_route("select", query={"group": "Home"})
         self.assertEqual((widget["count"], widget["total"], widget["truncated"]), (500, 600, True))
         self.assertEqual(len(widget["rows"]), 500)
@@ -2134,53 +2140,54 @@ class CounterLimitTests(SkillCase):
 
 
 class ToolResultBoundsTests(SkillCase):
-    def test_single_oversized_scalar_is_marked_and_keeps_json_intact(self):
-        payload = {"ok": False, "error": {"code": "not_found", "message": "long path " + "x" * 40000}}
-        raw = self.module._tool_json(payload)
-        self.assertLessEqual(len(raw.encode("utf-8")), 14500)
-        bounded = json.loads(raw)
-        self.assertTrue(bounded["output_truncated"])
-        self.assertIn("error.message", bounded["truncated_fields"])
-        self.assertEqual(payload["error"]["message"], "long path " + "x" * 40000)
-
-        page = {"ok": True, "entries": [{"id": "e_0000000001", "text": "milk", "group_path": "g" * 40000}],
-                "offset": 0, "next_offset": 1, "total": 1, "truncated": False}
-        bounded = json.loads(self.module._tool_json(page))
-        self.assertEqual(bounded["entries"][0]["id"], "e_0000000001")
-        self.assertEqual(bounded["next_offset"], 1)
-        self.assertIn("entries[0].group_path", bounded["truncated_fields"])
-
-    def test_large_read_selection_add_and_batch_results_are_complete_json_under_host_cap(self):
+    def test_answers_that_fit_are_never_shortened(self):
         self.ok("group", action="create", name="Home")
         items = [{"text": f"item {index:03d} " + "x" * 900} for index in range(100)]
+        texts = [item["text"] for item in items]
+        added = self.answer("add", group="Home", items=items, request_id="large-add")
+        self.assertEqual([row["text"] for row in added["added"]], texts)
+        for tool in ("read", "select"):
+            page = self.answer(tool, group="Home", limit=100)
+            self.assertEqual([row["text"] for row in page["entries"]], texts)
+            self.assertFalse(page["truncated"])
+        look = self.answer("read", group="Home")
+        self.assertEqual((look["total"], look["next_offset"], look["truncated"]), (100, 20, True),
+                         "asked only what is there, read shows 20 whole cards instead of filling the context")
+        self.assertEqual([row["text"] for row in look["entries"]], texts[:20])
+        self.assertEqual(self.answer("read", group="Home", limit=500)["next_offset"], 100, "and everything when asked")
+        self.assertEqual(self.answer("select", group="Home")["count"], 100, "select keeps its default of 500 short rows")
+        done = self.answer("complete", entry_ids=[row["id"] for row in added["added"]], request_id="large-complete")
+        self.assertEqual([row["text"] for row in done["changed"]], texts)
+        long = "long path " + "x" * 40000
+        self.assertEqual(self.refused("read", "not_found", group=long)["error"]["message"].count(long), 1)
 
-        def raw(name, **args):
-            response = self.api.tools[name]["handler"](None, **args)
-            self.assertLessEqual(len(response.encode("utf-8")), 14500, name)
-            return json.loads(response)
-
-        added = raw("add", group="Home", items=items, request_id="large-add")
-        self.assertTrue(added["ok"])
-        self.assertEqual(added["result_counts"]["added"]["total"], 100)
-        self.assertTrue(added["result_counts"]["added"]["truncated"])
-        replay = raw("add", group="Home", items=items, request_id="large-add")
-        self.assertTrue(replay["replayed"])
-        self.assertEqual(self.ok("read", group="Home", limit=1)["total"], 100)
-
-        for tool, args in (("read", {"group": "Home", "limit": 100}),
-                           ("select", {"group": "Home", "limit": 100})):
-            first = raw(tool, **args)
-            self.assertEqual(first["total"], 100)
-            self.assertTrue(first["truncated"])
-            self.assertGreater(first["next_offset"], 0)
-            second = raw(tool, **args, offset=first["next_offset"])
-            self.assertEqual(second["entries"][0]["text"], items[first["next_offset"]]["text"])
-
-        ids = list(json.loads(self.store_bytes())["entries"])
-        completed = raw("complete", entry_ids=ids, request_id="large-complete")
-        self.assertTrue(completed["ok"])
-        self.assertEqual(completed["result_counts"]["changed"]["total"], 100)
-        self.assertTrue(completed["result_counts"]["changed"]["truncated"])
+    def test_larger_pages_end_early_and_larger_batches_name_their_cards(self):
+        self.ok("group", action="create", name="Home")
+        texts = [f"{index:03d}" + '"' * 997 for index in range(200)]
+        ids = []
+        for batch in (texts[:100], texts[100:]):
+            args = {"group": "Home", "request_id": f"heavy-{len(ids)}",
+                    "items": [{"text": text, "description": '"' * 500} for text in batch]}
+            added = self.answer("add", **args)
+            self.assertEqual([set(row) for row in added["added"]], [{"id"}] * 100)
+            self.assertIn("named by id", added["cards_left_out"])
+            self.assertTrue(self.answer("add", **args)["replayed"])
+            ids += [row["id"] for row in added["added"]]
+        self.assertEqual(self.ok("entry", entry_id=ids[150])["entry"]["text"], texts[150])
+        for tool in ("read", "select"):
+            seen, offset = [], 0
+            while offset < 200:
+                page = self.answer(tool, group="Home", limit=200, offset=offset)
+                self.assertGreater(page["next_offset"], offset)
+                self.assertEqual(page["next_offset"], offset + len(page["entries"]))
+                self.assertEqual((page["total"], page["truncated"]), (200, page["next_offset"] < 200))
+                self.assertEqual(page.get("count", len(page["entries"])), len(page["entries"]))
+                seen += [row["text"] for row in page["entries"]]
+                offset = page["next_offset"]
+            self.assertEqual(seen, texts, tool)
+        done = self.answer("complete", entry_ids=ids[:100], request_id="heavy-complete")
+        self.assertEqual(done["changed"], [{"id": entry_id} for entry_id in ids[:100]])
+        self.assertIn("named by id", done["cards_left_out"])
         self.assertEqual(self.ok("read", group="Home", status="done", limit=1)["total"], 100)
 
 

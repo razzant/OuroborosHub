@@ -3,7 +3,7 @@
     "planning"
   ],
   "description": "Personal lists in one skill-local store: a free group tree, verbatim entries captured from clear owner intent in chat, completion, moves and an undoable trash, a read-only subtree selection, checksummed export/restore with typed refusals for a missing store, and a four-column kanban widget with tags, expandable cards and a separate task archive. No network, purchases or reminders.",
-  "digest": "216f153b5a7508909e2166b75f9399ddc431b37af856df5f89723cacbf9da7ea",
+  "digest": "31701cdfb9730240c3763296afc6e385bdbe5508c977f534f88527e483418e80",
   "name": "smart_lists",
   "owner": "kazzand",
   "schema_version": 2,

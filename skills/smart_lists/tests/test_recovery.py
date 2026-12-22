@@ -1,5 +1,4 @@
 """Regressions for the four kanban review findings, via registered consumers."""
-import json
 from test_smart_lists import SkillCase
 
 
@@ -82,32 +81,14 @@ class RecoveryTests(SkillCase):
         self.assertEqual(selected['rows'][0]['stage'], 'in_progress')
         self.assertEqual(self.ok('read', status='all', archive='archived', limit=1)['total'], 102)
 
-    def test_short_reference_summaries_stay_bounded_and_lossless_pages(self):
+    def test_a_card_with_many_links_is_whole_in_every_answer(self):
         for index, unit in enumerate(('x', '😀', '\\"')):
             refs = [{'label': (unit * 120)[:120], 'target': 'https://example.org/' + (unit * 100)[:100]} for _ in range(100)]
             args = {'group': 'Work', 'items': [{'text': 'large-'+str(index), 'details': {'references': refs}}], 'request_id': 'large-'+str(index)}
-            def raw(name, **kw):
-                result = self.api.tools[name]['handler'](None, **kw)
-                self.assertLessEqual(len(result.encode('utf-8')), self.module.MAX_TOOL_RESULT_BYTES)
-                parsed = json.loads(result)
-                self.assertTrue(parsed['ok'], parsed)
-                self.assertTrue(parsed['output_truncated'])
-                return parsed
-            result = raw('add', **args)
-            eid = result['added'][0]['id']
-            count = result['result_counts']['added[0].details.references']
-            self.assertEqual(count['total'], 100)
-            self.assertEqual(count['shown'], len(result['added'][0]['details']['references']))
-            self.assertTrue(count['truncated'])
-            self.assertIn('full_entry_reader', result)
-            raw('add', **args)
-            raw('read', limit=1, query='large-'+str(index))
-            raw('update', entry_id=eid, details={'references': refs}, request_id='update-'+str(index))
-            raw('update', entry_id=eid, details={'references': refs}, request_id='update-'+str(index))
-            self.assertEqual(self.api.call_route('entry', 'GET', query={'entry_id': eid})['entry']['details']['references'], refs)
-            collected, offset = [], 0
-            while offset < len(refs):
-                page = self.ok('entry', entry_id=eid, field='references', offset=offset)
-                collected += page['value']
-                offset = page['next_offset']
-            self.assertEqual(collected, refs)
+            eid = self.answer('add', **args)['added'][0]['id']
+            change = {'entry_id': eid, 'details': {'references': refs}, 'request_id': 'update-'+str(index)}
+            for card in (self.answer('add', **args)['added'][0],
+                         self.answer('read', query='large-'+str(index))['entries'][0],
+                         self.answer('update', **change)['entry'], self.answer('update', **change)['entry'],
+                         self.answer('entry', entry_id=eid)['entry']):
+                self.assertEqual(card['details']['references'], refs)

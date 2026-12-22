@@ -20,7 +20,6 @@ after the last URL path segment, here ``export``); the route ignores it.
 from __future__ import annotations
 
 import asyncio
-import copy
 import json
 from datetime import datetime
 from pathlib import Path
@@ -59,94 +58,58 @@ def _truthy(value: Any) -> bool:
 # Agent tools
 # ---------------------------------------------------------------------------
 
-MAX_TOOL_RESULT_BYTES = 14500  # Leave room below the host's 15k result cap.
-_TRIMMABLE = ("possible_duplicates", "entries", "added", "changed", "moved", "deleted",
-              "undeleted", "erased", "unchanged", "backups", "groups", "groups_included")
-_KEEP_ONE = {"entries", "added", "changed", "moved", "deleted", "undeleted", "erased"}
+# A skill in its own process may answer 512 KiB, the host's envelope around the text included.
+MAX_ANSWER_BYTES = 512 * 1024 - 256
+_CHANGED_CARDS = ("added", "changed", "moved", "deleted", "undeleted", "erased")
 
 
-def _tool_json(payload: Dict[str, Any]) -> str:
-    """Return whole JSON under the host cap, with explicit omitted-row counts."""
-    result = copy.deepcopy(payload)
+def _render(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
-    def encode() -> str:
-        return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
 
-    rendered = encode()
-    if len(rendered.encode("utf-8")) <= MAX_TOOL_RESULT_BYTES:
-        return rendered
-    counts = {key: {"total": len(result[key]), "shown": len(result[key]), "truncated": False}
-              for key in _TRIMMABLE if isinstance(result.get(key), list)}
-    result["result_counts"] = counts
-    result["output_truncated"] = True
-    result["truncated_fields"] = []
-    while (size := len(encode().encode("utf-8"))) > MAX_TOOL_RESULT_BYTES:
-        key = next((name for name in _TRIMMABLE if isinstance(result.get(name), list) and result[name]
-                    and (name not in _KEEP_ONE or len(result[name]) > 1)), None)
-        if key is not None:
-            rows = result[key]
-            average = max(1, len(json.dumps(rows, ensure_ascii=False).encode("utf-8")) // len(rows))
-            drop = min(len(rows) - int(key in _KEEP_ONE),
-                       max(1, (size - MAX_TOOL_RESULT_BYTES + average - 1) // average))
-            del rows[-drop:]
-            counts[key]["shown"] -= drop
-            counts[key]["truncated"] = True
-            if key == "entries" and "offset" in result:
-                result["next_offset"] = result["offset"] + len(result["entries"])
-                result["truncated"] = result["next_offset"] < result["total"]
-                if "count" in result:
-                    result["count"] = len(result["entries"])
-            if key == "groups":
-                result["groups_truncated"] = True
-            continue
-        # One card may contain 100 short references: no individual string needs
-        # shortening, but their combined JSON still exceeds the tool budget.
-        nested_arrays = []
+def _answer_bytes(value: Any) -> int:
+    """What ``value`` takes in that envelope, where the text is escaped once more as one JSON string."""
+    return len(json.dumps(_render(value), ensure_ascii=False).encode("utf-8")) - 2
 
-        def arrays(node: Any, path: str = "") -> None:
-            if isinstance(node, dict):
-                for field, value in node.items():
-                    child = f"{path}.{field}" if path else field
-                    if field in {"references", "tags"} and isinstance(value, list) and value:
-                        nested_arrays.append((node, field, value, child))
-                    elif isinstance(value, (dict, list)) and field not in {"result_counts", "truncated_fields"}:
-                        arrays(value, child)
-            elif isinstance(node, list):
-                for index, value in enumerate(node):
-                    arrays(value, f"{path}[{index}]")
 
-        arrays(result)
-        if nested_arrays:
-            parent, field, values, path = max(nested_arrays,
-                key=lambda item: len(json.dumps(item[2], ensure_ascii=False).encode("utf-8")))
-            count = counts.setdefault(path, {"total": len(values), "shown": len(values), "truncated": False})
-            del values[len(values) // 2:]
-            count.update(shown=len(values), truncated=True)
-            result["full_entry_reader"] = "entry(entry_id=<id>, field=<field>, offset=0); follow next_offset"
-            continue
-        # A path can contain hundreds of group names. Bound scalar values too.
-        strings = []
+def _without_references(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """Only its references can make a card too large; they fit an answer of their own, and so do all other fields."""
+    details = dict(entry.get("details") or {})
+    references = details.pop("references", [])
+    if not references:
+        return entry
+    details["references_left_out"] = (f"{len(references)} references do not fit in one answer with the card; read "
+                                      "them with entry, field=references")
+    return {**entry, "details": details}
 
-        def visit(node: Any, path: str = "") -> None:
-            if isinstance(node, dict):
-                for field, value in node.items():
-                    if isinstance(value, str) and field not in {"id", "op", "sha256", "fingerprint"} and len(value) > 128:
-                        strings.append((node, field, value, f"{path}.{field}" if path else field))
-                    elif isinstance(value, (dict, list)) and field not in {"result_counts", "truncated_fields"}:
-                        visit(value, f"{path}.{field}" if path else field)
-            elif isinstance(node, list):
-                for index, value in enumerate(node):
-                    if isinstance(value, (dict, list)):
-                        visit(value, f"{path}[{index}]")
 
-        visit(result)
-        if not strings:
-            break
-        parent, field, value, path = max(strings, key=lambda pair: len(pair[2].encode("utf-8")))
-        parent[field] = value[:max(64, len(value) // 2)] + "…"
-        if path not in result["truncated_fields"]:
-            result["truncated_fields"].append(path)
-    return encode()
+def _shortened(answer: Dict[str, Any]) -> Dict[str, Any]:
+    """As much of a too large answer as fits, and how to read the rest."""
+    if isinstance(answer.get("entry"), dict):
+        return {**answer, "entry": _without_references(answer["entry"])}
+    if isinstance(answer.get("entries"), list):  # the page ends early, as if a smaller limit was asked for
+        rows, page = answer["entries"], []
+        room = MAX_ANSWER_BYTES - _answer_bytes({**answer, "entries": []})
+        for row in rows:
+            room -= _answer_bytes(row) + 1
+            if room < 0:
+                break
+            page.append(row)
+        page = page or [_without_references(row) for row in rows[:1]]  # a page always moves on
+        end = answer["offset"] + len(page)
+        answer = {**answer, "entries": page, "next_offset": end, "truncated": end < answer["total"]}
+        if "count" in answer:
+            answer["count"] = len(page)
+        return answer
+    cards = {key: [{"id": row["id"]} for row in rows] for key, rows in answer.items()
+             if key in _CHANGED_CARDS and isinstance(rows, list)}
+    if cards:
+        cards["cards_left_out"] = "the cards do not fit in one answer; each is named by id"
+    return {**answer, **cards}
+
+
+def _tool_json(answer: Dict[str, Any]) -> str:
+    return _render(answer if _answer_bytes(answer) <= MAX_ANSWER_BYTES else _shortened(answer))
 
 
 def _run_tool(args: Dict[str, Any], allowed: Iterable[str], call: Callable[[Dict[str, Any]], Dict[str, Any]]) -> str:
@@ -174,24 +137,26 @@ def tool_add(ctx: Any = None, **args: Any) -> str:
 def tool_read(ctx: Any = None, **args: Any) -> str:
     return _run_tool(args, ("group", "status", "subtree", "limit", "offset", "tags", "tag_mode", "turn", "query", "archive"), lambda a: _service().read(
         group=a.get("group", ""), status=a.get("status", "open"), subtree=a.get("subtree", True),
-        limit=a.get("limit", 100), offset=a.get("offset", 0), tags=a.get("tags"),
+        limit=a.get("limit", lists_core.DEFAULT_READ_LIMIT), offset=a.get("offset", 0), tags=a.get("tags"),
         tag_mode=a.get("tag_mode", "all"), turn=a.get("turn", ""), query=a.get("query", ""),
         archive=a.get("archive", "all")))
 
 
-def _render(value: Any) -> bytes:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+_ENTRY_FIELDS = ("overview", "text", "due", "tags", "description", "note", "next_step", "capture_key", "references",
+                 "group_path")
 
 
 def tool_entry(ctx: Any = None, **args: Any) -> str:
-    """Lossless field pages; never pass a complete card through _tool_json truncation."""
+    """The whole card, or one field of it for a caller that names one."""
     def call(a: Dict[str, Any]) -> Dict[str, Any]:
-        field, offset = a.get("field", "overview"), a.get("offset", 0)
-        if field not in ("overview", "text", "due", "tags", "description", "note", "next_step", "capture_key", "references", "group_path"):
+        field, offset = a.get("field"), a.get("offset", 0)
+        if field is not None and field not in _ENTRY_FIELDS:
             raise ListError("invalid_input", "invalid entry field")
         if type(offset) is not int or offset < 0 or offset > lists_core.MAX_GROUPS * (lists_core.MAX_NAME_CHARS + 3):
             raise ListError("invalid_input", "invalid entry offset")
         read = _service().read_entry(a.get("entry_id"))
+        if field is None:
+            return read
         entry = read["entry"]
         details = entry["details"]
         common = {"id": entry["id"], "field": field, "revision": read["revision"]}
@@ -205,47 +170,15 @@ def tool_entry(ctx: Any = None, **args: Any) -> str:
                     "capture_key_length": len(details.get("capture_key", "")),
                     "group_path_length": len(entry["group_path"]),
                     "reference_count": len(details["references"])}
-        if field == "tags":
-            value = details["tags"]
-        elif field == "references":
-            value = details["references"]
-        elif field == "due":
+        if field == "due":
             value = (entry["due"] or {}).get("raw", "")
         elif field in ("text", "description", "group_path"):
             value = entry[field]
         else:
             value = details.get(field, "")
-        if field not in ("tags", "references"):
-            # A control character may occupy six escaped JSON bytes, so 500
-            # characters stay below the host's 15 KB result cap.
-            part = value[offset:offset + 500]
-            return {**common, "value": part, "offset": offset,
-                    "next_offset": min(len(value), offset + len(part)), "total": len(value)}
-        # Whole items, as many as fit the result's byte budget; the empty page
-        # is measured with next_offset at its widest value, the total.
-        frame = _render({"ok": True, **common, "value": [], "offset": offset,
-                         "next_offset": len(value), "total": len(value)})
-        room, part = MAX_TOOL_RESULT_BYTES - len(frame), []
-        for item in value[offset:]:
-            cost = len(_render(item)) + (1 if part else 0)
-            if part and cost > room:
-                break
-            part.append(item)
-            room -= cost
-        return {**common, "value": part, "offset": offset,
-                "next_offset": min(len(value), offset + len(part)), "total": len(value)}
+        return {**common, "value": value[offset:], "offset": offset, "next_offset": len(value), "total": len(value)}
 
-    try:
-        unknown = set(args) - {"entry_id", "field", "offset"}
-        if unknown:
-            raise ListError("invalid_input", f"unsupported arguments {sorted(unknown)}")
-        payload = {"ok": True, **call(args)}
-    except ListError as exc:
-        payload = {"ok": False, "error": exc.as_dict()}
-    rendered = _render(payload).decode("utf-8")
-    if len(rendered.encode("utf-8")) > MAX_TOOL_RESULT_BYTES:
-        return json.dumps({"ok": False, "error": {"code": "response_limit", "message": "entry field page exceeds tool limit"}})
-    return rendered
+    return _run_tool(args, ("entry_id", "field", "offset"), call)
 
 
 def tool_update(ctx: Any = None, **args: Any) -> str:
@@ -383,9 +316,10 @@ TOOLS = (
     (
         "read",
         tool_read,
-        "Smart Lists: read the group tree with open/done/deleted counts and the entries of one group (with its "
-        "sub-groups by default) or of all groups. status=all means open and done; deleted lists the trash. "
-        "Read-only.",
+        "Smart Lists: read the group tree with open/done/deleted counts and a page of entries of one group (with its "
+        f"sub-groups by default) or of all groups. Each entry is a whole card; a page holds {lists_core.DEFAULT_READ_LIMIT} "
+        "unless limit asks for more (up to 500 at once). Go on from next_offset while truncated is true. status=all "
+        "means open and done; deleted lists the trash. Read-only.",
         {
             "type": "object",
             "properties": {
@@ -397,7 +331,7 @@ TOOLS = (
                 "tag_mode": {"type": "string", "enum": ["all", "any"], "default": "all"},
                 "turn": {"type": "string", "enum": ["", "unassigned", "owner", "agent", "other"]},
                 "query": {"type": "string", "description": "Case-insensitive substring in text, description, next step or note."},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 100},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": lists_core.DEFAULT_READ_LIMIT},
                 "offset": {"type": "integer", "minimum": 0, "maximum": 5000, "default": 0},
             },
             "additionalProperties": False,
@@ -406,11 +340,13 @@ TOOLS = (
     (
         "entry",
         tool_entry,
-        "Smart Lists: lossless full-card field pages. Read overview (identity, stage, timestamps and every field length), then page text, due, tags, description, note, next_step, capture_key, group_path and references by next_offset until total: text fields 500 characters a page, tags and references as many whole items as fit one result. Compare revision on every page; if it changes, restart the read. Never replace references using a shortened read result.",
+        "Smart Lists: read one whole card: text, stage, due, description, tags, whose turn, next step, note, every "
+        "reference, group, timestamps and the store revision. Read-only.",
         {"type": "object", "properties": {
             "entry_id": {"type": "string"},
-            "field": {"type": "string", "enum": ["overview", "text", "due", "tags", "description", "note", "next_step", "capture_key", "references", "group_path"], "default": "overview"},
-            "offset": {"type": "integer", "minimum": 0, "default": 0}},
+            "field": {"type": "string", "enum": list(_ENTRY_FIELDS),
+                      "description": "Omit for the whole card. One field alone; overview gives only the lengths and counts."},
+            "offset": {"type": "integer", "minimum": 0, "default": 0, "description": "With field: read it from here on."}},
          "required": ["entry_id"], "additionalProperties": False},
     ),
     (
