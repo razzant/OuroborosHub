@@ -1,7 +1,7 @@
 {
   "description": "Official Ouroboros skills catalog.",
   "name": "OuroborosHub",
-  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/8f37efdee576924979c6b9e415759a5266c008e6",
+  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/b49023567977a97d73d9890285067d12bc61fd71",
   "schema_version": 1,
   "skills": [
     {
@@ -3173,6 +3173,42 @@
       "title": "Memory Atlas",
       "type": "extension",
       "version": "0.3.1"
+    },
+    {
+      "description": "Chooses the first model of new work from your list using your rules, the request and the context you allow.",
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "344e642a306591e7e32245cacc97433cc250682baeb027538b6b3366f657c18c",
+          "size": 14399
+        },
+        {
+          "path": "contextual_router.py",
+          "sha256": "75287b26da8df320bc31f398f362fcd9f9bcd8fd096cf92ca1f6cd807123331b",
+          "size": 42887
+        },
+        {
+          "path": "plugin.py",
+          "sha256": "b326f486b32b51d877a92fe621e5da097b16fa4c92ea320205c3457ffe0fadba",
+          "size": 1552
+        },
+        {
+          "path": "tests/model_router_fakes.py",
+          "sha256": "3d84eeb19bfa8ed3ffd5099b77a121a5a1747c6fae57823da9088d6adf4e3c9e",
+          "size": 12778
+        },
+        {
+          "path": "tests/test_contextual_router.py",
+          "sha256": "d61246a1267755296ee7199559d600edad963e19c1b66e9e48a51c5b6cee95d7",
+          "size": 124816
+        }
+      ],
+      "name": "model-router",
+      "slug": "model-router",
+      "title": "Contextual model router",
+      "type": "extension",
+      "version": "0.1.0",
+      "when_to_use": "Choose the first model of new work using rules you write in your own words. Set a normal option for whenever the router abstains."
     },
     {
       "description": "Generate a music clip from a text prompt via OpenRouter's Google Lyria model and play it directly inside the widget. Files are persisted to the skill's private state directory and streamed through an extension route for both inline playback and download.",
