@@ -1,4 +1,5 @@
 """Free provider reads. Only typed, explicitly selected fields leave this module."""
+import importlib
 import json
 import math
 import os
@@ -14,7 +15,14 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import build_opener, HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request
 
-MAX_RETRY_S = 86400
+DEFAULT_RETRY_S = 60  # Only when a 429 names no readable Retry-After.
+ACCESS_REFUSALS = {"key_rejected", "api_key_invalid", "key_expired", "not_management_key", "forbidden"}
+BUNDLE_ERRORS = {
+    "ca_bundle_unreadable": "Extra certificate bundle could not be read",
+    "ca_bundle_invalid": "Extra certificate bundle holds no PEM certificate",
+    "ca_bundle_der": "Extra certificate bundle is binary (DER): convert it to PEM",
+    "ca_bundle_changed": "Extra certificate bundle changed while it was read",
+}
 MONEY_FIELDS = ("limit_usd", "remaining_usd", "spend_usd")
 WINDOWS = (("day", "_daily"), ("week", "_weekly"), ("month", "_monthly"), ("lifetime", ""))
 BUDGET_SCOPES = ("key_limit", "workspace", "guardrail", "workspace_limit", "guardrail_limit",
@@ -37,6 +45,10 @@ INVALID_KEY_READS = {URLS["gemini"]["models"]: "gemini", URLS["xai"]["api_key"]:
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args):
         return None
+
+
+class Oversized(ValueError):
+    """A response larger than this widget reads: a fixed cap, not a passing failure."""
 
 
 class BundleError(Exception):
@@ -105,9 +117,31 @@ def https_context(bundle):
     return context
 
 
-def http(url, headers, timeout, context=None):
+def _host(module, function):
+    """The host's own answer (its process, its settings), or None when it cannot be asked."""
+    try:
+        return getattr(importlib.import_module("ouroboros." + module), function)()
+    except ImportError:
+        return None
+    except AttributeError:
+        return None
+
+
+def tls_reason(error):
+    """'tls_untrusted' for a certificate the trust store refuses, raised directly or wrapped by urllib's URLError,
+    else None. (An SSLError's own `reason` is a string, so the error itself is checked first.)"""
+    return "tls_untrusted" if any(isinstance(e, ssl.SSLCertVerificationError)
+                                  for e in (error, getattr(error, "reason", None))) else None
+
+
+def http(url, headers, timeout, cap=1024 * 1024, *, context=None):
     end = time.monotonic() + timeout
-    opener = build_opener(NoRedirect(), ProxyHandler({}), *([HTTPSHandler(context=context)] if context else []))
+    try:
+        no_proxy = _host("utils", "transport_no_proxy")
+    except Exception:  # The widget cannot ask the host: keep the direct transport.
+        no_proxy = None
+    proxies = ProxyHandler() if no_proxy is False else ProxyHandler({})
+    opener = build_opener(NoRedirect(), proxies, *([HTTPSHandler(context=context)] if context else []))
     try:
         response = opener.open(Request(url, headers=headers), timeout=timeout)
     except HTTPError as error:
@@ -133,7 +167,7 @@ def http(url, headers, timeout, context=None):
     with response:
         status = response.status
         chunks = bytearray()
-        while len(chunks) <= 1024 * 1024:
+        while len(chunks) <= cap:
             chunk = response.read1(65536)
             if time.monotonic() >= end:
                 raise TimeoutError
@@ -141,8 +175,8 @@ def http(url, headers, timeout, context=None):
                 break
             chunks.extend(chunk)
         data = bytes(chunks)
-        if len(data) > 1024 * 1024:
-            raise ValueError("oversized response")
+        if len(data) > cap:
+            raise Oversized("oversized response")
         # Select metadata on the response side. Never propagate arbitrary headers.
         rates = {k.lower(): v for k, v in response.headers.items()
                  if k.lower().startswith(("x-ratelimit-", "anthropic-ratelimit-"))}
@@ -190,7 +224,7 @@ def budget(d):
     interval = d.get("reset_interval")
     if interval is None and "reset_interval" in d:
         interval = "lifetime"
-    elif interval not in ("daily", "weekly", "monthly"):
+    elif interval not in ("daily", "weekly", "monthly", "lifetime"):
         interval = None
     return {**money,
             "includes_byok": d.get("include_byok") if isinstance(d.get("include_byok"), bool) else None,
@@ -226,7 +260,11 @@ def object_list(value):
 def scope_hints(value):
     words = value.lower()
     return {"missing_usage_scope": "missing scopes: api.usage.read" in words,
-            "admin_key_required": "admin api requires an admin api key" in words}
+            "admin_key_required": "admin api requires an admin api key" in words,
+            # OpenRouter management keys (guides/overview/auth/management-api-keys): booleans only.
+            "key_expired": "api key expired" in words,
+            "not_management_key": "only management keys" in words,
+            "workspace_scoped": "is scoped to a workspace" in words}
 
 
 def invalid_key(kind, body):
@@ -247,6 +285,9 @@ def invalid_key(kind, body):
 
 
 def retry_at(value, now):
+    """When a 429 allows the next attempt: the provider's Retry-After as sent (seconds or an HTTP date; a past
+    date means a second). Only a missing or unreadable value, or one no timestamp can hold, waits the
+    local minute. Never raises."""
     try:
         if not isinstance(value, str) or len(value) > 100:
             raise ValueError
@@ -257,9 +298,9 @@ def retry_at(value, now):
             if dt.tzinfo is None:
                 raise ValueError
             delay = math.ceil(dt.timestamp() - now)
+        return timestamp(now + max(1, delay))
     except (ValueError, TypeError, OverflowError, OSError):
-        delay = 60
-    return timestamp(now + max(1, min(MAX_RETRY_S, delay)))
+        return timestamp(now + DEFAULT_RETRY_S)
 
 
 def model_list_rates(kind, headers):
@@ -339,7 +380,8 @@ def key_data(d):
     if "expires_at" in d and (d["expires_at"] is None or seconds(d["expires_at"]) is not None):
         facts.append({"label": "Expires", "value": "Never" if d["expires_at"] is None else timestamp(seconds(d["expires_at"]))})
     regions = d.get("allowed_data_regions")
-    regions = [v for v in regions if v in ("global", "us", "eu", "us-east", "us-west")] if isinstance(regions, list) else []
+    # /key documents global, europe and us; the older short forms stay readable.
+    regions = [v for v in regions if v in ("global", "europe", "us", "eu", "us-east", "us-west")] if isinstance(regions, list) else []
     if regions:
         facts.append({"label": "Data regions", "value": ", ".join(regions)})
     return {"key_limit": limit, "budgets_extra": extra,
@@ -365,6 +407,11 @@ def decode(kind, endpoint, body):
                 credits[dst] = values[src]
         if all(v is not None for v in (credits.get("total_usd"), credits.get("used_usd"))):
             credits["remaining_usd"] = number(credits["total_usd"] - credits["used_usd"])
+        # Credit on active grants (optional fields) is separate from bought credit, may expire or be limited to some
+        # uses, and is not counted here. While some may be left, the bought remainder is not all the account has.
+        granted, spent = number(d.get("grant_credits")), number(d.get("grant_usage"))
+        if granted is not None and granted > 0 and (spent is None or spent < granted):
+            credits["uncounted_grants"] = True
         return {"credits": credits}, None
     facts = []
     def fact(label, value):
@@ -442,9 +489,6 @@ def decode(kind, endpoint, body):
 
 
 def read(kind, key, endpoint, now, timeout, trust=None):
-    """One metadata read. ``trust`` is the https_context() prepared for this request: the
-    context itself, None for the default trust, or the BundleError that refused it. The
-    bundle file is never re-read here."""
     url = URLS[kind][endpoint]
     if endpoint == "costs":
         url += "?" + urlencode({"start_time": int(now-86400), "limit": 1})
@@ -460,8 +504,8 @@ def read(kind, key, endpoint, now, timeout, trust=None):
     fields, account = {}, None
     try:
         if isinstance(trust, BundleError):
-            raise trust  # The preparation refused this request before it was sent.
-        status, body, response_headers = http(url, headers, timeout, trust)
+            raise trust
+        status, body, response_headers = http(url, headers, timeout, context=trust)
         response_headers = response_headers or {}
         retry = response_headers.get("retry-after")
         attempt["status"] = status
@@ -491,16 +535,18 @@ def read(kind, key, endpoint, now, timeout, trust=None):
             if status == 429:
                 attempt["retry_at"] = retry_at(retry, now + (time.monotonic() - started))
     except BundleError as error:
-        attempt["reason"] = error.reason  # Nothing was sent.
+        attempt["reason"] = error.reason
     except TimeoutError:
         attempt["reason"] = "request_timeout"
     except URLError as error:
-        attempt["reason"] = ("request_timeout" if isinstance(error.reason, TimeoutError) else
-                             "tls_untrusted" if isinstance(error.reason, ssl.SSLCertVerificationError) else "unreachable")
-    except OSError:
-        attempt["reason"] = "unreachable"
+        attempt["reason"] = tls_reason(error) or (
+            "request_timeout" if isinstance(error.reason, TimeoutError) else "unreachable")
+    except OSError as error:
+        attempt["reason"] = tls_reason(error) or "unreachable"
     except HTTPException:
         attempt["reason"] = "provider_error"
+    except Oversized:
+        attempt["reason"] = "response_cap"
     except (ValueError, RecursionError):
         attempt["reason"] = "invalid_response"
     elapsed = time.monotonic() - started
