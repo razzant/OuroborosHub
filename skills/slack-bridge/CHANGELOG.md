@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.14.0
+
+- `slack_send` [answers with what became of its message](SKILL.md#what-a-send-answers-1140)
+  when that is known within ten seconds: `delivered` with the channel and the timestamps of
+  the new messages, `failed` with the reason, or `uncertain` when nobody can tell. Before, it
+  said `queued` at once, and the receipt had to be asked for.
+- A message still open then is marked. On an Ouroboros that advertises
+  `presence_undelivered_return: 1` its later failure or unknown end goes back to the work that
+  sent it, and the answer says so. A text sent as several messages goes back once, with the
+  first of them that ended badly. Elsewhere the answer names `slack_receipt`, as before.
+- A refusal of a text that the same request would only meet again ends it at once instead of
+  after five attempts: the reactions' list of such answers and `not_in_channel`, `no_text`,
+  `msg_too_long`, `messages_tab_disabled`, `restricted_action` with its four variants,
+  `user_not_found`, `user_disabled` and `user_not_visible`. Rate limits, server errors, network
+  errors and codes not listed are retried as before.
+- A `request_id` used before is answered with the saved message's own state instead of `queued`,
+  and with `request_id_conflict` when it belongs to another conversation or thread, an upload or
+  another action. `slack_receipt` names each part's `thread_ts`.
+- A text of white space alone is refused before it is queued. A yes of Slack that names no message
+  ends `uncertain`, not `delivered`.
+- The outbox gains one column; 1.13.3 still works on the same file after a rollback.
+- Known, and not changed here: the later parts of a long text are still sent after one of them
+  failed. Uploads, edits and the other writes answer at once as before; a bad end of an upload
+  or an edit is reported to nobody, so they promise nothing, and `slack_receipt` shows it.
+
 ## 1.13.3
 
 - A message the bridge was handing to Ouroboros when it stopped is taken up again as soon as the
