@@ -260,18 +260,30 @@ def test_windows_probe_reads_exit_code_without_signal_zero(monkeypatch, exit_cod
     assert kernel32.CloseHandle.calls == [(0x7FFF_0000_1234,)]
 
 
-def test_windows_probe_counts_access_denied_as_alive(monkeypatch):
-    ctypes, wintypes, kernel32 = _fake_windows(0, handle=0, last_error=5)
+@pytest.mark.parametrize(("last_error", "alive"), [(5, True), (87, False), (1450, None)],
+                         ids=["access-denied", "no-such-pid", "no-resources"])
+def test_windows_probe_that_opened_nothing_reads_why(monkeypatch, last_error, alive):
+    ctypes, wintypes, kernel32 = _fake_windows(0, handle=0, last_error=last_error)
     monkeypatch.setitem(__import__("sys").modules, "ctypes", ctypes)
     monkeypatch.setitem(__import__("sys").modules, "ctypes.wintypes", wintypes)
     monkeypatch.setattr(store_mod, "_IS_WINDOWS", True)
-    assert store_mod._pid_is_alive(4242) is True
+    assert store_mod._pid_is_alive(4242) is alive
     assert kernel32.CloseHandle.calls == []
 
 
 def test_posix_probe_still_sees_this_process():
     assert store_mod._pid_is_alive(os.getpid()) is True
     assert store_mod._pid_is_alive(True) is False
+
+
+@pytest.mark.parametrize(("error", "alive"), [(ProcessLookupError, False), (PermissionError, True), (OSError, None)])
+def test_posix_probe_calls_a_process_dead_only_when_there_is_none(monkeypatch, error, alive):
+    def refuse(_pid, _signal):
+        raise error()
+
+    monkeypatch.setattr(store_mod, "_IS_WINDOWS", False)
+    monkeypatch.setattr(store_mod.os, "kill", refuse)
+    assert store_mod._pid_is_alive(4242) is alive
 
 
 # ---------- order inside one tone ----------

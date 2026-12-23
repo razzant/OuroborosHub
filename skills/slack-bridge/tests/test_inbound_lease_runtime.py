@@ -11,6 +11,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
+import subprocess
+import sys
 
 import httpx
 import pytest
@@ -48,6 +51,8 @@ async def _until(predicate):
 
 
 class _Consumer:
+    hold_submit = False  # the Host has the first event and has not answered yet
+
     def __init__(self, root, monkeypatch, *, clock_step=False, reporting=1):
         self.clock = _Clock()
         monkeypatch.setattr(store_module, "time", self.clock)
@@ -153,6 +158,8 @@ class _Consumer:
             body = json.loads(request.content)
             self.submits.append(body)
             self.timeline.append(f"turn:{body['event']['source_event_id']}")
+            if self.hold_submit:
+                await asyncio.Event().wait()
             if body["event"]["source_event_id"] == "Ev2":
                 return httpx.Response(200, json={"ok": True, "status": "completed", "outcome": "silent",
                                                "turn_ref": "other", "text": "", "work_ref": ""})
@@ -298,3 +305,71 @@ def test_observer_takeover_preserves_new_owner_and_companion_workers(tmp_path, m
             await bridge.finish()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("held", ["submit", "poll"])
+def test_next_companion_continues_at_once_what_a_dead_one_held(tmp_path, monkeypatch, held):
+    async def run():
+        stopped = _Consumer(tmp_path, monkeypatch)
+        stopped.hold_submit = held == "submit"
+        stopped.ingest()
+        stopped.start()
+        try:
+            await _until(lambda: stopped.submits if held == "submit" else stopped.poll_started.is_set())
+            stopped.task.cancel()  # Ouroboros stops the companion in the middle of its request
+            await asyncio.gather(stopped.task, return_exceptions=True)
+        finally:
+            await stopped.finish()
+        left = stopped.row()
+        assert left["state"] == "leased" and left["lease_until"] > stopped.clock.now + 2000
+
+        successor = _Consumer(tmp_path, monkeypatch)
+        successor.clock.now = started = stopped.clock.now
+        successor.ingest("Ev2")  # a later message of the same conversation
+        successor.start()
+        try:
+            await asyncio.wait_for(successor.poll_started.wait(), 5)
+            await _until(lambda: successor.row("Ev2")["state"] == "delivered")
+            first = next(claim for claim in successor.claims if claim["event_id"] == "Ev1")
+            assert first["at"] == started  # without waiting for the claim to expire
+            if held == "submit":  # the same event, submitted again ahead of the message behind it
+                assert [event["event"]["source_event_id"] for event in successor.submits] == ["Ev1", "Ev2"]
+                assert successor.submits[0] == stopped.submits[0]
+            else:  # the Host already has it: only its answer is read, by its stored reference
+                assert first["role"] == "observe" and successor.row()["host_reference"] == left["host_reference"]
+                assert [event["event"]["source_event_id"] for event in successor.submits] == ["Ev2"]
+        finally:
+            await successor.finish()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("runs", [False, True], ids=["dead", "still-running"])
+def test_start_takes_over_from_a_dead_process_and_never_from_a_running_one(tmp_path, monkeypatch, runs):
+    async def run():
+        bridge = _Consumer(tmp_path, monkeypatch)
+        bridge.ingest("Ev2")  # behind the held event, in its conversation
+        held = bridge.row()
+        bridge.start()
+        try:
+            if runs:
+                await asyncio.sleep(0.6)  # every idle worker looks for work each 250 ms
+                assert bridge.submits == [] and bridge.row() == held and bridge.row("Ev2")["state"] == "pending"
+            else:
+                await _until(lambda: bridge.row("Ev2")["state"] == "delivered")
+                assert [event["event"]["source_event_id"] for event in bridge.submits] == ["Ev1", "Ev2"]
+        finally:
+            await bridge.finish()
+
+    envelope = _envelope()
+    BridgeStore(tmp_path).ingest_envelope(envelope, parse_socket_envelope(envelope))
+    # Another process takes the event, then waits for its input: this block's end closes it.
+    script = ("import sys; sys.path.insert(0, sys.argv[1]); from lib.store import BridgeStore; "
+              "print(BridgeStore(sys.argv[2]).claim_inbox(lease_seconds=2100).event_id, flush=True); sys.stdin.read()")
+    with subprocess.Popen([sys.executable, "-c", script, str(Path(__file__).resolve().parents[1]), str(tmp_path)],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as holder:
+        assert holder.stdout.readline().strip() == b"Ev1"
+        if not runs:
+            holder.communicate(timeout=10)
+        asyncio.run(run())
+        assert (holder.poll() is None) is runs

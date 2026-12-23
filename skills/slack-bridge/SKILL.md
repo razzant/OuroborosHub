@@ -1,7 +1,7 @@
 ---
 name: slack-bridge
 description: Slack presence transport with durable delivery, directory discovery, provider updates, file transfer, message actions, and provider context.
-version: 1.13.2
+version: 1.13.3
 type: extension
 entry: plugin.py
 plugin_api: "2.0"
@@ -847,9 +847,13 @@ References: [conversations.list](https://docs.slack.dev/reference/methods/conver
 - Socket envelopes are acknowledged only after their durable SQLite transaction
   commits.
 - Slack retry envelopes and duplicate event IDs are deduplicated.
-- Expired inbox leases and outbound leases that never began a provider write are
-  reclaimed after a crash. An outbound write whose receipt was not durably
-  recorded becomes `uncertain`, with no automatic resend.
+- An inbox lease names the process that works on the event. A starting companion
+  returns the leases of processes that are gone to the queue, so a message in hand
+  when the bridge stopped continues at once, in order and as the same event. A
+  process that still runs keeps its leases; so does one that was killed and whose
+  end the system does not confirm. Expired inbox leases and outbound leases that
+  never began a provider write are reclaimed. An outbound write whose receipt was
+  not durably recorded becomes `uncertain`, with no automatic resend.
 - Admission is ordered per conversation while independent conversations run
   concurrently. A conversation is a thread, a top-level channel message's own
   thread, or the whole flow of a direct or group chat. Deferred and continuing
