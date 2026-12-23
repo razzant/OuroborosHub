@@ -299,12 +299,13 @@ private messages have no automatic permission for that transfer.
 
 Each text chunk, file or album of a send is one Telegram call. Just before the call the outbox stores in the row
 that this call has started, and it removes that record only in the commit that keeps Telegram's accepted message,
-or after Telegram answered that it did nothing. A call therefore ends in one of three ways:
+or after Telegram answered that it did nothing. A call therefore ends in one of four ways:
 
 | Outcome | Row | Next |
 | --- | --- | --- |
 | Telegram accepted the message: its answer names the message's `message_id` (an album's, one per item) | its part is `delivered` and reported | the next chunk; after the last, the row is `delivered` |
-| Telegram answered that it did nothing (400, 401, 403, 404, 429), or the request provably never left: the server name did not resolve, the connection was refused, or the upload could not be built from its file | stays queued | the bounded retry may make the call again; after five attempts the row ends `failed` |
+| Telegram refused it: the request is wrong (400, after the one plain retry of HTML) or the bot may not (403) | ends `failed` at once (0.18.0) | nothing is tried again; earlier chunks stay delivered, and the conversation's next row proceeds |
+| Telegram answered that it did nothing now (401, 404, 429), or the request provably never left: the server name did not resolve, the connection was refused, or the upload could not be built from its file | stays queued | the bounded retry may make the call again; after five attempts the row ends `failed` |
 | Anything else: a lost, cut or unreadable answer, an ok that names no message, a timeout or reset while the request was written or its answer awaited, a 5xx or another code, a crash, restart, cancel or expired lease while the call was open, or Telegram's yes that could not be stored | ends `uncertain` | this call is never made again, by a retry, a restart or an upgrade, and the row's later chunks are not sent; the conversation's next row proceeds |
 
 A claim reads the row's own record first. A row whose every part Telegram confirmed finishes `delivered` from its
@@ -524,7 +525,7 @@ through `/presence/delivery`. Each confirmed text chunk or media send freezes it
 actual transmitted text/format, exact destination, provider receipt and producer
 origin in the existing outbox before reporting. Captionless files retain their
 filename/provider media descriptors. A partial failure preserves confirmed parts
-and reports the remainder as failed or uncertain rather than delivered speech.
+and reports the remainder, with its words, as failed or uncertain rather than delivered speech.
 
 History acknowledgements have their own backoff beside the provider receipt.
 The existing outbound worker owns a concurrent report attempt, so a slow or

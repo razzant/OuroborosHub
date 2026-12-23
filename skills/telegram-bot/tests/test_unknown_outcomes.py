@@ -309,8 +309,33 @@ def test_a_request_that_never_left_is_retried_and_sent_once(tmp_path, wire, kind
 
 
 @pytest.mark.parametrize("kind", list(METHOD))
-@pytest.mark.parametrize("code", [400, 401, 403, 404, 429])
-def test_telegrams_answer_that_it_did_nothing_keeps_the_bounded_retry(tmp_path, wire, kind, code):
+@pytest.mark.parametrize("code", [400, 403])
+def test_telegrams_refusal_ends_a_message_at_once(tmp_path, wire, kind, code):
+    tools = _tools(tmp_path)
+    delivery, follower = _queue(tools, tmp_path, kind, "once"), _queue(tools, tmp_path, "message", "next")
+    wire.answer(METHOD[kind], code)
+    runtime = _runtime(tmp_path)
+    assert asyncio.run(runtime.process_one_outbox())
+    receipt = runtime.store.delivery_receipt(delivery)
+    assert (receipt["state"], receipt["attempts"]) == ("failed", 1)
+    assert f"({code}): {DESCRIPTIONS[code]}" in receipt["error"]
+    assert _reports(runtime.store, delivery) == [("status", "failed")]
+    _drain(runtime)
+    assert len(wire.sent(METHOD[kind])) == 1 + (kind == "message")  # the row's one call, and the follower's
+    assert runtime.store.delivery_receipt(follower)["state"] == "delivered"
+
+
+def test_a_refusal_of_another_call_than_the_messages_own_keeps_the_bounded_retry(tmp_path, wire):
+    delivery = _queue(_tools(tmp_path), tmp_path, "message", "once")
+    wire.answer("getMe", 403)  # says nothing about the message, which was not asked about yet
+    runtime = _runtime(tmp_path)
+    _drain(runtime)
+    assert runtime.store.delivery_receipt(delivery)["state"] == "delivered"
+
+
+@pytest.mark.parametrize("kind", list(METHOD))
+@pytest.mark.parametrize("code", [401, 404, 429])
+def test_telegrams_answer_that_it_did_nothing_now_keeps_the_bounded_retry(tmp_path, wire, kind, code):
     tools = _tools(tmp_path)
     delivery = _queue(tools, tmp_path, kind, "once")
     wire.answer(METHOD[kind], code)

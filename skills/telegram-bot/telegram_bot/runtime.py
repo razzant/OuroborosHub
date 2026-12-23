@@ -110,8 +110,8 @@ _BOT_ID = re.compile(r"[1-9][0-9]*")
 _REACTION_KINDS = frozenset({"message_reaction", "message_reaction_count"})
 REACTION_METHOD = "setMessageReaction"
 # Telegram's "the request is wrong" and "you may not" (https://core.telegram.org/api/errors; the
-# Bot API documents no reaction-specific code and keeps its description as the explanation).
-_REACTION_REFUSALS = frozenset({400, 403})
+# Bot API documents no reaction-specific code and keeps its description as the explanation). They end a message too.
+_REFUSALS = frozenset({400, 403})
 # Telegram answered that it did not do this now: bad token or address, or flood wait. Only these
 # permit another call. Any other answer, such as a 408 or an unreadable one, says nothing about the effect.
 _REACTION_NOT_DONE = frozenset({401, 404, 429})
@@ -2225,6 +2225,11 @@ class TelegramTransportRuntime:
                 return True
             if calls.recorded and self._settled_by_stored_record(lease, exc):
                 return True
+            if (recorded_calls(lease.payload) and isinstance(exc, TelegramApiError) and exc.error_code in _REFUSALS
+                    and exc.endpoint == _send_method(lease.payload)):
+                # Telegram answered this message's own call and refused: no retry can change it, so the lane moves on.
+                self._end_unsent(lease.delivery_id, _error(exc), attempts=calls.fence)
+                return True
             if lease.attempts >= _MAX_OUTBOX_ATTEMPTS:
                 payload = self.store.outbox_payload(lease.delivery_id)
                 if _edit_may_have_applied(payload):
@@ -2857,7 +2862,7 @@ class TelegramTransportRuntime:
             return
         code = exc.error_code if isinstance(exc, TelegramApiError) else None
         if known.get(_REACTION_MARKER):
-            if code in _REACTION_REFUSALS:
+            if code in _REFUSALS:
                 # Telegram answered and refused: no retry can change it, so the lane moves on.
                 self._settle_reaction(lease, known, state="failed", error=_error(exc))
                 return

@@ -4,6 +4,7 @@ from pathlib import Path
 
 from . import forwarding
 from .events import _reaction_values
+from .formatting import _telegram_html_to_plain
 
 
 def names_message(answer):
@@ -99,6 +100,18 @@ def typed_reaction_report(report):
     return {**report, "message": {**message, "reaction": fact}}
 
 
+def undelivered_words(payload):
+    """(words, format) of a send that Telegram has not confirmed: all of them as they were written, or, once a part of
+    a long text is confirmed, the rest as people would have read it. A file's words are its caption."""
+    chunks, confirmed = payload.get("_rendered_chunks"), (stored_answers(payload) or ([], []))[0]
+    if chunks and confirmed:
+        return "\n\n".join(_telegram_html_to_plain(chunk["text"]) if chunk["parse_mode"] else chunk["text"]
+                           for chunk in chunks[len(confirmed):]), "plain"
+    words = payload.get("text") or payload.get("caption") or "\n".join(
+        item["caption"] for item in payload.get("items") or () if item.get("caption"))
+    return str(words), "markdown" if words and payload.get("markdown") else "plain" if words else ""
+
+
 def delivery_report(delivery_id, payload, *, part_id, state, receipt=None, text="", fmt="", error="", reposted=None):
     reporting = payload.get("_reporting") or {}
     if reporting.get("version") != 1:
@@ -115,6 +128,8 @@ def delivery_report(delivery_id, payload, *, part_id, state, receipt=None, text=
         if error:
             message.update(error=error, confirmed_parts=len(forwarding.confirmed_messages(payload)))
         return _report(delivery_id, payload, reporting, part_id, state, text, fmt if text else "", message)
+    if error:
+        text, fmt = undelivered_words(payload)
     receipt = receipt or {}
     wire = receipt.get("_delivery") or {}
     message = {"kind": payload.get("kind", "message")}
