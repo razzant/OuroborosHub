@@ -12,7 +12,7 @@ from typing import Any, Callable, Optional
 from . import forwarding, outbox_files
 from .api import CLOUD_PHOTO_UPLOAD_LIMIT, CLOUD_UPLOAD_LIMIT, MEDIA_METHODS
 from .custody import CustodyStore
-from .delivery import tool_origin
+from .delivery import names_message, tool_origin
 from .formatting import prepare_caption
 from .senders import ANSWERS, SKILL_EVENT_ID, linked_event, normalized_chat
 from .owner_feed import (
@@ -47,42 +47,51 @@ COMES_BACK = ("Queued; its outcome is not known yet. If it fails, or nobody can 
               "work runs, later to its room or its result.")
 
 
-def with_outcome(facts: dict[str, Any], store: CustodyStore, delivery_id: str, root: pathlib.Path, ctx: Any, *,
-                 queued: bool) -> dict[str, Any]:
-    """A send's answer (``facts`` name the message): what became of its saved row, looked up in this skill's store five
-    times a second. A row still open after the wait is marked, so its bad end goes back to who sent it
-    (CustodyStore.owe_bad_end); COMES_BACK says so only where that is certain: this Ouroboros returns such messages, a
-    work made the call, and the row has met its bot, so any end of it is reported (``_reporting`` version 1). No wait in
-    a live call, where a person listens, or for a request ID used before (not ``queued``)."""
+def with_outcome(operation: str, facts: dict, store: CustodyStore, ctx: Any, *, queued: bool) -> dict[str, Any]:
+    """A send's answer (``facts`` name the message): what became of its saved row, looked up five times a second. A row
+    still open after the wait is marked, so a bad end goes back to who sent it (CustodyStore.owe_bad_end); COMES_BACK
+    says so only when the row does: it met its bot under an Ouroboros that returns such messages
+    (runtime._resolved_reporting). No wait in a live call, where a person listens, or for a request ID used before."""
+    delivery_id = f"telegram-{operation}:{facts['request_id']}"
     metadata = getattr(ctx, "task_metadata", None) or {}
     until = time.monotonic() + (OUTCOME_WAIT_SECONDS if queued and metadata.get("execution_transport") is None else 0)
-    row, comes_back = {}, False
-    try:
-        while (row := store.delivery_receipt(delivery_id))["state"] not in _ENDS and time.monotonic() < until:
-            time.sleep(0.2)
-        if queued and row["state"] not in _ENDS:
-            if store.owe_bad_end(delivery_id):
-                comes_back = (row["delivery_reporting"].get("version") == 1 and bool(getattr(ctx, "task_id", None))
-                              and CustodyStore.shared(root / "custody.sqlite3").undelivered_return())
-            else:
-                row = store.delivery_receipt(delivery_id)  # it ended after the last look
-    except (OSError, sqlite3.Error, ValueError):
-        pass  # The message is saved, whatever the store says now: never an error that reads as a failed send.
-    state, sent = row.get("state"), row.get("provider_receipt") or {}
-    parts = row.get("confirmed_messages") or sent.get("messages") or [sent.get("message")]
-    notes = [] if queued else ["Nothing new was queued; this is the saved message's state."]
-    if state == "uncertain":
+
+    def ask(question: Callable[[str], Any], unanswered: Any) -> Any:
+        try:
+            return question(delivery_id)
+        except (OSError, sqlite3.Error, ValueError):
+            return unanswered  # The message is saved, whatever the store says now: never an error that reads as unsent.
+
+    unread = {"state": "saved"}
+    while (row := ask(store.delivery_receipt, unread))["state"] not in _ENDS and time.monotonic() < until:
+        time.sleep(0.2)
+    marked = ask(store.owe_bad_end, None) if queued and row["state"] not in _ENDS else None
+    if marked is False:
+        row = ask(store.delivery_receipt, unread)  # it ended after the last look
+    state, sent = row["state"], row.get("provider_receipt") or {}
+    ids = [part["message_id"] for part in row.get("confirmed_messages") or sent.get("messages") or [sent.get("message")]
+           if names_message(part)]
+    notes = [] if queued else ["Nothing new was queued; this is about the message saved before under this request_id."]
+    if 0 < len(ids) < row.get("parts", 0):
+        notes.append(f"Telegram confirmed {len(ids)} of its {row['parts']} parts.")
+    if state == "failed":
+        notes.append("It is not tried again: a corrected message needs a new request_id.")
+    elif state == "uncertain":
         notes.append("It may already have reached the person.")
-    elif state not in _ENDS:
-        operation = delivery_id.partition(":")[0].removeprefix("telegram-")
-        notes.append(COMES_BACK if comes_back else
-                     f'Queued is not sent: telegram_receipt(operation="{operation}") reads what Telegram did.')
+    elif marked and row.get("delivery_reporting", {}).get("undelivered_return") == 1 and getattr(ctx, "task_id", None):
+        notes.append(COMES_BACK)
+    elif state != "delivered":
+        lookup = ", ".join(f"{key}={value!r}" for key, value in {"operation": operation, **facts}.items()
+                           if key in ("operation", "request_id", "account_id"))
+        notes.append(("The message is saved, but its state could not be read now" if row is unread else
+                      "Queued is not sent") + f": telegram_receipt({lookup}) reads what Telegram did.")
     return {
-        "ok": state not in ("failed", "uncertain"), "state": state if state in (*_ENDS, "held") else "queued", **facts,
-        **({"confirmed_message_ids": ids} if (ids := [part["message_id"] for part in parts if part]) else {}),
+        "ok": state not in ("failed", "uncertain"),
+        "state": {"pending": "queued", "leased": "queued"}.get(state, state),
+        **({"note": " ".join(notes)} if notes else {}), **facts,
+        **({"confirmed_message_ids": ids} if ids else {}),
         **({"error": row["error"]} if state in ("failed", "uncertain") else
            {"reason": row["error"]} if state == "held" else {}),
-        **({"note": " ".join(notes)} if notes else {}),
     }
 
 
@@ -888,8 +897,7 @@ TELEGRAM_FORWARD_SCHEMA = {
         "request_id": {
             "type": "string",
             "description": (
-                "Stable identity of this repost; reuse it only to ask for the same repost again. Its outcome is "
-                "telegram_receipt(operation=\"forward\")."
+                "Stable identity of this repost; reuse it only to ask for the same repost again."
             ),
         },
     },
@@ -1079,7 +1087,7 @@ def make_forward_tool(
                     return {"ok": False, "code": "request_id_conflict", "request_id": receipt,
                             "error": "This request ID belongs to a different saved request. Nothing was queued; use a "
                                      "new request_id for a new repost."}
-                return with_outcome(_forward_facts(receipt, held), store, delivery_id, root, ctx, queued=False)
+                return with_outcome("forward", _forward_facts(receipt, held), store, ctx, queued=False)
             records = store.forward_sources(account, origin_chat, ids)
         except (OSError, sqlite3.Error, ValueError):
             return {"ok": False, "code": "source_records_unavailable",
@@ -1162,8 +1170,8 @@ def make_forward_tool(
             if not isinstance(held, dict) or any(held.get(key) != request.get(key) for key in _FORWARD_IDENTITY):
                 return {"ok": False, "code": "request_id_conflict", "request_id": receipt,
                         "error": "This request ID belongs to a different saved request. Nothing was queued."}
-            return with_outcome(_forward_facts(receipt, held), store, delivery_id, root, ctx, queued=False)
-        return with_outcome(_forward_facts(receipt, request), store, delivery_id, root, ctx, queued=True)
+            return with_outcome("forward", _forward_facts(receipt, held), store, ctx, queued=False)
+        return with_outcome("forward", _forward_facts(receipt, request), store, ctx, queued=True)
 
     return telegram_forward
 

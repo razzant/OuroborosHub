@@ -1031,18 +1031,6 @@ class CustodyStore:
             "label": str(parsed.get("label") or "").strip(),
         }
 
-    def record_undelivered_return(self, advertised: bool) -> None:
-        """Whether this Ouroboros gives a message that did not arrive back to who sent it. The separate bot's runtime
-        writes it in its store, for the tools of both bots: they run in processes whose runtime never asks."""
-        with self._connect() as conn:
-            if self._metadata_int(conn, "undelivered_return") != int(advertised):
-                conn.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES('undelivered_return', ?)",
-                             (str(int(advertised)),))
-
-    def undelivered_return(self) -> bool:
-        with self._connect() as conn:
-            return self._metadata_int(conn, "undelivered_return") == 1
-
     def telegram_offset(self) -> int:
         with self._connect() as conn:
             return self._metadata_int(conn, "telegram_offset")
@@ -2206,6 +2194,7 @@ class CustodyStore:
             "provider_receipt": provider_receipt,
             **({"confirmed_messages": answers[0], **({"answers_without_message_id": answers[1]} if answers[1] else {})}
                if answers is not None and state != "delivered" else {}),
+            **({"parts": len(chunks)} if len(chunks := payload.get("_rendered_chunks") or ()) > 1 else {}),
             **({"files": files} if files else {}),
             **_transfer_receipt(row["transfer_json"]),
             "error": error,

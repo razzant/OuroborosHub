@@ -10,7 +10,7 @@ import re
 import sqlite3
 import threading
 import time
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import replace
 from time import monotonic
 from typing import Any, Awaitable, Callable, Coroutine, Dict, FrozenSet, List, Optional, Protocol, Sequence, Tuple, TypeVar
@@ -501,7 +501,6 @@ class TelegramTransportRuntime:
             if self.is_owner_bot:
                 await self._feed_loop(workers)
             else:
-                self.store.record_undelivered_return(False)  # until this Ouroboros says so (_poll_loop)
                 self._start_workers(workers)
                 await self._poll_loop()
         finally:
@@ -518,9 +517,6 @@ class TelegramTransportRuntime:
                 self.owner_feed.connection_identity = None
             # The workers' releases are committed; a later run or status read opens it again.
             if self._store is not None:
-                if not self.is_owner_bot:
-                    with suppress(sqlite3.Error):  # not in stop(): a pooled worker unloads while the runtime runs on
-                        self._store.record_undelivered_return(False)
                 self._store.close()
 
     def stop(self) -> None:
@@ -1242,8 +1238,6 @@ class TelegramTransportRuntime:
                     discover = getattr(self.submitter, "discover_delivery_support", None)
                     if discover:
                         await discover()
-                # Read by the send tools of both bots; each pass, so an older runtime that ended late is put right too.
-                self.store.record_undelivered_return(_host_record(self.submitter).get("undelivered_return") == 1)
                 client = await self._ready_client(picked)
                 if client is None:
                     await self._pause(5.0)
@@ -2658,6 +2652,8 @@ class TelegramTransportRuntime:
             if _is_reaction(payload) and discover:
                 await discover()
             reporting["explicit_completion"] = getattr(self.submitter, "presence_explicit_completion", 0)
+            # For the send tools' promise (tools.with_outcome): a message that does not arrive goes back to its sender.
+            reporting["undelivered_return"] = getattr(self.submitter, "presence_undelivered_return", 0)
         return reporting
 
     async def _check_place(
@@ -3740,7 +3736,6 @@ def _host_record(submitter: Any) -> Dict[str, Any]:
             "places_version": getattr(submitter, "places_version", 0),
             "telegram_group_feed": getattr(submitter, "telegram_group_feed", 0),
             "telegram_group_poll_claim": getattr(submitter, "telegram_group_poll_claim", 0),
-            "undelivered_return": getattr(submitter, "presence_undelivered_return", 0),
             "checked_at": getattr(submitter, "identity_checked_at", 0.0),
             "unasked": ""}
 

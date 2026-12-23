@@ -301,7 +301,9 @@ def test_a_received_message_is_forwarded_once_after_its_recorded_description_is_
     assert outbox_rows(tmp_path) == []  # nothing queued yet
 
     first = tool(**retry)
-    assert first["state"] == "queued" and 'telegram_receipt(operation="forward")' in first["note"]
+    assert first["state"] == "queued" and first["note"] == (
+        f"Queued is not sent: telegram_receipt(operation='forward', request_id='r1', account_id='{BOT}') reads what "
+        "Telegram did.")
     drain(value)
     assert wire.sent("forwardMessage") == [{"chat_id": DM, "from_chat_id": "-200", "message_id": 7}]
 
@@ -328,7 +330,7 @@ def test_a_received_message_is_forwarded_once_after_its_recorded_description_is_
     again = tool(**retry)
     assert again == {"ok": True, "state": "delivered", "request_id": "r1", "account_id": BOT, "chat_id": DM,
                      "mode": "forward", "message_ids": [7], "confirmed_message_ids": [new["message_id"]],
-                     "note": "Nothing new was queued; this is the saved message's state."}
+                     "note": "Nothing new was queued; this is about the message saved before under this request_id."}
     drain(value)
     assert len(wire.sent("forwardMessage")) == 1
     assert make_receipt_tool(SimpleNamespace(get_state_dir=lambda: str(tmp_path)))(

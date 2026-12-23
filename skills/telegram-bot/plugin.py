@@ -376,8 +376,8 @@ def _make_telegram_send(
                             "error": "This request ID belongs to a different saved send. No new send was queued."}
             payload = saved  # the answer names the saved message, whatever this call named
         shown = ("chat_id", "kind", *(("account_id",) if source.expose_account else ()))
-        return with_outcome({"request_id": receipt, **{key: payload[key] for key in shown if key in payload}},
-                            store, delivery_id, root, ctx, queued=inserted)
+        return with_outcome("send", {"request_id": receipt, **{key: payload[key] for key in shown if key in payload}},
+                            store, ctx, queued=inserted)
 
     return telegram_send
 
