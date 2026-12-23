@@ -106,7 +106,7 @@ def undelivered_words(payload):
     chunks, confirmed = payload.get("_rendered_chunks"), (stored_answers(payload) or ([], []))[0]
     if chunks and confirmed:
         return "\n\n".join(_telegram_html_to_plain(chunk["text"]) if chunk["parse_mode"] else chunk["text"]
-                           for chunk in chunks[len(confirmed):]), "plain"
+                           for chunk in chunks[len(confirmed):]).strip(), "plain"
     words = payload.get("text") or payload.get("caption") or "\n".join(
         item["caption"] for item in payload.get("items") or () if item.get("caption"))
     return str(words), "markdown" if words and payload.get("markdown") else "plain" if words else ""

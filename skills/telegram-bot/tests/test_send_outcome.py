@@ -52,13 +52,16 @@ class Telegram(feed._FakeTelegramTransport):
 
 
 class Host(feed._ScriptedHostTransport):
-    """``identity_caps`` may be an exception (no answer); ``lose_acks`` reports are recorded, but their answer is lost."""
+    """``identity_caps`` may be an exception, or None for an /identity that never answers; ``lose_acks`` reports are
+    recorded, but their answer is lost."""
 
     lose_acks = 0
 
     async def request_json(self, method, url, **kwargs):
-        if url.endswith("/identity") and isinstance(self.identity_caps, Exception) and "/feed/" not in url:
+        if url.endswith("/identity") and "/feed/" not in url and not isinstance(self.identity_caps, dict):
             self.requests.append((method, "/identity", None))
+            if self.identity_caps is None:
+                await asyncio.Event().wait()
             raise self.identity_caps
         answer = await super().request_json(method, url, **kwargs)
         if url.endswith("/presence/delivery") and self.lose_acks:
@@ -126,7 +129,7 @@ class Scene:
             for _ in range(4):
                 with sqlite3.connect(runtime.store.path) as db:
                     for delivery_id, raw in db.execute("SELECT delivery_id, reports_json FROM outbox").fetchall():
-                        entries = [{**entry, "available_at": 0} for entry in json.loads(raw)]
+                        entries = [{**entry, "available_at": 1} for entry in json.loads(raw)]
                         db.execute("UPDATE outbox SET reports_json=?, report_due_at=MIN(report_due_at, 1) "
                                    "WHERE delivery_id=?", (json.dumps(entries), delivery_id))
                 if not await runtime.process_one_delivery_report():
@@ -339,7 +342,8 @@ def test_a_failed_report_carries_the_words_that_did_not_arrive(payload, expected
     ({key: value for key, value in RETURNS.items() if key != "presence_undelivered_return"}, False),
     ({**RETURNS, "presence_undelivered_return": True}, False),  # a JSON true is not the capability
     (feed.PresenceHostHTTPError(500, "starting"), False),
-], ids=["advertised", "older-core", "not-the-integer", "no-answer"])
+    (None, False),
+], ids=["advertised", "older-core", "not-the-integer", "an-error", "no-answer"])
 def test_the_running_connector_says_what_this_ouroboros_advertises_and_nothing_after_it_stops(
         scene, identity_caps, advertised):
     scene.advertise()  # left by a process that was killed under another core
