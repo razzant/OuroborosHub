@@ -695,7 +695,10 @@ class SlackClient:
             payload.update(text=str(text), mrkdwn=selected == "mrkdwn")
         if thread_ts:
             payload["thread_ts"] = str(thread_ts)
-        return await self._mutate("chat.postMessage", payload)
+        answer = await self._mutate("chat.postMessage", payload)
+        if not answer.get("ts"):  # a yes that names no message does not prove one
+            raise SlackMutationUncertain("missing_message_ts", details=answer)
+        return answer
 
     async def update_message(self, *, channel: str, ts: str, text: str = "",
                              blocks: Sequence[Mapping[str, Any]] | None = None,

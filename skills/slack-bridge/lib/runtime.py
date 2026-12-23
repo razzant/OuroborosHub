@@ -76,6 +76,15 @@ _REACTION_REFUSALS = frozenset({
     "not_allowed_token_type", "not_authed", "not_reactable", "team_access_not_granted", "thread_locked",
     "token_expired", "token_revoked", "too_many_emoji", "too_many_reactions", "two_factor_setup_required",
 })
+# A text refused with one of those, or with one of these of chat.postMessage and conversations.open (which opens a
+# person's chat), is not tried again: the same request meets the same answer until somebody changes the channel, the
+# person or the app, and a new one can send then. Any other code keeps the bounded retry:
+# https://docs.slack.dev/reference/methods/chat.postMessage/#errors
+_TEXT_REFUSALS = _REACTION_REFUSALS | {
+    "messages_tab_disabled", "msg_too_long", "no_text", "not_in_channel", "restricted_action",
+    "restricted_action_non_threadable_channel", "restricted_action_read_only_channel", "restricted_action_thread_locked",
+    "restricted_action_thread_only_channel", "user_disabled", "user_not_found", "user_not_visible",
+}
 # A Host without explicit completion could count the report as speech; the provider receipt stays local.
 _REACTION_HISTORY_UNAVAILABLE = "Held: Ouroboros records this reaction after an update."
 # Provider observations, not new effects: the requested state already held.
@@ -779,7 +788,7 @@ class OutboundWorker:
             raise
         except SlackApiError as exc:
             uncertain = send_started and mutation_may_have_applied(exc)
-            if uncertain or item.attempts >= _MAX_OUTBOX_ATTEMPTS:
+            if uncertain or exc.error in _TEXT_REFUSALS or item.attempts >= _MAX_OUTBOX_ATTEMPTS:
                 state = "uncertain" if uncertain else "failed"
                 self.store.fail_outbox(item.row_id, item.lease_token, exc.error, state=state,
                                        report_payload=_delivery_report(item, state, error=exc.error))
@@ -800,7 +809,7 @@ class OutboundWorker:
             uncertain = send_started and not before_request
             if uncertain or item.attempts >= _MAX_OUTBOX_ATTEMPTS:
                 state = "uncertain" if uncertain else "failed"
-                self.store.fail_outbox(item.row_id, item.lease_token, str(exc), state=state,
+                self.store.fail_outbox(item.row_id, item.lease_token, str(exc) or type(exc).__name__, state=state,
                                        report_payload=_delivery_report(item, state, error=type(exc).__name__))
                 log.warning("Slack outbox item %s ended %s after %s attempts: %s",
                             item.row_id, state, item.attempts, exc)

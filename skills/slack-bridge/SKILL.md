@@ -866,7 +866,10 @@ References: [conversations.list](https://docs.slack.dev/reference/methods/conver
   references. Output polling therefore never occupies an input worker, with
   any Host version.
 - Retryable refusals and connection failures before sending have at most five
-  attempts; a file upload makes at most three physical uploads. An ambiguous
+  attempts; a file upload makes at most three physical uploads. A text that Slack
+  refuses for what the same request would meet again (the bot is not in the channel,
+  the channel is archived or read-only, the person is unknown or deactivated, a scope
+  or a valid token is missing) ends `failed` at once (1.14.0). An ambiguous
   write result ends `uncertain` on its first occurrence; failed and uncertain
   items no longer block later messages in the same lane.
 - Outgoing writes keep queue order within one lane. For sends and most mutations,
