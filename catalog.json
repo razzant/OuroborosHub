@@ -1,7 +1,7 @@
 {
   "description": "Official Ouroboros skills catalog.",
   "name": "OuroborosHub",
-  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/b49023567977a97d73d9890285067d12bc61fd71",
+  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/349b9a870bc6479c353556aad264a79b72e1966f",
   "schema_version": 1,
   "skills": [
     {
@@ -3802,13 +3802,13 @@
       "files": [
         {
           "path": "CHANGELOG.md",
-          "sha256": "55b38ab2599b442dbdfc498569b70d4e875973c8c8d31c1ae38cb5226994e2f1",
-          "size": 22716
+          "sha256": "ec09996f70c5775dd571c0d5ec11997a8fa66e489c8778c15e52ea3d21d06c42",
+          "size": 25788
         },
         {
           "path": "SKILL.md",
-          "sha256": "64162833595ca8b559c726e6944834017f02e99799f343b732c26e18ae3480e8",
-          "size": 68066
+          "sha256": "290eb224f10446abb7fd56bdbd01bdffd61c5d899893f6b3e194e7f67d20e611",
+          "size": 73427
         },
         {
           "path": "lib/__init__.py",
@@ -3827,8 +3827,8 @@
         },
         {
           "path": "lib/host_adapter.py",
-          "sha256": "2b0a60fdfa6a8233b4ff43789f7a115517119c06599ad651b42511de9f1910df",
-          "size": 56483
+          "sha256": "332db012b8e90205d2810a9d2f66ef2ef0ef28e8a3dec9cfa828835bdbf39ae6",
+          "size": 64128
         },
         {
           "path": "lib/local_settings.py",
@@ -3862,13 +3862,13 @@
         },
         {
           "path": "lib/runtime.py",
-          "sha256": "a5d7d0cd1f0838150fd351da1619132e3570a6588fc3527a2ba4a5ef202519ed",
-          "size": 60570
+          "sha256": "d34ad7c099a949d7639362ccd5061d1710d68230c6125469b6392b8d3da16776",
+          "size": 68072
         },
         {
           "path": "lib/slack_api.py",
-          "sha256": "a5b1bc122bbbc78b279db9c74e57a00131686a8e37cfabd2d269c406bae81b7a",
-          "size": 43175
+          "sha256": "635dafcb676d215c6fe253c1228805f46c7096119e611b6e070297a7de12eb21",
+          "size": 43339
         },
         {
           "path": "lib/socket_mode.py",
@@ -3877,13 +3877,13 @@
         },
         {
           "path": "lib/status_summary.py",
-          "sha256": "c0d80502beb15966669baa2b9f25cff9817bc72ae9f9deaa6576c831e752fb29",
-          "size": 20514
+          "sha256": "5bc49220ab8167de08f57a88913d5e513efef2c0d0d8d723ff937899ebbf70c3",
+          "size": 20618
         },
         {
           "path": "lib/store.py",
-          "sha256": "1e09923589d2f715a8dd6b92c6f53810b63e327bc7244b4e103a65ef78f6bdca",
-          "size": 106321
+          "sha256": "1a3fdc6c96c61fd72e0469bdc6b860cf28217f428f548c18145aba505e702182",
+          "size": 113047
         },
         {
           "path": "lib/tool_results.py",
@@ -3897,13 +3897,13 @@
         },
         {
           "path": "plugin.py",
-          "sha256": "bd0687943b7f97f428be9f5325ef7e6a6ebd4542ed95f443cd4c9e96167f6d11",
-          "size": 29816
+          "sha256": "2948956f653823c1bc50259da4fdd518abed6f538c34b49d2c9016b2281caec1",
+          "size": 32804
         },
         {
           "path": "scripts/slack_daemon.py",
-          "sha256": "edaeb5d8d3d2d588896526efdefb3e1150df18449c94f3d7cbae58c2139ac06c",
-          "size": 6700
+          "sha256": "567f4a252037829624b719f4d8ea543b20a2139caae1f4f8bffea66e5b4f4369",
+          "size": 6765
         },
         {
           "path": "tests/INBOUND_LEASE.md",
@@ -3912,8 +3912,8 @@
         },
         {
           "path": "tests/README.md",
-          "sha256": "56ab11a0171b5aafb4820e80e21e89dd53164f6e4095331487af4c28ab74f5b3",
-          "size": 8233
+          "sha256": "87d96d372f14bcaef3ab337c5c9162e0e724f6e4fbd8e32008fa136c1e321979",
+          "size": 9773
         },
         {
           "path": "tests/card_text.py",
@@ -3927,8 +3927,8 @@
         },
         {
           "path": "tests/slack_upload_host.py",
-          "sha256": "9171f124bf4ea41898974747ea16afe0c8cfba32e8ac04ec559ae0386d659936",
-          "size": 10675
+          "sha256": "df903939ecc58cf38e7e35d41de402b440b388c64205e7ed4d3a7a587a4249f8",
+          "size": 11817
         },
         {
           "path": "tests/test_conversation_facts.py",
@@ -4032,8 +4032,8 @@
         },
         {
           "path": "tests/test_places.py",
-          "sha256": "2e0c01e5dd02236849260da3d4154fc4ec827cab546f1174e14a327319132acd",
-          "size": 25193
+          "sha256": "5802bff555899ec9059ab645d8ccf940e94a751b1d165a547e004fd233d1e2eb",
+          "size": 26659
         },
         {
           "path": "tests/test_presence_continuation.py",
@@ -4067,8 +4067,8 @@
         },
         {
           "path": "tests/test_send_custody.py",
-          "sha256": "7cf9cd8f547fcb318c76f945fa20b27d8d8c1fbc57d3348f81ea4ddf9dff777f",
-          "size": 23561
+          "sha256": "1e6a625d4be48e715c18906ac36e768afb8b1c4cf4a20b6d24e47027fbd0f8a2",
+          "size": 23842
         },
         {
           "path": "tests/test_slack_api.py",
@@ -4087,8 +4087,8 @@
         },
         {
           "path": "tests/test_status_summary.py",
-          "sha256": "a79017b0d090fb4c9d44c6133572c1c9958d19f1a60021272a7a11753a02d899",
-          "size": 23461
+          "sha256": "9f22ba1ae7692e0d337168e51c95fc01c263f3f6426061da4f088ab1805ca4c4",
+          "size": 23547
         },
         {
           "path": "tests/test_thread_context.py",
@@ -4102,13 +4102,18 @@
         },
         {
           "path": "tests/test_upload_completion.py",
-          "sha256": "9527b00cd4815aa4adea0b9097d7a6a28aea4c3f93727b91cf5434e7f09e475a",
-          "size": 14004
+          "sha256": "996857cee6188274e62bf4bcf6f7d2ec22797c9d557b61808844d30c1511c792",
+          "size": 14511
+        },
+        {
+          "path": "tests/test_upload_destination.py",
+          "sha256": "5a2f2681ec8663fb02fafb3aff4db881ce0edecb6da134ea7e80ed4ffcdc7b83",
+          "size": 31731
         },
         {
           "path": "tests/test_upload_recovery.py",
-          "sha256": "793653aaa0ee53721e79a5adc2545d2e03056b331644f7f185b7bebdc08f2240",
-          "size": 38938
+          "sha256": "dcea813f2560f61e8c7d4d8d5f4e21ac0f0fb85e87dff94bfb4ee839e3383698",
+          "size": 55722
         },
         {
           "path": "tests/test_widget_card.py",
@@ -4117,8 +4122,8 @@
         },
         {
           "path": "tests/test_workers_plugin.py",
-          "sha256": "f54c12650ddb32e8b442357318913e78214b119a065c4aaafcf9af7c7829499d",
-          "size": 43347
+          "sha256": "8bead03955b8c096c450564a919ec6ac921e801aff9e663d6f1ca746a05298fd",
+          "size": 43995
         },
         {
           "path": "ui/icon.svg",
@@ -4127,8 +4132,8 @@
         },
         {
           "path": "widget.js",
-          "sha256": "b0e3eeb179bdc0549169d8aa1c812b89d64a0ec5c28be1508e0f547868718a01",
-          "size": 69948
+          "sha256": "855d8faada4aecc4b8f229e4213e729f7f61a2e4e9f61177ead008e9dd466ad0",
+          "size": 70265
         }
       ],
       "icon": "ui/icon.svg",
@@ -4139,7 +4144,7 @@
       "name": "slack-bridge",
       "slug": "slack-bridge",
       "type": "extension",
-      "version": "1.13.1",
+      "version": "1.13.2",
       "when_to_use": "User wants Ouroboros to receive Slack messages or files, reply in Slack conversations and threads, or send proactive Slack text messages."
     },
     {
