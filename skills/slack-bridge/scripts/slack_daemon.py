@@ -51,7 +51,8 @@ async def _run() -> None:
     asyncio.get_running_loop().set_exception_handler(log_loop_exception)
     state_dir = pathlib.Path(os.environ.get("OUROBOROS_SKILL_STATE_DIR") or ".")
     with closing(BridgeStore(state_dir)) as store:
-        store.set_runtime(socket_state="starting", companion_pid=os.getpid())
+        # Until this Ouroboros says so itself, slack_send promises nobody that a failed message comes back.
+        store.set_runtime(socket_state="starting", companion_pid=os.getpid(), presence_undelivered_return=0)
         # The daemon owns the final state: cleanup writes "disconnected", so a run that ended with an error records
         # that error after cleanup (a clean stop stays "disconnected"). The write happens only while this process
         # still owns the PID, in the same transaction that clears it, so an overlapping successor's state stays.
@@ -139,7 +140,7 @@ async def _run() -> None:
                     await slack.aclose()
         finally:
             try:
-                store.finish_companion(os.getpid(), **(
+                store.finish_companion(os.getpid(), presence_undelivered_return=0, **(
                     {"socket_state": "error", "last_socket_error": fatal} if fatal is not None else {}))
             except Exception:
                 pass

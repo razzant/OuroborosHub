@@ -129,6 +129,7 @@ def _record_capabilities(host: Any, store: BridgeStore, mode: int | None = None)
         presence_delivery_version=mode,
         presence_continuation_version=getattr(host, "continuation_version", 0),
         presence_identity=getattr(host, "presence_identity", 0),
+        presence_undelivered_return=getattr(host, "undelivered_return", 0),  # what slack_send may promise
         connector_identity=getattr(host, "connector_identity", {}),
         history_reporting_state=getattr(host, "delivery_reporting_status", "unsupported"),
         # Why "unavailable": no Host credential (nothing is asked) or a request without an answer (asked again).

@@ -23,7 +23,7 @@ tools:
     target: channel_or_user
     conversation: channel_or_user
     thread: thread_ts
-    description: Queue a proactive Slack message or threaded reply with explicit Markdown, Slack mrkdwn, or plain text format.
+    description: Queue a proactive Slack message or threaded reply with explicit Markdown, Slack mrkdwn, or plain text format, and answer with its outcome when that is known within ten seconds.
   - name: slack_user_info
     effect: read
     target: user_id
@@ -841,6 +841,50 @@ References: [conversations.list](https://docs.slack.dev/reference/methods/conver
 [conversations.info](https://docs.slack.dev/reference/methods/conversations.info/),
 [conversations.history](https://docs.slack.dev/reference/methods/conversations.history/),
 [conversations.replies](https://docs.slack.dev/reference/methods/conversations.replies/).
+
+## What a send answers (1.14.0)
+
+`slack_send` waits up to ten seconds for its message and answers with what became of it.
+In a live call it does not wait.
+
+| `state` | Meaning |
+| --- | --- |
+| `delivered` | Slack accepted it. `channel` and `confirmed_message_ts` name the new messages, as the edit and reaction tools take them. |
+| `failed`, `ok: false` | It did not arrive, for the reason in `error`, and is not tried again. Once that reason is gone, a new request can send. |
+| `uncertain`, `ok: false` | Nobody can tell: it may already have reached the person. Nothing is sent again. |
+| `queued`, or `held` with the `reason` | Still open: an earlier message of that conversation is not finished, Slack limits the rate, the place is Silent or Paused, or the bridge is not running. |
+| `saved` | The message is in the queue, but its state could not be read. |
+
+A text over 3,900 characters goes as several messages. The first of them that ends badly
+ends the wait and is the answer, and `note` says which part it is. The other parts are
+tried all the same, so read `slack_receipt` before sending anything again.
+`confirmed_message_ts` names the parts that had arrived.
+
+For an open message `note` says how its end becomes known. On an Ouroboros whose
+`/identity` says `presence_undelivered_return: 1`, a message that then fails or ends
+`uncertain` comes back to the work that sent it: to the work itself while it runs, later
+to its room or its result. Of several parts, the first that ended badly comes back. A
+delivered message is not announced. Everywhere else, and for a message queued before the
+bridge had met this Ouroboros, `note` names `slack_receipt`. A `request_id` used before
+queues nothing: the answer is the saved message's present state, or `request_id_conflict`
+when that ID belongs to another conversation or thread, an upload or another action.
+
+Uploads, edits, deletes, reactions, pins, bookmarks, joins and `slack_api` writes answer
+at once, as before. A bad end of an upload or an edit is reported to nobody:
+`slack_receipt` shows it.
+
+The parts still open when the tool answered are marked. The first of them to end `failed`
+or `uncertain` has its report written, in the same step, with `message.answered: true`,
+the cause in `message.error` and, in `text`, the words that did not arrive. The other
+parts' reports, and that of an end the tool answered itself, never carry the mark. The
+companion keeps what `/identity` advertises in the bridge's store
+(`presence_undelivered_return`), where the tool reads it, and clears it whenever it starts
+and stops. It asks a Host that answered once, so after an update or a rollback of
+Ouroboros the bridge has to start again, as it does with Ouroboros itself.
+
+**Upgrade.** The outbox gains the column `answered`, 0 for every earlier row. After a
+rollback 1.13.3 queues and sends from the same file and reports what is already written
+there, the mark included; a message that it ends itself does not come back.
 
 ## Delivery behavior
 

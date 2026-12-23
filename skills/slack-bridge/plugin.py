@@ -72,6 +72,65 @@ def _validate_target(target: str) -> str:
     return clean
 
 
+# slack_send answers with what became of its message when that is known this soon.
+OUTCOME_WAIT_SECONDS = 10.0
+_ENDS = ("delivered", "failed", "uncertain")
+COMES_BACK = ("Queued; its outcome is not known yet. If it fails, or nobody can tell, that comes back here while this "
+              "work runs, later to its room or its result.")
+
+
+def _with_outcome(facts: dict[str, Any], store: BridgeStore, *, queued: bool, live: bool, reported: bool) -> dict[str, Any]:
+    """slack_send's answer (``facts`` name the message): what became of its saved parts, looked up in this skill's store
+    five times a second. The first bad part speaks for the message, else a held one, else an open one. The last look marks
+    a message that is still open, so its bad end goes back to who sent it (BridgeStore.delivery_receipt); COMES_BACK says
+    so only where that is certain: this Ouroboros returns such messages, and a work queued parts that report their ends
+    (``reported``). ``saved``: the last look failed, so nothing more is known. No wait in a ``live`` call, where a person
+    listens, or for a request ID used before (not ``queued``)."""
+    until = time.monotonic() + (OUTCOME_WAIT_SECONDS if queued and not live else 0)
+    rank = {"failed": 0, "uncertain": 0, "held": 1, "delivered": 3}
+    while True:
+        parts, part, comes_back, last = [], {}, False, time.monotonic() >= until
+        try:
+            saved = store.delivery_receipt(facts["request_id"], owe_bad_end=queued and last)
+            parts = saved.get("parts", [])
+            part = min(parts, key=lambda one: rank.get(one["state"], 2))
+            comes_back = last and reported and store.runtime_value("presence_undelivered_return") == 1
+        except (OSError, sqlite3.Error, ValueError):
+            if not queued:
+                raise
+            # The message is saved, whatever the store says now: never an error that reads as a failed send.
+        if last or part.get("state") in _ENDS:
+            break
+        time.sleep(0.2)
+    if not queued:
+        first = parts[0]
+        if (saved["kind"] != "text" or facts["target"] not in (first["target"], first["resolved_channel"])
+                or facts["thread_ts"] != first["thread_ts"]):  # another conversation's, or no message at all
+            return {"ok": False, "code": "request_id_conflict", "request_id": facts["request_id"],
+                    "error": "This request ID belongs to a different saved request. No new send was queued."}
+        facts = {**facts, "chunks_queued": len(parts)}
+    state, sent = part.get("state", "saved"), [one for one in parts if one["provider_message_ts"]]
+    notes = [] if queued else ["Nothing new was queued; this is the saved message's state."]
+    reader = f'slack_receipt(request_id="{facts["request_id"]}") reads what Slack did.'
+    if state == "uncertain":
+        notes.append("It may already have reached the person.")
+    if state in ("failed", "uncertain") and len(parts) > 1:
+        notes.append(f"This is about part {int(part['part_id']) + 1} of {len(parts)}; the others are tried all the same: "
+                     + reader)
+    elif state == "saved":
+        notes.append(f"The message is saved, but its state could not be read now: {reader}")
+    elif state not in _ENDS:
+        notes.append(COMES_BACK if comes_back else f"Queued is not sent: {reader}")
+    return {
+        "ok": state not in ("failed", "uncertain"), "state": "queued" if state in ("pending", "leased") else state, **facts,
+        **({"channel": sent[0]["resolved_channel"], "confirmed_message_ts": [one["provider_message_ts"] for one in sent]}
+           if sent else {}),
+        **({"error": part["error"]} if state in ("failed", "uncertain") else
+           {"reason": part["error"]} if state == "held" else {}),
+        **({"note": " ".join(notes)} if notes else {}),
+    }
+
+
 def _make_slack_send(api: Any):
     def slack_send(
         ctx: Any = None,
@@ -85,7 +144,7 @@ def _make_slack_send(api: Any):
         target = _validate_target(channel_or_user)
         text_format = normalize_text_format(text_format)
         chunks = chunk_message(text)
-        if not chunks:
+        if not "".join(chunks).strip():  # Slack has no message to show for white space
             return {"ok": False, "error": "text is required"}
         receipt = str(request_id or uuid.uuid4().hex)
         origin = {"kind": "tool"}
@@ -93,29 +152,28 @@ def _make_slack_send(api: Any):
         if task_id:
             origin["task_id"] = task_id
         metadata = getattr(ctx, "task_metadata", {})
-        presence = metadata.get("presence", {}) if isinstance(metadata, dict) else {}
+        metadata = metadata if isinstance(metadata, dict) else {}
+        presence = metadata.get("presence", {})
         event = presence.get("event", {}) if isinstance(presence, dict) else {}
         source_event_id = event.get("source_event_id") if isinstance(event, dict) else None
         if source_event_id:
             origin["source_event_id"] = str(source_event_id)
         store = BridgeStore(_state_dir(api))
-        count = store.enqueue_outbox(
+        reporting = store.runtime_value("presence_delivery_version", 0)
+        thread_ts = str(thread_ts or "").strip()
+        queued = store.enqueue_outbox(
             request_id=receipt,
             target=target,
-            thread_ts=str(thread_ts or "").strip(),
+            thread_ts=thread_ts,
             chunks=chunks,
             text_format=text_format,
             origin=origin,
-            delivery_reporting_version=store.runtime_value("presence_delivery_version", 0),
+            delivery_reporting_version=reporting,
         )
-        return {
-            "ok": True,
-            "state": "queued",
-            "request_id": receipt,
-            "chunks_queued": count,
-            "target": target,
-            "thread_ts": str(thread_ts or "").strip(),
-        }
+        return _with_outcome(
+            {"request_id": receipt, "chunks_queued": len(chunks), "target": target, "thread_ts": thread_ts}, store,
+            queued=queued, live=metadata.get("execution_transport") is not None,
+            reported=queued and bool(task_id) and reporting == 1)
 
     return slack_send
 
@@ -576,6 +634,7 @@ def register(api: Any) -> None:
         _make_slack_send(api),
         description=(
             "Durably queue a proactive Slack text message or thread reply. "
+            "The answer says what became of the message when that is known within ten seconds. "
             "Use a stable channel ID (C/G/D...) or member ID (U/W...), not a display name. "
             "Standard Markdown is the default; choose mrkdwn for Slack-native syntax or plain for literal markup."
         ),
@@ -602,7 +661,7 @@ def register(api: Any) -> None:
             },
             "required": ["channel_or_user", "text"],
         },
-        timeout_sec=30,
+        timeout_sec=60,
     )
     api.register_route("status", handler=_make_status(api), methods=("GET",))
     api.register_route(
