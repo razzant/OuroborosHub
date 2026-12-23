@@ -2,7 +2,7 @@
 name: telegram-bot
 description: Durable Telegram transport for generic Ouroboros presences, with exact actor and conversation
   provenance, media staging, and provider receipts.
-version: 0.17.0
+version: 0.17.1
 type: extension
 plugin_api: '2.5'
 runtime: python3
@@ -53,6 +53,7 @@ tools:
   effect: write
   target: [account_id, chat_id]
   conversation: chat_id
+  message: message_id
   description: Queue exact-message deletion or member restriction, ban, or unban with durable receipts.
 - name: telegram_operation
   effect: write

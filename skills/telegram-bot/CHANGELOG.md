@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.17.1 — 2026-12-23
+
+- `telegram_moderate` names the message it deletes in the manifest (`message: message_id`), as `telegram_react` does.
+  The Host's Safety check is shown that message's text and sender when the turn holds them, or that they were not
+  recorded; before, it saw a bare number. Nothing else about moderation changes.
+
 ## 0.17.0 — 2026-12-21
 
 - Read incoming Telegram articles (`rich_message`) as plain, quotable text alongside compact structural facts.

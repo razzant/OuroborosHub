@@ -797,8 +797,10 @@ def test_every_exported_tool_has_an_effect_and_destination(name):
     assert len(names) == len(set(names))
     for row in rows:
         assert row["effect"] in {"read", "message", "gesture", "write"}
-        # A gesture acts on one message: the core fills that argument from the waking event.
-        assert (row["effect"] == "gesture") == bool(row.get("message")), row["name"]
+        # A gesture acts on one message: the core fills that argument from the waking event. A change may name the one
+        # message it edits or deletes, so the Host's Safety check is shown it.
+        assert row.get("message") or row["effect"] != "gesture", row["name"]
+        assert not row.get("message") or row["effect"] in {"gesture", "write"}, row["name"]
         assert_target_selectors(row["target"])
 
 
