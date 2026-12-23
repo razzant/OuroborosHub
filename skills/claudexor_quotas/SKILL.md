@@ -1,12 +1,14 @@
 ---
 name: claudexor_quotas
 description: "Claudexor quota dashboard and read-only quota_summary: measured reserve, reported resets, watched pace and dated resources. Eligible hosts may show a brief advisory snapshot. No automatic provider refresh or routing changes."
-version: 0.14.3
+version: 0.14.4
 type: extension
 runtime: python3
 entry: plugin.py
 plugin_api: "2.0"
 permissions: [net, route, widget, tool, supervised_task, context_snapshot]
+tools:
+  - {name: quota_summary, effect: read}
 context_snapshot:
   path: context-snapshot.json
 env_from_settings: []
@@ -34,7 +36,7 @@ ui_tab:
     page: costs
 ---
 
-# Claudexor Quotas (v0.14.3)
+# Claudexor Quotas (v0.14.4)
 
 The composer quota chip opens this widget. `GET chip` uses the same passive
 cached read as `quotas?reuse=1&chart=0`; it never requests provider refresh.
@@ -84,6 +86,12 @@ it (`api.get_state_dir()`):
 - `quota_collector.lock` — an empty lease file, never removed while the skill
   runs. Its OS lock serializes collector cycles across unload/reload; it holds
   no account or quota data. SQLite may also keep its standard WAL/SHM files.
+
+## What changed in 0.14.4
+
+The manifest declares `quota_summary` a read, so the host need not check each call as a possible
+change. It always was one: a cached reading or one passive local status request, then the history
+opened read-only. Its answer, the widget and the permissions are unchanged.
 
 ## What changed in 0.14.3
 
