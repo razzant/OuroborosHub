@@ -111,7 +111,7 @@ class SelectionTests(unittest.TestCase):
             'anime_studio': {'anime-studio'}, 'provider_keys': {'provider-keys'}, 'whisper-voice': {'whisper-voice'},
             'model-router': {'model-router'},
             'amberkeep': {'amberkeep'}, 'a2a': {'a2a'},
-            'table_tools': {'table-tools'}, 'confluence': {'confluence'},
+            'table_tools': {'table-tools'}, 'pdf_tools': {'pdf-tools'}, 'confluence': {'confluence'},
             'telephony': {'telephony'}, 'slides': {'widgets'}, 'vkusvill': {'vkusvill'},
         }
         for skill, expected in consumers.items():
