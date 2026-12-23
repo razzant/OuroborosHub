@@ -1,27 +1,27 @@
 ---
 name: pdf_tools
-description: Read PDF documents page by page and build new PDF files from text or structured answers with Unicode-capable fonts.
-version: 0.1.0
+description: "Make a PDF from text or Markdown in one call: Cyrillic, headings, lists and real tables. The font is bundled: do not search for or install fonts. Also reads PDFs page by page."
+version: 0.2.0
 type: script
 runtime: python3
 permissions: [fs]
-when_to_use: The user attached a PDF and asks to read, summarize, search, or compare it, or asks to produce or export a PDF.
+when_to_use: The user wants a PDF made or exported, also in Russian or with a table, or attached a PDF to read, summarize, search or compare.
 timeout_sec: 120
 scripts:
   - name: read_pdf.py
     description: Extract the readable text layer per page and report honestly when a document has no text layer.
   - name: make_pdf.py
-    description: Build a PDF from plain or lightly structured text with Unicode-capable fonts.
+    description: Build a PDF from text or light Markdown with headings, lists and real tables, in a bundled font with Cyrillic.
 install_specs:
   - kind: pip
-    package: pypdf
+    package: "pypdf>=7.4.2,<8"
   - kind: pip
-    package: reportlab
+    package: "reportlab>=4.4,<6"
 ---
 
 # PDF tools
 
-This skill can read PDFs and build new PDFs.
+This skill reads PDFs and builds new ones.
 
 ## Read a document
 
@@ -42,12 +42,58 @@ skill if one is installed.
 
 ## Build a document
 
-`skill_exec(skill="pdf_tools", script="scripts/make_pdf.py", args=["--in", "<text file>", "--out", "report.pdf", "--title", "Report title"])`
+One call makes the finished file. The font comes with the skill, has Cyrillic
+and is embedded in every PDF, so the page reads the same on a device without
+it. Do not search for or install fonts.
 
-Use `--text` instead of `--in` to pass text directly. Supported light markup
-includes `#`/`##`/`###` headings, blank-line paragraphs, `- ` bullets, `1. `
-numbered items, `---` rules, `**bold**`, and `*italic*`. Unicode TrueType fonts
-support both Cyrillic and Latin text.
+```
+skill_exec(
+    skill="pdf_tools",
+    script="scripts/make_pdf.py",
+    args=["--out", "plan.pdf", "--title", "План посадок", "--text", "Высаживаем **после заморозков**.\n\n| Культура | Кустов | Когда |\n|---|---:|---|\n| Томаты | 12 | конец мая |\n| Перец | 8 | начало июня |"],
+)
+```
+
+If `status` is `ok`, hand the file over:
+`send_file(file_path="<the file value from the result>")`.
+
+Use `--in <file>` instead of `--text` for a text or Markdown file, and
+`--page-size letter` for US paper. Pass `--font <file>` only when the user
+supplied a font file.
+
+What the text may contain:
+
+- `#`, `##` and `###` headings, paragraphs separated by a blank line, `- `
+  bullets, `1. ` numbered items, `---` for a rule, and `**bold**`. `*Italic*`
+  is accepted and printed upright. A `# ` heading at the very start that repeats
+  `--title` is printed once.
+- Tables: a header row, then a row such as `|---|:---:|---:|` with the same
+  number of cells, where colons set the alignment. `<br>` starts a new line
+  inside a cell and `\|` is a pipe. A long table continues on the next page. Its
+  header is repeated there only while the wrapped header text, without cell
+  padding, is shorter than half of the usable page height. A wide table gets
+  smaller type, enough for ten to fourteen narrow columns; split a table that is
+  wider still into smaller ones.
+- Values in table cells: ordinary words and numbers of up to 30 characters, also
+  grouped ones such as `1 250 000`, stay whole; longer unbroken strings, such as
+  links, may be cut. To make a grouped number bold, mark the entire amount:
+  `**1 250 000**`. Leave spaces around a slash or dash between long values, so
+  that a line can end there: `1 250 000 / 1 300 000`.
+- Almost no emoji: ✅ ❌ ⭐ ❗ ❓ are printed as ✔ ✘ ★ ! ? and listed under
+  `substitutions`. Leave other emoji out.
+
+This is light Markdown. Links, images, code, quotes and HTML are printed with
+their markup, code loses its line breaks, and nested lists come out flat, so
+rewrite such parts first.
+
+Any status other than `ok` means that no file was made. Correct the input and run
+the script again. If that does not help, tell the user what failed; do not send
+an older file or announce a PDF that does not exist.
+
+- `missing_glyphs`: `missing` lists what the font cannot draw. Replace emoji and
+  ornaments, but never drop letters: follow `hint` to a font that has them.
+- `table_error`: follow `hint` for the table at `line`.
+- `font_missing`: the font file cannot be used. Follow `hint`.
 
 Ask a clarifying question only when the requested structure or scope is
 ambiguous; otherwise create the file directly.
@@ -68,5 +114,10 @@ After the file is created, deliver it to the user yourself with `send_file`
 - Reading is allowed from Ouroboros working directories: uploads, task results
   and drives, Deliverables, the skill state directory, and the system temporary
   directory. Writing is confined to the skill state directory (`outputs/`).
-- If no Unicode font is available, the script reports that explicitly instead
-  of producing missing-glyph boxes. Use `--font` to provide a font explicitly.
+- Arabic, Hebrew and other scripts that run right to left or join their letters
+  are not laid out correctly. Say so instead of sending such a page.
+- Characters above U+FFFF that the font has, such as mathematical letters (𝖠),
+  look right on the page but get lost or garbled when text is copied, searched or
+  read back with `read_pdf.py`. Use ordinary letters if that matters.
+- The bundled font is DejaVu Sans Condensed 2.37 under the Bitstream Vera and
+  Arev licenses, see `assets/fonts/LICENSE`.

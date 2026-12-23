@@ -15,7 +15,7 @@ from typing import Any
 
 from starlette.responses import JSONResponse
 
-from .lib.host_adapter import HostContractError, normalize_binding_id
+from .lib.host_adapter import HostContractError, bind_place, normalize_binding_id
 from .lib.local_settings import (
     NEW_ROOT_CHANNELS, LocalSettingsError, load_local_settings, normalize_channel_ids, settings_path,
 )
@@ -25,6 +25,7 @@ from .lib.slack_api import (
     SlackConfigurationError,
     TEXT_FORMATS,
     chunk_message,
+    is_member_id,
     normalize_text_format,
     refuse_reserved_method,
 )
@@ -200,16 +201,53 @@ def _tool_origin(ctx: Any) -> dict[str, str]:
     return origin
 
 
-def _enqueue_mutation(api: Any, operation: str, payload: dict[str, Any], request_id: str = "", ctx: Any = None) -> dict[str, Any]:
+def _enqueue_mutation(api: Any, operation: str, payload: dict[str, Any], request_id: str = "", ctx: Any = None,
+                      **row: Any) -> dict[str, Any]:
     request_id = str(request_id or uuid.uuid4().hex)
     store = BridgeStore(_state_dir(api))
     inserted = store.enqueue_mutation(
         request_id=request_id, operation=operation, payload=payload,
         origin=_tool_origin(ctx), delivery_reporting_version=store.runtime_value("presence_delivery_version", 0),
+        **row,
     )
     return {"ok": True, "state": "queued", "request_id": request_id,
             "operation": operation, "deduplicated": not inserted,
             "uncertainty": "Provider result is recorded after the companion runs; a lost response is reported as uncertain."}
+
+
+def _turn_place(ctx: Any, account: str, conversation: str, thread_ts: str) -> dict[str, Any] | None:
+    """The place Ouroboros admitted this very turn in, with its revision then, for a file to the same address.
+
+    A connection made after that revision is another one (``bound_place_hold``). ``None`` for any other file.
+    """
+    metadata = getattr(ctx, "task_metadata", None)
+    presence = metadata.get("presence") if isinstance(metadata, dict) else None
+    event, place = ((presence.get(key) or {}) if isinstance(presence, dict) else {} for key in ("event", "place"))
+    here = {"provider": "slack", "account_id": account, "conversation_id": conversation, "thread_id": thread_ts}
+    if not (conversation and {key: event.get(key) for key in here} == here
+            and place.get("place_id") and type(place.get("revision")) is int):
+        return None
+    return {"conversation_id": conversation, "thread_id": thread_ts,
+            "place_id": str(place["place_id"]), "revision": place["revision"]}
+
+
+def _upload_place(api: Any, store: BridgeStore, ctx: Any, account: str, channel: str,
+                  thread_ts: str) -> dict[str, Any] | None:
+    """What the row keeps about the place this file is queued for: ``bind_place``, else the turn's own place.
+
+    A person's ID stands for the conversation Slack already named for them; before that, for the workspace.
+    """
+    if is_member_id(channel):
+        channel = store.direct_channel(account, channel)
+        thread_ts = thread_ts if channel else ""
+    try:
+        token = api.get_skill_token()
+    except Exception:  # No Host credential in this process, so nobody to ask.
+        token = None
+    record = bind_place(token, account, channel, thread_ts)
+    if record is not None and record.get("pending") is True:
+        return _turn_place(ctx, account, channel, thread_ts) or record
+    return record
 
 
 def _make_file_upload(api: Any):
@@ -230,6 +268,14 @@ def _make_file_upload(api: Any):
             return {"ok": False, "error": "file must not be empty"}
         if source.stat().st_size > 50 * 1024 * 1024:
             return {"ok": False, "error": "file exceeds 50 MiB staging limit"}
+        channel, thread = str(channel_id or "").strip(), str(thread_ts or "").strip()
+        store = BridgeStore(_state_dir(api))
+        # One reading of the sign-in for this file: asked about, stored and compared again before it is sent.
+        account, bot_user_id = store.signed_in()
+        if not account:
+            return {"ok": False, "error": "Slack has not signed in yet, so this file has no workspace to go to. "
+                                          "Nothing was queued."}
+        place = _upload_place(api, store, ctx, account, channel, thread)
         receipt = str(request_id or uuid.uuid4().hex)
         staged_root = _state_dir(api) / "outbound" / "files"
         staged_root.mkdir(parents=True, exist_ok=True)
@@ -246,11 +292,15 @@ def _make_file_upload(api: Any):
                 temporary.unlink()
             return {"ok": False, "error": f"could not stage immutable file bytes: {exc}"}
         payload = {"path": str(staged), "filename": source.name, "title": title,
-                   "channel": str(channel_id or ""), "thread_ts": str(thread_ts or ""),
+                   "channel": channel, "thread_ts": thread,
                    "initial_comment": initial_comment}
-        result = _enqueue_mutation(api, "upload_file", payload, receipt, ctx)
+        result = _enqueue_mutation(api, "upload_file", payload, receipt, ctx,
+                                   account_id=account, bot_user_id=bot_user_id, place_binding=place)
         if result["deduplicated"]:
             staged.unlink(missing_ok=True)
+        part = store.delivery_receipt(receipt)["parts"][0]
+        if part["state"] == "held":  # This file, or what an earlier call queued under the same request_id.
+            result.update(state="held", reason=part["error"])
         return result
 
     return upload
@@ -329,7 +379,12 @@ def _register_mutation_tools(api: Any) -> None:
             "request_id": {"type": "string"},
         }, "required": ["file_path"],
     }
-    register_json_tool(api, "slack_file_upload", _make_file_upload(api), description="Stage immutable bytes and queue Slack External Upload API delivery.", schema=upload_schema, timeout_sec=30)
+    register_json_tool(
+        api, "slack_file_upload", _make_file_upload(api),
+        description="Stage immutable bytes and queue Slack External Upload API delivery. A result with state held names "
+                    "its reason; where that says to send the file again, use a new request_id.",
+        schema=upload_schema, timeout_sec=60,
+    )
     register_json_tool(api, "slack_file_download", _make_file_download(api), description="Download one Slack file by exact provider file ID into the skill state artifact directory.", schema={"type": "object", "properties": {"file_id": {"type": "string"}}, "required": ["file_id"], "additionalProperties": False}, timeout_sec=60)
     register_json_tool(
         api, "slack_receipt", lambda *, request_id: BridgeStore(_state_dir(api)).delivery_receipt(request_id),

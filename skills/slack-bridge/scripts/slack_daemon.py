@@ -107,6 +107,7 @@ async def _run() -> None:
                         settings.get("SLACK_OUTBOUND_WORKERS"), 2, minimum=1, maximum=8
                     ),
                     new_root_channels=new_root_channels,
+                    workspace_id=str(auth.get("team_id") or ""),
                 )
 
                 loop = asyncio.get_running_loop()

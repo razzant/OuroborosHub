@@ -66,7 +66,8 @@ SKILL_ACCESS_REFUSED = "Held: Check this skill's access in Skills."
 # The hold notes the skill writes that wait for a condition clearing by itself or by someone's choice: the Host did
 # not answer (lib/host_adapter.py PLACE_POLICY_UNREAD), a reaction's history waits for an update (lib/runtime.py),
 # and a place someone paused or silenced ("Held: <place> is paused"). The skill's other hold notes are the owner's
-# move: its own access refusal, and a place Ouroboros says is not connected (the Host's own words after "Held:").
+# move: its own access refusal, a place Ouroboros says is not connected (the Host's own words after "Held:"), and a
+# file whose account or place changed or was never confirmed (lib/store.py UPLOAD_DESTINATION_HOLDS).
 _NEUTRAL_HOLDS = frozenset({"Held: It retries by itself.", "Held: Ouroboros records this reaction after an update."})
 _CHOSEN_HOLD = re.compile(r"Held: .+ is (paused|silent)")
 

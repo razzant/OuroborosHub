@@ -1,7 +1,7 @@
 {
   "description": "Official Ouroboros skills catalog.",
   "name": "OuroborosHub",
-  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/8f37efdee576924979c6b9e415759a5266c008e6",
+  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/f92e68ead53679987adb0b671aa07c17560c914d",
   "schema_version": 1,
   "skills": [
     {
@@ -1230,8 +1230,8 @@
       "files": [
         {
           "path": "SKILL.md",
-          "sha256": "c6853d932de00a47964e726e9bffd32caa0230fe5308d5cec00e8759973cdd24",
-          "size": 117641
+          "sha256": "239ee805436df2ffe64fe25d7bb413920a5b7b52b393a601d912f11df677e70a",
+          "size": 117987
         },
         {
           "path": "conftest.py",
@@ -1425,8 +1425,8 @@
         },
         {
           "path": "test_passive_quota_read.py",
-          "sha256": "7969ca8461fd13d3c8cda01a67ed613fddef84000b2aa1e618d8ae605ce34467",
-          "size": 12840
+          "sha256": "eed2251050de6b9f562d00048cb792abec329a414610233f2533b57f17caf376",
+          "size": 14057
         },
         {
           "path": "test_passive_widget.py",
@@ -1572,7 +1572,7 @@
       "name": "claudexor_quotas",
       "slug": "claudexor_quotas",
       "type": "extension",
-      "version": "0.14.3",
+      "version": "0.14.4",
       "when_to_use": "The owner wants quota windows, resets and remaining reserve of the authorized Claudexor accounts; or, before choosing executors, the model wants measured reserve by family and limit. Advisory only: never a dispatch guarantee or a pin change."
     },
     {
@@ -3175,6 +3175,42 @@
       "version": "0.3.1"
     },
     {
+      "description": "Chooses the first model of new work from your list using your rules, the request and the context you allow.",
+      "files": [
+        {
+          "path": "SKILL.md",
+          "sha256": "344e642a306591e7e32245cacc97433cc250682baeb027538b6b3366f657c18c",
+          "size": 14399
+        },
+        {
+          "path": "contextual_router.py",
+          "sha256": "75287b26da8df320bc31f398f362fcd9f9bcd8fd096cf92ca1f6cd807123331b",
+          "size": 42887
+        },
+        {
+          "path": "plugin.py",
+          "sha256": "b326f486b32b51d877a92fe621e5da097b16fa4c92ea320205c3457ffe0fadba",
+          "size": 1552
+        },
+        {
+          "path": "tests/model_router_fakes.py",
+          "sha256": "3d84eeb19bfa8ed3ffd5099b77a121a5a1747c6fae57823da9088d6adf4e3c9e",
+          "size": 12778
+        },
+        {
+          "path": "tests/test_contextual_router.py",
+          "sha256": "d61246a1267755296ee7199559d600edad963e19c1b66e9e48a51c5b6cee95d7",
+          "size": 124816
+        }
+      ],
+      "name": "model-router",
+      "slug": "model-router",
+      "title": "Contextual model router",
+      "type": "extension",
+      "version": "0.1.0",
+      "when_to_use": "Choose the first model of new work using rules you write in your own words. Set a normal option for whenever the router abstains."
+    },
+    {
       "description": "Generate a music clip from a text prompt via OpenRouter's Google Lyria model and play it directly inside the widget. Files are persisted to the skill's private state directory and streamed through an extension route for both inline playback and download.",
       "files": [
         {
@@ -3253,22 +3289,52 @@
       "when_to_use": "The user points at a .pptx, .xls, .html or Outlook .msg file, or wants any office file (.docx, .xlsx, .csv included) as one Markdown text to read, quote or summarize, or asks for a new Excel workbook built from data you already have. For heading-aware DOCX work or DOCX creation use word_tools; for filtering, grouping or aggregating a table use table_tools; for PDF use pdf_tools."
     },
     {
-      "description": "Read PDF documents page by page and build new PDF files from text or structured answers with Unicode-capable fonts.",
+      "description": "Make a PDF from text or Markdown in one call: Cyrillic, headings, lists and real tables. The font is bundled: do not search for or install fonts. Also reads PDFs page by page.",
       "files": [
         {
+          "path": "DEPLOY.md",
+          "sha256": "d1a4d40f90e5180fa6da5339c5f0f75e74529d0a24f57d8d80fb12b006e2d82b",
+          "size": 4495
+        },
+        {
           "path": "SKILL.md",
-          "sha256": "87420096cade4caf0646c117c79898b78e3b745b4a580839134e4135363871c1",
-          "size": 3098
+          "sha256": "8f1c0dccfad54039df8ff21ad4e5b8a7d160ea076ee963b3236e40edb023a080",
+          "size": 5972
+        },
+        {
+          "path": "assets/fonts/DejaVuSansCondensed-Bold.ttf",
+          "sha256": "38098d0b8edd8430a0f53fb2831b5d36037563a998a620d3c87a4d7591766d20",
+          "size": 665028
+        },
+        {
+          "path": "assets/fonts/DejaVuSansCondensed.ttf",
+          "sha256": "8550cd5ca1acb65a8fc7877c46939cd0b4d909f8e7bc1e24716873d918c5e549",
+          "size": 680264
+        },
+        {
+          "path": "assets/fonts/LICENSE",
+          "sha256": "7a083b136e64d064794c3419751e5c7dd10d2f64c108fe5ba161eae5e5958a93",
+          "size": 8816
+        },
+        {
+          "path": "assets/fonts/README.md",
+          "sha256": "e82cebcebdb75c91d6890cedb85ef06e42df77449f8ce31a9dc7647cd5d0b9ec",
+          "size": 1252
         },
         {
           "path": "scripts/make_pdf.py",
-          "sha256": "83c88d221ba828788ad0779e01daf06112f613c1a8c6fa923611a5a997e9200a",
-          "size": 7328
+          "sha256": "30eb0e55f307130c557816a6404f45ffaff0fe349548d1227a00eab75e4e8270",
+          "size": 13015
         },
         {
           "path": "scripts/pdf_common.py",
-          "sha256": "fdf8ff8d47dfff8a8806e86d9bd07ed7b51c9f7a0bd143eb66f47ca9c6900c59",
-          "size": 7911
+          "sha256": "dd661850623527f222c725f9353ad709fdbb9ea6e4d83122cc08fed0e3369544",
+          "size": 11615
+        },
+        {
+          "path": "scripts/pdf_markup.py",
+          "sha256": "41c7a15698ea22ac582c37f78657b7b5da7d0bbfd488ea3a5213b1aed38a77e0",
+          "size": 7509
         },
         {
           "path": "scripts/read_pdf.py",
@@ -3277,25 +3343,25 @@
         },
         {
           "path": "tests/test_pdf_tools.py",
-          "sha256": "d512988795de553e22114403eb312bea0e294e8d815926ce372074acd1604683",
-          "size": 4427
+          "sha256": "1804538d50a7914b5e59d5156796c8016796ef93684b8701500e1050790fb541",
+          "size": 21832
         }
       ],
       "install_specs": [
         {
           "kind": "pip",
-          "package": "pypdf"
+          "package": "pypdf>=7.4.2,<8"
         },
         {
           "kind": "pip",
-          "package": "reportlab"
+          "package": "reportlab>=4.4,<6"
         }
       ],
       "name": "pdf_tools",
       "slug": "pdf_tools",
       "type": "script",
-      "version": "0.1.0",
-      "when_to_use": "The user attached a PDF and asks to read, summarize, search, or compare it, or asks to produce or export a PDF."
+      "version": "0.2.0",
+      "when_to_use": "The user wants a PDF made or exported, also in Russian or with a table, or attached a PDF to read, summarize, search or compare."
     },
     {
       "description": "How to add PEK's official MCP server to Ouroboros: estimate the cost and transit time of a freight shipment in Russia, check a cargo's status by its number and find the nearest PEK branches. For anyone shipping with PEK; free per PEK, no account, read-only.",
@@ -3766,13 +3832,13 @@
       "files": [
         {
           "path": "CHANGELOG.md",
-          "sha256": "55b38ab2599b442dbdfc498569b70d4e875973c8c8d31c1ae38cb5226994e2f1",
-          "size": 22716
+          "sha256": "ec09996f70c5775dd571c0d5ec11997a8fa66e489c8778c15e52ea3d21d06c42",
+          "size": 25788
         },
         {
           "path": "SKILL.md",
-          "sha256": "64162833595ca8b559c726e6944834017f02e99799f343b732c26e18ae3480e8",
-          "size": 68066
+          "sha256": "290eb224f10446abb7fd56bdbd01bdffd61c5d899893f6b3e194e7f67d20e611",
+          "size": 73427
         },
         {
           "path": "lib/__init__.py",
@@ -3791,8 +3857,8 @@
         },
         {
           "path": "lib/host_adapter.py",
-          "sha256": "2b0a60fdfa6a8233b4ff43789f7a115517119c06599ad651b42511de9f1910df",
-          "size": 56483
+          "sha256": "332db012b8e90205d2810a9d2f66ef2ef0ef28e8a3dec9cfa828835bdbf39ae6",
+          "size": 64128
         },
         {
           "path": "lib/local_settings.py",
@@ -3826,13 +3892,13 @@
         },
         {
           "path": "lib/runtime.py",
-          "sha256": "a5d7d0cd1f0838150fd351da1619132e3570a6588fc3527a2ba4a5ef202519ed",
-          "size": 60570
+          "sha256": "d34ad7c099a949d7639362ccd5061d1710d68230c6125469b6392b8d3da16776",
+          "size": 68072
         },
         {
           "path": "lib/slack_api.py",
-          "sha256": "a5b1bc122bbbc78b279db9c74e57a00131686a8e37cfabd2d269c406bae81b7a",
-          "size": 43175
+          "sha256": "635dafcb676d215c6fe253c1228805f46c7096119e611b6e070297a7de12eb21",
+          "size": 43339
         },
         {
           "path": "lib/socket_mode.py",
@@ -3841,13 +3907,13 @@
         },
         {
           "path": "lib/status_summary.py",
-          "sha256": "c0d80502beb15966669baa2b9f25cff9817bc72ae9f9deaa6576c831e752fb29",
-          "size": 20514
+          "sha256": "5bc49220ab8167de08f57a88913d5e513efef2c0d0d8d723ff937899ebbf70c3",
+          "size": 20618
         },
         {
           "path": "lib/store.py",
-          "sha256": "1e09923589d2f715a8dd6b92c6f53810b63e327bc7244b4e103a65ef78f6bdca",
-          "size": 106321
+          "sha256": "1a3fdc6c96c61fd72e0469bdc6b860cf28217f428f548c18145aba505e702182",
+          "size": 113047
         },
         {
           "path": "lib/tool_results.py",
@@ -3861,13 +3927,13 @@
         },
         {
           "path": "plugin.py",
-          "sha256": "bd0687943b7f97f428be9f5325ef7e6a6ebd4542ed95f443cd4c9e96167f6d11",
-          "size": 29816
+          "sha256": "2948956f653823c1bc50259da4fdd518abed6f538c34b49d2c9016b2281caec1",
+          "size": 32804
         },
         {
           "path": "scripts/slack_daemon.py",
-          "sha256": "edaeb5d8d3d2d588896526efdefb3e1150df18449c94f3d7cbae58c2139ac06c",
-          "size": 6700
+          "sha256": "567f4a252037829624b719f4d8ea543b20a2139caae1f4f8bffea66e5b4f4369",
+          "size": 6765
         },
         {
           "path": "tests/INBOUND_LEASE.md",
@@ -3876,8 +3942,8 @@
         },
         {
           "path": "tests/README.md",
-          "sha256": "56ab11a0171b5aafb4820e80e21e89dd53164f6e4095331487af4c28ab74f5b3",
-          "size": 8233
+          "sha256": "87d96d372f14bcaef3ab337c5c9162e0e724f6e4fbd8e32008fa136c1e321979",
+          "size": 9773
         },
         {
           "path": "tests/card_text.py",
@@ -3891,8 +3957,8 @@
         },
         {
           "path": "tests/slack_upload_host.py",
-          "sha256": "9171f124bf4ea41898974747ea16afe0c8cfba32e8ac04ec559ae0386d659936",
-          "size": 10675
+          "sha256": "df903939ecc58cf38e7e35d41de402b440b388c64205e7ed4d3a7a587a4249f8",
+          "size": 11817
         },
         {
           "path": "tests/test_conversation_facts.py",
@@ -3996,8 +4062,8 @@
         },
         {
           "path": "tests/test_places.py",
-          "sha256": "2e0c01e5dd02236849260da3d4154fc4ec827cab546f1174e14a327319132acd",
-          "size": 25193
+          "sha256": "5802bff555899ec9059ab645d8ccf940e94a751b1d165a547e004fd233d1e2eb",
+          "size": 26659
         },
         {
           "path": "tests/test_presence_continuation.py",
@@ -4031,8 +4097,8 @@
         },
         {
           "path": "tests/test_send_custody.py",
-          "sha256": "7cf9cd8f547fcb318c76f945fa20b27d8d8c1fbc57d3348f81ea4ddf9dff777f",
-          "size": 23561
+          "sha256": "1e6a625d4be48e715c18906ac36e768afb8b1c4cf4a20b6d24e47027fbd0f8a2",
+          "size": 23842
         },
         {
           "path": "tests/test_slack_api.py",
@@ -4051,8 +4117,8 @@
         },
         {
           "path": "tests/test_status_summary.py",
-          "sha256": "a79017b0d090fb4c9d44c6133572c1c9958d19f1a60021272a7a11753a02d899",
-          "size": 23461
+          "sha256": "9f22ba1ae7692e0d337168e51c95fc01c263f3f6426061da4f088ab1805ca4c4",
+          "size": 23547
         },
         {
           "path": "tests/test_thread_context.py",
@@ -4066,13 +4132,18 @@
         },
         {
           "path": "tests/test_upload_completion.py",
-          "sha256": "9527b00cd4815aa4adea0b9097d7a6a28aea4c3f93727b91cf5434e7f09e475a",
-          "size": 14004
+          "sha256": "996857cee6188274e62bf4bcf6f7d2ec22797c9d557b61808844d30c1511c792",
+          "size": 14511
+        },
+        {
+          "path": "tests/test_upload_destination.py",
+          "sha256": "5a2f2681ec8663fb02fafb3aff4db881ce0edecb6da134ea7e80ed4ffcdc7b83",
+          "size": 31731
         },
         {
           "path": "tests/test_upload_recovery.py",
-          "sha256": "793653aaa0ee53721e79a5adc2545d2e03056b331644f7f185b7bebdc08f2240",
-          "size": 38938
+          "sha256": "dcea813f2560f61e8c7d4d8d5f4e21ac0f0fb85e87dff94bfb4ee839e3383698",
+          "size": 55722
         },
         {
           "path": "tests/test_widget_card.py",
@@ -4081,8 +4152,8 @@
         },
         {
           "path": "tests/test_workers_plugin.py",
-          "sha256": "f54c12650ddb32e8b442357318913e78214b119a065c4aaafcf9af7c7829499d",
-          "size": 43347
+          "sha256": "8bead03955b8c096c450564a919ec6ac921e801aff9e663d6f1ca746a05298fd",
+          "size": 43995
         },
         {
           "path": "ui/icon.svg",
@@ -4091,8 +4162,8 @@
         },
         {
           "path": "widget.js",
-          "sha256": "b0e3eeb179bdc0549169d8aa1c812b89d64a0ec5c28be1508e0f547868718a01",
-          "size": 69948
+          "sha256": "855d8faada4aecc4b8f229e4213e729f7f61a2e4e9f61177ead008e9dd466ad0",
+          "size": 70265
         }
       ],
       "icon": "ui/icon.svg",
@@ -4103,7 +4174,7 @@
       "name": "slack-bridge",
       "slug": "slack-bridge",
       "type": "extension",
-      "version": "1.13.1",
+      "version": "1.13.2",
       "when_to_use": "User wants Ouroboros to receive Slack messages or files, reply in Slack conversations and threads, or send proactive Slack text messages."
     },
     {
@@ -4207,8 +4278,8 @@
       "files": [
         {
           "path": "SKILL.md",
-          "sha256": "00d72b21016f938ffacdddd7e17aa34b366ddff0735d5b0c2eef807bcb4c619e",
-          "size": 36799
+          "sha256": "c8a21802374e406d0a27348da3c69b009746a225c9e9a3499bc1c8833eee0c60",
+          "size": 37016
         },
         {
           "path": "entry_details.py",
@@ -4217,13 +4288,13 @@
         },
         {
           "path": "lists_core.py",
-          "sha256": "62e3b44a91616127a6404801e93c22119795cf1600e55f6d5fc1ec45aea8d406",
-          "size": 124177
+          "sha256": "1d6e38fe3f4b4fe06d76700aae3a2e8a8e592c1067b39af01bef8072d82f0c6b",
+          "size": 125100
         },
         {
           "path": "plugin.py",
-          "sha256": "2a78d5d6f2dec8c0378fd814462d459ee7a0ef2a5d773da64f18e23726f50b5d",
-          "size": 52850
+          "sha256": "4d4ae266820a3396c7d53d9a19ef552e320def764459653132ca6e2b052a857c",
+          "size": 49219
         },
         {
           "path": "tests/test_agent_details.py",
@@ -4237,28 +4308,28 @@
         },
         {
           "path": "tests/test_kanban.py",
-          "sha256": "d608f5843d89b580981462e42d5fd7365cb9de56c99aed0f5de0112a1cf74a92",
-          "size": 13826
+          "sha256": "43665622258089fb778bda72d269388d22565eb8644b13dabf51d2fa9eca16fc",
+          "size": 17000
         },
         {
           "path": "tests/test_read_tree_budget.py",
-          "sha256": "e1596a20e32103c9454ad2deb705aa4269b833176e013f231ff4e485b7fab7f8",
-          "size": 1176
+          "sha256": "4e4ba4342821bbeeb489167945b0337485feda1600733dc43f146305930b5d4c",
+          "size": 1392
         },
         {
           "path": "tests/test_recovery.py",
-          "sha256": "47e2d496a25755cdbbe3011debb7423281f549743248046b42cf8a3ec2eb1b1b",
-          "size": 7225
+          "sha256": "e144aa7a4fd5443bcc79bc1d7df3434daa5f4a9b51820fffe8be8d2fc050fb0c",
+          "size": 6252
         },
         {
           "path": "tests/test_review_repairs.py",
-          "sha256": "675e3e4be1029f53c4dafa265e67fb21e2cabbd48d2cf0ee49a74402e8708992",
-          "size": 20764
+          "sha256": "a4bc0f0c4553bd1e2f6c1a09fccb8ab914c3a0a20cfd9ebc441bd89505b1e593",
+          "size": 19285
         },
         {
           "path": "tests/test_smart_lists.py",
-          "sha256": "7a0f2fc3e71a1b9c2ef910756bb58e01020e6f247512b8866e86c47ad3daba93",
-          "size": 121124
+          "sha256": "8eac1af935bf66e3655a97a3a7eaf98aadb58313b168daffd566fc78690252b6",
+          "size": 124595
         },
         {
           "path": "widget.js",
@@ -4269,7 +4340,7 @@
       "name": "smart_lists",
       "slug": "smart_lists",
       "type": "extension",
-      "version": "0.6.3"
+      "version": "0.7.0"
     },
     {
       "description": "Inspect, filter, sort, group, and aggregate CSV and XLSX tables while reporting truncation and non-numeric values honestly.",
@@ -4320,8 +4391,8 @@
       "files": [
         {
           "path": "CHANGELOG.md",
-          "sha256": "9a010169f3119489a1b954aa31ee4943263fcaaf31ee5e87e7a325055334fe2a",
-          "size": 39195
+          "sha256": "deb70d59083a2af20b66111511c4c9b1a31822f046d467599f6386a04aec3f82",
+          "size": 39535
         },
         {
           "path": "FORMATTER_PROVENANCE.md",
@@ -4340,8 +4411,8 @@
         },
         {
           "path": "SKILL.md",
-          "sha256": "8fea36c76e753fec7eac445f02aa58527dc865038ad966b53eb7e645d2f32a7e",
-          "size": 86604
+          "sha256": "91b81f27097052c8f6383ea49ff8976e71f04ffa2ba27e4ee043cd8de0449379",
+          "size": 86626
         },
         {
           "path": "plugin.py",
@@ -4560,8 +4631,8 @@
         },
         {
           "path": "tests/test_reactions.py",
-          "sha256": "db9d62a86e518be54e7dd26877e1cd20b4f36560db0c2dfde5ca1c7c52b11d3e",
-          "size": 113021
+          "sha256": "c3c5ca3f776d1b50c7646b6616cc01d1bd03ecedb36de95325a85c67aa11baf7",
+          "size": 113252
         },
         {
           "path": "tests/test_retained_custody.py",
@@ -4663,7 +4734,7 @@
       "name": "telegram-bot",
       "slug": "telegram-bot",
       "type": "extension",
-      "version": "0.17.0"
+      "version": "0.17.1"
     },
     {
       "connects": [

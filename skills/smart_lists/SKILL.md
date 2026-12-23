@@ -1,17 +1,21 @@
 ---
 name: smart_lists
 description: "Personal lists in one skill-local store: a free group tree, verbatim entries captured from clear owner intent in chat, completion, moves and an undoable trash, a read-only subtree selection, checksummed export/restore with typed refusals for a missing store, and an agent-maintained commitment board with tags, whose turn, next step and source references. No network, purchases or reminders."
-version: 0.6.3
+version: 0.7.0
 type: extension
 runtime: python3
 entry: plugin.py
 plugin_api: "2.0"
 permissions: [tool, route, widget]
+tools:  # the tools that change no list whatever their arguments; every other one is a write
+  - {name: read, effect: read}
+  - {name: entry, effect: read}
+  - {name: select, effect: read}
 env_from_settings: []
 when_to_use: The owner clearly intends to capture a list note (even without saying 'add'), check or change list entries, mark items done, delete or restore entries, reorganise list groups, gather the open entries of a group (for example before a shopping run), or maintain commitments under an explicit standing owner instruction. Read this skill before automatic capture, reconciliation or digest updates. Do not infer capture from passing conversation or trigger purchase, ordering, reminder or other action skills.
 model_experience:
   what_model_sees: Eleven Smart Lists tools (add, read, entry, update, complete, archive, move, delete, group, select, store) returning compact JSON.
-  token_effect: Small fixed schema cost per round while enabled; tool JSON stays below the host 15k cap with visible omitted counts. Read and subtree selection support offset pagination.
+  token_effect: Small fixed schema cost per round while enabled. entry returns one whole card, read a page of whole cards, select a page of short rows; limit and offset choose how much.
 timeout_sec: 30
 contributes:
   - id: add_to_list
@@ -241,14 +245,15 @@ never breaks the widget later. Checked:
 
 Tools are namespaced by the host (`ext_<n>_smart_lists_<name>`) and return
 JSON: `{"ok": true, ...}` or `{"ok": false, "error": {"code", "message"}}`.
-Unknown arguments are refused rather than ignored.
+Unknown arguments are refused rather than ignored. `read`, `entry` and `select`
+change nothing and are declared as reads in the manifest; every other tool is a write.
 
 | Tool | Purpose |
 | --- | --- |
 | `add` | Add one or more verbatim entries to a group (`group`, `items[{text, due?, stage?, description?, details?}]`, `request_id`). |
-| `read` | Group tree and paginated entries; historical `status` open/done/deleted/all, plus `archive` all/active/archived. A summary can be shortened to fit the tool response cap. |
-| `entry` | Lossless card read. `overview` gives identity, stage, timestamps, tag and reference counts and the length of every text field; page `text`, `due`, `tags`, `description`, `references`, `group_path`, `note`, `next_step` and `capture_key` with `next_offset`. Text fields come 500 characters a page; `tags` and `references` come as many whole items as fit one result, usually all of them. Each page carries the store revision. Restart if it changes during a multi-page read. Read every reference page before replacing links. |
-| `update` | Edit text/due/stage/description or merge supplied details fields of one entry. `expected` may supply the prior values of exactly those fields for conflict detection: `due` as null, the raw text or the stored `{raw, at?}` object (an entry page's `""` also means unset); a malformed value is `invalid_input`, a different one `field_conflict`. Arrays replace the entire array; a fresh `entry` read and `expected.details.references` are required practice before replacing existing links. |
+| `read` | Group tree and a page of entries, each a whole card; historical `status` open/done/deleted/all, plus `archive` all/active/archived. `limit` (1–500, 20 unless given) and `offset` page through them; go on from `next_offset` while `truncated` is true. |
+| `entry` | One whole card with every reference and the store revision, the record the widget's `GET entry` returns. `field` reads one field alone (from `offset` on, when given); `field: overview` gives only its lengths and counts. |
+| `update` | Edit text/due/stage/description or merge supplied details fields of one entry. `expected` may name prior values that must still hold, as read; details fields go nested or dotted (`details.next_step`), `due` as null, the raw text or the stored `{raw, at?}` object (an entry field's `""` also means unset). Every named value is checked before anything is written, also for a field this call leaves alone: a different one refuses the whole update with `field_conflict`. When `expected` is given, a field set without a named prior value is written and listed in `unguarded`. Arrays replace the entire array; a fresh `entry` read and `details.references` in `expected` are required practice before replacing existing links. |
 | `complete` | Mark entries Done; `done: false` reopens Done to To do and leaves already-open stages unchanged. |
 | `archive` | Archive or restore one task without changing its stage, using `expected.archived_at` from a fresh entry read. |
 | `move` | Move entries to another group. |
@@ -429,13 +434,13 @@ requests; the widget itself never reads the host's private task database.
   about 40 ms per board read at 1000 entries (1.6 MB), 0.2–0.6 s at 10–25 MB.
   Toward the 128 MiB limit one read can outlast the widget's 12-second request
   timeout and keep writers waiting until they refuse with `store_busy`.
-- Agent tool responses are JSON under 14,500 UTF-8 bytes (below the
-  host's 15k cap). Oversized summary arrays carry `result_counts` with total, shown
-  and truncated; read/select expose `next_offset` to continue. Long scalar
-  fields are shortened only when needed and named in `truncated_fields`.
-  Nested reference/tag summaries also carry path-keyed `result_counts`; use the
-  lossless `entry` field pages for the complete arrays. Tool summaries never replace
-  a full card read when preparing an expected-value edit.
+- One tool answer holds at most 512 KiB, all that a skill running in its own
+  process can return. No field is ever cut: a larger page of `read` or `select`
+  ends early (`truncated`, `next_offset`), a larger card comes without its
+  references (`details.references_left_out`; `entry` gives them with
+  `field: references`), and a larger batch change names its cards by id
+  (`cards_left_out`). The list of groups is not shortened: some 200 groups nested
+  in one another under long names can exceed the limit by themselves.
 
 ## Boundaries
 
@@ -471,9 +476,8 @@ requests; the widget itself never reads the host's private task database.
   status again shows the last recorded export.
 - One group per entry; multiple tags do not create extra copies of the entry.
 - The board pages each of four columns independently, up to 100 filtered entries
-  per stage per request. Agent tools can page through all 5000 entries with
-  `offset`, subject to the per-response byte cap. The `entry` tool pages each
-  long field without shortening its contents.
+  per stage per request. Agent tools page through all 5000 entries with `limit`
+  and `offset`.
 - On platforms with neither `fcntl` nor `msvcrt` only the in-process lock
   serializes writers. The Windows lock path is covered by tests with a
   simulated `msvcrt`, not on a Windows machine.

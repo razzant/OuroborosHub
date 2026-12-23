@@ -220,7 +220,7 @@ class Lists:
     def add(self, items):
         """Add invented tasks ({text, stage?, description?, tags?, turn?, references?, archived?}); return ids."""
         ids = []
-        for start in range(0, len(items), 5):  # small batches: a tool result is capped and would drop rows
+        for start in range(0, len(items), 5):
             self._serial += 1
             batch = items[start:start + 5]
             wire = []
@@ -229,7 +229,7 @@ class Lists:
                 wire.append({'text': item['text'], **{key: item[key] for key in ('stage', 'description') if key in item},
                              **({'details': details} if details else {})})
             added = self.tool('add', group='Inbox', items=wire, request_id=f'seed-{self._serial}')['added']
-            assert len(added) == len(batch), 'the add result was shortened; seed fewer or smaller items per call'
+            assert len(added) == len(batch), added
             ids += [entry['id'] for entry in added]
             for item, entry in zip(batch, added):
                 if item.get('archived'):

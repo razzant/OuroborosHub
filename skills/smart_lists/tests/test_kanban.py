@@ -80,7 +80,7 @@ class KanbanTests(SkillCase):
         self.ok("complete", entry_ids=[eid], done=False)
         self.assertEqual(self.ok("entry", entry_id=eid)["entry"]["stage"], "todo")
 
-    def test_full_entry_agent_pages_and_export_restore_preserve_links(self):
+    def test_full_entry_and_export_restore_preserve_links(self):
         refs = [{"label": f"Thread {i}", "target": f"https://example.org/{i}/" + "x" * 200}
                 for i in range(100)]
         description = "Context " + "D" * (16000 - len("Context "))
@@ -88,26 +88,18 @@ class KanbanTests(SkillCase):
         route = self.api.call_route("entry", "GET", query={"entry_id": eid})
         self.assertEqual(route["entry"]["description"], description)
         self.assertEqual(route["entry"]["details"]["references"], refs)
-        self.assertEqual(self.ok("entry", entry_id=eid)["reference_count"], 100)
+        self.assertEqual(self.ok("entry", entry_id=eid), route, "the tool gives the very record the widget reads")
+        self.assertEqual(self.ok("entry", entry_id=eid, field="overview")["reference_count"], 100)
         before = self.store_bytes()
         self.refused("update", "invalid_input", entry_id=eid,
                      details={"references": refs + [{"label": "extra", "target": "task:extra"}]})
         self.assertEqual(self.store_bytes(), before)
-        for field, wanted in (("description", description), ("references", refs)):
-            offset, assembled = 0, [] if field == "references" else ""
-            while True:
-                page = self.ok("entry", entry_id=eid, field=field, offset=offset)
-                assembled += page["value"]
-                offset = page["next_offset"]
-                if offset == page["total"]:
-                    break
-            self.assertEqual(assembled, wanted)
         export = self.ok("store", action="export")
         other = self.fresh_api(self.state_dir.parent / "copy")
         self.assertTrue(other.call_tool("store", action="restore", file=export["file"])["ok"])
         self.assertEqual(other.call_route("entry", "GET", query={"entry_id": eid})["entry"]["details"]["references"], refs)
 
-    def test_maximum_unicode_fields_have_lossless_agent_pages_and_export(self):
+    def test_maximum_unicode_card_names_its_left_out_links_and_every_field_arrives_whole(self):
         text = "😀" * 900 + "\x00" * 100
         due = "😀" * 120
         tags = [f"{i:02d}" + "😀" * 58 for i in range(20)]
@@ -115,11 +107,18 @@ class KanbanTests(SkillCase):
         references = [{"label": "😀" * 120,
                        "target": "https://example.org/" + "😀" * (1000 - len("https://example.org/"))}
                       for _ in range(100)]
-        details = {"tags": tags, "note": "😀" * 1000, "next_step": "😀" * 1000,
+        details = {"tags": tags, "turn": "agent", "note": "😀" * 1000, "next_step": "😀" * 1000,
                    "capture_key": "😀" * 200, "references": references}
         eid = self.ok("add", group="Work", request_id="max-unicode", items=[{
             "text": text, "due": due, "description": description, "details": details}])["added"][0]["id"]
-        overview = self.ok("entry", entry_id=eid)
+        # Larger than one answer: all but the links, in the card a tool returns and in a page that starts with it.
+        whole = self.api.call_route("entry", "GET", query={"entry_id": eid})["entry"]
+        del whole["details"]["references"]
+        for card in (self.answer("entry", entry_id=eid)["entry"], self.answer("read", group="Work")["entries"][0],
+                     self.answer("update", entry_id=eid, stage="todo")["entry"]):
+            self.assertIn("100 references", card["details"].pop("references_left_out"))
+            self.assertEqual(card, whole)
+        overview = self.ok("entry", entry_id=eid, field="overview")
         self.assertEqual(overview["entry"]["id"], eid)
         self.assertEqual(overview["text_length"], 1000)
         self.assertEqual(overview["tag_count"], 20)
@@ -129,15 +128,10 @@ class KanbanTests(SkillCase):
                               ("description", description), ("references", references),
                               ("note", details["note"]), ("next_step", details["next_step"]),
                               ("capture_key", details["capture_key"]), ("group_path", "Work")):
-            offset, assembled = 0, [] if isinstance(wanted, list) else ""
-            while True:
-                page = self.ok("entry", entry_id=eid, field=field, offset=offset)
-                self.assertEqual(page["revision"], overview["revision"])
-                assembled += page["value"]
-                offset = page["next_offset"]
-                if offset == page["total"]:
-                    break
-            self.assertEqual(assembled, wanted)
+            page = self.answer("entry", entry_id=eid, field=field)
+            self.assertEqual((page["value"], page["offset"], page["next_offset"], page["total"]),
+                             (wanted, 0, len(wanted), len(wanted)), field)
+            self.assertEqual(page["revision"], overview["revision"])
         exported = self.ok("store", action="export")
         other = self.fresh_api(self.state_dir.parent / "max-copy")
         self.assertTrue(other.call_tool("store", action="restore", file=exported["file"])["ok"])
@@ -147,14 +141,15 @@ class KanbanTests(SkillCase):
         for key, value in details.items():
             self.assertEqual(restored["details"][key], value)
 
-    def test_agent_pages_expose_revision_change_between_reads(self):
+    def test_a_field_read_from_an_offset_gives_its_rest_under_the_current_revision(self):
         eid = self.create("paged", description="A" * 1200)
-        first = self.ok("entry", entry_id=eid, field="description", offset=0)
-        self.ok("update", entry_id=eid, description="B" * 1200,
-                expected={"description": "A" * 1200})
-        second = self.ok("entry", entry_id=eid, field="description", offset=first["next_offset"])
+        first = self.ok("entry", entry_id=eid, field="description", offset=500)
+        self.assertEqual((first["value"], first["next_offset"], first["total"]), ("A" * 700, 1200, 1200))
+        self.ok("update", entry_id=eid, description="B" * 1200, expected={"description": "A" * 1200})
+        second = self.ok("entry", entry_id=eid, field="description", offset=500)
         self.assertNotEqual(first["revision"], second["revision"])
-        self.assertNotEqual(first["value"], second["value"])
+        self.assertEqual(second["value"], "B" * 700)
+        self.assertEqual(self.ok("entry", entry_id=eid)["revision"], second["revision"])
 
     def test_edit_fields_refuses_invalid_text_without_persisting(self):
         eid = self.create("editable")
@@ -192,6 +187,39 @@ class KanbanTests(SkillCase):
             expected={"details": {"references": [{"label": "old", "target": "https://example.org/old"}]}})["error"]["code"],
             "field_conflict")
         self.assertEqual(self.ok("entry", entry_id=eid, field="references")["value"], links)
+
+    def test_an_agent_update_checks_every_named_value_and_lists_the_fields_it_did_not_name(self):
+        eid = self.create("guarded", description="old", due="Friday",
+                          details={"next_step": "call", "note": "first", "turn": "owner"})
+        change = {"entry_id": eid, "request_id": "once", "description": "new",
+                  "details": {"next_step": "wait", "note": "second"}}
+        done = self.ok("update", **change, expected={"description": "old", "details.next_step": "call",
+                                                     "details": {"turn": "owner"}})
+        self.assertEqual(done["unguarded"], ["details.note"])
+        self.assertEqual([done["entry"]["description"], *(done["entry"]["details"][key] for key in ("next_step", "note"))],
+                         ["new", "wait", "second"])
+        # The nested spelling of the same values is the same request, and the store loads with its replay record.
+        again = self.ok("update", **change, expected={"description": "old",
+                                                      "details": {"next_step": "call", "turn": "owner"}})
+        self.assertEqual((again["replayed"], again["unguarded"]), (True, ["details.note"]))
+        self.assertEqual(self.fresh_api().call_tool("entry", entry_id=eid)["entry"], done["entry"])
+        self.assertNotIn("unguarded", self.ok("update", entry_id=eid, stage="review", expected={"stage": "todo"}))
+        self.assertNotIn("unguarded", self.ok("update", entry_id=eid, stage="todo"), "nothing was asked to be checked")
+        self.assertEqual(self.ok("update", entry_id=eid, clear_due=True, expected={})["unguarded"], ["due"])
+        before = self.store_bytes()
+        for stale in ({"details.turn": "agent"}, {"details": {"turn": "agent"}}, {"due": "Friday"},
+                      {"description": "new", "details.note": "first"}):
+            self.refused("update", "field_conflict", entry_id=eid, description="third", expected=stale)
+        for unknown in ({"next_step": "wait"}, {"details.color": "red"}, {"details.capture_key": ""}, {"due": 5}, "new",
+                        {"details.note": "second", "details": {"note": "second"}}, {"details.note": "second", "details": "x"}):
+            self.refused("update", "invalid_input", entry_id=eid, description="third", expected=unknown)
+        # The widget's own edit still needs the prior value of every changed field, nested.
+        for expected in ({"description": "new"}, {"description": "new", "details.note": "second"}):
+            strict = self.api.call_route("edit", "POST", {
+                "entry_id": eid, "expected": expected, "request_id": "widget",
+                "changes": {"description": "third", "details": {"note": "third"}}})
+            self.assertEqual(strict["code"], "invalid_input", strict)
+        self.assertEqual(self.store_bytes(), before)
 
     def test_store_size_refuses_write_before_touching_state(self):
         before = self.store_bytes()

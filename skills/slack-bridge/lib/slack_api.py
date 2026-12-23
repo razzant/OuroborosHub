@@ -116,6 +116,11 @@ class SlackMutationUncertain(SlackApiError):
         self.uncertain = True
 
 
+def is_member_id(target: str) -> bool:
+    """A user, not a conversation: Slack names the conversation only once it opens one."""
+    return target.startswith(("U", "W"))
+
+
 def mutation_may_have_applied(error: BaseException) -> bool:
     """Classify one provider result, without treating a timeout as retry consent.
 
@@ -834,7 +839,7 @@ class SlackClient:
 
     async def resolve_target(self, target: str) -> str:
         clean = str(target or "").strip()
-        if clean.startswith(("U", "W")):
+        if is_member_id(clean):
             return await self.open_direct_message(clean)
         if clean.startswith("#") or clean.startswith("@"):
             raise SlackConfigurationError(

@@ -2,23 +2,23 @@
   "category": [
     "documents"
   ],
-  "description": "Read PDF documents page by page and build new PDF files from text or structured answers with Unicode-capable fonts.",
-  "digest": "42983d82fa1cb5ed03abc6c7a6aeb68ce6063cce1159389981586634fa52f25d",
+  "description": "Make a PDF from text or Markdown in one call: Cyrillic, headings, lists and real tables. The font is bundled: do not search for or install fonts. Also reads PDFs page by page.",
+  "digest": "bedd10f8b292114673205d5d224be848e828a20a3adfc9e9e0ae2f4edc73dd0d",
   "install_specs": [
     {
       "kind": "pip",
-      "package": "pypdf"
+      "package": "pypdf>=7.4.2,<8"
     },
     {
       "kind": "pip",
-      "package": "reportlab"
+      "package": "reportlab>=4.4,<6"
     }
   ],
   "mark": "",
   "name": "pdf_tools",
   "needs": "",
   "owner": "kazzand",
-  "pitch": "Read PDFs and create new ones",
+  "pitch": "Make PDFs with Cyrillic and tables, read existing ones",
   "schema_version": 2,
   "source": {
     "kind": "hosted",
@@ -26,7 +26,7 @@
   },
   "title": "PDF files",
   "type": "script",
-  "version": "0.1.0",
-  "when_to_use": "The user attached a PDF and asks to read, summarize, search, or compare it, or asks to produce or export a PDF.",
+  "version": "0.2.0",
+  "when_to_use": "The user wants a PDF made or exported, also in Russian or with a table, or attached a PDF to read, summarize, search or compare.",
   "withdrawn": null
 }

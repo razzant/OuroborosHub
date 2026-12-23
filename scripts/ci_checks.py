@@ -181,6 +181,9 @@ SUITES = {
     'confluence': {'skills': ['confluence'], 'tests': ['skills/confluence/tests'], 'dependencies': ['httpx']},
     'table-tools': {'skills': ['table_tools'], 'tests': ['skills/table_tools/tests'],
                     'dependencies': ['openpyxl']},
+    # The tests take every system font away, so each page they build is drawn with the bundled one.
+    'pdf-tools': {'skills': ['pdf_tools'], 'tests': ['skills/pdf_tools/tests'],
+                  'dependencies': ['pypdf>=7.4.2,<8', 'reportlab>=4.4,<6']},
     # Ordinary letter delivery through the declared SDK and in-memory peers. Never collect the historical suites.
     'a2a': {'skills': ['a2a'], 'dependencies': ['protobuf<6', 'a2a-sdk[http-server]>=1.0.0,<2.0.0'],
             'offline': True,

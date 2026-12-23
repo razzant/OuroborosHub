@@ -36,7 +36,7 @@
       "recommended": true
     },
     {
-      "digest": "b65f3647912952dbe7cb651d1766d5b61359494aa02990c3bcd8835286522a79",
+      "digest": "1dc6eb91e866a3359fd7da20bbe17cc9e274bb3af2f2f305fc223a7901fdb0e1",
       "name": "claudexor_quotas",
       "recommended": false
     },
@@ -91,7 +91,7 @@
       "recommended": true
     },
     {
-      "digest": "42983d82fa1cb5ed03abc6c7a6aeb68ce6063cce1159389981586634fa52f25d",
+      "digest": "bedd10f8b292114673205d5d224be848e828a20a3adfc9e9e0ae2f4edc73dd0d",
       "name": "pdf_tools",
       "recommended": true
     },
@@ -106,7 +106,7 @@
       "recommended": false
     },
     {
-      "digest": "280a9831abd08e3b7bd2270f2c1784dd6bfce132a8022da68227c8aea2e51f16",
+      "digest": "8b2690b873214888ad38a6b554a47e3c9c1c25ffa1382626eb026ad186c7731b",
       "name": "slack-bridge",
       "recommended": false
     },
@@ -116,7 +116,7 @@
       "recommended": true
     },
     {
-      "digest": "63ac3cd803b1c0011875af04a310d52b1f737a3a4419a69367d39f89eacbc500",
+      "digest": "cb2b829047702a20a4867796ee4bee85212ab68b61bd4702670756183111adcf",
       "name": "telegram-bot",
       "recommended": false
     },

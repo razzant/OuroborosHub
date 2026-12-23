@@ -3,8 +3,8 @@
 Bytes travel over a real local socket to ``slack_upload_host.UploadHost``; the Slack
 Web API is ``FakeSlack`` behind the same client. ``published`` is the provider effect
 a duplicate would repeat, so "exactly one" is checked there and against the bytes
-the host received. Store clocks may run faster than real time to reach lease
-boundaries quickly; the sockets and their backpressure stay real.
+the host received. Lease boundaries are reached by moving the store's clock at gates in
+the provider side, not by timing; the sockets and their backpressure stay real.
 """
 from __future__ import annotations
 
@@ -25,10 +25,11 @@ import pytest
 
 import lib.runtime as runtime_module
 import lib.store as store_module
+from lib.host_adapter import PLACE_POLICY_UNREAD, LoopbackPresenceHostAdapter
 from lib.runtime import OutboundWorker
 from lib.slack_api import SlackClient
 from lib.store import BridgeStore, OutboxLeaseLost
-from slack_upload_host import FakeSlack, UploadHost, http_client
+from slack_upload_host import FakeSlack, Gate, UploadHost, http_client
 
 SKILL_ROOT = pathlib.Path(__file__).resolve().parents[1]
 TESTS_ROOT = pathlib.Path(__file__).resolve().parent
@@ -69,11 +70,15 @@ class _Api:
 class _Bridge:
     """The registered tools and their state directory."""
 
-    def __init__(self, state: pathlib.Path) -> None:
+    def __init__(self, state: pathlib.Path, *, older_host: bool = True) -> None:
         self.state = state
         self.api = _Api(state)
-        _load_plugin().register(self.api)
+        plugin = _load_plugin()
+        if older_host:  # One without place bindings; test_upload_destination.py queues against one that has them.
+            plugin.bind_place = lambda *address: None
+        plugin.register(self.api)
         self.store = BridgeStore(state)
+        self.store.set_runtime(workspace_id="T1")
 
     def upload(self, source: pathlib.Path, request_id: str, **arguments) -> dict:
         result = json.loads(self.api.tools["slack_file_upload"][0](
@@ -107,6 +112,28 @@ def _expire_leases(store: BridgeStore) -> None:
         db.execute("UPDATE outbox SET lease_until=0,available_at=0")
 
 
+def _held_entry(number: int, *, accepted: bool, size: int = 64 * 1024) -> dict:
+    """What 1.13.1 recorded for an upload held after its slot, or after Slack accepted its bytes."""
+    phase = "completion" if accepted else "bytes"
+    return {"attempt": number, "phase": phase, "declared_length": size, "file_id": f"F{number}",
+            "bytes": "accepted" if accepted else "not_sent", "bytes_sent": size if accepted else 0,
+            "completion": "not_sent", **({"acknowledged_length": size} if accepted else {}), "outcome": "held",
+            "failure": {"phase": phase, "class": "held", "error": PLACE_POLICY_UNREAD},
+            "recorded_at": "2026-01-01T00:00:00+00:00", "started_at": "2026-01-01T00:00:00+00:00"}
+
+
+def _left_by_1_13_1(bridge: _Bridge, attempts: int, entries: list[dict], *, state: str = "pending",
+                    error: str = PLACE_POLICY_UNREAD) -> None:
+    """Make the queued row and the table what 1.13.1 left, then open the store with this version."""
+    with sqlite3.connect(bridge.store.path) as db:
+        db.execute("UPDATE outbox SET state=?,attempts=?,last_error=?,upload_attempts_json=?,provider_account_id=''",
+                   (state, attempts, error, json.dumps(entries)))
+        for column in ("place_binding_json", "provider_bot_user_id"):
+            db.execute(f"ALTER TABLE outbox DROP COLUMN {column}")
+    bridge.store.close()
+    bridge.store = BridgeStore(bridge.state)
+
+
 def _row(store: BridgeStore) -> dict:
     with sqlite3.connect(store.path) as db:
         db.row_factory = sqlite3.Row
@@ -115,7 +142,7 @@ def _row(store: BridgeStore) -> dict:
 
 async def _process(store: BridgeStore, fake: FakeSlack, *, host=None, timeout: float = 30.0, **attributes) -> bool:
     async with http_client(fake, timeout=timeout) as http:
-        worker = OutboundWorker(store, SlackClient("xoxb-test", "xapp-test", http_client=http), host)
+        worker = OutboundWorker(store, SlackClient("xoxb-test", "xapp-test", http_client=http), host, workspace_id="T1")
         for name, value in attributes.items():
             setattr(worker, name, value)
         try:
@@ -138,16 +165,6 @@ def _drain(store: BridgeStore, fake: FakeSlack, *, rounds: int = 6, **attributes
 def _no_upload_url(text: str, host: UploadHost) -> None:
     """Neither the upload path nor the host's port: what makes the URL a capability."""
     assert "/upload/" not in text and f":{host.port}" not in text
-
-
-class _FastStoreClock:
-    """``time`` for the store module only, ``factor`` times faster than real time."""
-
-    def __init__(self, factor: float) -> None:
-        self.factor, self.origin, self.start = factor, time.time(), time.monotonic()
-
-    def time(self) -> float:
-        return self.origin + (time.monotonic() - self.start) * self.factor
 
 
 @pytest.fixture
@@ -200,81 +217,75 @@ class _RecordingInput(runtime_module.UploadInput):
             _RecordingInput.handed.append((time.monotonic(), self.sent))
 
 
-def _max_in_flight(handed: list[tuple[float, int]], received: list[tuple[float, int]]) -> int:
-    """The most bytes the client had handed over beyond what the host had read at that time."""
-    worst, index, seen = 0, 0, 0
-    for moment, sent in handed:
-        while index < len(received) and received[index][0] <= moment:
-            seen = received[index][1]
-            index += 1
-        worst = max(worst, sent - seen)
-    return worst
+class _StoreClock:
+    """``time`` for the store module only; it moves when the test moves it."""
+
+    def __init__(self) -> None:
+        self.now = time.time()
+
+    def time(self) -> float:
+        return self.now
 
 
-def _two_workers(monkeypatch, tmp_path, host, *, stale_renewal: float):
-    """Worker 1 uploads 6 MiB at 2 MiB/s, then waits for a slow answer and a slow completion;
-    worker 2 tries to claim every 20 ms. Store time runs 60x: a 120 s lease is 2 s real."""
-    monkeypatch.setattr(store_module, "time", _FastStoreClock(60.0))
+async def _until(condition, task: asyncio.Task) -> None:
+    """Wait for ``condition``; an upload that ended first is the failure to show."""
+    deadline = time.monotonic() + 45
+    while not condition():
+        assert not task.done() and time.monotonic() < deadline, task
+        await asyncio.sleep(0.005)
+
+
+def _slow_upload(monkeypatch, tmp_path):
+    clock = _StoreClock()
+    monkeypatch.setattr(store_module, "time", clock)
     monkeypatch.setattr(runtime_module, "UploadInput", _RecordingInput)
     _RecordingInput.handed = []
     bridge = _Bridge(tmp_path / "state")
     source, digest = _source(tmp_path, 6 * MiB)
     bridge.upload(source, "slow-1")
-    host.plan("F1", read_rate=2 * MiB, answer_delay=2.5, trickle=0.05)
-    host.plan("F2", read_rate=2 * MiB, answer_delay=2.5, trickle=0.05)
-    fake = FakeSlack(host, complete_delay=2.5)
-    renewals = []
-    renew = BridgeStore.renew_outbox_lease
+    return bridge, clock, digest
 
-    def counted(self, item, **kwargs):
-        renewals.append(time.monotonic())
-        return renew(self, item, **kwargs)
 
-    monkeypatch.setattr(BridgeStore, "renew_outbox_lease", counted)
+def test_slow_upload_keeps_its_claim_through_body_answer_and_completion(monkeypatch, tmp_path, host):
+    bridge, clock, digest = _slow_upload(monkeypatch, tmp_path)
+    gates = {"slot": Gate(), "bytes": Gate(), "answer": Gate(), "completion": Gate()}
+    host.plan("F1", body_gate=(1 * MiB, gates["bytes"]), answer_gate=gates["answer"])
+    fake = FakeSlack(host)
+    fake.gates = {"files.getUploadURLExternal": gates["slot"], "files.completeUploadExternal": gates["completion"]}
+    lease = OutboundWorker.lease_seconds
 
     async def run():
         async with http_client(fake) as http:
             slack = SlackClient("xoxb-test", "xapp-test", http_client=http)
-            first = OutboundWorker(bridge.store, slack)
-            first.lease_renew_seconds = stale_renewal
-            second = OutboundWorker(BridgeStore(tmp_path / "state"), slack)
-            second.lease_renew_seconds = 0.5
-            started = time.monotonic()
+            first = OutboundWorker(bridge.store, slack, workspace_id="T1")
+            first.lease_renew_seconds = 0.02
+            second = OutboundWorker(BridgeStore(tmp_path / "state"), slack, workspace_id="T1")
             task = asyncio.create_task(first.process_once())
-            claims = []
-            second_task = None
-            while not task.done():
-                if second_task is None:
-                    second_task = asyncio.create_task(second.process_once())
-                elif second_task.done():
-                    if second_task.result():
-                        claims.append(time.monotonic() - started)
-                    second_task = None
-                await asyncio.sleep(0.02)
-            if second_task is not None:
-                if await second_task:
-                    claims.append(time.monotonic() - started)
-            first_result = await task
+            for phase, gate in gates.items():
+                await _until(gate.arrived.is_set, task)
+                claim = _row(bridge.store)
+                [facts] = json.loads(claim["upload_attempts_json"])
+                assert facts["phase"] == {"answer": "bytes"}.get(phase, phase)
+                # Each phase outlasts the lease more than twice; the same claim is extended every time.
+                for _ in range(3):
+                    clock.now += 0.75 * lease
+                    await _until(lambda: _row(bridge.store)["lease_until"] >= clock.now + lease, task)
+                    assert await second.process_once() is False
+                    row = _row(bridge.store)
+                    assert (row["state"], row["lease_token"], row["attempts"]) == ("leased", claim["lease_token"], 1)
+                if phase == "bytes":
+                    # Real backpressure: the client is not far ahead of what the host has read.
+                    assert _RecordingInput.handed[-1][1] < host.records["F1"].received + 1.5 * MiB
+                assert fake.published == []
+                gate.opened.set()
+            assert await task is True and await second.process_once() is False
             await first.aclose()
             await second.aclose()
-            return first_result, claims, time.monotonic() - started
 
-    return bridge, fake, digest, renewals, asyncio.run(run())
-
-
-def test_slow_upload_keeps_its_claim_through_body_answer_and_completion(monkeypatch, tmp_path, host):
-    bridge, fake, digest, renewals, (first, claims, elapsed) = _two_workers(
-        monkeypatch, tmp_path, host, stale_renewal=0.5)
-    assert first is True and claims == []
+    asyncio.run(run())
     assert fake.slots == ["F1"] and fake.published == ["F1"] and len(fake.completion_requests) == 1
     record = host.records["F1"]
-    assert record.sha256 == digest and record.received == 6 * MiB and record.content_length == 6 * MiB
-    # Body alone took longer than one lease (2 s real); answer and completion each outlast it.
-    body_seconds = record.timeline[-1][0] - record.timeline[0][0]
-    assert body_seconds > 2.4 and elapsed > body_seconds + 2.5 + 2.5
-    # Real backpressure: the client never ran more than ~1.5 MiB ahead of what the host read.
-    assert _max_in_flight(_RecordingInput.handed, record.timeline) < 1.5 * MiB
-    assert len(renewals) >= int(elapsed / 0.5) - 2
+    assert record.sha256 == digest and record.received == record.content_length == 6 * MiB
     [part] = bridge.receipt("slow-1")["parts"]
     assert part["state"] == "delivered" and part["attempts"] == 1
     assert [attempt["outcome"] for attempt in part["upload_attempts"]] == ["delivered"]
@@ -284,9 +295,29 @@ def test_stale_writer_whose_claim_lapsed_never_begins_completion(monkeypatch, tm
     # Negative control: the first worker does not extend its lease. The second claims
     # the row once it lapses and uploads with its own slot; the first finishes sending,
     # finds its claim gone and ends without completing or writing.
-    bridge, fake, digest, _renewals, (first, claims, _elapsed) = _two_workers(
-        monkeypatch, tmp_path, host, stale_renewal=1e6)
-    assert first is True and len(claims) == 1 and claims[0] > 1.5
+    bridge, clock, digest = _slow_upload(monkeypatch, tmp_path)
+    gate = Gate()
+    host.plan("F1", body_gate=(1 * MiB, gate))
+    fake = FakeSlack(host)
+
+    async def run():
+        async with http_client(fake) as http:
+            slack = SlackClient("xoxb-test", "xapp-test", http_client=http)
+            first = OutboundWorker(bridge.store, slack, workspace_id="T1")
+            first.lease_renew_seconds = 1e6
+            second = OutboundWorker(BridgeStore(tmp_path / "state"), slack, workspace_id="T1")
+            task = asyncio.create_task(first.process_once())
+            await _until(gate.arrived.is_set, task)
+            clock.now += first.lease_seconds - 1
+            assert await second.process_once() is False
+            clock.now += 2
+            assert await second.process_once() is True
+            gate.opened.set()
+            assert await task is True
+            await first.aclose()
+            await second.aclose()
+
+    asyncio.run(run())
     assert fake.slots == ["F1", "F2"] and fake.published == ["F2"]
     assert [request["files"][0]["id"] for request in fake.completion_requests] == ["F2"]
     assert host.records["F1"].sha256 == host.records["F2"].sha256 == digest
@@ -490,47 +521,323 @@ class _PlaceScript:
         return self.answers.pop(0) if self.answers else ""
 
 
-def test_hold_spends_an_upload_only_once_a_slot_exists(tmp_path, host):
+def _host_adapter(states: list[str | None]) -> LoopbackPresenceHostAdapter:
+    """The real Host adapter. Each place check gets the next state, or times out on ``None``; then Active."""
+    def answer(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/identity":
+            return httpx.Response(200, json={"places_version": 1})
+        state = states.pop(0) if states else "active"
+        if state is None:
+            raise httpx.ReadTimeout("no answer in time", request=request)
+        return httpx.Response(200, json={"label": "Team room", "state": state})
+
+    return LoopbackPresenceHostAdapter(
+        binding_id="", host_service_url="http://127.0.0.1:8767", skill_token="test",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(answer)))
+
+
+@pytest.mark.parametrize("stage", ["before_bytes", "before_completion"])
+def test_place_checks_without_an_answer_never_use_up_an_upload(tmp_path, host, stage):
     bridge = _Bridge(tmp_path / "state")
     source, digest = _source(tmp_path, 64 * 1024)
-    bridge.upload(source, "held-1")
-    held = "Held: Slack is silent"
-    # Claim 1 holds before bytes, claim 2 before completion, claim 3 before anything.
-    place = _PlaceScript("", held, "", "", held, held)
+    bridge.upload(source, "waiting-1")
+    waits = 2 * runtime_module._MAX_UPLOAD_ATTEMPTS + 1
+    # A claim checks the place first, before the bytes and before completion. Once the bytes are
+    # accepted, only its first check is left.
+    states = ["active", None] * waits if stage == "before_bytes" else ["active", "active"] + [None] * waits
+    place = _host_adapter(states)
     fake = FakeSlack(host)
-    for expected in ((1, "held"), (2, "held"), (2, "held")):
+    for _ in range(waits):
         assert asyncio.run(_process(bridge.store, fake, host=place))
-        part = bridge.receipt("held-1")["parts"][0]
-        assert (part["attempts"], part["state"]) == expected
+        [part] = bridge.receipt("waiting-1")["parts"]
+        assert (part["state"], part["attempts"], part["error"]) == ("held", 0, PLACE_POLICY_UNREAD)
         _release_backoff(bridge.store)
-    assert asyncio.run(_process(bridge.store, fake, host=place))
-    [part] = bridge.receipt("held-1")["parts"]
-    assert (part["state"], part["attempts"]) == ("delivered", 3)
-    assert fake.slots == ["F1", "F2", "F3"] and fake.published == ["F3"] and host.records["F3"].sha256 == digest
-    assert "F1" not in host.records
-    first, second, third = part["upload_attempts"]
-    assert (first["phase"], first["bytes"], first["outcome"], first["failure"]["class"]) == (
-        "bytes", "not_sent", "held", "held")
-    assert (second["phase"], second["bytes"], second["completion"], second["outcome"]) == (
-        "completion", "accepted", "not_sent", "held")
-    assert third["outcome"] == "delivered"
+    assert states == [] and fake.completion_requests == []
+    assert _drain(bridge.store, fake, host=place) == 1
+
+    [sent] = host.records  # one byte upload in all
+    assert host.records[sent].sha256 == digest and fake.published == [sent]
+    assert [request["files"][0]["id"] for request in fake.completion_requests] == [sent]
+    assert fake.slots == ([f"F{n}" for n in range(1, waits + 2)] if stage == "before_bytes" else ["F1"])
+    [part] = bridge.receipt("waiting-1")["parts"]
+    assert (part["state"], part["attempts"]) == ("delivered", 1)
+    [attempt] = part["upload_attempts"]
+    assert (attempt["attempt"], attempt["file_id"], attempt["bytes"], attempt["outcome"]) == (
+        1, sent, "accepted", "delivered")
+    assert "failure" not in attempt and bridge.staged() == []
 
 
-def test_holds_after_a_slot_cannot_allocate_without_bound(tmp_path, host):
+def test_a_closed_place_holds_an_upload_at_every_check(tmp_path, host):
+    bridge = _Bridge(tmp_path / "state")
+    source, digest = _source(tmp_path, 64 * 1024)
+    bridge.upload(source, "closed-1")
+    held = "Held: Slack is silent"
+    # Claim 1 is held before the bytes, claim 2 before completion, claims 3 to 7 at their first check.
+    place = _PlaceScript("", held, "", "", held, *[held] * 5)
+    fake = FakeSlack(host)
+    for _ in range(7):
+        assert asyncio.run(_process(bridge.store, fake, host=place))
+        [part] = bridge.receipt("closed-1")["parts"]
+        assert (part["state"], part["attempts"], part["error"]) == ("held", 0, held)
+        _release_backoff(bridge.store)
+    # While the place stays closed nothing is shared and no further slot is taken.
+    assert place.answers == [] and fake.slots == ["F1", "F2"] and fake.completion_requests == []
+    [attempt] = part["upload_attempts"]
+    assert (attempt["file_id"], attempt["bytes"], attempt["completion"], attempt["outcome"]) == (
+        "F2", "accepted", "not_sent", "held")
+    assert attempt["failure"] == {"phase": "completion", "class": "held", "error": held}
+    [staged] = bridge.staged()
+    staged.unlink()  # Slack has the bytes: completing them needs no local copy.
+    assert _drain(bridge.store, fake, host=place) == 1
+    assert list(host.records) == fake.published == ["F2"] and host.records["F2"].sha256 == digest
+    [part] = bridge.receipt("closed-1")["parts"]
+    assert (part["state"], part["attempts"]) == ("delivered", 1)
+
+
+@pytest.mark.parametrize("case", ["answer_lost", "refused", "discarded"])
+def test_completion_after_a_hold_is_never_repeated(tmp_path, host, case):
+    bridge = _Bridge(tmp_path / "state")
+    source, digest = _source(tmp_path, 64 * 1024)
+    bridge.upload(source, "resumed-1")
+    fake = FakeSlack(host)
+    fake.complete_answers = [{
+        "answer_lost": fake.shared_then_lost(httpx.ReadTimeout),
+        "refused": httpx.Response(200, json={"ok": False, "error": "channel_not_found"}),
+        # Slack no longer has the bytes that waited: nothing was shared, so they are sent again.
+        "discarded": httpx.Response(200, json={"ok": False, "error": "file_not_found"}),
+    }[case]]
+    claims = _drain(bridge.store, fake, host=_PlaceScript("", "", PLACE_POLICY_UNREAD))
+    assert claims == (3 if case == "discarded" else 2)
+    _expire_leases(bridge.store)
+    assert _drain(bridge.store, fake) == 0
+
+    uploads = ["F1", "F2"] if case == "discarded" else ["F1"]
+    assert fake.slots == list(host.records) == uploads
+    assert [request["files"][0]["id"] for request in fake.completion_requests] == uploads
+    assert fake.published == {"answer_lost": ["F1"], "refused": [], "discarded": ["F2"]}[case]
+    [part] = bridge.receipt("resumed-1")["parts"]
+    first, last = part["upload_attempts"][0], part["upload_attempts"][-1]
+    assert (part["state"], part["attempts"], first["completion"], last["outcome"]) == {
+        "answer_lost": ("uncertain", 1, "unknown", "uncertain"),
+        "refused": ("failed", 1, "refused", "failed"),
+        "discarded": ("delivered", 2, "not_applied", "delivered"),
+    }[case]
+    if case == "discarded":
+        assert (first["outcome"], first["failure"]["class"]) == ("retry", "upload_missing")
+        assert host.records["F2"].sha256 == digest
+    assert bridge.staged() == []
+
+
+class _SilentHost:
+    """Active until check number ``check``, which gets no answer until ``answer`` is set."""
+
+    def __init__(self, check: int) -> None:
+        self.left, self.waiting, self.answer = check, asyncio.Event(), asyncio.Event()
+
+    async def place_hold(self, account, conversation):
+        self.left -= 1
+        if not self.left:
+            self.waiting.set()
+            await self.answer.wait()
+        return ""
+
+
+def test_two_claims_of_one_held_upload_complete_it_once(tmp_path, host):
     bridge = _Bridge(tmp_path / "state")
     source, _digest = _source(tmp_path, 64 * 1024)
-    bridge.upload(source, "held-2")
-    held = "Held: Slack is paused"
-    place = _PlaceScript("", held, "", held, "", held)
+    bridge.upload(source, "claimed-twice-1")
     fake = FakeSlack(host)
-    for _ in range(4):
-        assert asyncio.run(_process(bridge.store, fake, host=place))
+    assert asyncio.run(_process(bridge.store, fake, host=_PlaceScript("", "", PLACE_POLICY_UNREAD)))
+    _release_backoff(bridge.store)
+
+    async def race():
+        async with http_client(fake) as http:
+            slack, slow = SlackClient("xoxb-test", "xapp-test", http_client=http), _SilentHost(1)
+            first = OutboundWorker(bridge.store, slack, slow, workspace_id="T1")
+            second = OutboundWorker(bridge.store, slack, _PlaceScript(), workspace_id="T1")
+            stalled = asyncio.create_task(first.process_once())
+            await asyncio.wait_for(slow.waiting.wait(), timeout=20)
+            _expire_leases(bridge.store)
+            assert await second.process_once()  # continues the same upload and shares it
+            slow.answer.set()
+            await stalled
+            await first.aclose()
+            await second.aclose()
+
+    asyncio.run(race())
+    assert fake.slots == fake.published == ["F1"] and len(fake.completion_requests) == 1
+    [part] = bridge.receipt("claimed-twice-1")["parts"]
+    assert (part["state"], part["upload_attempts"][0]["outcome"]) == ("delivered", "delivered")
+
+
+@pytest.mark.parametrize("check", [1, 2, 3], ids=["before_slot", "before_bytes", "before_completion"])
+def test_a_stop_during_a_place_check_spends_no_upload(tmp_path, host, check):
+    bridge = _Bridge(tmp_path / "state")
+    source, digest = _source(tmp_path, 64 * 1024)
+    bridge.upload(source, "stopped-1")
+    fake = FakeSlack(host)
+
+    async def stop_at(check):
+        async with http_client(fake) as http:
+            silent = _SilentHost(check)
+            worker = OutboundWorker(bridge.store, SlackClient("xoxb-test", "xapp-test", http_client=http), silent,
+                                    workspace_id="T1")
+            task = asyncio.create_task(worker.process_once())
+            await asyncio.wait_for(silent.waiting.wait(), timeout=20)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await worker.aclose()
+
+    for stop in range(runtime_module._MAX_UPLOAD_ATTEMPTS + 1):
+        asyncio.run(stop_at(1 if check == 3 and stop else check))  # accepted bytes leave only the first check
+        [part] = bridge.receipt("stopped-1")["parts"]
+        assert (part["state"], part["attempts"], part["error"]) == ("held", 0, PLACE_POLICY_UNREAD)
         _release_backoff(bridge.store)
-    [part] = bridge.receipt("held-2")["parts"]
-    assert (part["state"], part["error"]) == ("failed", "upload_attempts_exhausted")
-    assert fake.slots == ["F1", "F2", "F3"] and fake.completion_requests == []
-    assert [attempt["outcome"] for attempt in part["upload_attempts"]] == ["held", "held", "held"]
+    assert fake.completion_requests == []
+    assert _drain(bridge.store, fake) == 1
+    [sent] = host.records
+    assert fake.published == [sent] and len(fake.completion_requests) == 1 and host.records[sent].sha256 == digest
+    [part] = bridge.receipt("stopped-1")["parts"]
+    assert (part["state"], part["attempts"], len(part["upload_attempts"])) == ("delivered", 1, 1)
+
+
+@pytest.mark.parametrize("bytes_outcome", ["accepted", "not_sent"])
+def test_uploads_held_by_1_13_1_continue(tmp_path, host, bytes_outcome):
+    # 1.13.1 counted every hold after a slot as an upload, so its next claim gave this file up.
+    bridge = _Bridge(tmp_path / "state")
+    source, digest = _source(tmp_path, 64 * 1024)
+    bridge.upload(source, "held-1131")
+    accepted = bytes_outcome == "accepted"
+    old = [_held_entry(number, accepted=accepted) for number in (1, 2, 3)]
+    _left_by_1_13_1(bridge, 3, old)
+    fake = FakeSlack(host, prefix="G")
+    assert _drain(bridge.store, fake) == 1
+    assert len(fake.completion_requests) == 1
+    if accepted:
+        assert fake.published == ["F3"] and fake.slots == [] and host.records == {}
+    else:
+        assert fake.published == fake.slots == ["G1"] and host.records["G1"].sha256 == digest
+    [part] = bridge.receipt("held-1131")["parts"]
+    *earlier, last = part["upload_attempts"]
+    assert part["state"] == "delivered" and earlier == old[:2]
+    assert (last["attempt"], last["file_id"], last["outcome"]) == (3, fake.published[0], "delivered")
     assert bridge.staged() == []
+
+
+@pytest.mark.parametrize("held", ["before_bytes", "before_completion"])
+@pytest.mark.parametrize("refusals", [1, 2, 3])
+def test_a_row_held_twice_by_1_13_1_keeps_its_whole_provider_budget(tmp_path, host, held, refusals):
+    # Two holds left attempts=2 with no provider refusal yet: all three real tries are still due.
+    bridge = _Bridge(tmp_path / "state")
+    source, digest = _source(tmp_path, 64 * 1024)
+    bridge.upload(source, "held-twice")
+    accepted = held == "before_completion"
+    _left_by_1_13_1(bridge, 2, [_held_entry(number, accepted=accepted) for number in (1, 2)])
+    fake = FakeSlack(host, prefix="G")
+    limited = httpx.Response(429, headers={"Retry-After": "1"}, json={"ok": False, "error": "ratelimited"})
+    if accepted:  # 429 is Slack's word that it did not apply this completion.
+        fake.complete_answers = [limited] * refusals
+    else:
+        for number in range(1, refusals + 1):
+            host.plan(f"G{number}", status=503, body="busy")
+    assert asyncio.run(_process(bridge.store, fake))
+    [part] = bridge.receipt("held-twice")["parts"]
+    assert (part["state"], part["attempts"], len(bridge.staged())) == ("pending", 1, 1)
+    _release_backoff(bridge.store)
+    _drain(bridge.store, fake)
+
+    [part] = bridge.receipt("held-twice")["parts"]
+    spent = fake.completion_requests if accepted else fake.slots
+    if refusals == 3:
+        assert (part["state"], part["attempts"], len(spent)) == ("failed", 3, 3) and fake.published == []
+    else:
+        assert (part["state"], part["attempts"], len(spent)) == ("delivered", refusals + 1, refusals + 1)
+        assert len(fake.published) == 1 and host.records[fake.published[0]].sha256 == digest
+    numbers = [attempt["attempt"] for attempt in part["upload_attempts"]]
+    assert numbers == list(range(1, len(numbers) + 1)) and part["upload_attempts"][0]["outcome"] == "held"
+    if accepted:  # the waiting ticket was completed once; every later try had its own
+        ids = [request["files"][0]["id"] for request in fake.completion_requests]
+        assert ids[0] == "F2" and len(set(ids)) == len(ids)
+    assert bridge.staged() == []
+
+
+@pytest.mark.parametrize("attempts,entries,left", [
+    (2, ["retry", "held"], 2),  # one real refusal, one hold
+    (3, ["cancelled", "retry", "held"], 1),
+    (2, ["held"], 2),  # a claim that left no facts is not known to be a hold
+    (3, ["unknown_stage", "held"], 1),
+], ids=["refusal", "refusal_and_cancel", "claim_without_facts", "crash_and_claim_without_facts"])
+def test_only_holds_are_given_back_to_a_1_13_1_row(tmp_path, host, attempts, entries, left):
+    bridge = _Bridge(tmp_path / "state")
+    source, _digest = _source(tmp_path, 64 * 1024)
+    bridge.upload(source, "mixed-1")
+    old = []
+    for number, outcome in enumerate(entries, start=1):
+        entry = _held_entry(number, accepted=False)
+        if outcome == "unknown_stage":
+            entry = {**entry, "bytes": "sending"}
+            del entry["outcome"], entry["failure"]
+        elif outcome != "held":
+            entry["outcome"] = outcome
+        old.append(entry)
+    _left_by_1_13_1(bridge, attempts, old)
+    fake = FakeSlack(host, prefix="G")
+    for number in range(1, 5):
+        host.plan(f"G{number}", status=503, body="busy")
+    assert _drain(bridge.store, fake) == left == len(fake.slots)
+    [part] = bridge.receipt("mixed-1")["parts"]
+    assert part["error"] == "upload_attempts_exhausted: upload_bytes_http_503"
+    assert part["upload_attempts"][:len(old) - 1] == old[:-1]
+
+
+def test_finished_1_13_1_rows_are_not_reopened(tmp_path, host):
+    for state, error in (("failed", "upload_attempts_exhausted"), ("uncertain", "send_result_unrecorded"),
+                         ("delivered", "")):
+        bridge = _Bridge(tmp_path / state)
+        source, _digest = _source(tmp_path, 1024)
+        bridge.upload(source, state)
+        old = [_held_entry(number, accepted=True) for number in (1, 2, 3)]
+        _left_by_1_13_1(bridge, 3, old, state=state, error=error)
+        fake = FakeSlack(host)
+        assert _drain(bridge.store, fake) == 0 and fake.slot_requests == 0 and fake.completion_requests == []
+        [part] = bridge.receipt(state)["parts"]
+        assert (part["state"], part["attempts"], part["error"], part["upload_attempts"]) == (state, 3, error, old)
+
+
+@pytest.mark.parametrize("completion", ["started", "unknown"])
+def test_a_ticket_whose_completion_may_have_begun_is_never_used_again(tmp_path, host, completion):
+    # No path queues such a row. If one appears, neither its ticket nor a new one is safe to complete.
+    bridge = _Bridge(tmp_path / "state")
+    source, _digest = _source(tmp_path, 1024)
+    bridge.upload(source, "begun-1")
+    _left_by_1_13_1(bridge, 1, [{**_held_entry(1, accepted=True), "completion": completion}])
+    fake = FakeSlack(host)
+    assert _drain(bridge.store, fake) == 1
+    assert fake.slot_requests == 0 and fake.completion_requests == []
+    [part] = bridge.receipt("begun-1")["parts"]
+    assert (part["state"], part["error"]) == ("uncertain", "completion_outcome_unknown")
+
+
+def test_repeated_holds_after_a_slot_ask_for_slots_less_and_less_often(tmp_path, host):
+    # An upload URL is not kept, so each hold before the bytes leaves one slot unused.
+    bridge = _Bridge(tmp_path / "state")
+    source, digest = _source(tmp_path, 64 * 1024)
+    bridge.upload(source, "flapping-1")
+    fake, waits = FakeSlack(host), []
+    place = _PlaceScript(*["", PLACE_POLICY_UNREAD] * 7)
+    for _ in range(7):
+        assert asyncio.run(_process(bridge.store, fake, host=place))
+        row = _row(bridge.store)
+        waits.append(round(row["available_at"] - row["updated_at"]))
+        _no_upload_url(json.dumps(row), host)
+        _release_backoff(bridge.store)
+    assert waits == [5, 10, 20, 40, 60, 60, 60] and len(fake.slots) == 7 and host.records == {}
+    assert bridge.receipt("flapping-1")["parts"][0]["upload_attempts"][0]["unused_slots"] == 7
+    assert _drain(bridge.store, fake, host=place) == 1
+    assert fake.published == ["F8"] and host.records["F8"].sha256 == digest
+    [part] = bridge.receipt("flapping-1")["parts"]
+    assert (part["state"], part["attempts"], len(part["upload_attempts"])) == ("delivered", 1, 1)
 
 
 def test_failed_facts_checkpoint_stops_before_any_byte(tmp_path, host, monkeypatch):
@@ -592,14 +899,14 @@ def test_replaced_claim_stops_its_transfer_at_the_next_renewal(tmp_path, host):
     async def run():
         async with http_client(fake) as http:
             slack = SlackClient("xoxb-test", "xapp-test", http_client=http)
-            first = OutboundWorker(bridge.store, slack)
+            first = OutboundWorker(bridge.store, slack, workspace_id="T1")
             first.lease_renew_seconds = 0.2
             task = asyncio.create_task(first.process_once())
             while "F1" not in host.records or host.records["F1"].received < 256 * 1024:
                 await asyncio.sleep(0.02)
             with sqlite3.connect(bridge.store.path) as db:
                 db.execute("UPDATE outbox SET lease_until=0")
-            second = OutboundWorker(BridgeStore(tmp_path / "state"), slack)
+            second = OutboundWorker(BridgeStore(tmp_path / "state"), slack, workspace_id="T1")
             claimed = asyncio.create_task(second.process_once())
             assert await task is True
             assert await claimed is True
@@ -649,7 +956,8 @@ def test_cancel_while_sending_keeps_the_staged_copy_for_a_fresh_upload(tmp_path,
 
     async def run():
         async with http_client(fake) as http:
-            worker = OutboundWorker(bridge.store, SlackClient("xoxb-test", "xapp-test", http_client=http))
+            worker = OutboundWorker(bridge.store, SlackClient("xoxb-test", "xapp-test", http_client=http),
+                                    workspace_id="T1")
             task = asyncio.create_task(worker.process_once())
             while "F1" not in host.records or host.records["F1"].received < 512 * 1024:
                 await asyncio.sleep(0.02)
@@ -708,7 +1016,8 @@ else:
 
 async def run():
     async with http_client(fake) as http:
-        await OutboundWorker(store, SlackClient("xoxb-test", "xapp-test", http_client=http)).process_once()
+        await OutboundWorker(store, SlackClient("xoxb-test", "xapp-test", http_client=http),
+                             workspace_id="T1").process_once()
 asyncio.run(run())
 print("NO_CRASH", flush=True)
 """
@@ -753,6 +1062,7 @@ def test_process_crash_then_reopen_recovers_without_a_second_share(tmp_path, hos
 
 def test_old_rows_keep_their_outcomes(tmp_path, host):
     store = BridgeStore(tmp_path)
+    store.set_runtime(workspace_id="T1")
     staged = tmp_path / "outbound" / "files"
     staged.mkdir(parents=True)
     for request_id in ("old-uncertain", "old-marked", "old-pending", "old-spent"):
@@ -767,7 +1077,9 @@ def test_old_rows_keep_their_outcomes(tmp_path, host):
                       WHERE request_id='old-marked'""")
         db.execute("UPDATE outbox SET attempts=1,last_error='ratelimited' WHERE request_id='old-pending'")
         db.execute("UPDATE outbox SET attempts=3,last_error='missing_upload_url' WHERE request_id='old-spent'")
-        db.execute("ALTER TABLE outbox DROP COLUMN upload_attempts_json")
+        db.execute("UPDATE outbox SET provider_account_id=''")
+        for column in ("upload_attempts_json", "place_binding_json", "provider_bot_user_id"):
+            db.execute(f"ALTER TABLE outbox DROP COLUMN {column}")
     store.close()
     reopened = BridgeStore(tmp_path)
     fake = FakeSlack(host)

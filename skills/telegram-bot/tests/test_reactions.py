@@ -596,6 +596,8 @@ def test_react_declares_a_gesture_and_the_mixed_operation_stays_a_write(tmp_path
     assert {key: tools["telegram_react"][key] for key in ("effect", "target", "conversation", "thread", "message")} == {
         "effect": "gesture", "target": ["account_id", "chat_id"], "conversation": "chat_id", "thread": "topic_id", "message": "message_id"}
     assert tools["telegram_operation"]["effect"] == "write" and "message" not in tools["telegram_operation"]
+    # A deletion names its message, so the Host's Safety check reads what goes, not a number; it stays no gesture.
+    assert (tools["telegram_moderate"]["effect"], tools["telegram_moderate"]["message"]) == ("write", "message_id")
     skill = Path(__file__).resolve().parents[1]
     spec = importlib.util.spec_from_file_location("telegram_react_registered", skill / "plugin.py",
                                                   submodule_search_locations=[str(skill)])

@@ -70,7 +70,7 @@ def _shared():
 def _enqueue(store: BridgeStore, tmp_path, request_id: str):
     artifact = tmp_path / f"{request_id}.txt"
     artifact.write_bytes(b"bytes")
-    store.enqueue_mutation(request_id=request_id, operation="upload_file", payload={
+    store.enqueue_mutation(request_id=request_id, operation="upload_file", account_id="T1", payload={
         "path": str(artifact), "filename": "report.txt", "channel": "C1", "thread_ts": "1.0"})
     return artifact
 
@@ -85,7 +85,7 @@ async def _drain(store: BridgeStore, provider: _Slack, rounds: int = 3, observat
     async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
         slack = SlackClient("xoxb-test", "xapp-test", http_client=http)
         for _ in range(rounds):
-            worker = OutboundWorker(store, slack)  # fresh worker, as after restart
+            worker = OutboundWorker(store, slack, workspace_id="T1")  # fresh worker, as after restart
             await worker.process_once()
             await worker.aclose()
             if observations is not None:
@@ -141,10 +141,12 @@ def test_completion_that_never_left_the_worker_retries_the_whole_upload(tmp_path
 def test_explicit_completion_answers_keep_their_outcomes(tmp_path):
     rejected = httpx.Response(200, json={"ok": False, "error": "channel_not_found"})
     limited = httpx.Response(429, headers={"Retry-After": "1"}, json={"ok": False, "error": "ratelimited"})
+    discarded = httpx.Response(200, json={"ok": False, "error": "file_not_found"})
     cases = {
         "upload-shared": ([_shared()], "delivered", 1, False),
         "upload-rejected": ([rejected], "failed", 1, False),
         "upload-limited": ([limited, _shared()], "delivered", 2, False),
+        "upload-discarded": ([discarded, _shared()], "delivered", 2, False),
         "upload-unavailable": ([httpx.Response(503)], "uncertain", 1, True),
     }
     for request_id, (answers, state, uploads, uncertain) in cases.items():
@@ -172,6 +174,8 @@ def test_explicit_completion_answers_keep_their_outcomes(tmp_path):
             first = observations[0]
             assert first["state"] == "pending" and first["send_started"] == 0
             assert first["available_at"] - first["updated_at"] == pytest.approx(1.0, abs=0.5)
+        if request_id == "upload-discarded":
+            assert attempts[0]["completion"] == "not_applied" and attempts[0]["failure"]["class"] == "upload_missing"
         assert not artifact.exists()
 
 
@@ -194,8 +198,10 @@ def _missing_scope(status: int = 200) -> httpx.Response:
 
 def _registered_upload(root, tool_json):
     """Queue through the registered ``slack_file_upload``; return the store and a ``slack_receipt`` reader."""
-    api = _Api(root)
-    _load_plugin().register(api)
+    api, plugin = _Api(root), _load_plugin()
+    plugin.bind_place = lambda *address: None  # a Host without place bindings
+    plugin.register(api)
+    BridgeStore(root).set_runtime(workspace_id="T1")
     source = root / "report.txt"
     source.write_bytes(b"bytes")
     queued = tool_json(api.tools["slack_file_upload"][0](

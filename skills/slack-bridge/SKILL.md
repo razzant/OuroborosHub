@@ -1,7 +1,7 @@
 ---
 name: slack-bridge
 description: Slack presence transport with durable delivery, directory discovery, provider updates, file transfer, message actions, and provider context.
-version: 1.13.1
+version: 1.13.2
 type: extension
 entry: plugin.py
 plugin_api: "2.0"
@@ -254,7 +254,12 @@ keeps the item held with its original identity and bytes; Active allows it to
 resume. An unavailable policy lookup also holds until Ouroboros answers. When
 Ouroboros refuses the skill itself (its grant, enablement, review or token), the
 hold lasts until its access is fixed in Skills. Holds do not consume the
-transport retry budget.
+transport retry budget, and neither does stopping the bridge during the lookup.
+A file upload repeats the lookup before its bytes and before completion, under
+the same rule, and names its thread each time: a Silent or Paused thread holds
+the file even where its channel is Active. A queued file also keeps the account
+it was queued under and what Ouroboros then said about its place; see
+[where a waiting file may go](#where-a-waiting-file-may-go).
 
 ## Slack app setup
 
@@ -322,25 +327,107 @@ an `OK - N` answer naming another length is refused before completion.
 Until completion starts nothing has been shared. A failure that may change on
 retry (a lost or malformed answer, a transport error, HTTP 408, 429 or 5xx,
 `internal_error`, a length mismatch) is retried automatically with a new slot,
-after any `Retry-After`. One request makes at most three physical uploads. A
-claim that stopped before any request counts as one, and so does a Place hold
-after a slot was allocated; a hold before the slot does not. An explicit
+after any `Retry-After`. One request makes at most three physical uploads, and a
+claim that ended without a record of why, as after a crash, counts as one even
+before any request. An explicit
 refusal (for example `invalid_auth`, HTTP 413 or a redirect) is final, as is a
-staged copy that cannot be read. Immediately before completion, after a last
-Place check, the outbox marks the send. From then on an unknown outcome (answer
-lost, HTTP 408/5xx, malformed, `internal_error` or `fatal_error`, cancellation,
-a crash) stays `uncertain` and is never repeated. Only 429 or a request that
-never left (connection failure) shows that completion did not apply; those
-retry with a new slot. An old slot is never resumed: its URL is not posted to
-again and its unknown bytes are never completed.
+staged copy that cannot be read.
+
+The place is checked before the slot, before the bytes and before completion,
+and a hold never counts as an upload. When the place is closed, Ouroboros does
+not answer in time or the bridge is stopped during a check, the upload returns
+to the queue. The next claim continues it: with a new slot if no byte had left,
+or with completion of the same `file_id` if Slack had accepted the bytes and
+the receipt shows that completion never began. The slot's upload URL is dropped
+at a hold, so each hold between the slot and the bytes leaves one slot unused;
+Slack discards it. The bridge then waits 5, 10, 20, 40 and from there on 60
+seconds before the next claim, and counts those slots in `unused_slots`. Any
+other hold asks again after 5 seconds and allocates nothing.
+
+For a member ID the bridge opens the direct conversation first, checks that
+conversation's place, and uploads and completes the file there.
+
+### Where a waiting file may go
+
+A file can wait through a new Slack sign-in or a reconnected place, so
+`slack_file_upload` fixes the account and address at the call. It reads the
+sign-in once and asks the Host about the exact conversation and thread. It
+keeps the first confirmed place with the file. Completion uses the address
+the last check asked about.
+
+**The account** is the workspace and bot signed in at the call. A worker signed
+in as another one holds the file; it goes out once the bridge is signed in as
+the first one again. Before the first sign-in the tool queues nothing.
+
+**The place** comes from the Host, when its `/identity` reports
+`presence_place_binding_version: 1`:
+
+- *A place covers the destination.* Every later check is about that connection
+  only. A place that was disconnected, connected again or changed to exclude the
+  destination holds the file, also when Slack already has its bytes.
+- *Confirmed unbound*: a binding with an empty `place_id`, the Host's answer for
+  a workspace without places. The file waits for an Active place covering the
+  same address. If one is added while it waits, the file follows its current
+  state.
+- *Host temporarily unreachable*: the worker asks again about the same queued
+  address before contacting Slack. It keeps the first binding it confirms, and
+  only proceeds when the Host allows the write. Waiting uses no upload attempts.
+- *Unresolved*: the Host says it cannot attribute the destination (a `null`
+  binding), or its first answer cannot be read. The file is held with its bytes;
+  the receipt explains what is needed to send it again.
+
+If the Host did not answer, the place of the turn that called the tool still
+counts for a file to that turn's own conversation and thread. The file then
+waits, and goes when the Host names the same place and it was not connected
+again since the turn began.
+
+For a member ID the question is about the direct conversation Slack last named
+for that person. Before the bridge knows one, it can only ask about the
+workspace. A first file to a person who has a narrower place of their own is
+then held, and the next one goes.
+
+A Host without this version is asked for the place's current state, as before.
+It cannot clear a file that already carries a binding.
+
+For an unresolved file the tool returns `state: "held"` and the `reason`, and
+`slack_receipt` shows the reason of every held file. A file held for its account
+or its place connection keeps its row and bytes, is looked at again once a
+minute and does not hold back later messages in its lane. Where the reason says
+to send it again, use a new `request_id`. The held row never moves to another
+connection, repeating its `request_id` returns the same held file, and it stays
+listed.
+
+Files queued before 1.13.2 carry none of this. On upgrade the bridge fills in
+the workspace only from its own records: the sign-in in effect when the file was
+queued, or the Slack event its author was answering. Without either the file is
+held and has to be sent again. The bot is not compared, and the place is asked
+about by its current state, because no record says which connection the file was
+queued for. Holds that 1.13.1 counted as uploads are given back once; attempts
+that ended any other way, or left no record, stay counted. Finished rows are not
+changed.
+
+### Completion and receipts
+
+Immediately before completion, after a last Place check, the outbox marks the
+send. From then on an unknown outcome (answer lost, HTTP 408/5xx, malformed,
+`internal_error` or `fatal_error`, cancellation, a crash) stays `uncertain` and
+is never repeated. An upload whose completion started is retried, with a new
+slot, only after 429, a request that never left (connection failure) or
+Slack's own answer `file_not_found`, which show that completion did not apply.
+Slack documents `file_not_found` as "Could not find the file from the upload
+ticket"; it may have discarded one that waited. Only that ticket is dropped: the
+retry keeps the request, its account and its place binding. An old slot's
+URL is never posted to again, no ticket is completed after an unknown outcome,
+and bytes whose outcome is unknown are never completed.
 
 While an upload runs, its claim's 120-second lease is extended every 30
 seconds, through the body, a slow answer and completion, and the extension ends
 with the upload. A worker whose claim expired or was replaced before the
-completion marker stops there, without completing, writing to the row or
-removing the staged copy. A claim lost after the marker (a process stalled past
-its lease) does not interrupt the started completion: lease recovery settles
-the row `uncertain`, and the worker only logs its late result.
+completion marker stops there, without completing or removing the staged copy,
+and never changes a row another claim has taken. A claim lost after the marker
+(a process stalled past its lease) does not interrupt the started completion:
+lease recovery settles the row `uncertain`, and the worker only logs its late
+result.
 
 `slack_receipt` lists each physical upload in `upload_attempts`: the attempt
 number, the provider `file_id` once Slack returned one, the last phase entered,
@@ -351,7 +438,10 @@ received), `acknowledged_length`, the byte outcome (`not_sent`, `sending`,
 attempt's outcome and a failure class with its provider error code. They are
 observations, recorded before each next phase but not atomically with provider
 answers: a delivered receipt can follow an attempt whose bytes are unknown, and
-an attempt cut short by a crash shows its last recorded phase. When Slack
+an attempt cut short by a crash shows its last recorded phase. An upload keeps
+one entry through its holds: its outcome is `held` while it waits, and the claim
+that continues it updates that entry. `unused_slots` is present once a hold left
+a slot unused. When Slack
 answers slot allocation or completion with `missing_scope`, that attempt's
 `failure` also keeps the `needed` and `provided` scope lists Slack sent, under
 the read tools' names, and a short `hint`. A list that is absent, or holds
@@ -777,7 +867,9 @@ References: [conversations.list](https://docs.slack.dev/reference/methods/conver
   items no longer block later messages in the same lane.
 - Outgoing writes keep queue order within one lane. For sends and most mutations,
   a lane is one thread, or a conversation's top level. For reaction writes, it is
-  the reacted message. A held or in-flight item holds back only its own lane.
+  the reacted message. A held or in-flight item holds back only its own lane; a
+  file whose [account or place connection](#where-a-waiting-file-may-go) changed
+  or was never confirmed does not hold back even that one.
   A lane is named by the target as queued: a send to a user ID finds its DM
   channel only when it is sent, so it is not ordered against writes that name
   that DM's channel ID.

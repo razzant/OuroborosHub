@@ -1,4 +1,4 @@
-"""0.6.3 repairs: expected due shapes, HTTP(S) scheme case, packed agent pages and the card draft slot."""
+"""0.6.3 repairs: expected due shapes, HTTP(S) scheme case, whole fields for agents and the card draft slot."""
 import json
 import threading
 import time
@@ -117,36 +117,12 @@ class ReferenceSchemeTests(SkillCase):
         self.assertEqual(self.store_bytes(), before)
 
 
-class PackedAgentPageTests(SkillCase):
+class WholeFieldTests(SkillCase):
     def setUp(self):
         super().setUp()
         self.ok("group", action="create", name="Work")
-        self.limit = self.module.MAX_TOOL_RESULT_BYTES
 
-    def pages(self, eid, field):
-        offset, pages = 0, []
-        while True:
-            raw = self.api.tools["entry"]["handler"](None, entry_id=eid, field=field, offset=offset)
-            self.assertLessEqual(len(raw.encode("utf-8")), self.limit)
-            page = json.loads(raw)
-            self.assertTrue(page["ok"], page)
-            self.assertEqual(page["offset"], offset)
-            self.assertGreater(page["next_offset"], offset)
-            self.assertEqual(page["next_offset"], offset + len(page["value"]))
-            pages.append(page)
-            offset = page["next_offset"]
-            if offset == page["total"]:
-                return pages
-
-    def test_ordinary_tags_and_references_arrive_in_one_call(self):
-        tags = [f"tag {i}" for i in range(20)]
-        refs = [{"label": f"Thread {i}", "target": f"https://example.org/t/{i}"} for i in range(100)]
-        eid = self.ok("add", group="Work", request_id="packed", items=[{
-            "text": "packed", "details": {"tags": tags, "references": refs}}])["added"][0]["id"]
-        self.assertEqual([page["value"] for page in self.pages(eid, "tags")], [tags])
-        self.assertEqual([page["value"] for page in self.pages(eid, "references")], [refs])
-
-    def test_worst_case_escapes_and_wide_characters_split_exactly(self):
+    def test_worst_case_escapes_and_wide_characters_arrive_in_one_answer(self):
         # Control characters in labels escape to six bytes; four-byte characters fill the targets.
         refs = [{"label": "\x01" * 60 + "😀" * 60,
                  "target": "https://example.org/" + "😀" * (1000 - len("https://example.org/"))}
@@ -155,18 +131,13 @@ class PackedAgentPageTests(SkillCase):
         eid = self.ok("add", group="Work", request_id="worst", items=[{
             "text": "worst", "details": {"tags": tags, "references": refs}}])["added"][0]["id"]
         for field, wanted in (("references", refs), ("tags", tags)):
-            pages = self.pages(eid, field)
-            assembled = [item for page in pages for item in page["value"]]
-            self.assertEqual(assembled, wanted)
-            if field == "references":
-                self.assertGreater(len(pages), 1)
-                self.assertLess(len(pages), 80)
+            self.assertEqual(self.answer("entry", entry_id=eid, field=field)["value"], wanted)
 
-    def test_overview_reports_every_paged_length(self):
+    def test_overview_reports_every_length(self):
         eid = self.ok("add", group="Work", request_id="lengths", items=[{
             "text": "abc", "due": "Fri", "description": "dddd", "details": {
                 "note": "nnnnn", "next_step": "ss", "capture_key": "k:1", "tags": ["a"]}}])["added"][0]["id"]
-        overview = self.ok("entry", entry_id=eid)
+        overview = self.ok("entry", entry_id=eid, field="overview")
         self.assertEqual({key: overview[key] for key in (
             "text_length", "due_length", "description_length", "note_length", "next_step_length",
             "capture_key_length", "group_path_length", "tag_count", "reference_count")}, {
