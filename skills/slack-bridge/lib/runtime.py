@@ -1215,9 +1215,6 @@ class BridgeRuntime:
         await _discover_reporting(self.host, self.store)
         inbound_state = "active" if self.host.available else "missing_binding_id"
         self.store.set_runtime(host_adapter_state=inbound_state)
-        released = self.store.release_inbox_leases()
-        if released:
-            log.info("Slack inbox: %s events the previous bridge was handling are queued again", released)
         self._tasks = [asyncio.create_task(self.socket.run(), name="slack-socket-mode")]
         for index in range(self.outbound_workers):
             worker = OutboundWorker(self.store, self.slack, self.host, workspace_id=self.workspace_id,

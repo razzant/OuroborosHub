@@ -847,11 +847,12 @@ References: [conversations.list](https://docs.slack.dev/reference/methods/conver
 - Socket envelopes are acknowledged only after their durable SQLite transaction
   commits.
 - Slack retry envelopes and duplicate event IDs are deduplicated.
-- A starting companion returns the inbox leases of the previous one to the queue,
-  so a message in hand when the bridge stopped continues at once, in order and as
-  the same event. While it runs, expired inbox leases and outbound leases that
-  never began a provider write are reclaimed. An outbound write whose receipt was
-  not durably recorded becomes `uncertain`, with no automatic resend.
+- An inbox lease names the process that works on the event. A starting companion
+  returns the leases of processes that no longer run to the queue, so a message in
+  hand when the bridge stopped continues at once, in order and as the same event.
+  A process that still runs keeps its leases. Expired inbox leases and outbound
+  leases that never began a provider write are reclaimed. An outbound write whose
+  receipt was not durably recorded becomes `uncertain`, with no automatic resend.
 - Admission is ordered per conversation while independent conversations run
   concurrently. A conversation is a thread, a top-level channel message's own
   thread, or the whole flow of a direct or group chat. Deferred and continuing

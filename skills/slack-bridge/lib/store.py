@@ -897,7 +897,7 @@ class BridgeStore:
         single-worker behavior: new input by capture time, admitted work by due time.
         """
         now = time.time()
-        token = uuid.uuid4().hex
+        token = f"{os.getpid()}:{uuid.uuid4().hex}"  # whose claim it is, for ``begin_companion``
         scope, order = {
             None: ("", "CASE WHEN q.host_reference = '' THEN q.created_at ELSE q.available_at END, q.id"),
             False: ("AND q.host_reference = ''", "q.id"),
@@ -1107,21 +1107,6 @@ class BridgeStore:
         self._leased_update(
             "inbox", row_id, lease_token, "lease_until=?", (time.time() + lease_seconds,)
         )
-
-    def release_inbox_leases(self) -> int:
-        """Return every inbox claim to its queue; the count returned.
-
-        Only for a starting companion, before its own workers: the Host starts one after it has seen
-        the previous one exit, so a claim found then has no worker left. Waiting for it to expire
-        would hold its conversation for the rest of that worker's budget. Everything else of the row
-        stays, and the next claim counts another attempt. The outbox is left alone: a write in flight
-        may already be in Slack, and ``claim_outbox`` settles it.
-        """
-        with self._connect() as db:
-            return db.execute(
-                "UPDATE inbox SET state='pending', lease_token='', lease_until=0, updated_at=? WHERE state='leased'",
-                (time.time(),),
-            ).rowcount
 
     def complete_inbox(self, row_id: int, lease_token: str) -> None:
         self._terminal_update("inbox", row_id, lease_token, "delivered", "")
@@ -1665,6 +1650,27 @@ class BridgeStore:
                     (str(key), json.dumps(value, ensure_ascii=False), now),
                 )
             db.commit()
+
+    def begin_companion(self, pid: int, *, pid_alive: Callable[[Any], bool | None] | None = None) -> int:
+        """A starting companion's first write, before its workers: inbox claims whose process is dead go back to the
+        queue, then this PID is recorded. Returns how many claims went back.
+
+        Nobody works on such a row any more, and waiting out its budget would hold the conversation for up to 35
+        minutes. A claim names its process; one made before 1.13.3 does not, and is judged by the PID its companion
+        recorded (cleared by one that finished). The claim of a process that still runs, or that the OS did not answer
+        for, stays until it expires: a crash of the app can leave the old companion working beside this one. A dead
+        process's claim stays too when another process has since got its PID. A returned row changes nothing but its
+        claim. The outbox is left alone: a write in flight may already be in Slack, and ``claim_outbox`` settles it.
+        """
+        recorded, returned = self.runtime_value("companion_pid"), 0
+        with self._connect() as db:
+            for (token,) in db.execute("SELECT lease_token FROM inbox WHERE state='leased'").fetchall():
+                owner = int(token.split(":")[0]) if ":" in token else recorded
+                if owner in (None, pid) or (pid_alive or _pid_is_alive)(owner) is False:
+                    returned += db.execute("UPDATE inbox SET state='pending', lease_token='', lease_until=0 "
+                                           "WHERE state='leased' AND lease_token=?", (token,)).rowcount
+        self.set_runtime(socket_state="starting", companion_pid=pid)
+        return returned
 
     def finish_companion(self, pid: int, **values: Any) -> bool:
         """An exiting companion's last write: ``values`` (its final socket state and error) and clearing its PID, in

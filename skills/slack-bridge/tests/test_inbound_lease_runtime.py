@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 
 import httpx
 import pytest
@@ -305,7 +306,7 @@ def test_observer_takeover_preserves_new_owner_and_companion_workers(tmp_path, m
 
 
 @pytest.mark.parametrize("held", ["submit", "poll"])
-def test_next_companion_continues_at_once_what_a_stopped_one_held(tmp_path, monkeypatch, held):
+def test_next_companion_continues_at_once_what_a_dead_one_held(tmp_path, monkeypatch, held):
     async def run():
         stopped = _Consumer(tmp_path, monkeypatch)
         stopped.hold_submit = held == "submit"
@@ -318,16 +319,18 @@ def test_next_companion_continues_at_once_what_a_stopped_one_held(tmp_path, monk
         finally:
             await stopped.finish()
         left = stopped.row()
-        assert left["state"] == "leased" and left["lease_until"] >= 10000 + _INBOUND_LEASE_SECONDS
+        assert left["state"] == "leased" and left["lease_until"] > stopped.clock.now + 2000
 
-        successor = _Consumer(tmp_path, monkeypatch)  # its own clock starts at 10000 and nothing moves it
+        successor = _Consumer(tmp_path, monkeypatch)
+        successor.clock.now = started = stopped.clock.now
         successor.ingest("Ev2")  # a later message of the same conversation
+        assert successor.store.begin_companion(os.getpid()) == 1
         successor.start()
         try:
             await asyncio.wait_for(successor.poll_started.wait(), 5)
             await _until(lambda: successor.row("Ev2")["state"] == "delivered")
             first = next(claim for claim in successor.claims if claim["event_id"] == "Ev1")
-            assert first["at"] == 10000
+            assert first["at"] == started  # without waiting for the claim to expire
             if held == "submit":  # the same event, submitted again ahead of the message behind it
                 assert [event["event"]["source_event_id"] for event in successor.submits] == ["Ev1", "Ev2"]
                 assert successor.submits[0] == stopped.submits[0]

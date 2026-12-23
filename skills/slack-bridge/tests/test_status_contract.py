@@ -328,6 +328,43 @@ def test_daemon_clean_exit_ends_disconnected_and_keeps_a_successors_pid(tmp_path
                                "since": None, "error": ""}
 
 
+@pytest.mark.parametrize("runs, state", [(False, "pending"), (True, "leased")], ids=["dead", "still-running"])
+def test_daemon_start_returns_the_inbox_claims_of_a_dead_process_only(tmp_path, monkeypatch, runs, state) -> None:
+    daemon, seen = _load_daemon(), []
+    envelope = {"type": "events_api", "envelope_id": "E1", "payload": {"event_id": "Ev1", "team_id": "T1", "event": {
+        "type": "message", "channel_type": "im", "user": "U1", "channel": "D1", "ts": "1.0", "text": "held"}}}
+    with closing(BridgeStore(tmp_path)) as store:
+        store.ingest_envelope(envelope, parse_socket_envelope(envelope))
+
+    class _Runtime:
+        def __init__(self, *, store, **_kwargs):
+            with store._connect() as db:  # before any worker of this companion exists
+                seen.append(db.execute("SELECT state FROM inbox").fetchone()[0])
+
+        async def run(self):
+            pass
+
+        async def close(self):
+            pass
+
+    # Another process takes the event, then waits for its input: this block's end closes it.
+    script = ("import sys; sys.path.insert(0, sys.argv[1]); from lib.store import BridgeStore; "
+              "store = BridgeStore(sys.argv[2]); print(store.claim_inbox(lease_seconds=2100).event_id, flush=True); "
+              "sys.stdin.read()")
+    with subprocess.Popen([sys.executable, "-c", script, str(Path(__file__).resolve().parents[1]), str(tmp_path)],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as predecessor:
+        assert predecessor.stdout.readline().strip() == b"Ev1"
+        if not runs:
+            predecessor.communicate(timeout=10)
+        monkeypatch.setenv("OUROBOROS_SKILL_STATE_DIR", str(tmp_path))
+        monkeypatch.setattr(daemon, "SlackClient", _SignedInSlack)
+        monkeypatch.setattr(daemon, "BridgeRuntime", _Runtime)
+        monkeypatch.setattr(daemon, "create_host_adapter", lambda *_a, **_k: object())
+        _run_daemon(daemon, monkeypatch)
+        assert (predecessor.poll() is None) is runs
+    assert seen == [state]
+
+
 def test_daemon_error_exit_clears_its_own_pid_and_keeps_the_error(tmp_path, monkeypatch) -> None:
     daemon = _load_daemon()
 
