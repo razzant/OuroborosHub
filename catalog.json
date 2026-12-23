@@ -1,7 +1,7 @@
 {
   "description": "Official Ouroboros skills catalog.",
   "name": "OuroborosHub",
-  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/6d46ac2e5c35a0e25b36c93646a8fef45d30ffd7",
+  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/bc42f15c6cd4448e2863ae93d4e398782a54e914",
   "schema_version": 1,
   "skills": [
     {
@@ -1230,8 +1230,8 @@
       "files": [
         {
           "path": "SKILL.md",
-          "sha256": "c6853d932de00a47964e726e9bffd32caa0230fe5308d5cec00e8759973cdd24",
-          "size": 117641
+          "sha256": "239ee805436df2ffe64fe25d7bb413920a5b7b52b393a601d912f11df677e70a",
+          "size": 117987
         },
         {
           "path": "conftest.py",
@@ -1425,8 +1425,8 @@
         },
         {
           "path": "test_passive_quota_read.py",
-          "sha256": "7969ca8461fd13d3c8cda01a67ed613fddef84000b2aa1e618d8ae605ce34467",
-          "size": 12840
+          "sha256": "eed2251050de6b9f562d00048cb792abec329a414610233f2533b57f17caf376",
+          "size": 14057
         },
         {
           "path": "test_passive_widget.py",
@@ -1572,7 +1572,7 @@
       "name": "claudexor_quotas",
       "slug": "claudexor_quotas",
       "type": "extension",
-      "version": "0.14.3",
+      "version": "0.14.4",
       "when_to_use": "The owner wants quota windows, resets and remaining reserve of the authorized Claudexor accounts; or, before choosing executors, the model wants measured reserve by family and limit. Advisory only: never a dispatch guarantee or a pin change."
     },
     {
@@ -4248,8 +4248,8 @@
       "files": [
         {
           "path": "SKILL.md",
-          "sha256": "00d72b21016f938ffacdddd7e17aa34b366ddff0735d5b0c2eef807bcb4c619e",
-          "size": 36799
+          "sha256": "c8a21802374e406d0a27348da3c69b009746a225c9e9a3499bc1c8833eee0c60",
+          "size": 37016
         },
         {
           "path": "entry_details.py",
@@ -4258,13 +4258,13 @@
         },
         {
           "path": "lists_core.py",
-          "sha256": "62e3b44a91616127a6404801e93c22119795cf1600e55f6d5fc1ec45aea8d406",
-          "size": 124177
+          "sha256": "1d6e38fe3f4b4fe06d76700aae3a2e8a8e592c1067b39af01bef8072d82f0c6b",
+          "size": 125100
         },
         {
           "path": "plugin.py",
-          "sha256": "2a78d5d6f2dec8c0378fd814462d459ee7a0ef2a5d773da64f18e23726f50b5d",
-          "size": 52850
+          "sha256": "4d4ae266820a3396c7d53d9a19ef552e320def764459653132ca6e2b052a857c",
+          "size": 49219
         },
         {
           "path": "tests/test_agent_details.py",
@@ -4278,28 +4278,28 @@
         },
         {
           "path": "tests/test_kanban.py",
-          "sha256": "d608f5843d89b580981462e42d5fd7365cb9de56c99aed0f5de0112a1cf74a92",
-          "size": 13826
+          "sha256": "43665622258089fb778bda72d269388d22565eb8644b13dabf51d2fa9eca16fc",
+          "size": 17000
         },
         {
           "path": "tests/test_read_tree_budget.py",
-          "sha256": "e1596a20e32103c9454ad2deb705aa4269b833176e013f231ff4e485b7fab7f8",
-          "size": 1176
+          "sha256": "4e4ba4342821bbeeb489167945b0337485feda1600733dc43f146305930b5d4c",
+          "size": 1392
         },
         {
           "path": "tests/test_recovery.py",
-          "sha256": "47e2d496a25755cdbbe3011debb7423281f549743248046b42cf8a3ec2eb1b1b",
-          "size": 7225
+          "sha256": "e144aa7a4fd5443bcc79bc1d7df3434daa5f4a9b51820fffe8be8d2fc050fb0c",
+          "size": 6252
         },
         {
           "path": "tests/test_review_repairs.py",
-          "sha256": "675e3e4be1029f53c4dafa265e67fb21e2cabbd48d2cf0ee49a74402e8708992",
-          "size": 20764
+          "sha256": "a4bc0f0c4553bd1e2f6c1a09fccb8ab914c3a0a20cfd9ebc441bd89505b1e593",
+          "size": 19285
         },
         {
           "path": "tests/test_smart_lists.py",
-          "sha256": "7a0f2fc3e71a1b9c2ef910756bb58e01020e6f247512b8866e86c47ad3daba93",
-          "size": 121124
+          "sha256": "8eac1af935bf66e3655a97a3a7eaf98aadb58313b168daffd566fc78690252b6",
+          "size": 124595
         },
         {
           "path": "widget.js",
@@ -4310,7 +4310,7 @@
       "name": "smart_lists",
       "slug": "smart_lists",
       "type": "extension",
-      "version": "0.6.3"
+      "version": "0.7.0"
     },
     {
       "description": "Inspect, filter, sort, group, and aggregate CSV and XLSX tables while reporting truncation and non-numeric values honestly.",
