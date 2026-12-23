@@ -306,7 +306,7 @@ or after Telegram answered that it did nothing. A call therefore ends in one of 
 | --- | --- | --- |
 | Telegram accepted the message: its answer names the message's `message_id` (an album's, one per item) | its part is `delivered` and reported | the next chunk; after the last, the row is `delivered` |
 | Telegram refused it: the request is wrong (400, after the one plain retry of HTML) or the bot may not (403) | ends `failed` at once (0.18.0) | nothing is tried again; earlier chunks stay delivered, and the conversation's next row proceeds |
-| Telegram answered that it did nothing now (401, 404, 429), or the request provably never left: the server name did not resolve, the connection was refused, or the upload could not be built from its file | stays queued | the bounded retry may make the call again; after five attempts the row ends `failed` |
+| Telegram answered that it did nothing now (401, 404, 429), a proxy's page answered a text with 400 or 403 in its place, or the request provably never left: the server name did not resolve, the connection was refused, or the upload could not be built from its file | stays queued | the bounded retry may make the call again; after five attempts the row ends `failed` |
 | Anything else: a lost, cut or unreadable answer, an ok that names no message, a timeout or reset while the request was written or its answer awaited, a 5xx or another code, a crash, restart, cancel or expired lease while the call was open, or Telegram's yes that could not be stored | ends `uncertain` | this call is never made again, by a retry, a restart or an upgrade, and the row's later chunks are not sent; the conversation's next row proceeds |
 
 A claim reads the row's own record first. A row whose every part Telegram confirmed finishes `delivered` from its
@@ -314,10 +314,11 @@ stored receipts, as they were reported, and a row with a call left open ends `un
 `getMe`, Host or place read. A confirmed row is never ended `failed`: if marking it delivered fails, it finishes
 from its record at once or at the next claim, and while the store cannot be read it only waits.
 
-An uncertain row keeps its confirmed chunks or album messages in the receipt's `confirmed_messages`, and a Host
-with delivery history gets each confirmed part as `delivered` and one `status` report `uncertain` with
-`confirmed_parts`. Both count only answers that name their `message_id`; an answer an earlier version stored
-without one stays in the row as it was kept and is shown apart in the receipt's `answers_without_message_id`.
+An uncertain row keeps its confirmed chunks or album messages in the receipt's `confirmed_messages` (`parts` says how
+many a long text has), and a Host with delivery history gets each confirmed part as `delivered` and one `status`
+report `uncertain` with `confirmed_parts`. Both count only answers that name their `message_id`; an answer an earlier
+version stored without one stays in the row as it was kept and is shown apart in the receipt's
+`answers_without_message_id`.
 Telegram takes no idempotency key for a send, so the transport cannot learn whether the open call reached the chat;
 sending anything again is a new decision with a new `request_id`. No exactly-once delivery is claimed. Edits,
 reactions and moderation keep their own handling ([Reactions](#reactions-0100),
@@ -342,23 +343,35 @@ In a live call they do not wait.
 | `state` | Meaning |
 | --- | --- |
 | `delivered` | Telegram accepted it. `confirmed_message_ids` names the new messages. |
-| `failed`, `ok: false` | It did not arrive, for the reason in `error`, and is not tried again. `confirmed_message_ids`, if present, names the parts that did arrive. |
+| `failed`, `ok: false` | It did not arrive, for the reason in `error`, and is not tried again. A corrected message needs a new `request_id`. |
 | `uncertain`, `ok: false` | Nobody can tell: it may already have reached the person. Nothing is sent again. |
 | `queued`, or `held` with the `reason` | Still open: a file is uploading, an earlier message of that chat and topic is not finished, the place is Silent or Paused, or the bot is not ready. |
+| `saved` | The message is saved, but whether it is still open or has ended could not be read just then. |
 
-For an open message `note` says how its end becomes known. On an Ouroboros whose `/identity` says
-`presence_undelivered_return: 1`, a message that then fails or ends `uncertain` comes back to the work that sent it:
-to the work itself while it runs, later to its room or its result. A delivered one is not announced. Everywhere else,
-and for a message that has not met its bot yet (it could still end without a report), `note` names `telegram_receipt`.
-A `request_id` used before queues nothing: the answer is the saved message's present state.
+`note` stands right after `state`. Of a long text it says how many parts Telegram confirmed, if only some;
+`confirmed_message_ids` names them. For an open message it says how its end becomes known. On an Ouroboros whose
+`/identity` says `presence_undelivered_return: 1`, a message that then fails or ends `uncertain` comes back to the
+work that sent it: to the work itself while it runs, later to its room or its result. A delivered one is not
+announced. Everywhere else, and for a message that has not met its bot yet (it could still end without a report),
+`note` gives the `telegram_receipt` call that reads it.
 
-The row of a message that was open when the tool answered is marked, and the mark leaves with its `failed` or
-`uncertain` report: `message.answered: true`, the cause in `message.error` and, in `text`, the words that did not
-arrive. An end the tool answered itself is never marked. The running connector keeps what `/identity` advertises in
-the separate bot's custody file, where the tools of both bots read it, and clears it whenever it starts and stops.
+A text that is blank once rendered, such as a link without a label, is refused with `text_blank` before it is queued.
+An earlier version queued it, sent nothing and kept the row `delivered`; such a row is now shown `failed`.
+
+A `request_id` used before queues nothing: the answer is the saved message's present state, or `request_id_conflict`
+if that message went to another chat or topic. A file is checked before the saved message is looked up, so when the
+original has moved, the repeated call is refused with `file_missing`; `telegram_receipt` still reads that message.
+
+The row of a message that was open when the tool answered is marked. If it ends `failed` or `uncertain`, its report is
+written with the mark in the same commit: `message.answered: true`, the cause in `message.error` and, in `text`, the
+words that did not arrive (of a repost only a copy's new caption, never its senders' words). An end the tool answered
+itself is never marked. The promise is read from the row, which keeps what `/identity` advertised when the message met
+its bot. The skill keeps that answer of `/identity` until it restarts, so after a rollback of Ouroboros it must restart
+to stop promising.
 
 **Upgrade.** The outbox gains the column `answered`, 0 for every earlier row. After a rollback 0.17.1 queues and sends
-from the same file and ignores the column, so a message it ends does not come back by itself.
+from the same file and ignores the column, so a message it ends does not come back by itself; a report already written
+keeps its mark.
 
 ## File sends and transfer observations (0.13.0)
 
@@ -923,7 +936,7 @@ presentation helpers included in this payload. Bold, links, lists, code and
 bounded monospace tables render without exposing Markdown markers. Set
 `markdown: false` on `telegram_send` when punctuation or XML must stay literal.
 Automatic Presence replies use Markdown; for an explicitly literal reply, use
-`telegram_send` with that flag and finish with `tool_delivered`.
+`telegram_send` with that flag.
 
 Use `text` and `caption` only for the content people should see. Other arguments
 are separate JSON fields, for example:
@@ -1094,7 +1107,7 @@ per new message `message.kind: forward`, its mode and id; from one `forwardMessa
 whose words they are (`forward_origin`, names only), including contact fields if present in that full answer; for a copy
 its caption action; for several chosen messages `chosen_parts` and `confirmed_parts`, counted and never matched.
 For an article, the full answer's description includes quotable text, entities, structure and media descriptors.
-`text` is "" except a copy's replacement caption,
+`text` is "" except a copy's replacement caption, delivered or not:
 the bot's only own words. The chosen messages' recorded descriptions and addresses stay in this custody file. A
 forwarded message is recorded as the bot's own without words, so no reaction excerpt quotes another's words as the
 bot's.
