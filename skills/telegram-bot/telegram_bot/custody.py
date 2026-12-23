@@ -111,7 +111,8 @@ CREATE TABLE {name}(
     report_due_at REAL NOT NULL DEFAULT 0,
     transfer_json TEXT NOT NULL DEFAULT '',
     hold_kind TEXT NOT NULL DEFAULT '',
-    hold_kind_due REAL NOT NULL DEFAULT 0
+    hold_kind_due REAL NOT NULL DEFAULT 0,
+    answered INTEGER NOT NULL DEFAULT 0
 )"""
 
 
@@ -1030,6 +1031,18 @@ class CustodyStore:
             "label": str(parsed.get("label") or "").strip(),
         }
 
+    def record_undelivered_return(self, advertised: bool) -> None:
+        """Whether this Ouroboros gives a message that did not arrive back to who sent it. The separate bot's runtime
+        writes it in its store, for the tools of both bots: they run in processes whose runtime never asks."""
+        with self._connect() as conn:
+            if self._metadata_int(conn, "undelivered_return") != int(advertised):
+                conn.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES('undelivered_return', ?)",
+                             (str(int(advertised)),))
+
+    def undelivered_return(self) -> bool:
+        with self._connect() as conn:
+            return self._metadata_int(conn, "undelivered_return") == 1
+
     def telegram_offset(self) -> int:
         with self._connect() as conn:
             return self._metadata_int(conn, "telegram_offset")
@@ -1530,6 +1543,13 @@ class CustodyStore:
             (delivery_id, _json(payload), "direct_pending" if conditional else "pending", now, now),
         )
 
+    def owe_bad_end(self, delivery_id: str) -> bool:
+        """The send tool answers while this row is open: a bad end of it then goes back to who sent it, by its report
+        (next_delivery_report). ``False``, with nothing marked, when the row has ended: that end is the tool's answer."""
+        with self._connect() as conn:
+            return conn.execute("UPDATE outbox SET answered=1 WHERE delivery_id=? AND state NOT IN ('delivered','failed')",
+                                (delivery_id,)).rowcount == 1
+
     def claim_work(self, *, lease_sec: float = 90.0) -> Optional[WorkLease]:
         now = time.time()
         with self._connect() as conn:
@@ -1952,7 +1972,7 @@ class CustodyStore:
     def next_delivery_report(self):
         now = time.time()
         with self._connect() as conn:
-            row = conn.execute("SELECT delivery_id,reports_json FROM outbox "
+            row = conn.execute("SELECT delivery_id,reports_json,answered FROM outbox "
                                "WHERE report_due_at>0 AND report_due_at<=? ORDER BY report_due_at LIMIT 1", (now,)).fetchone()
             if row:
                 delivery_id = row["delivery_id"]
@@ -1963,6 +1983,9 @@ class CustodyStore:
                     report = entry["payload"]
                     if (report.get("message") or {}).get("method") == "editMessageCaption":
                         return self._caption_report(conn, delivery_id, index, now)
+                    if row["answered"] and report["state"] in ("failed", "uncertain"):
+                        # Settled before this report existed (owe_bad_end), so every retry carries the same facts.
+                        report = {**report, "message": {**report["message"], "answered": True}}
                     return delivery_id, index, report
         return None
 
@@ -2473,6 +2496,7 @@ class CustodyStore:
                 ("transfer_json", "TEXT NOT NULL DEFAULT ''"),
                 ("hold_kind", "TEXT NOT NULL DEFAULT ''"),
                 ("hold_kind_due", "REAL NOT NULL DEFAULT 0"),
+                ("answered", "INTEGER NOT NULL DEFAULT 0"),  # 0.18.0 (owe_bad_end); earlier versions' inserts leave it 0
             ):
                 if column not in columns:
                     conn.execute(f"ALTER TABLE outbox ADD COLUMN {column} {definition}")
@@ -2480,7 +2504,7 @@ class CustodyStore:
                 fields = (
                     "rowid, delivery_id, payload_json, state, attempts, available_at, lease_until, created_at, "
                     "delivered_at, failed_at, provider_receipt_json, last_error, reports_json, report_due_at, "
-                    "transfer_json, hold_kind, hold_kind_due"
+                    "transfer_json, hold_kind, hold_kind_due, answered"
                 )
                 conn.execute(_OUTBOX_TABLE.format(name="outbox_with_direct_states"))
                 conn.execute(f"INSERT INTO outbox_with_direct_states({fields}) SELECT {fields} FROM outbox")

@@ -496,7 +496,7 @@ def test_a_repeated_request_id_keeps_the_first_bytes_and_one_copy(tmp_path, wire
     assert tools["telegram_send"](chat_id=CHAT, kind="document", file_path=str(source), request_id="same")["state"] == "queued"
     source.write_bytes(SECOND)
     again = tools["telegram_send"](chat_id=CHAT, kind="document", file_path=str(source), request_id="same")
-    assert again["state"] == "already_queued"
+    assert again["note"].startswith("Nothing new was queued")
     assert [path.read_bytes() for path in _copies(tmp_path)] == [FIRST]
     _drain(_runtime(tmp_path))
     [(_fields, files)] = wire.sent("sendDocument")

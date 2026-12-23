@@ -40,7 +40,7 @@ tools:
   target: [account_id, chat_id]
   conversation: chat_id
   thread: topic_id
-  description: Queue a proactive Telegram text, photo, document, video, audio, voice, animation or album for durable delivery.
+  description: Queue a proactive Telegram text, photo, document, video, audio, voice, animation or album for durable delivery, and answer with its outcome when that is known within ten seconds.
 - name: telegram_forward
   effect: message
   target: [account_id, chat_id]
@@ -127,7 +127,8 @@ It provides:
 - inbound file staging through Telegram `getFile` and plain descriptions of other content;
 - outbound text, photo, document, video, audio, voice, animation and album sends with durable receipts; a send
   whose outcome is unknown is never made again, and a file goes out as the bytes it had when queued
-  ([Sending once](#sending-once-0121));
+  ([Sending once](#sending-once-0121)); the tool answers with what became of its message
+  ([What a send answers](#what-a-send-answers-0180));
 - a live observation of each file upload's progress in the row's receipt, from connecting to Telegram's answer
   ([File sends and transfer observations](#file-sends-and-transfer-observations-0130));
 - a namespaced `telegram_send` tool for proactive delivery to exact numeric chat,
@@ -332,6 +333,32 @@ have delivered. Nothing removes these copies automatically; their size counts to
 `telegram_receipt` names them in `files` (`file_name`, `source_path`, `copy_path`, `sha256`, `size_bytes`). A file
 that cannot be copied is refused with `file_copy_failed`, and nothing is queued. Rows queued before 0.12.1 name
 only a path: [Earlier upgrades](#earlier-upgrades).
+
+## What a send answers (0.18.0)
+
+`telegram_send` and `telegram_forward` wait up to ten seconds for their message and answer with what became of it.
+In a live call they do not wait.
+
+| `state` | Meaning |
+| --- | --- |
+| `delivered` | Telegram accepted it. `confirmed_message_ids` names the new messages. |
+| `failed`, `ok: false` | It did not arrive, for the reason in `error`, and is not tried again. `confirmed_message_ids`, if present, names the parts that did arrive. |
+| `uncertain`, `ok: false` | Nobody can tell: it may already have reached the person. Nothing is sent again. |
+| `queued`, or `held` with the `reason` | Still open: a file is uploading, an earlier message of that chat and topic is not finished, the place is Silent or Paused, or the bot is not ready. |
+
+For an open message `note` says how its end becomes known. On an Ouroboros whose `/identity` says
+`presence_undelivered_return: 1`, a message that then fails or ends `uncertain` comes back to the work that sent it:
+to the work itself while it runs, later to its room or its result. A delivered one is not announced. Everywhere else,
+and for a message that has not met its bot yet (it could still end without a report), `note` names `telegram_receipt`.
+A `request_id` used before queues nothing: the answer is the saved message's present state.
+
+The row of a message that was open when the tool answered is marked, and the mark leaves with its `failed` or
+`uncertain` report: `message.answered: true`, the cause in `message.error` and, in `text`, the words that did not
+arrive. An end the tool answered itself is never marked. The running connector keeps what `/identity` advertises in
+the separate bot's custody file, where the tools of both bots read it, and clears it whenever it starts and stops.
+
+**Upgrade.** The outbox gains the column `answered`, 0 for every earlier row. After a rollback 0.17.1 queues and sends
+from the same file and ignores the column, so a message it ends does not come back by itself.
 
 ## File sends and transfer observations (0.13.0)
 
@@ -855,8 +882,8 @@ restriction/ban of an exact member, or unban. The model supplies the decision an
 provider IDs; Telegram enforces the bot's actual rights. Restriction permissions
 are ordinary Telegram `ChatPermissions`, so restrictions can also be lifted.
 Reuse `request_id` when retrying the same action, and inspect `telegram_receipt`
-with `operation="moderate"` (or `"send"`) for the provider outcome. A queue receipt
-is not proof of provider delivery.
+with `operation="moderate"` for the provider outcome: a queued action is not proof
+that Telegram performed it. A send [answers with its outcome](#what-a-send-answers-0180).
 
 `telegram_operation` extends the same outbox for three provider operations:
 `editMessageText` updates this bot's own message, `editMessageCaption` its media caption
@@ -879,7 +906,7 @@ confirmed operation is checkpointed before its row completes, so restart
 finishes from that receipt rather than repeating the provider mutation.
 
 The outbox runs independently while a Presence turn is reasoning. The model may
-call `telegram_send` for an intermediate acknowledgement, continue working, and
+call `telegram_send` for an intermediate acknowledgement, continue working once it answers, and
 later return an answer or silence. There is no automatic acknowledgement policy.
 
 Transport retries deduplicate known events and persisted receipts. A send
@@ -1056,7 +1083,8 @@ MessageId for one message, for several an array of distinct MessageIds, no more 
 row `uncertain`. `forwardMessages` and `copyMessages` skip messages they cannot repeat and answer fewer IDs without
 naming the skipped: the row ends `failed`, the returned messages stay in `confirmed_messages`, are never matched to
 the chosen ones by position, and nothing is sent again. `request_id` names the repost
-(`telegram-forward:<request_id>`): the same request is answered `already_queued`, another one `request_id_conflict`.
+(`telegram-forward:<request_id>`): the same request is answered with the saved repost's state, another one
+`request_id_conflict`.
 
 **Receipts and history.** `telegram_receipt(operation="forward")`. A delivered receipt names each new message
 (`message_id`; from `forwardMessage` also its date, `forward_origin` and media) and the selected source (`repeated_from`:

@@ -58,6 +58,7 @@ from .telegram_bot.tools import (
     turn_place_or_bind,
     turn_target,
     upload_path,
+    with_outcome,
     ALBUM_KINDS,
     MODERATION_SCHEMA,
     RECEIPT_OPERATIONS,
@@ -353,37 +354,30 @@ def _make_telegram_send(
             # The row may be committed already: a copy goes only when no row is known to name it.
             discard_unqueued(payload.get("_frozen") or [], state_dir, store, delivery_id)
             raise
-        ack_payload = payload
         if not inserted:
             # The retained request won; this call's staged copy is not referenced.
             discard_files(payload.get("_frozen") or [], state_dir)
-            if source.source == SOURCE_STANDALONE:
-                try:
-                    record = store.outbox_request_record(delivery_id)
-                except (OSError, sqlite3.Error, ValueError):
-                    record = None
-                if record is None or not isinstance(record[0], dict):
-                    return {"ok": False, "code": "receipt_source_unavailable",
-                            "error": "Could not verify the saved request. No new send was queued."}
-                saved, direct_open = record
-                if owner_dm is not None or direct_open or OWNER_DM in saved:
-                    same = owner_dm is not None and saved.get(OWNER_DM) == payload[OWNER_DM] and all(
-                        saved.get(key) == payload.get(key) for key in (
-                            "account_id", "chat_id", "topic_id", "kind", "reply_to_message_id", "text", "markdown",
-                        )
+            try:
+                record = store.outbox_request_record(delivery_id)
+            except (OSError, sqlite3.Error, ValueError):
+                record = None
+            if record is None or not isinstance(record[0], dict):
+                return {"ok": False, "code": "receipt_source_unavailable",
+                        "error": "Could not verify the saved request. No new send was queued."}
+            saved, direct_open = record
+            if owner_dm is not None or direct_open or OWNER_DM in saved:
+                same = owner_dm is not None and saved.get(OWNER_DM) == payload[OWNER_DM] and all(
+                    saved.get(key) == payload.get(key) for key in (
+                        "account_id", "chat_id", "topic_id", "kind", "reply_to_message_id", "text", "markdown",
                     )
-                    if not same:
-                        return {"ok": False, "code": "request_id_conflict",
-                                "error": "This request ID belongs to a different saved send. No new send was queued."}
-                    ack_payload = saved
-        return {
-            "ok": True,
-            "state": "queued" if inserted else "already_queued",
-            "request_id": receipt,
-            "chat_id": ack_payload["chat_id"],
-            "kind": ack_payload["kind"],
-            **({"account_id": ack_payload["account_id"]} if source.expose_account else {}),
-        }
+                )
+                if not same:
+                    return {"ok": False, "code": "request_id_conflict",
+                            "error": "This request ID belongs to a different saved send. No new send was queued."}
+            payload = saved  # the answer names the saved message, whatever this call named
+        shown = ("chat_id", "kind", *(("account_id",) if source.expose_account else ()))
+        return with_outcome({"request_id": receipt, **{key: payload[key] for key in shown if key in payload}},
+                            store, delivery_id, root, ctx, queued=inserted)
 
     return telegram_send
 
@@ -628,7 +622,8 @@ def register(api: Any) -> None:
         description=(
             "Durably queue a proactive Telegram send for an exact numeric chat, with optional topic and reply ids: "
             "text, or a file as photo, document, video, audio, voice (OGG/Opus, MP3 or M4A), animation (GIF or "
-            "silent MP4) or album (2-10 items: photos with videos, or only audio, or only documents). Pass explicit "
+            "silent MP4) or album (2-10 items: photos with videos, or only audio, or only documents). The answer says "
+            "what became of the message when that is known within ten seconds. Pass explicit "
             "account_id when targeting the connected owner-bot group feed. A bot uploads "
             "at most 50 MB per file and 10 MB per photo; a larger file or a caption over 1024 characters is refused, "
             "never cut. A file is copied when queued, and that copy is what Telegram receives; later changes to the "
@@ -707,8 +702,8 @@ def register(api: Any) -> None:
             "else is added. Until a call names the bot and both conversations, it queues nothing and answers "
             "needs_arguments with them in retry_arguments; the next answers with the chosen messages' recorded "
             "description (source). Retry with exactly those. Protected messages (forward and copy alike), messages "
-            "this bot does not know and the owner's bot are refused. Queued is not sent: read "
-            "telegram_receipt(operation=\"forward\", request_id=...)."
+            "this bot does not know and the owner's bot are refused. The answer to the queueing call says what became "
+            "of the repost, as telegram_send's does."
         ),
         schema=TELEGRAM_FORWARD_SCHEMA,
     )

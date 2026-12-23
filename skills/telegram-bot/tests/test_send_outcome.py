@@ -1,0 +1,417 @@
+"""A send answers with what became of its message; a bad end it did not see goes back to who sent it (0.18.0).
+
+The registered tools, both bots' runtimes and their stores are the real ones. The tool runs in a thread of its own, as a
+work's call does, while the test drives the runtime as the server does; only the tool's clock is the test's. Telegram and
+the Host are scripted (test_owner_group_feed); data is synthetic.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+import sys
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+
+import test_owner_group_feed as feed
+from telegram_bot.delivery import undelivered_words
+from test_group_discovery import _plugin as another_process
+from test_plugin import FakeApi
+
+plugin = feed.plugin
+CustodyStore = feed.CustodyStore
+TOOLS = sys.modules[f"{plugin.__name__}.telegram_bot.tools"]
+BOT, OWNER_BOT, GROUP, OTHER = "2002", "1001", "-100500", "-100600"
+WORDS = "**Hello** from [the lab](https://example.org)"
+WORK = SimpleNamespace(task_id="work-1", task_metadata={})
+RETURNS = {"presence_delivery_version": 1, "places_version": 1, "telegram_group_feed": 1,
+           "presence_undelivered_return": 1}
+READ_IT = 'Queued is not sent: telegram_receipt(operation="send") reads what Telegram did.'
+NOTHING_NEW = "Nothing new was queued; this is the saved message's state."
+MAYBE = "It may already have reached the person."
+
+
+class Telegram(feed._FakeTelegramTransport):
+    """``answers`` to sendMessage, used up in order: Telegram's refusal code, or a failure once the request arrived."""
+
+    def __init__(self):
+        super().__init__(bot_id=int(BOT))
+        self.answers = []
+
+    async def post_json(self, url, payload, timeout_sec):
+        answer = self.answers.pop(0) if self.answers and url.endswith("/sendMessage") else None
+        accepted = await super().post_json(url, payload, timeout_sec)
+        if isinstance(answer, int):
+            return {"ok": False, "error_code": answer, "description": "Forbidden: bot was blocked by the user"}
+        if answer is not None:
+            raise answer
+        return accepted
+
+
+class Host(feed._ScriptedHostTransport):
+    """``identity_caps`` may be an exception (no answer); ``lose_acks`` reports are recorded, but their answer is lost."""
+
+    lose_acks = 0
+
+    async def request_json(self, method, url, **kwargs):
+        if url.endswith("/identity") and isinstance(self.identity_caps, Exception) and "/feed/" not in url:
+            self.requests.append((method, "/identity", None))
+            raise self.identity_caps
+        answer = await super().request_json(method, url, **kwargs)
+        if url.endswith("/presence/delivery") and self.lose_acks:
+            self.lose_acks -= 1
+            raise OSError("the answer was lost after the Host recorded the report")
+        return answer
+
+
+class Scene:
+    def __init__(self, root, monkeypatch):
+        self.root, self.monkeypatch = root, monkeypatch
+        self.telegram = Telegram()
+        self.host = Host(identity_caps=RETURNS, feed_identity=feed._v2_identity(OWNER_BOT), owner_places={
+            (OWNER_BOT, GROUP): {"place_id": "p-team", "connected_revision": 1, "label": "Team"}})
+        self.start()
+
+    def start(self):
+        """One process of the skill, or its next one on the same files."""
+        self.api = feed._FakeApi(self.root, bot_token=f"{BOT}:synthetic")
+        plugin.register(self.api)
+        self.bot, self.owner = plugin._RUNTIME, plugin._OWNER_RUNTIME
+        self.bot.submitter.transport = self.owner.submitter.transport = self.host
+        self.bot.client_factory = lambda token: feed.TelegramClient(token, transport=self.telegram)
+        self.bot.store.release_own_leases()
+
+    def advertise(self, value=True):
+        self.bot.store.record_undelivered_return(value)
+
+    def send(self, *meanwhile, step=5.0, ctx=WORK, **arguments):
+        """The tool's answer; each of ``meanwhile`` runs once the row is saved, as the server's process does. The tool's
+        first pause ends when they are done, and every pause moves its clock ``step`` seconds."""
+        call = {"chat_id": GROUP, "kind": "message", "text": WORDS, "request_id": "r", **arguments}
+        store = self.owner.store if arguments.get("account_id") == OWNER_BOT else self.bot.store
+        done, now, self.pauses = threading.Event(), [0.0], []
+
+        def pause(seconds):
+            assert done.wait(30), "the server's part never ended"
+            self.pauses.append(seconds)
+            now[0] += step
+
+        self.monkeypatch.setattr(TOOLS, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=pause))
+        self.monkeypatch.setattr(TOOLS, "OUTCOME_WAIT_SECONDS", TOOLS.shipped_wait_seconds)
+
+        async def run():
+            answer = asyncio.create_task(asyncio.to_thread(self.api.tools["telegram_send"][0], ctx, **call))
+            if meanwhile:
+                await feed._wait_until(lambda: store.delivery_receipt("telegram-send:r")["state"] != "not_found")
+            for act in meanwhile:
+                await act()
+            done.set()
+            return await answer
+
+        return asyncio.run(run())
+
+    def work(self, runtime=None):
+        """The rest of the row's life after the tool's answer: its call, then its reports."""
+        runtime = runtime or self.bot
+
+        async def run():
+            for _ in range(4):
+                with sqlite3.connect(runtime.store.path) as db:
+                    db.execute("UPDATE outbox SET available_at=0 WHERE state='pending'")
+                if not await runtime.process_one_outbox():
+                    break
+            for _ in range(4):
+                with sqlite3.connect(runtime.store.path) as db:
+                    for delivery_id, raw in db.execute("SELECT delivery_id, reports_json FROM outbox").fetchall():
+                        entries = [{**entry, "available_at": 0} for entry in json.loads(raw)]
+                        db.execute("UPDATE outbox SET reports_json=?, report_due_at=MIN(report_due_at, 1) "
+                                   "WHERE delivery_id=?", (json.dumps(entries), delivery_id))
+                if not await runtime.process_one_delivery_report():
+                    break
+            assert not await runtime.process_one_delivery_report()
+
+        asyncio.run(run())
+        return [(report["part_id"], report["state"], report["message"].get("answered")) for report in self.host.reports]
+
+    def marked(self, store=None):
+        with sqlite3.connect((store or self.bot.store).path) as db:
+            return [bool(row[0]) for row in db.execute("SELECT answered FROM outbox ORDER BY rowid")]
+
+
+@pytest.fixture
+def scene(tmp_path, monkeypatch):
+    value = Scene(tmp_path / "state", monkeypatch)
+    yield value
+    value.api.unload_cb()
+
+
+def named(**facts):
+    return {"request_id": "r", "chat_id": GROUP, "kind": "message", **facts}
+
+
+# -- The answer ------------------------------------------------------------------------------------------------------
+
+ENDS = pytest.mark.parametrize("telegram_said,state,note", [
+    (None, "delivered", None), (403, "failed", None), (TimeoutError("lost"), "uncertain", MAYBE),
+], ids=["delivered", "failed", "uncertain"])
+
+
+def check_end(answer, state, note, telegram):
+    if state == "delivered":
+        assert answer == {"ok": True, "state": state, **named(), "confirmed_message_ids": [900 + len(telegram.calls)]}
+        return
+    assert answer == {"ok": False, "state": state, **named(), "error": answer["error"],
+                      **({"note": note} if note else {})}
+    assert ("(403): Forbidden: bot was blocked by the user" if state == "failed" else "TimeoutError") in answer["error"]
+
+
+@ENDS
+def test_the_answer_is_the_end_seen_during_the_wait(scene, telegram_said, state, note):
+    scene.advertise()
+    scene.telegram.answers = [telegram_said]
+    answer = scene.send(scene.bot.process_one_outbox)
+    check_end(answer, state, note, scene.telegram)
+    assert len(scene.pauses) <= 1  # an end is answered as soon as it is seen
+    # The tool told that end itself, so nothing goes back.
+    assert scene.marked() == [False]
+    assert scene.work() == [("0" if state == "delivered" else "status", state, None)]
+
+
+@ENDS
+def test_an_end_between_the_last_look_and_the_mark_is_the_answer(scene, monkeypatch, telegram_said, state, note):
+    scene.advertise()
+    scene.telegram.answers = [telegram_said]
+    mark = CustodyStore.owe_bad_end
+
+    def just_too_late(store, delivery_id):
+        assert store.delivery_receipt(delivery_id)["state"] == "pending"  # what the last look saw
+        assert asyncio.run(scene.bot.process_one_outbox())
+        return mark(store, delivery_id)
+
+    monkeypatch.setattr(CustodyStore, "owe_bad_end", just_too_late)
+    check_end(scene.send(), state, note, scene.telegram)
+    assert scene.marked() == [False]
+    assert scene.work() == [("0" if state == "delivered" else "status", state, None)]
+
+
+def test_an_open_message_is_looked_at_five_times_a_second_for_ten_seconds(scene):
+    assert scene.send(step=0.2)["state"] == "queued"
+    assert set(scene.pauses) == {0.2} and 49 <= len(scene.pauses) <= 51
+
+
+def test_a_long_text_refused_midway_names_the_part_that_arrived(scene):
+    text = "first part " * 300 + "\n\n" + "second part " * 300
+    scene.telegram.answers = [None, 403]
+    answer = scene.send(scene.bot.process_one_outbox, text=text)
+    assert (answer["ok"], answer["state"]) == (False, "failed")
+    [arrived] = answer["confirmed_message_ids"]
+    assert scene.work() == [("0", "delivered", None), ("status", "failed", None)]
+    assert scene.host.reports[0]["message"]["message_id"] == arrived
+    assert scene.host.reports[1]["text"].startswith("second part") and "first" not in scene.host.reports[1]["text"]
+
+
+@pytest.mark.parametrize("advertised,ctx,met_its_bot,promised", [
+    (True, WORK, True, True),
+    (False, WORK, True, False),
+    (True, WORK, False, False),  # its bot is not known to it yet: it could still end without a report
+    (True, SimpleNamespace(task_id=None, task_metadata={}), True, False),  # nobody to give it back to
+], ids=["certain", "not-advertised", "no-bot-yet", "no-work"])
+def test_the_return_is_promised_only_where_it_is_certain_and_every_open_row_is_marked(
+        scene, advertised, ctx, met_its_bot, promised):
+    scene.advertise(advertised)
+    scene.host.place_states[(BOT, GROUP)] = "silent"
+    answer = scene.send(*([scene.bot.process_one_outbox] if met_its_bot else []), ctx=ctx)
+    held = {"reason": f"Held: Telegram {BOT} {GROUP} is silent"} if met_its_bot else {}
+    assert answer == {"ok": True, "state": "held" if met_its_bot else "queued", **named(), **held,
+                      "note": TOOLS.COMES_BACK if promised else READ_IT}
+    assert scene.marked() == [True]
+
+
+def test_the_promise_is_the_agreed_sentence():
+    assert TOOLS.COMES_BACK == (
+        "Queued; its outcome is not known yet. If it fails, or nobody can tell, that comes back here while this work "
+        "runs, later to its room or its result.")
+
+
+def test_a_live_call_is_answered_at_once_and_its_row_is_marked(scene):
+    scene.advertise()
+    call = SimpleNamespace(task_id="work-1", task_metadata={"execution_transport": {"kind": "call"}})
+    assert scene.send(ctx=call) == {"ok": True, "state": "queued", **named(), "note": READ_IT}
+    assert scene.pauses == [] and scene.marked() == [True]
+
+
+def test_a_store_that_cannot_be_read_after_the_message_is_saved_never_reads_as_a_failed_send(scene, monkeypatch):
+    def locked(*_args):
+        raise sqlite3.OperationalError("database is locked")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(CustodyStore, "delivery_receipt", locked)
+        answer = scene.send()
+    assert answer == {"ok": True, "state": "queued", **named(), "note": READ_IT}
+    assert scene.work() == [("0", "delivered", None)]
+
+
+@pytest.mark.parametrize("telegram_said,state", [(None, "delivered"), (403, "failed"), ("open", "queued")])
+def test_a_reused_request_id_queues_nothing_and_shows_the_saved_message(scene, telegram_said, state):
+    scene.advertise()
+    if telegram_said != "open":
+        scene.telegram.answers = [telegram_said]
+        scene.send(scene.bot.process_one_outbox)
+    else:  # its call ended before its answer, as a restart ends it: the row is saved and not marked
+        scene.bot.store.enqueue_outbox("telegram-send:r", {"kind": "message", "chat_id": GROUP, "text": WORDS})
+    again = scene.send(chat_id=OTHER, text="Something else")
+    assert again == {"ok": state != "failed", "state": state, **named(), **(
+        {"confirmed_message_ids": again.get("confirmed_message_ids")} if state == "delivered" else
+        {"error": again.get("error")} if state == "failed" else {}),
+        "note": NOTHING_NEW + (f" {READ_IT}" if state == "queued" else "")}
+    assert scene.pauses == [] and scene.marked() == [False]  # one row, and no promise about another call's message
+    assert len([call for call in scene.telegram.calls if call[0] == "sendMessage"]) == (state != "queued")
+
+
+# -- What comes back ---------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("telegram_said,reported", [
+    (403, ("status", "failed", True)), (TimeoutError("lost"), ("status", "uncertain", True)),
+    (None, ("0", "delivered", None)),
+], ids=["failed", "uncertain", "delivered"])
+def test_a_bad_end_after_the_answer_carries_the_mark_and_a_good_one_none(scene, telegram_said, reported):
+    scene.advertise()
+    scene.host.place_states[(BOT, GROUP)] = "silent"
+    assert scene.send(scene.bot.process_one_outbox)["note"] == TOOLS.COMES_BACK
+    scene.host.place_states.clear()
+    scene.telegram.answers = [telegram_said]
+    scene.host.lose_acks = 4  # every try of this process: the Host records it, and its answer is lost
+    assert scene.work() == [reported] * 4
+    scene.api.unload_cb()
+    scene.start()
+    assert scene.work() == [reported] * 5 == scene.work()  # acknowledged after the restart: nothing more leaves
+    report = scene.host.reports[0]
+    assert all(again == report for again in scene.host.reports)  # changed facts would be refused as a conflict
+    if reported[2]:
+        assert (report["text"], report["format"]) == (WORDS, "markdown")
+        assert report["message"]["error"] and report["origin"] == {"kind": "tool", "task_id": "work-1"}
+        validate = pytest.importorskip("ouroboros.presence_delivery").validate_delivery
+        assert validate(report) == report  # an older Ouroboros keeps the mark as one more fact of the message
+
+
+def test_the_owners_bot_reads_the_same_advertisement_and_marks_its_own_row(scene):
+    scene.advertise()
+    scene.host.owner_places[(OWNER_BOT, GROUP)]["state"] = "silent"
+
+    async def activate():
+        scene.owner._activate_owner_client(await scene.owner.owner_feed.identity())
+
+    asyncio.run(activate())
+    answer = scene.send(scene.owner.process_one_outbox, account_id=OWNER_BOT)
+    assert answer == {"ok": True, "state": "held", **named(account_id=OWNER_BOT), "reason": "Held: Team is silent",
+                      "note": TOOLS.COMES_BACK}
+    assert scene.marked(scene.owner.store) == [True] and scene.marked() == []
+    assert not scene.owner.store.undelivered_return()  # only the root store says it, for both bots
+    scene.host.owner_places[(OWNER_BOT, GROUP)]["state"] = "active"
+    scene.host.call_handler = lambda _body: feed.PresenceHostHTTPError(
+        403, "refused", {"ok": False, "error_code": 403, "description": "Forbidden: bot was kicked"})
+    assert scene.work(scene.owner) == [("status", "failed", True)]
+    assert scene.host.reports[0]["account_id"] == OWNER_BOT
+
+
+@pytest.mark.parametrize("payload,expected", [
+    ({"kind": "message", "text": WORDS, "markdown": True}, (WORDS, "markdown")),
+    ({"kind": "message", "text": "*as is*", "markdown": False}, ("*as is*", "plain")),
+    ({"kind": "message", "text": "all", "_sent_messages": [{"message_id": 1}], "_rendered_chunks": [
+        {"text": "one", "parse_mode": "HTML"}, {"text": "<b>two</b> &amp; 2", "parse_mode": "HTML"},
+        {"text": "<3", "parse_mode": ""}]}, ("two & 2\n\n<3", "plain")),
+    ({"kind": "photo", "caption": "A view", "markdown": True, "file_path": "/x/view.jpg"}, ("A view", "markdown")),
+    ({"kind": "document", "caption": "", "markdown": True, "file_path": "/x/a.pdf"}, ("", "")),
+    ({"kind": "album", "markdown": True, "items": [{"caption": "one"}, {"caption": ""}, {"caption": "two"}]},
+     ("one\ntwo", "markdown")),
+], ids=["text", "literal", "after-a-confirmed-part", "file", "file-without-words", "album"])
+def test_a_failed_report_carries_the_words_that_did_not_arrive(payload, expected):
+    assert undelivered_words(payload) == expected
+
+
+# -- What this Ouroboros advertises --------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("identity_caps,advertised", [
+    (RETURNS, True),
+    ({key: value for key, value in RETURNS.items() if key != "presence_undelivered_return"}, False),
+    ({**RETURNS, "presence_undelivered_return": True}, False),  # a JSON true is not the capability
+    (feed.PresenceHostHTTPError(500, "starting"), False),
+], ids=["advertised", "older-core", "not-the-integer", "no-answer"])
+def test_the_running_connector_says_what_this_ouroboros_advertises_and_nothing_after_it_stops(
+        scene, identity_caps, advertised):
+    scene.advertise()  # left by a process that was killed under another core
+    scene.host.identity_caps = identity_caps
+    store = scene.bot.store
+
+    async def run():
+        task = asyncio.create_task(scene.api.tasks[0][1]())
+        try:
+            asked = lambda: any(path == "/identity" for _, path, _ in scene.host.requests)
+            await feed._wait_until(lambda: asked() and store.undelivered_return() == advertised)
+            for _ in range(5):
+                await asyncio.sleep(0.02)
+                assert store.undelivered_return() == advertised
+            # A pooled worker loads the same skill and unloads it while the server's runtime runs on.
+            worker = FakeApi(scene.root)
+            another_process().register(worker)
+            worker.unload()
+            assert store.undelivered_return() == advertised
+        finally:
+            scene.api.unload_cb()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+    assert not store.undelivered_return()
+
+
+def test_an_older_runtime_that_ends_late_does_not_leave_the_newer_one_silent(scene):
+    async def run():
+        task = asyncio.create_task(scene.api.tasks[0][1]())
+        try:
+            await feed._wait_until(scene.bot.store.undelivered_return)
+            scene.advertise(False)  # the overlapping run's end
+            await feed._wait_until(scene.bot.store.undelivered_return)
+        finally:
+            scene.api.unload_cb()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+# -- Older stores and older copies -----------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("before_direct_states", [False, True], ids=["0.17", "before-0.14.1"])
+def test_an_older_store_opens_with_its_rows(tmp_path, before_direct_states):
+    path = tmp_path / "custody.sqlite3"
+    CustodyStore(path).close()
+    with sqlite3.connect(path) as db:
+        if before_direct_states:
+            [(table,)] = db.execute("SELECT sql FROM sqlite_master WHERE name='outbox'").fetchall()
+            db.execute("DROP TABLE outbox")
+            db.execute(table.replace("'direct_pending','direct_leased',", ""))
+        db.execute("ALTER TABLE outbox DROP COLUMN answered")
+        db.execute("INSERT INTO outbox(delivery_id, payload_json, state, available_at, created_at) "
+                   "VALUES('telegram-send:old', ?, 'pending', 0, 1)", (json.dumps({"kind": "message", "chat_id": "1"}),))
+    store = CustodyStore(path)
+    assert store.delivery_receipt("telegram-send:old")["state"] == "pending"
+    assert store.owe_bad_end("telegram-send:old")
+    assert store.claim_outbox().delivery_id == "telegram-send:old"
+    store.close()
+
+
+def test_an_older_copy_still_queues_and_sends_on_this_store(scene):
+    """After a rollback 0.17.1 writes its own statements, repeated here, into the store this version opened."""
+    scene.send()
+    now = time.time()
+    with sqlite3.connect(scene.bot.store.path) as db:
+        db.execute("INSERT OR IGNORE INTO outbox(delivery_id, payload_json, state, attempts, available_at, created_at) "
+                   "VALUES (?, ?, ?, 0, ?, ?)",
+                   ("telegram-send:rolled-back", json.dumps({"kind": "message", "chat_id": GROUP, "text": "Later"}),
+                    "pending", now, now))
+    assert scene.marked() == [True, False]
+    scene.work()
+    assert [payload["text"] for method, payload in scene.telegram.calls if method == "sendMessage"] == [
+        '<b>Hello</b> from <a href="https://example.org">the lab</a>', "Later"]
