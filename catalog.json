@@ -1,7 +1,7 @@
 {
   "description": "Official Ouroboros skills catalog.",
   "name": "OuroborosHub",
-  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/bc42f15c6cd4448e2863ae93d4e398782a54e914",
+  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/f92e68ead53679987adb0b671aa07c17560c914d",
   "schema_version": 1,
   "skills": [
     {
@@ -3289,22 +3289,52 @@
       "when_to_use": "The user points at a .pptx, .xls, .html or Outlook .msg file, or wants any office file (.docx, .xlsx, .csv included) as one Markdown text to read, quote or summarize, or asks for a new Excel workbook built from data you already have. For heading-aware DOCX work or DOCX creation use word_tools; for filtering, grouping or aggregating a table use table_tools; for PDF use pdf_tools."
     },
     {
-      "description": "Read PDF documents page by page and build new PDF files from text or structured answers with Unicode-capable fonts.",
+      "description": "Make a PDF from text or Markdown in one call: Cyrillic, headings, lists and real tables. The font is bundled: do not search for or install fonts. Also reads PDFs page by page.",
       "files": [
         {
+          "path": "DEPLOY.md",
+          "sha256": "d1a4d40f90e5180fa6da5339c5f0f75e74529d0a24f57d8d80fb12b006e2d82b",
+          "size": 4495
+        },
+        {
           "path": "SKILL.md",
-          "sha256": "87420096cade4caf0646c117c79898b78e3b745b4a580839134e4135363871c1",
-          "size": 3098
+          "sha256": "8f1c0dccfad54039df8ff21ad4e5b8a7d160ea076ee963b3236e40edb023a080",
+          "size": 5972
+        },
+        {
+          "path": "assets/fonts/DejaVuSansCondensed-Bold.ttf",
+          "sha256": "38098d0b8edd8430a0f53fb2831b5d36037563a998a620d3c87a4d7591766d20",
+          "size": 665028
+        },
+        {
+          "path": "assets/fonts/DejaVuSansCondensed.ttf",
+          "sha256": "8550cd5ca1acb65a8fc7877c46939cd0b4d909f8e7bc1e24716873d918c5e549",
+          "size": 680264
+        },
+        {
+          "path": "assets/fonts/LICENSE",
+          "sha256": "7a083b136e64d064794c3419751e5c7dd10d2f64c108fe5ba161eae5e5958a93",
+          "size": 8816
+        },
+        {
+          "path": "assets/fonts/README.md",
+          "sha256": "e82cebcebdb75c91d6890cedb85ef06e42df77449f8ce31a9dc7647cd5d0b9ec",
+          "size": 1252
         },
         {
           "path": "scripts/make_pdf.py",
-          "sha256": "83c88d221ba828788ad0779e01daf06112f613c1a8c6fa923611a5a997e9200a",
-          "size": 7328
+          "sha256": "30eb0e55f307130c557816a6404f45ffaff0fe349548d1227a00eab75e4e8270",
+          "size": 13015
         },
         {
           "path": "scripts/pdf_common.py",
-          "sha256": "fdf8ff8d47dfff8a8806e86d9bd07ed7b51c9f7a0bd143eb66f47ca9c6900c59",
-          "size": 7911
+          "sha256": "dd661850623527f222c725f9353ad709fdbb9ea6e4d83122cc08fed0e3369544",
+          "size": 11615
+        },
+        {
+          "path": "scripts/pdf_markup.py",
+          "sha256": "41c7a15698ea22ac582c37f78657b7b5da7d0bbfd488ea3a5213b1aed38a77e0",
+          "size": 7509
         },
         {
           "path": "scripts/read_pdf.py",
@@ -3313,25 +3343,25 @@
         },
         {
           "path": "tests/test_pdf_tools.py",
-          "sha256": "d512988795de553e22114403eb312bea0e294e8d815926ce372074acd1604683",
-          "size": 4427
+          "sha256": "1804538d50a7914b5e59d5156796c8016796ef93684b8701500e1050790fb541",
+          "size": 21832
         }
       ],
       "install_specs": [
         {
           "kind": "pip",
-          "package": "pypdf"
+          "package": "pypdf>=7.4.2,<8"
         },
         {
           "kind": "pip",
-          "package": "reportlab"
+          "package": "reportlab>=4.4,<6"
         }
       ],
       "name": "pdf_tools",
       "slug": "pdf_tools",
       "type": "script",
-      "version": "0.1.0",
-      "when_to_use": "The user attached a PDF and asks to read, summarize, search, or compare it, or asks to produce or export a PDF."
+      "version": "0.2.0",
+      "when_to_use": "The user wants a PDF made or exported, also in Russian or with a table, or attached a PDF to read, summarize, search or compare."
     },
     {
       "description": "How to add PEK's official MCP server to Ouroboros: estimate the cost and transit time of a freight shipment in Russia, check a cargo's status by its number and find the nearest PEK branches. For anyone shipping with PEK; free per PEK, no account, read-only.",
