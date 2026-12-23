@@ -17,6 +17,7 @@ from typing import Any, Awaitable, Callable, Coroutine, Dict, FrozenSet, List, O
 
 from . import forwarding, outbox_files
 from .api import (
+    HTTP_ERROR_PAGE,
     MEDIA_METHODS,
     CallWithheld,
     TelegramApiError,
@@ -2232,8 +2233,8 @@ class TelegramTransportRuntime:
             if calls.recorded and self._settled_by_stored_record(lease, exc):
                 return True
             if (recorded_calls(lease.payload) and isinstance(exc, TelegramApiError) and exc.error_code in _REFUSALS
-                    and exc.endpoint == _send_method(lease.payload)):
-                # Telegram answered this message's own call and refused: no retry can change it, so the lane moves on.
+                    and exc.endpoint == _send_method(lease.payload) and exc.description != HTTP_ERROR_PAGE):
+                # Telegram itself refused this message's own call: it is not tried again here, and the lane moves on.
                 self._end_unsent(lease.delivery_id, _error(exc), attempts=calls.fence)
                 return True
             if lease.attempts >= _MAX_OUTBOX_ATTEMPTS:

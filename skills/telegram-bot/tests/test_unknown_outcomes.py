@@ -325,6 +325,18 @@ def test_telegrams_refusal_ends_a_message_at_once(tmp_path, wire, kind, code):
     assert runtime.store.delivery_receipt(follower)["state"] == "delivered"
 
 
+@pytest.mark.parametrize("code", [400, 403])
+def test_a_proxys_page_in_place_of_telegrams_answer_to_a_text_keeps_the_bounded_retry(tmp_path, wire, code):
+    delivery = _queue(_tools(tmp_path), tmp_path, "message", "once")
+    wire.answer("sendMessage", urllib.error.HTTPError("http://telegram.invalid", code, "Blocked", {},
+                                                      io.BytesIO(b"<html>Access denied</html>")))
+    runtime = _runtime(tmp_path)
+    assert asyncio.run(runtime.process_one_outbox())
+    assert runtime.store.delivery_receipt(delivery)["state"] == "pending"
+    _drain(runtime)
+    assert runtime.store.delivery_receipt(delivery)["state"] == "delivered" and len(wire.sent("sendMessage")) == 2
+
+
 def test_a_refusal_of_another_call_than_the_messages_own_keeps_the_bounded_retry(tmp_path, wire):
     delivery = _queue(_tools(tmp_path), tmp_path, "message", "once")
     wire.answer("getMe", 403)  # says nothing about the message, which was not asked about yet
