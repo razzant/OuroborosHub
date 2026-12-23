@@ -1545,7 +1545,7 @@ class CustodyStore:
 
     def owe_bad_end(self, delivery_id: str) -> bool:
         """The send tool answers while this row is open: a bad end of it then goes back to who sent it, by its report
-        (next_delivery_report). ``False``, with nothing marked, when the row has ended: that end is the tool's answer."""
+        (_add_reports). ``False``, with nothing marked, when the row has ended: that end is the tool's answer."""
         with self._connect() as conn:
             return conn.execute("UPDATE outbox SET answered=1 WHERE delivery_id=? AND state NOT IN ('delivered','failed')",
                                 (delivery_id,)).rowcount == 1
@@ -1954,10 +1954,13 @@ class CustodyStore:
     def _add_reports(self, conn, delivery_id, reports):
         if not reports:
             return
-        row = conn.execute("SELECT reports_json FROM outbox WHERE delivery_id=?", (delivery_id,)).fetchone()
-        entries = json.loads(row[0])
+        row = conn.execute("SELECT reports_json, answered FROM outbox WHERE delivery_id=?", (delivery_id,)).fetchone()
+        entries = json.loads(row["reports_json"])
         keys = {(x["payload"]["part_id"], x["payload"]["state"]) for x in entries}
         for report in reports:
+            if row["answered"] and report["state"] in ("failed", "uncertain"):
+                # Written in the commit that ends the row, so whichever version sends it carries the same facts.
+                report = {**report, "message": {**report["message"], "answered": True}}
             key = (report["part_id"], report["state"])
             if key not in keys:
                 entries.append({"payload": report, "acked": False, "attempts": 0, "available_at": time.time(), "error": ""})
@@ -1972,7 +1975,7 @@ class CustodyStore:
     def next_delivery_report(self):
         now = time.time()
         with self._connect() as conn:
-            row = conn.execute("SELECT delivery_id,reports_json,answered FROM outbox "
+            row = conn.execute("SELECT delivery_id,reports_json FROM outbox "
                                "WHERE report_due_at>0 AND report_due_at<=? ORDER BY report_due_at LIMIT 1", (now,)).fetchone()
             if row:
                 delivery_id = row["delivery_id"]
@@ -1983,9 +1986,6 @@ class CustodyStore:
                     report = entry["payload"]
                     if (report.get("message") or {}).get("method") == "editMessageCaption":
                         return self._caption_report(conn, delivery_id, index, now)
-                    if row["answered"] and report["state"] in ("failed", "uncertain"):
-                        # Settled before this report existed (owe_bad_end), so every retry carries the same facts.
-                        report = {**report, "message": {**report["message"], "answered": True}}
                     return delivery_id, index, report
         return None
 

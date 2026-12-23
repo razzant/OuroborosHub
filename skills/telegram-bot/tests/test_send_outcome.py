@@ -292,7 +292,10 @@ def test_a_bad_end_after_the_answer_carries_the_mark_and_a_good_one_none(scene, 
     scene.start()
     assert scene.work() == [reported] * 5 == scene.work()  # acknowledged after the restart: nothing more leaves
     report = scene.host.reports[0]
-    assert all(again == report for again in scene.host.reports)  # changed facts would be refused as a conflict
+    # The same facts every time, or the Host would refuse them as a conflict; and as the commit that ended the row wrote
+    # them, so an older copy that only reports them after a rollback says the same.
+    stored = scene.bot.store.delivery_receipt("telegram-send:r")["history_reports"]
+    assert [entry["payload"] for entry in stored] == [report] and scene.host.reports == [report] * 5
     if reported[2]:
         assert (report["text"], report["format"]) == (WORDS, "markdown")
         assert report["message"]["error"] and report["origin"] == {"kind": "tool", "task_id": "work-1"}
