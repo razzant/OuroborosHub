@@ -13,14 +13,17 @@ Run the commands where the Ouroboros server runs, inside the container if there 
     ouroboros marketplace ouroboroshub search pdf_tools
 
 It answers from a saved catalog and refreshes that in the background, so the first answer on a new machine can be empty
-and a later one out of date. Repeat it until it lists `pdf_tools` from the Official Hub (`source_id` is `ouroboros`)
-with `version` 0.2.0 or newer. The `installed` field of that item decides what to run:
+and a later one out of date. Look for `id: ouroboros/pdf_tools`, `official: true`, and `version` 0.2.0 or newer.
+Confirm that `repo_url` points to `razzant/OuroborosHub` or your administrator's approved mirror. Then use that
+item's `installed` field:
 
-- `null`: `ouroboros marketplace ouroboroshub install pdf_tools`
+- `null`: `ouroboros marketplace ouroboroshub install ouroboros/pdf_tools`
 - an older `version`: `ouroboros marketplace ouroboroshub update pdf_tools`
 - the offered `version` or newer: go on to the check below.
-- `state: name_taken`: stop here. Another source already uses the name. The remaining steps, including update and
-  toggle by name, are for the Official Hub copy only. Resolve the source conflict before continuing.
+- `state: name_taken`: check where the installed copy came from before using update or toggle by name. An older
+  installation of the Official skill may appear with `installed.source_id: ouroboros` and no `installed.source_key`.
+  If you can confirm it came from the same Hub, check its installed version with `ouroboros skills list` and use the
+  update above if it is older. If it came from a different source or its origin is unknown, resolve that first.
 
 Install and update work in the background: the skill comes from GitHub, its packages (pypdf, reportlab and what they
 need) from PyPI. If the answer has a `job_id`, repeat `ouroboros skills queue` until the event with that `id` is
@@ -29,9 +32,8 @@ need) from PyPI. If the answer has a `job_id`, repeat `ouroboros skills queue` u
 to the check.
 
 The queue lives in the server's memory and keeps only its latest jobs. If the `id` is no longer there, for example after
-a restart, do not wait for it: search again and go by the `installed` field as above, including the stop at
-`name_taken`. Run install or update if the Official Hub copy is still missing or old, then go on to the check, which
-also covers the packages.
+a restart, search again and use the same `installed` and source checks. Run install or update if the Official Hub
+copy is still missing or old, then check that the packages are ready as described below.
 
 Once the Official Hub copy is installed in version 0.2.0 or newer, finish with this check:
 

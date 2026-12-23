@@ -3,7 +3,7 @@
     "documents"
   ],
   "description": "Make a PDF from text or Markdown in one call: Cyrillic, headings, lists and real tables. The font is bundled: do not search for or install fonts. Also reads PDFs page by page.",
-  "digest": "30fdad72a7718562c97c3e9097e0921a0036147af75b0ddee46c3919713293c0",
+  "digest": "bedd10f8b292114673205d5d224be848e828a20a3adfc9e9e0ae2f4edc73dd0d",
   "install_specs": [
     {
       "kind": "pip",
