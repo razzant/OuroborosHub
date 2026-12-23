@@ -22,6 +22,7 @@ from .client import MailClient, normalize_imap_identity
 from .delivery import email_report
 from .mime import conversation_root, mailbox_addresses, prior_imap_capture, recipient_groups
 
+_IS_WINDOWS = os.name == "nt"
 _MAX_ATTACHMENT_FILES = 10
 _MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024
 # Rule A for an outgoing Gmail mail whose submission began and whose outcome is unknown: its mailbox is searched for it
@@ -269,6 +270,34 @@ class OutboxItem:
         if not recipients:
             raise ValueError("Mail delivery needs at least one valid envelope recipient")
         return recipients
+
+
+def _process_gone(pid):
+    """True only when the system says that nobody has this PID now; any other answer, or none, is False."""
+    if not _IS_WINDOWS:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            pass  # it runs under another account, or the system did not say
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ctypes.get_last_error() == 87  # ERROR_INVALID_PARAMETER: no such process
+    try:
+        code = wintypes.DWORD()
+        return bool(kernel32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value != 259  # STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 class EmailStore:
@@ -637,7 +666,7 @@ class EmailStore:
 
     def _claim(self, table, lease_seconds, scope="", order="id"):
         now = time.time()
-        token = uuid.uuid4().hex
+        token = f"{os.getpid()}:{uuid.uuid4().hex}"  # whose claim it is, for ``expire_dead_claims``
         fifo = "AND NOT EXISTS (SELECT 1 FROM inbox earlier WHERE earlier.id < inbox.id AND earlier.thread_key = inbox.thread_key AND earlier.state IN ('pending','retry','processing') AND earlier.host_reference='')" if table == "inbox" else ""
         claimable = f"((state IN ('pending','retry') AND available_at<=?) OR (state='processing' AND lease_until<=?)) {scope} {fifo}"
         with self._connect() as db:
@@ -682,6 +711,23 @@ class EmailStore:
         if not r:
             return None
         return self._inbox_item(r)
+
+    def expire_dead_claims(self, *, gone=_process_gone):
+        """Received mail claimed by a process that is gone counts as unclaimed at once; returns how many. For this
+        mailbox's worker before its loops start: it has claimed nothing yet, and a mailbox has one worker at a time.
+
+        Nobody works on such mail any more, and waiting out its claim would hold its thread for up to 35 minutes. The
+        claim of a process that still runs stays: a crash of the app can leave an old companion working beside this one.
+        So does a claim without proof that its process is gone: the system gave no clear answer, another process has
+        since got the PID, or it was made before 0.11.2 and names none. Outgoing mail is left alone: it may already have
+        gone out, and a second copy is worse than a wait.
+        """
+        with self._connect() as db:
+            owners = {row[0].split(":")[0] for row in db.execute(
+                "SELECT lease_token FROM inbox WHERE state='processing' AND lease_token LIKE '%:%'")}
+            return sum(db.execute("UPDATE inbox SET lease_until=0 WHERE state='processing' AND lease_token LIKE ?",
+                                  (owner + ":%",)).rowcount
+                       for owner in owners if int(owner) == os.getpid() or gone(int(owner)))
 
     @staticmethod
     def _inbox_item(r):

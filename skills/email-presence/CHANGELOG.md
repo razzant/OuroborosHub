@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.11.2
+
+- Mail the companion was handing to Ouroboros when it stopped is taken up again as soon as it
+  starts. Its claim lasts up to 35 minutes, and the next companion used to wait for it to run out:
+  after an update or a restart that mail, and later mail of its thread, stood still for that long. A
+  claim now names the process that works on it, and a starting mailbox worker ends the claims of
+  processes the system says are gone: the same mail is submitted again ahead of the mail behind it,
+  or the answer of the turn Ouroboros already has is read again. The claims of a process that still
+  runs stay, and so do those 0.11.1 left behind, which name no process. Outgoing mail is unchanged:
+  a send whose outcome is unknown is never repeated.
+
 ## 0.11.1
 
 - Fix IMAP move, copy and flag changes (including mark read) after target
