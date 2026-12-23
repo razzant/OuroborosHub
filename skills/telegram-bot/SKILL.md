@@ -2,7 +2,7 @@
 name: telegram-bot
 description: Durable Telegram transport for generic Ouroboros presences, with exact actor and conversation
   provenance, media staging, and provider receipts.
-version: 0.17.1
+version: 0.18.0
 type: extension
 plugin_api: '2.5'
 runtime: python3

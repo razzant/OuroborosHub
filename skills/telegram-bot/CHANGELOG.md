@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.18.0
+
+- `telegram_send` and `telegram_forward` [answer with what became of their message](SKILL.md#what-a-send-answers-0180)
+  when that is known within ten seconds: `delivered` with the new message IDs, `failed` with the reason, or `uncertain`
+  when nobody can tell. Before, they said `queued` at once, and the receipt had to be asked for.
+- A message still open then is marked. On an Ouroboros that advertises `presence_undelivered_return: 1` its later
+  failure or unknown end goes back to the work that sent it, and the answer says so. Elsewhere the answer names
+  `telegram_receipt`, as before. An edit, a reaction and moderation are answered `queued`, as before.
+- Telegram's 400 and 403 end a message at once instead of after five attempts, as they already ended a reaction. A 400 to
+  HTML still gets its one plain retry.
+- The delivery report of a message that did not arrive carries its words.
+- A `request_id` used before is answered with the saved message's own state and chat instead of `already_queued`.
+- The outbox gains one column; 0.17.1 still works on the same file after a rollback.
+
 ## 0.17.1 — 2026-12-23
 
 - `telegram_moderate` names the message it deletes in the manifest (`message: message_id`), as `telegram_react` does.
