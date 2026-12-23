@@ -1,7 +1,7 @@
 {
   "description": "Official Ouroboros skills catalog.",
   "name": "OuroborosHub",
-  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/4981ff6410ec97ea9a6862d8801b9d26bf97a1b0",
+  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/9365cf8bf4a7a0c6a31796eff880f278fc4dd3d3",
   "schema_version": 1,
   "skills": [
     {
@@ -1805,18 +1805,18 @@
       "files": [
         {
           "path": "CHANGELOG.md",
-          "sha256": "9d54488d6ddf67982ae4b24ac0f77efa62b65db4b6741486ebf9817a914eda0b",
-          "size": 36124
+          "sha256": "b2c5706a3dd117b0f7b6f07b49c6934ab4f538dd870169e8a43f359bee2af09c",
+          "size": 36922
         },
         {
           "path": "README.md",
-          "sha256": "70b14daf9fc335cb03fd4a3d52df0a39c6b324398fcb95c0b7d2b11826b5d93d",
+          "sha256": "007039e4c1de2ce1d4a526a1d504d93c6ed6336866b4aa79671495abc299fd1c",
           "size": 2936
         },
         {
           "path": "SKILL.md",
-          "sha256": "17aa806327954ba05ba28a10c23e4f1a0aef9d770c2a86d6e9b33f70b5d9760b",
-          "size": 61724
+          "sha256": "35472f38de334800541b021e5719479cd5f1fed14a6df7d03dd277dc94419452",
+          "size": 62085
         },
         {
           "path": "lib/accounts.py",
@@ -1890,8 +1890,8 @@
         },
         {
           "path": "lib/runtime.py",
-          "sha256": "1541c537de565a9a05c9b8502d5df51272f8efcb6fda9f7e7b3105adec39c3b4",
-          "size": 45608
+          "sha256": "3ddf0ee7c05ec544caec59cd2de99402ee75f52c64d0bd1037e579b4d826b6f8",
+          "size": 45792
         },
         {
           "path": "lib/service.py",
@@ -1905,8 +1905,8 @@
         },
         {
           "path": "lib/store.py",
-          "sha256": "9a822270c97549a6547ee5353626c1924d8f7d7c9df5ebd3b545a525ff3006f8",
-          "size": 87907
+          "sha256": "c430c58c9cb7ddf29c0e6000a9b04327495158633d7f664133493611974edd48",
+          "size": 90577
         },
         {
           "path": "plugin.py",
@@ -1940,8 +1940,8 @@
         },
         {
           "path": "tests/test_account_routes.py",
-          "sha256": "c17d06e81bf18ed5481d60078de06914ea660578c67a0248a40ca0984083cb87",
-          "size": 13271
+          "sha256": "e05160bb40c2f832afe43623da2208d333cf7f0c8449abcfa4f97369850c2a60",
+          "size": 15493
         },
         {
           "path": "tests/test_accounts.py",
@@ -1997,6 +1997,11 @@
           "path": "tests/test_conversation_preparation.py",
           "sha256": "054b71acab10b92aa6ff4eee515beea9d47e135088ed39ed15a69cabc62a2184",
           "size": 11394
+        },
+        {
+          "path": "tests/test_dead_claims.py",
+          "sha256": "b2e0f147e4fb087a2b3a650ab2b8a3a77509b2251d9f52e6a9cbf35e0061cb67",
+          "size": 8044
         },
         {
           "path": "tests/test_declared_target_preparation.py",
@@ -2080,7 +2085,7 @@
         },
         {
           "path": "tests/test_foundation.py",
-          "sha256": "4323feba631b7bee3b7dc9153127dfb7d917ca3ac7d2bd292280c9e15dc26ab8",
+          "sha256": "003d2010dcb2d9a4e7c2e2814fada5f6110f405ad4c20eacdd9a351437ed7cb6",
           "size": 15131
         },
         {
@@ -2355,7 +2360,7 @@
       "name": "email-presence",
       "slug": "email-presence",
       "type": "extension",
-      "version": "0.11.1",
+      "version": "0.11.2",
       "when_to_use": "User wants to read, compose, organize or configure mailboxes, or receive and reply to incoming mail through a Place."
     },
     {
