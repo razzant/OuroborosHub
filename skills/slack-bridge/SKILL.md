@@ -850,24 +850,27 @@ In a live call it does not wait.
 | `state` | Meaning |
 | --- | --- |
 | `delivered` | Slack accepted it. `channel` and `confirmed_message_ts` name the new messages, as the edit and reaction tools take them. |
-| `failed`, `ok: false` | It did not arrive, for the reason in `error`, and is not tried again. Once that reason is gone, a new request can send. |
+| `failed`, `ok: false` | It did not arrive, for the reason in `error`, and is not tried again. A corrected message needs a new `request_id`. |
 | `uncertain`, `ok: false` | Nobody can tell: it may already have reached the person. Nothing is sent again. |
 | `queued`, or `held` with the `reason` | Still open: an earlier message of that conversation is not finished, Slack limits the rate, the place is Silent or Paused, or the bridge is not running. |
-| `saved` | The message is in the queue, but its state could not be read. |
+| `saved` | The message is saved, but whether it is still open or has ended could not be read just then. |
 
-A text over 3,900 characters goes as several messages. The first of them that ends badly
-ends the wait and is the answer, and `note` says which part it is. The other parts are
-tried all the same, so read `slack_receipt` before sending anything again.
-`confirmed_message_ts` names the parts that had arrived.
+`note` stands right after `state`. A text over 3,900 characters goes as several messages,
+its parts. If only some have arrived, `note` says how many Slack confirmed, and
+`confirmed_message_ts` names them. The first part that ends badly ends the wait and is
+the answer, and `note` says which it is. The other parts are tried all the same, so read
+`slack_receipt` before sending anything again.
 
 For an open message `note` says how its end becomes known. On an Ouroboros whose
 `/identity` says `presence_undelivered_return: 1`, a message that then fails or ends
 `uncertain` comes back to the work that sent it: to the work itself while it runs, later
 to its room or its result. Of several parts, the first that ended badly comes back. A
 delivered message is not announced. Everywhere else, and for a message queued before the
-bridge had met this Ouroboros, `note` names `slack_receipt`. A `request_id` used before
-queues nothing: the answer is the saved message's present state, or `request_id_conflict`
-when that ID belongs to another conversation or thread, an upload or another action.
+bridge had met this Ouroboros, `note` gives the `slack_receipt` call that reads it.
+
+A `request_id` used before queues nothing: the answer is the saved message's present
+state, or `request_id_conflict` when that ID belongs to another conversation or thread,
+an upload or another action.
 
 Uploads, edits, deletes, reactions, pins, bookmarks, joins and `slack_api` writes answer
 at once, as before. A bad end of an upload or an edit is reported to nobody:

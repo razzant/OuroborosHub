@@ -89,7 +89,7 @@ def _with_outcome(facts: dict[str, Any], store: BridgeStore, *, queued: bool, li
     until = time.monotonic() + (OUTCOME_WAIT_SECONDS if queued and not live else 0)
     rank = {"failed": 0, "uncertain": 0, "held": 1, "delivered": 3}
     while True:
-        parts, part, comes_back, last = [], {}, False, time.monotonic() >= until
+        parts, part, comes_back, last = [], {"state": "saved"}, False, time.monotonic() >= until
         try:
             saved = store.delivery_receipt(facts["request_id"], owe_bad_end=queued and last)
             parts = saved.get("parts", [])
@@ -97,9 +97,10 @@ def _with_outcome(facts: dict[str, Any], store: BridgeStore, *, queued: bool, li
             comes_back = last and reported and store.runtime_value("presence_undelivered_return") == 1
         except (OSError, sqlite3.Error, ValueError):
             if not queued:
-                raise
+                return {"ok": False, "code": "receipt_source_unavailable",
+                        "error": "Could not verify the saved request. No new send was queued."}
             # The message is saved, whatever the store says now: never an error that reads as a failed send.
-        if last or part.get("state") in _ENDS:
+        if last or part["state"] in _ENDS:
             break
         time.sleep(0.2)
     if not queued:
@@ -109,25 +110,30 @@ def _with_outcome(facts: dict[str, Any], store: BridgeStore, *, queued: bool, li
             return {"ok": False, "code": "request_id_conflict", "request_id": facts["request_id"],
                     "error": "This request ID belongs to a different saved request. No new send was queued."}
         facts = {**facts, "chunks_queued": len(parts)}
-    state, sent = part.get("state", "saved"), [one for one in parts if one["provider_message_ts"]]
-    notes = [] if queued else ["Nothing new was queued; this is the saved message's state."]
-    reader = f'slack_receipt(request_id="{facts["request_id"]}") reads what Slack did.'
-    if state == "uncertain":
+    state, sent = part["state"], [one for one in parts if one["provider_message_ts"]]
+    lookup = f"slack_receipt(request_id={facts['request_id']!r}) reads what Slack did."
+    notes = [] if queued else ["Nothing new was queued; this is about the message saved before under this request_id."]
+    if 0 < len(sent) < len(parts):
+        notes.append(f"Slack confirmed {len(sent)} of its {len(parts)} parts.")
+    if state == "failed":
+        notes.append("It is not tried again: a corrected message needs a new request_id.")
+    elif state == "uncertain":
         notes.append("It may already have reached the person.")
-    if state in ("failed", "uncertain") and len(parts) > 1:
-        notes.append(f"This is about part {int(part['part_id']) + 1} of {len(parts)}; the others are tried all the same: "
-                     + reader)
     elif state == "saved":
-        notes.append(f"The message is saved, but its state could not be read now: {reader}")
-    elif state not in _ENDS:
-        notes.append(COMES_BACK if comes_back else f"Queued is not sent: {reader}")
+        notes.append(f"The message is saved, but its state could not be read now: {lookup}")
+    elif state != "delivered":
+        notes.append(COMES_BACK if comes_back else f"Queued is not sent: {lookup}")
+    if state in ("failed", "uncertain") and len(parts) > 1:
+        notes.append(f"This is about part {int(part['part_id']) + 1} of {len(parts)}; the others are tried all the "
+                     f"same: {lookup}")
     return {
-        "ok": state not in ("failed", "uncertain"), "state": "queued" if state in ("pending", "leased") else state, **facts,
+        "ok": state not in ("failed", "uncertain"),
+        "state": {"pending": "queued", "leased": "queued"}.get(state, state),
+        **({"note": " ".join(notes)} if notes else {}), **facts,
         **({"channel": sent[0]["resolved_channel"], "confirmed_message_ts": [one["provider_message_ts"] for one in sent]}
            if sent else {}),
         **({"error": part["error"]} if state in ("failed", "uncertain") else
            {"reason": part["error"]} if state == "held" else {}),
-        **({"note": " ".join(notes)} if notes else {}),
     }
 
 

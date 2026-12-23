@@ -30,9 +30,10 @@ THREE = "a" * 3900 + "b" * 3900 + "c" * 100  # the tool sends it as three messag
 WORK = SimpleNamespace(task_id="work-1", task_metadata={})
 RETURNS = {"presence_delivery_version": 1, "places_version": 1, "presence_undelivered_return": 1}
 OLDER = {"presence_delivery_version": 1, "places_version": 1}
-READER = 'slack_receipt(request_id="r") reads what Slack did.'
+READER = "slack_receipt(request_id='r') reads what Slack did."
 READ_IT = f"Queued is not sent: {READER}"
-NOTHING_NEW = "Nothing new was queued; this is the saved message's state."
+NOTHING_NEW = "Nothing new was queued; this is about the message saved before under this request_id."
+NOT_AGAIN = "It is not tried again: a corrected message needs a new request_id."
 MAYBE = "It may already have reached the person."
 LOST = httpx.ReadTimeout("the answer was lost")
 
@@ -153,7 +154,7 @@ def named(**facts):
 
 ENDS = pytest.mark.parametrize("slack_said,answer", [
     (None, {"ok": True, "state": "delivered", "channel": "C1", "confirmed_message_ts": ["1700.1"]}),
-    ("not_in_channel", {"ok": False, "state": "failed", "error": "not_in_channel"}),
+    ("not_in_channel", {"ok": False, "state": "failed", "error": "not_in_channel", "note": NOT_AGAIN}),
     (LOST, {"ok": False, "state": "uncertain", "error": "ReadTimeout", "note": MAYBE}),
 ], ids=["delivered", "failed", "uncertain"])
 
@@ -270,6 +271,8 @@ def test_a_store_that_cannot_be_read_never_reads_as_a_failed_send(scene, monkeyp
         assert scene.send() == {"ok": True, "state": "saved", **named(), "note":
                                 f"The message is saved, but its state could not be read now: {READER}"}
         assert scene.pauses  # it looked again until the end of the wait
+        assert scene.send() == {"ok": False, "code": "receipt_source_unavailable",
+                                "error": "Could not verify the saved request. No new send was queued."}
     assert scene.work() == [("0", "delivered", None)]
 
 
@@ -287,7 +290,7 @@ def test_one_look_that_fails_does_not_lose_the_mark(scene, monkeypatch):
 
 @pytest.mark.parametrize("slack_said,facts", [
     (None, {"ok": True, "state": "delivered", "channel": "C1", "confirmed_message_ts": ["1700.1"], "note": NOTHING_NEW}),
-    ("is_archived", {"ok": False, "state": "failed", "error": "is_archived", "note": NOTHING_NEW}),
+    ("is_archived", {"ok": False, "state": "failed", "error": "is_archived", "note": f"{NOTHING_NEW} {NOT_AGAIN}"}),
     ("open", {"ok": True, "state": "queued", "note": f"{NOTHING_NEW} {READ_IT}"}),
 ], ids=["delivered", "failed", "open"])
 def test_a_reused_request_id_queues_nothing_and_shows_the_saved_message(scene, slack_said, facts):
@@ -334,7 +337,9 @@ def test_the_first_bad_part_is_the_answer_and_nothing_goes_back(scene):
     answer = scene.send(scene.step, scene.step, text=THREE)
     assert answer == {"ok": False, "state": "failed", **named(chunks_queued=3), "channel": "C1",
                       "confirmed_message_ts": ["1700.1"], "error": "msg_too_long",
-                      "note": f"This is about part 2 of 3; the others are tried all the same: {READER}"}
+                      "note": f"Slack confirmed 1 of its 3 parts. {NOT_AGAIN} This is about part 2 of 3; the others "
+                              f"are tried all the same: {READER}"}
+    assert list(answer)[:3] == ["ok", "state", "note"]  # what the answer is about stands first
     assert scene.marked() == [0, 0, 0]
     assert scene.work() == [("0", "delivered", None), ("1", "failed", None), ("2", "failed", None)]
 
@@ -355,7 +360,8 @@ def test_a_text_that_wholly_arrived_names_every_message(scene):
 def test_only_the_open_parts_are_marked_and_the_first_bad_one_comes_back(scene):
     answer = scene.send(scene.step, text=THREE)
     assert answer == {"ok": True, "state": "queued", **named(chunks_queued=3), "channel": "C1",
-                      "confirmed_message_ts": ["1700.1"], "note": scene.plugin.COMES_BACK}
+                      "confirmed_message_ts": ["1700.1"],
+                      "note": f"Slack confirmed 1 of its 3 parts. {scene.plugin.COMES_BACK}"}
     assert scene.marked() == [0, 1, 1]
     scene.slack_says = [LOST, "msg_too_long"]
     assert scene.work() == [("0", "delivered", None), ("1", "uncertain", True), ("2", "failed", None)]
