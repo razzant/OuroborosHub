@@ -314,6 +314,16 @@ def test_a_reused_request_id_queues_nothing_and_shows_the_saved_message(scene, t
     assert len(spoken(scene)) == (state != "queued")
 
 
+@pytest.mark.parametrize("elsewhere", [{"chat_id": OTHER}, {"topic_id": "7"}], ids=["another-chat", "another-topic"])
+def test_a_request_id_of_another_conversation_is_a_conflict_that_shows_nothing_of_it(scene, elsewhere):
+    scene.host.place_states[(BOT, GROUP)] = "silent"
+    assert scene.send(scene.bot.process_one_outbox)["state"] == "held"
+    assert scene.send(**elsewhere) == {
+        "ok": False, "code": "request_id_conflict",
+        "error": "This request ID belongs to a different saved send. No new send was queued."}
+    assert scene.marked() == [True]
+
+
 def test_a_delivered_message_kept_without_its_id_is_shown_without_one(scene):
     """A version before 0.12.1 kept any ok answer of Telegram's."""
     scene.bot.store.enqueue_outbox("telegram-send:r", {"kind": "photo", "chat_id": GROUP, "caption": "A view"})

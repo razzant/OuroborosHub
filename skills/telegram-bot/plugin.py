@@ -368,16 +368,17 @@ def _make_telegram_send(
                 return {"ok": False, "code": "receipt_source_unavailable",
                         "error": "Could not verify the saved request. No new send was queued."}
             saved, direct_open = record
+            same = all(str(saved.get(key) or "") == str(payload.get(key) or "") for key in ("chat_id", "topic_id"))
             if owner_dm is not None or direct_open or OWNER_DM in saved:
-                same = owner_dm is not None and saved.get(OWNER_DM) == payload[OWNER_DM] and all(
+                same = same and owner_dm is not None and saved.get(OWNER_DM) == payload[OWNER_DM] and all(
                     saved.get(key) == payload.get(key) for key in (
-                        "account_id", "chat_id", "topic_id", "kind", "reply_to_message_id", "text", "markdown",
+                        "account_id", "kind", "reply_to_message_id", "text", "markdown",
                     )
                 )
-                if not same:
-                    return {"ok": False, "code": "request_id_conflict",
-                            "error": "This request ID belongs to a different saved send. No new send was queued."}
-            payload = saved  # the answer names the saved message, whatever this call named
+            if not same:  # its address stays unnamed: it may be a conversation this call has no part in
+                return {"ok": False, "code": "request_id_conflict",
+                        "error": "This request ID belongs to a different saved send. No new send was queued."}
+            payload = saved
         shown = ("chat_id", "kind", *(("account_id",) if source.expose_account else ()))
         return with_outcome("send", {"request_id": receipt, **{key: payload[key] for key in shown if key in payload}},
                             store, ctx, queued=inserted)
