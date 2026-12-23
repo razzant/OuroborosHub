@@ -171,6 +171,35 @@ def test_outbound_lease_errors_remain_outside_inbox_loss_type(tmp_path, clock, m
     assert _row(store, obsolete.row_id, table="outbox") == before
 
 
+def test_start_release_returns_inbox_claims_and_nothing_else(tmp_path, clock):
+    store = BridgeStore(tmp_path)
+    held = _claimed(store, lease_seconds=2100)
+    store.set_host_reference(held.row_id, held.lease_token, "continuing:author")
+    _ingest(store, event_id="Ev-2", channel="D2")
+    paused = store.claim_inbox()
+    store.retry_inbox(paused.row_id, paused.lease_token, "Host is busy", delay_seconds=30)
+    store.enqueue_outbox(request_id="reply", target="D1", thread_ts="1.0", chunks=("reply",))
+    sending = store.claim_outbox()
+    store.begin_send(sending)
+    before, waiting, sent = _row(store, held.row_id), _row(store, paused.row_id), _row(store, sending.row_id, table="outbox")
+    clock.now += 5
+
+    # A status read or a tool call opens the store beside a running companion: its claims stay.
+    BridgeStore(tmp_path).status(pid_alive=lambda pid: True)
+    assert _row(store, held.row_id) == before
+
+    assert store.release_inbox_leases() == 1
+
+    assert _row(store, held.row_id) == {**before, "state": "pending", "lease_token": "", "lease_until": 0,
+                                        "updated_at": clock.now}
+    assert _row(store, paused.row_id) == waiting
+    # This write may already be in Slack: only its own expiry settles it, as uncertain.
+    assert _row(store, sending.row_id, table="outbox") == sent
+    with pytest.raises(InboxLeaseLost):
+        store.complete_inbox(held.row_id, held.lease_token)
+    assert store.release_inbox_leases() == 0
+
+
 class _Slack:
     async def user_info(self, user_id):
         return {"id": user_id, "name": "reader"}
