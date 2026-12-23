@@ -1,7 +1,7 @@
 {
   "description": "Official Ouroboros skills catalog.",
   "name": "OuroborosHub",
-  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/349b9a870bc6479c353556aad264a79b72e1966f",
+  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/6d46ac2e5c35a0e25b36c93646a8fef45d30ffd7",
   "schema_version": 1,
   "skills": [
     {
@@ -4361,8 +4361,8 @@
       "files": [
         {
           "path": "CHANGELOG.md",
-          "sha256": "9a010169f3119489a1b954aa31ee4943263fcaaf31ee5e87e7a325055334fe2a",
-          "size": 39195
+          "sha256": "deb70d59083a2af20b66111511c4c9b1a31822f046d467599f6386a04aec3f82",
+          "size": 39535
         },
         {
           "path": "FORMATTER_PROVENANCE.md",
@@ -4381,8 +4381,8 @@
         },
         {
           "path": "SKILL.md",
-          "sha256": "8fea36c76e753fec7eac445f02aa58527dc865038ad966b53eb7e645d2f32a7e",
-          "size": 86604
+          "sha256": "91b81f27097052c8f6383ea49ff8976e71f04ffa2ba27e4ee043cd8de0449379",
+          "size": 86626
         },
         {
           "path": "plugin.py",
@@ -4601,8 +4601,8 @@
         },
         {
           "path": "tests/test_reactions.py",
-          "sha256": "db9d62a86e518be54e7dd26877e1cd20b4f36560db0c2dfde5ca1c7c52b11d3e",
-          "size": 113021
+          "sha256": "c3c5ca3f776d1b50c7646b6616cc01d1bd03ecedb36de95325a85c67aa11baf7",
+          "size": 113252
         },
         {
           "path": "tests/test_retained_custody.py",
@@ -4704,7 +4704,7 @@
       "name": "telegram-bot",
       "slug": "telegram-bot",
       "type": "extension",
-      "version": "0.17.0"
+      "version": "0.17.1"
     },
     {
       "connects": [
