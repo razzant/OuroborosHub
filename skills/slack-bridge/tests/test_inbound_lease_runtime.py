@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
+from pathlib import Path
+import subprocess
+import sys
 
 import httpx
 import pytest
@@ -324,7 +326,6 @@ def test_next_companion_continues_at_once_what_a_dead_one_held(tmp_path, monkeyp
         successor = _Consumer(tmp_path, monkeypatch)
         successor.clock.now = started = stopped.clock.now
         successor.ingest("Ev2")  # a later message of the same conversation
-        assert successor.store.begin_companion(os.getpid()) == 1
         successor.start()
         try:
             await asyncio.wait_for(successor.poll_started.wait(), 5)
@@ -341,3 +342,34 @@ def test_next_companion_continues_at_once_what_a_dead_one_held(tmp_path, monkeyp
             await successor.finish()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("runs", [False, True], ids=["dead", "still-running"])
+def test_start_takes_over_from_a_dead_process_and_never_from_a_running_one(tmp_path, monkeypatch, runs):
+    async def run():
+        bridge = _Consumer(tmp_path, monkeypatch)
+        bridge.ingest("Ev2")  # behind the held event, in its conversation
+        held = bridge.row()
+        bridge.start()
+        try:
+            if runs:
+                await asyncio.sleep(0.6)  # every idle worker looks for work each 250 ms
+                assert bridge.submits == [] and bridge.row() == held and bridge.row("Ev2")["state"] == "pending"
+            else:
+                await _until(lambda: bridge.row("Ev2")["state"] == "delivered")
+                assert [event["event"]["source_event_id"] for event in bridge.submits] == ["Ev1", "Ev2"]
+        finally:
+            await bridge.finish()
+
+    envelope = _envelope()
+    BridgeStore(tmp_path).ingest_envelope(envelope, parse_socket_envelope(envelope))
+    # Another process takes the event, then waits for its input: this block's end closes it.
+    script = ("import sys; sys.path.insert(0, sys.argv[1]); from lib.store import BridgeStore; "
+              "print(BridgeStore(sys.argv[2]).claim_inbox(lease_seconds=2100).event_id, flush=True); sys.stdin.read()")
+    with subprocess.Popen([sys.executable, "-c", script, str(Path(__file__).resolve().parents[1]), str(tmp_path)],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as holder:
+        assert holder.stdout.readline().strip() == b"Ev1"
+        if not runs:
+            holder.communicate(timeout=10)
+        asyncio.run(run())
+        assert (holder.poll() is None) is runs

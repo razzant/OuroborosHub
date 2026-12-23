@@ -330,6 +330,7 @@ def _iso_z(epoch: float) -> str:
 _IS_WINDOWS = os.name == "nt"
 _WINDOWS_STILL_ACTIVE = 259
 _WINDOWS_ACCESS_DENIED = 5
+_WINDOWS_NO_SUCH_PID = 87  # ERROR_INVALID_PARAMETER, OpenProcess's answer for a PID nobody has
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
 
@@ -361,7 +362,7 @@ def _pid_is_alive(pid: Any) -> bool | None:
         kernel32 = _windows_kernel32(ctypes, wintypes)
         handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if not handle:
-            return ctypes.get_last_error() == _WINDOWS_ACCESS_DENIED
+            return {_WINDOWS_ACCESS_DENIED: True, _WINDOWS_NO_SUCH_PID: False}.get(ctypes.get_last_error())
         try:
             exit_code = wintypes.DWORD()
             if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
@@ -372,8 +373,12 @@ def _pid_is_alive(pid: Any) -> bool | None:
     try:
         os.kill(pid, 0)
         return True
-    except OSError:
+    except ProcessLookupError:
         return False
+    except PermissionError:  # it runs, under an account this one may not signal
+        return True
+    except OSError:
+        return None
 
 
 def derive_link_state(payload: Mapping[str, Any], *, companion_alive: bool | None) -> dict[str, Any]:
@@ -897,7 +902,7 @@ class BridgeStore:
         single-worker behavior: new input by capture time, admitted work by due time.
         """
         now = time.time()
-        token = f"{os.getpid()}:{uuid.uuid4().hex}"  # whose claim it is, for ``begin_companion``
+        token = f"{os.getpid()}:{uuid.uuid4().hex}"  # whose claim it is, for ``return_dead_claims``
         scope, order = {
             None: ("", "CASE WHEN q.host_reference = '' THEN q.created_at ELSE q.available_at END, q.id"),
             False: ("AND q.host_reference = ''", "q.id"),
@@ -1107,6 +1112,26 @@ class BridgeStore:
         self._leased_update(
             "inbox", row_id, lease_token, "lease_until=?", (time.time() + lease_seconds,)
         )
+
+    def return_dead_claims(self, *, pid_alive: Callable[[Any], bool | None] | None = None) -> int:
+        """Inbox claims whose process is dead go back to the queue; returns how many. For a companion that is about
+        to start its workers and has claimed nothing yet.
+
+        Nobody works on such a row any more, and waiting out its budget would hold the conversation for up to 35
+        minutes. The claim of a process that still runs stays: a crash of the app can leave an old companion working
+        beside this one. So does a claim without proof that its process is gone: the OS did not answer, another
+        process has since got its PID, or it was made before 1.13.3 and names none. A claim that stays expires as
+        before. A returned row changes nothing but its claim. The outbox is left alone: a write in flight may already
+        be in Slack, and ``claim_outbox`` settles it.
+        """
+        returned = 0
+        with self._connect() as db:
+            for (token,) in db.execute("SELECT lease_token FROM inbox WHERE state='leased'").fetchall():
+                owner, named, _ = token.partition(":")
+                if named and (int(owner) == os.getpid() or (pid_alive or _pid_is_alive)(int(owner)) is False):
+                    returned += db.execute("UPDATE inbox SET state='pending', lease_token='', lease_until=0 "
+                                           "WHERE state='leased' AND lease_token=?", (token,)).rowcount
+        return returned
 
     def complete_inbox(self, row_id: int, lease_token: str) -> None:
         self._terminal_update("inbox", row_id, lease_token, "delivered", "")
@@ -1650,27 +1675,6 @@ class BridgeStore:
                     (str(key), json.dumps(value, ensure_ascii=False), now),
                 )
             db.commit()
-
-    def begin_companion(self, pid: int, *, pid_alive: Callable[[Any], bool | None] | None = None) -> int:
-        """A starting companion's first write, before its workers: inbox claims whose process is dead go back to the
-        queue, then this PID is recorded. Returns how many claims went back.
-
-        Nobody works on such a row any more, and waiting out its budget would hold the conversation for up to 35
-        minutes. A claim names its process; one made before 1.13.3 does not, and is judged by the PID its companion
-        recorded (cleared by one that finished). The claim of a process that still runs, or that the OS did not answer
-        for, stays until it expires: a crash of the app can leave the old companion working beside this one. A dead
-        process's claim stays too when another process has since got its PID. A returned row changes nothing but its
-        claim. The outbox is left alone: a write in flight may already be in Slack, and ``claim_outbox`` settles it.
-        """
-        recorded, returned = self.runtime_value("companion_pid"), 0
-        with self._connect() as db:
-            for (token,) in db.execute("SELECT lease_token FROM inbox WHERE state='leased'").fetchall():
-                owner = int(token.split(":")[0]) if ":" in token else recorded
-                if owner in (None, pid) or (pid_alive or _pid_is_alive)(owner) is False:
-                    returned += db.execute("UPDATE inbox SET state='pending', lease_token='', lease_until=0 "
-                                           "WHERE state='leased' AND lease_token=?", (token,)).rowcount
-        self.set_runtime(socket_state="starting", companion_pid=pid)
-        return returned
 
     def finish_companion(self, pid: int, **values: Any) -> bool:
         """An exiting companion's last write: ``values`` (its final socket state and error) and clearing its PID, in

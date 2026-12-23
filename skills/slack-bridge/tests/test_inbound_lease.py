@@ -172,12 +172,10 @@ def test_outbound_lease_errors_remain_outside_inbox_loss_type(tmp_path, clock, m
     assert _row(store, obsolete.row_id, table="outbox") == before
 
 
-@pytest.mark.parametrize("recorded, old_goes_back", [("finished", True), ("dead", True), ("running", False)])
-def test_start_returns_the_inbox_claims_of_dead_processes_only(tmp_path, clock, monkeypatch, recorded, old_goes_back):
+def test_start_returns_the_inbox_claims_of_dead_processes_only(tmp_path, clock, monkeypatch):
     store, held = BridgeStore(tmp_path), {}
     # "earlier": this process's own PID, which an earlier container had given to its companion.
     pids = {"dead": 10**8 + 1, "running": 10**8 + 2, "no answer": 10**8 + 3, "earlier": os.getpid()}
-    store.set_runtime(companion_pid=pids.get(recorded))
     for owner, pid in pids.items():
         _ingest(store, event_id=f"Ev-{owner}", channel=f"D-{owner}")
         with monkeypatch.context() as patch:
@@ -185,7 +183,7 @@ def test_start_returns_the_inbox_claims_of_dead_processes_only(tmp_path, clock, 
             held[owner] = store.claim_inbox(lease_seconds=2100)
     _ingest(store, event_id="Ev-old", channel="D-old")
     held["old"] = store.claim_inbox(lease_seconds=2100)
-    with sqlite3.connect(store.path) as db:  # a claim of 1.13.2 names no process
+    with sqlite3.connect(store.path) as db:  # a claim of 1.13.2 names no process: its owner may still run
         db.execute("UPDATE inbox SET lease_token='0123abcd' WHERE id=?", (held["old"].row_id,))
     _ingest(store, event_id="Ev-paused", channel="D-paused")
     paused = store.claim_inbox()
@@ -202,13 +200,11 @@ def test_start_returns_the_inbox_claims_of_dead_processes_only(tmp_path, clock, 
     clock.now += 5
 
     alive = {pids["dead"]: False, pids["running"]: True, pids["no answer"]: None}
-    gone = {"dead", "earlier", "old"} if old_goes_back else {"dead", "earlier"}
-    assert store.begin_companion(os.getpid(), pid_alive=alive.get) == len(gone)
+    assert store.return_dead_claims(pid_alive=alive.get) == 2
 
     freed = {"state": "pending", "lease_token": "", "lease_until": 0}
     # Nothing else moves: the paused row waits on, and the outgoing message may already be in Slack.
-    assert rows() == {name: {**row, **(freed if name in gone else {})} for name, row in before.items()}
-    assert store.runtime_value("companion_pid") == os.getpid()
+    assert rows() == {**before, "dead": {**before["dead"], **freed}, "earlier": {**before["earlier"], **freed}}
     with pytest.raises(InboxLeaseLost):
         store.complete_inbox(held["dead"].row_id, held["dead"].lease_token)
     store.complete_inbox(held["running"].row_id, held["running"].lease_token)  # its process still finishes the row

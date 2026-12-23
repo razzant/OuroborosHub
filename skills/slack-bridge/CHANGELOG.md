@@ -8,8 +8,10 @@
   still for that long. A claim now names the process that works on it, and a starting bridge returns
   the claims of processes that are gone: the same event is submitted again ahead of the messages
   behind it, or the answer of the turn Ouroboros already has is read again. The claims of a process
-  that still runs stay. Outgoing messages are unchanged: one that may already have reached Slack is
-  never sent again by itself.
+  that still runs stay, and so do those 1.13.2 left behind, which name no process. Outgoing messages
+  are unchanged: one that may already have reached Slack is never sent again by itself.
+- The check whether a bridge process still runs calls it gone only when the system says there is no
+  such process. A refusal to answer used to count as gone, on the card as well.
 
 ## 1.13.2
 

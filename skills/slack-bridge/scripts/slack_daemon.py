@@ -51,9 +51,7 @@ async def _run() -> None:
     asyncio.get_running_loop().set_exception_handler(log_loop_exception)
     state_dir = pathlib.Path(os.environ.get("OUROBOROS_SKILL_STATE_DIR") or ".")
     with closing(BridgeStore(state_dir)) as store:
-        returned = store.begin_companion(os.getpid())
-        if returned:
-            log.info("Slack inbox: %s events a stopped bridge was handling are queued again", returned)
+        store.set_runtime(socket_state="starting", companion_pid=os.getpid())
         # The daemon owns the final state: cleanup writes "disconnected", so a run that ended with an error records
         # that error after cleanup (a clean stop stays "disconnected"). The write happens only while this process
         # still owns the PID, in the same transaction that clears it, so an overlapping successor's state stays.
