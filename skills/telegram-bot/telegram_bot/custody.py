@@ -2145,6 +2145,8 @@ class CustodyStore:
         answers = stored_answers(payload)
         provider_receipt = json.loads(row["provider_receipt_json"] or "{}")
         error = str(row["last_error"])
+        if state == "delivered" and provider_receipt.get("messages") == []:  # a text 0.18.0 refuses (text_blank)
+            state, error = "failed", "Nothing was sent: the rendered text is blank."
         note = ""
         if payload.get("kind") == forwarding.FORWARD_KIND:
             if state == "failed" and payload.get("_terminal_outcome") != "uncertain":

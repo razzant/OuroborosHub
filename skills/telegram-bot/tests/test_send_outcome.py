@@ -277,6 +277,25 @@ def test_an_end_that_cannot_be_read_back_is_not_called_queued(scene, monkeypatch
     assert answer == {"ok": True, "state": "saved", "note": UNREAD, **named()} and scene.marked() == [False]
 
 
+@pytest.mark.parametrize("text", ["[](https://example.org/plan)", "```\n```"], ids=["link-without-label", "empty-code"])
+def test_a_text_that_renders_to_nothing_is_refused_before_it_is_queued(scene, text):
+    refused = scene.send(text=text)
+    assert (refused["ok"], refused["code"]) == (False, "text_blank") and "Nothing was queued" in refused["error"]
+    assert scene.marked() == []
+    assert scene.send(scene.bot.process_one_outbox, text=text, markdown=False)["state"] == "delivered"
+    assert spoken(scene) == [text]
+
+
+def test_a_stored_success_that_sent_nothing_is_not_shown_as_delivered(scene):
+    """Before 0.18.0 such a text was queued, and its row ended delivered without one message."""
+    scene.bot.store.enqueue_outbox("telegram-send:r", {
+        "kind": "message", "chat_id": GROUP, "text": "[](https://example.org/plan)", "_rendered_chunks": []})
+    assert asyncio.run(scene.bot.process_one_outbox())
+    assert scene.send() == {"ok": False, "state": "failed", "note": f"{NOTHING_NEW} {AGAIN}", **named(),
+                            "error": "Nothing was sent: the rendered text is blank."}
+    assert scene.api.tools["telegram_receipt"][0](WORK, request_id="r")["state"] == "failed" and spoken(scene) == []
+
+
 @pytest.mark.parametrize("telegram_said,state", [(None, "delivered"), (403, "failed"), ("open", "queued")])
 def test_a_reused_request_id_queues_nothing_and_shows_the_saved_message(scene, telegram_said, state):
     if telegram_said != "open":

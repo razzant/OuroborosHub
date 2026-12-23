@@ -333,6 +333,9 @@ def _make_telegram_send(
                     return {"ok": False, "error": "text is required for a message"}
                 payload["text"] = str(text)
                 payload["_rendered_chunks"] = prepare_text(str(text), markdown=markdown)
+                if not payload["_rendered_chunks"]:
+                    raise SendRefused("text_blank", "The rendered text is blank: a link shows only its label. Give it "
+                                      "one, or pass markdown=false to send the text as written. Nothing was queued.")
             elif selected_kind == "album":
                 payload["items"], payload["_rendered_items"], payload["_frozen"] = album_items(
                     items, str(caption or text or ""), markdown, state_dir)
