@@ -30,14 +30,25 @@ programming errors are not converted to lease loss. Existing handling of ordinar
 Host/transport failures is retained, and unrelated errors raised by the failure
 or retry handlers still propagate. Outbound lease handling is unchanged.
 
+A stopped companion leaves its claims behind: cancellation neither releases nor
+retries a row. The next companion returns every inbox claim to the queue before
+its own workers start, instead of waiting out the rest of a budget. Core's
+companion supervisor starts a replacement only after it has observed the old
+process exit, so such a claim has no worker left. The row keeps its due time,
+attempts, staged files and Host reference. Opening the store for a status read or
+a tool releases nothing, and outbound claims keep their own expiry.
+
 `test_inbound_lease.py` checks current/stale ownership, mutation preservation,
-handler boundaries and genuine-error propagation for the single-claim worker.
+handler boundaries and genuine-error propagation for the single-claim worker, and
+what the release at start leaves alone.
 `test_inbound_lease_runtime.py` uses the actual store, adapter, Slack client and
 the companion's four input, four observation and two outbound loops, with
 synthetic HTTP transports and a logical store clock. It checks the
 finite-overhead case: the input claim never reports the queue or polls, and the
 early output is durable before the observer claims the row. It also checks
-immediate output and an observer takeover after a lease expires inside a GET.
+immediate output, an observer takeover after a lease expires inside a GET, and a
+companion stopped inside a submit or a poll whose successor continues that row
+without any time passing.
 The stale observer's checkpoint is contained while an input loop still admits a
 new conversation. Existing continuation tests cover independent author/child
 polls, replay, corrections, reporting modes and delivery identity.

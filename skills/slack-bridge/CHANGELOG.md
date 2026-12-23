@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.13.3
+
+- A message the bridge was handing to Ouroboros when it stopped is taken up again as soon as the
+  bridge starts. Its claim lasts up to 35 minutes, and the next bridge used to wait for it to run
+  out: after an update or a restart that message, and every later one in its conversation, stood
+  still for that long. The claims of the stopped bridge now go back to the queue before the workers
+  begin. The same event is submitted again ahead of the messages behind it, or the answer of the
+  turn Ouroboros already has is read again. Outgoing messages are unchanged: one that may already
+  have reached Slack is never sent again by itself.
+
 ## 1.13.2
 
 - A queued file now waits for Ouroboros the way a text message does. The bridge asks whether the place is open before

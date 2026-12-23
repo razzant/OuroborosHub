@@ -1108,6 +1108,21 @@ class BridgeStore:
             "inbox", row_id, lease_token, "lease_until=?", (time.time() + lease_seconds,)
         )
 
+    def release_inbox_leases(self) -> int:
+        """Return every inbox claim to its queue; the count returned.
+
+        Only for a starting companion, before its own workers: the Host starts one after it has seen
+        the previous one exit, so a claim found then has no worker left. Waiting for it to expire
+        would hold its conversation for the rest of that worker's budget. Everything else of the row
+        stays, and the next claim counts another attempt. The outbox is left alone: a write in flight
+        may already be in Slack, and ``claim_outbox`` settles it.
+        """
+        with self._connect() as db:
+            return db.execute(
+                "UPDATE inbox SET state='pending', lease_token='', lease_until=0, updated_at=? WHERE state='leased'",
+                (time.time(),),
+            ).rowcount
+
     def complete_inbox(self, row_id: int, lease_token: str) -> None:
         self._terminal_update("inbox", row_id, lease_token, "delivered", "")
 
