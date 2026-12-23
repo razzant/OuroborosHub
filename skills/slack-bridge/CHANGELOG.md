@@ -20,8 +20,9 @@
 - A waiting file keeps the Slack account it was queued under (workspace and bot) and, where
   Ouroboros supports it, Ouroboros's own record of the place that covers its destination. After a
   sign-in as another account, or once that place was disconnected or connected again, the file is
-  held and does not go to the new destination; later messages in the conversation pass it. An address
-  with no covering place still waits for one to become Active.
+  held and does not go to the new destination; later messages in the conversation pass it. A
+  workspace without places still waits for an Active one. If the Host cannot match the address to
+  any of the existing places, connect the right place and send the file again.
 - If Ouroboros is unreachable as the file is queued, the worker retries the first check for the
   same account and address. A calling turn's own place still pins that connection for a file to
   its conversation and thread. A reply that cannot attribute the address holds the file with a
