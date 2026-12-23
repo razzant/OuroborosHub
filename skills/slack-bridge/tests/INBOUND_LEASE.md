@@ -30,10 +30,10 @@ programming errors are not converted to lease loss. Existing handling of ordinar
 Host/transport failures is retained, and unrelated errors raised by the failure
 or retry handlers still propagate. Outbound lease handling is unchanged.
 
-A stopped companion leaves its claims behind: cancellation neither releases nor
-retries a row. Every claim's token names the process that made it. Before its
-workers begin, a starting companion returns the inbox claims of dead processes to
-the queue. The claim of a process that still runs stays until it expires: a crash
+Cancellation neither releases nor retries a row. Every claim's token names the
+process that made it. A companion that ends in order returns its own inbox claims
+to the queue once its workers have stopped. A killed one leaves them behind: before
+its workers begin, a starting companion returns those of dead processes. The claim of a process that still runs stays until it expires: a crash
 of the app can leave the old companion working beside the new one. So does a claim
 without proof that its process is gone: the OS gave no answer, another process has
 since got the PID, or it was made before 1.13.3 and names nobody. A returned row

@@ -1124,14 +1124,17 @@ class BridgeStore:
         before. A returned row changes nothing but its claim. The outbox is left alone: a write in flight may already
         be in Slack, and ``claim_outbox`` settles it.
         """
-        returned = 0
         with self._connect() as db:
-            for (token,) in db.execute("SELECT lease_token FROM inbox WHERE state='leased'").fetchall():
-                owner, named, _ = token.partition(":")
-                if named and (int(owner) == os.getpid() or (pid_alive or _pid_is_alive)(int(owner)) is False):
-                    returned += db.execute("UPDATE inbox SET state='pending', lease_token='', lease_until=0 "
-                                           "WHERE state='leased' AND lease_token=?", (token,)).rowcount
-        return returned
+            tokens = [str(row[0]) for row in db.execute("SELECT lease_token FROM inbox WHERE state='leased'")]
+            owners = {int(token.split(":")[0]) for token in tokens if ":" in token}
+            return sum(self._return_claims(db, pid) for pid in owners
+                       if pid == os.getpid() or (pid_alive or _pid_is_alive)(pid) is False)
+
+    @staticmethod
+    def _return_claims(db: sqlite3.Connection, pid: int) -> int:
+        """The inbox claims made by ``pid`` go back to the queue; nothing else of those rows changes."""
+        return db.execute("UPDATE inbox SET state='pending', lease_token='', lease_until=0 "
+                          "WHERE state='leased' AND lease_token LIKE ?", (f"{pid}:%",)).rowcount
 
     def complete_inbox(self, row_id: int, lease_token: str) -> None:
         self._terminal_update("inbox", row_id, lease_token, "delivered", "")
@@ -1679,12 +1682,14 @@ class BridgeStore:
     def finish_companion(self, pid: int, **values: Any) -> bool:
         """An exiting companion's last write: ``values`` (its final socket state and error) and clearing its PID, in
         one transaction and only while the stored PID is still its own (one keyed lookup). A successor that already
-        wrote its PID keeps its state; nothing is written then."""
+        wrote its PID keeps its state; nothing is written then. Its workers have ended, so in either case it returns
+        its own inbox claims: in a restarted container their PID can already belong to another process."""
         values = {key: redact(value) if key in _REDACTED_RUNTIME_KEYS and isinstance(value, str) else value
                   for key, value in values.items()}
         now = time.time()
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            self._return_claims(db, pid)
             row = db.execute("SELECT value_json FROM runtime_state WHERE key='companion_pid'").fetchone()
             if row is None or row[0] != json.dumps(pid, ensure_ascii=False):
                 db.commit()

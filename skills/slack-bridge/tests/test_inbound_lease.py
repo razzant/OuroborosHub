@@ -181,6 +181,10 @@ def test_start_returns_the_inbox_claims_of_dead_processes_only(tmp_path, clock, 
         with monkeypatch.context() as patch:
             patch.setattr(os, "getpid", lambda: pid)
             held[owner] = store.claim_inbox(lease_seconds=2100)
+    dead = held["dead"].row_id, held["dead"].lease_token
+    store.set_staged_files(*dead, [{"path": "staged.pdf"}])
+    store.set_transport_queue(*dead, {"events": ["behind"]})
+    store.set_host_reference(*dead, "continuing:author")
     _ingest(store, event_id="Ev-old", channel="D-old")
     held["old"] = store.claim_inbox(lease_seconds=2100)
     with sqlite3.connect(store.path) as db:  # a claim of 1.13.2 names no process: its owner may still run
@@ -206,8 +210,24 @@ def test_start_returns_the_inbox_claims_of_dead_processes_only(tmp_path, clock, 
     # Nothing else moves: the paused row waits on, and the outgoing message may already be in Slack.
     assert rows() == {**before, "dead": {**before["dead"], **freed}, "earlier": {**before["earlier"], **freed}}
     with pytest.raises(InboxLeaseLost):
-        store.complete_inbox(held["dead"].row_id, held["dead"].lease_token)
+        store.complete_inbox(*dead)
     store.complete_inbox(held["running"].row_id, held["running"].lease_token)  # its process still finishes the row
+
+
+def test_an_exiting_companion_returns_its_own_inbox_claims_and_no_other(tmp_path, clock, monkeypatch):
+    store, own = BridgeStore(tmp_path), os.getpid()
+    mine = _claimed(store, lease_seconds=2100)
+    _ingest(store, event_id="Ev-2", channel="D2")
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "getpid", lambda: 10**8 + 2)
+        other = store.claim_inbox(lease_seconds=2100)
+    before = _row(store, mine.row_id), _row(store, other.row_id)
+    store.set_runtime(companion_pid=10**8 + 2)  # a successor that already recorded itself keeps its state
+
+    assert store.finish_companion(own, socket_state="disconnected") is False
+
+    assert _row(store, mine.row_id) == {**before[0], "state": "pending", "lease_token": "", "lease_until": 0}
+    assert _row(store, other.row_id) == before[1] and store.runtime_value("companion_pid") == 10**8 + 2
 
 
 class _Slack:
