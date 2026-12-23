@@ -4,7 +4,7 @@
       "stars": 0
     }
   },
-  "generated_at": "2026-12-22T11:44:28.466893Z",
+  "generated_at": "2026-12-23T11:36:44.345179Z",
   "schema_version": 1,
   "skills": {
     "2gis": {
@@ -190,6 +190,11 @@
     "memory-atlas": {
       "comments": 0,
       "discussion_url": "https://github.com/razzant/OuroborosHub/discussions/176",
+      "votes": 0
+    },
+    "model-router": {
+      "comments": 0,
+      "discussion_url": "https://github.com/razzant/OuroborosHub/discussions/420",
       "votes": 0
     },
     "music_gen": {
