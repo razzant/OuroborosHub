@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import functools
 import hashlib
@@ -14,21 +15,30 @@ from typing import Any, Awaitable, Sequence
 
 from .events import REACTION_EVENTS
 from .host_adapter import (
-    HostBindingTerminalError, HostOutput, HostReceiptConflict, HostRetryError, HostTurnStatus, PresenceHostAdapter,
+    PLACE_POLICY_UNREAD, HostBindingTerminalError, HostOutput, HostReceiptConflict, HostRetryError, HostTurnStatus,
+    PresenceHostAdapter,
 )
 from .provider_context import capture_context
 from .redaction import redact
 from .slack_api import (
     SlackApiError, SlackClient, SlackConfigurationError, SlackMutationUncertain, UploadInput, chunk_message,
-    mutation_may_have_applied,
+    is_member_id, mutation_may_have_applied,
 )
 from .socket_mode import SocketModeClient
-from .store import REACTION_WITHHELD, BridgeStore, InboxItem, InboxLeaseLost, OutboxItem, OutboxLeaseLost
+from .store import (
+    REACTION_WITHHELD, UPLOAD_ACCOUNT_CHANGED, UPLOAD_DESTINATION_HOLDS, UPLOAD_PLACE_CHANGED,
+    UPLOAD_PLACE_UNANSWERED, UPLOAD_WORKSPACE_UNKNOWN, BridgeStore, InboxItem, InboxLeaseLost,
+    OutboxItem, OutboxLeaseLost,
+)
 
 log = logging.getLogger(__name__)
 _MAX_OUTBOX_ATTEMPTS = 5
 # Bound retransmitted traffic: recover at most twice, using a fresh slot each time.
 _MAX_UPLOAD_ATTEMPTS = 3
+# A held row asks again after this many seconds.
+_HOLD_SECONDS = 5.0
+# The longest pause between asks where each ask costs a Slack slot, and the pause of a file whose destination is gone.
+_LONG_HOLD_SECONDS = 60.0
 # Failures before any request left this process: no provider effect is possible.
 _NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 # Slack answers that may change on retry, by their documented descriptions.
@@ -404,11 +414,11 @@ def _missing_scope_facts(exc: SlackApiError) -> dict[str, str]:
 
 @dataclasses.dataclass
 class _UploadAttempt:
-    """What one claim of an upload row observed, kept as receipt facts, never as permission.
+    """What one physical upload observed, kept as receipt facts.
 
     ``bytes`` is not_sent, sending, accepted, rejected (an HTTP answer other than 200),
     length_mismatch or unknown; ``completion`` is not_sent, started, completed, refused,
-    not_applied (429, or a request that never left) or unknown.
+    not_applied (429, a request that never left, or an upload Slack no longer has) or unknown.
     """
 
     number: int
@@ -422,8 +432,30 @@ class _UploadAttempt:
     completion: str = "not_sent"
     outcome: str = ""
     failure: dict[str, Any] | None = None
+    # Slots allocated and then left unused because the place was held before the bytes.
+    unused_slots: int = 0
     # Set once the completion marker is durable: from then on nothing proves the file unshared.
     completion_started: bool = False
+
+    @classmethod
+    def of(cls, item: OutboxItem) -> _UploadAttempt:
+        """This claim's upload: the one a Place check held, or the next one.
+
+        A held upload keeps its receipt entry. Bytes Slack accepted wait for completion only while
+        the entry says that completion never began; any other held upload takes a fresh slot.
+        """
+        entries = item.upload_attempts
+        last = entries[-1] if entries and isinstance(entries[-1], dict) else {}
+        number = last.get("attempt") if isinstance(last.get("attempt"), int) else 0
+        if last.get("outcome") != "held":
+            return cls(number=max(item.attempts, number + 1))
+        attempt = cls(number=number or item.attempts, index=len(entries) - 1,
+                      unused_slots=last.get("unused_slots", 0))
+        if last.get("bytes") == "accepted" and last.get("completion") == "not_sent" and last.get("file_id"):
+            for name in ("declared_length", "file_id", "bytes", "bytes_sent", "acknowledged_length"):
+                setattr(attempt, name, last.get(name))
+            attempt.phase = "completion"
+        return attempt
 
     def write(self) -> tuple[int | None, dict[str, Any]]:
         facts: dict[str, Any] = {
@@ -433,6 +465,8 @@ class _UploadAttempt:
         }
         if self.acknowledged_length is not None:
             facts["acknowledged_length"] = self.acknowledged_length
+        if self.unused_slots:
+            facts["unused_slots"] = self.unused_slots
         if self.outcome:
             facts["outcome"] = self.outcome
         if self.failure:
@@ -456,8 +490,8 @@ def _upload_failure(exc: BaseException, *, completion_started: bool) -> tuple[st
 
     Before the completion marker nothing has been shared: a transient answer or an
     unknown transport outcome may retry, an explicit refusal is final. After it only
-    an answer proving the completion was not applied (429, or a request that never
-    left) may retry; anything else unknown stays uncertain.
+    an answer proving the completion was not applied (429, a request that never left,
+    or an upload Slack no longer has) may retry; anything else unknown stays uncertain.
     """
     if isinstance(exc, SlackConfigurationError):
         return "local_input", False
@@ -467,7 +501,8 @@ def _upload_failure(exc: BaseException, *, completion_started: bool) -> tuple[st
         return "rate_limited", True
     if completion_started:
         if isinstance(exc, SlackApiError) and not mutation_may_have_applied(exc):
-            return "refused", False
+            # Slack discards an upload that is not completed, and a hold can last longer than Slack keeps it.
+            return ("upload_missing", True) if exc.error == "file_not_found" else ("refused", False)
         return "unknown", False
     if isinstance(exc, SlackApiError):
         if exc.error == "upload_bytes_length_mismatch":
@@ -492,6 +527,11 @@ def _bytes_outcome(exc: BaseException, sent: int) -> str:
     return "unknown"
 
 
+def _upload_address(item: OutboxItem) -> tuple[str, str]:
+    """The conversation and thread this file is shared in; both can be empty."""
+    return item.resolved_channel or str(item.payload.get("channel") or ""), str(item.payload.get("thread_ts") or "")
+
+
 def _remove_staged(artifact: pathlib.Path) -> None:
     """Remove a staged upload copy after its row's terminal checkpoint; never the caller's original."""
     if not str(artifact) or artifact == pathlib.Path():
@@ -507,29 +547,91 @@ class OutboundWorker:
     lease_seconds = 120.0
     lease_renew_seconds = 30.0
 
-    def __init__(self, store: BridgeStore, slack: SlackClient, host: Any = None) -> None:
+    def __init__(self, store: BridgeStore, slack: SlackClient, host: Any = None, *, workspace_id: str = "",
+                 bot_user_id: str = "") -> None:
         self.store = store
         self.slack = slack
         self.host = host
+        # Who ``slack`` signed in as. The stored sign-in can already be a newer companion's, so it never stands in.
+        self.workspace_id = workspace_id
+        self.bot_user_id = bot_user_id
         self._report_task: asyncio.Task[None] | None = None
 
+    async def _upload_hold(self, item: OutboxItem) -> str:
+        """Why this file may not go now to the account, conversation and thread it was queued for."""
+        account, record = item.provider_account_id, item.place_binding
+        if not account:
+            return UPLOAD_WORKSPACE_UNKNOWN
+        if account != self.workspace_id or item.provider_bot_user_id not in ("", self.bot_user_id):
+            return UPLOAD_ACCOUNT_CHANGED
+        if record and "unresolved" in record:
+            return str(record["unresolved"])
+        channel, thread = _upload_address(item)
+        # A person whose conversation is still to be opened: asked about as when the file was queued, and
+        # again, as that conversation, before the slot.
+        member = is_member_id(channel)
+        if record is not None:
+            queued_channel, queued_thread = record.get("conversation_id"), record.get("thread_id")
+            if not isinstance(queued_channel, str) or not isinstance(queued_thread, str):
+                return UPLOAD_PLACE_UNANSWERED
+            if member:
+                channel, thread = queued_channel, queued_thread
+            elif queued_channel and (queued_channel, queued_thread) != (channel, thread):
+                return UPLOAD_PLACE_CHANGED
+            binding, reason = await self.host.bound_place_hold(record, account, channel, thread)
+            if binding != record:
+                self.store.set_place_binding(item, binding)
+                record.clear()
+                record.update(binding)
+            return reason
+        check = getattr(self.host, "place_hold", None)
+        if check is None:  # Legacy adapters do not advertise places.
+            return ""
+        return await check(account, "" if member else channel,
+                           **({"thread_id": thread} if thread and not member else {}))
+
     async def _place_hold(self, item: OutboxItem, target: str) -> str:
+        if item.operation == "upload_file":
+            return await self._upload_hold(item)
         check = getattr(self.host, "place_hold", None)
         if check is None:  # Legacy adapters do not advertise places.
             return ""
         # A member ID still needs conversations.open before it names a room.
-        conversation = "" if target == "mutation" or target.startswith(("U", "W")) else target
+        conversation = "" if target == "mutation" or is_member_id(target) else target
         # A reaction is checked in the thread its receipt names; an unretained target stays the room's.
         retained = self._reaction_target(item) if conversation else None
         thread = str(retained["thread_ts"]) if retained else ""
         return await check(item.provider_account_id, conversation, **({"thread_id": thread} if thread else {}))
 
-    async def _held(self, item: OutboxItem, target: str) -> bool:
-        reason = await self._place_hold(item, target)
+    async def _held(self, item: OutboxItem, target: str, attempt: _UploadAttempt | None = None) -> bool:
+        """Return a row to its queue while its place is closed or the Host has not answered for it.
+
+        Asking the Host sends nothing to Slack, so no answer spends an attempt, and neither does
+        a stop before the answer. An upload's ``attempt`` waits with its row for the next claim.
+        """
+        try:
+            reason = await self._place_hold(item, target)
+        except asyncio.CancelledError:
+            try:
+                self._hold(item, PLACE_POLICY_UNREAD, attempt)
+            except Exception:
+                log.info("Slack outbox item %s stopped during its place check; its lease will lapse", item.row_id)
+            raise
         if reason:
-            self.store.hold_outbox(item, reason)
-            return True
-        return False
+            self._hold(item, reason, attempt)
+        return bool(reason)
+
+    def _hold(self, item: OutboxItem, reason: str, attempt: _UploadAttempt | None) -> None:
+        delay = _LONG_HOLD_SECONDS if reason in UPLOAD_DESTINATION_HOLDS else _HOLD_SECONDS
+        if attempt is not None:
+            attempt.outcome = "held"
+            attempt.failure = {"phase": attempt.phase, "class": "held", "error": reason}
+            if attempt.phase == "bytes":
+                # Its upload URL is dropped, so the next try needs another slot: ask less and less often.
+                delay = max(delay, min(_LONG_HOLD_SECONDS, _HOLD_SECONDS * 2.0 ** min(attempt.unused_slots, 10)))
+                attempt.unused_slots += 1
+        self.store.hold_outbox(item, reason, delay_seconds=delay,
+                               upload_attempt=attempt.write() if attempt is not None else None)
 
     async def _report(self, report: dict[str, Any]) -> None:
         try:
@@ -632,9 +734,10 @@ class OutboundWorker:
             return True
 
     async def _process_claimed(self, item: OutboxItem, reported: bool) -> bool:
-        item = dataclasses.replace(item, provider_account_id=(
-            item.provider_account_id or str(self.store.runtime_value("workspace_id", ""))
-        ))
+        if item.operation != "upload_file":  # A file goes only where it was queued for, never to the current sign-in.
+            item = dataclasses.replace(item, provider_account_id=(
+                item.provider_account_id or str(self.store.runtime_value("workspace_id", ""))
+            ))
         if await self._held(item, item.resolved_channel or item.target):
             return True
         if item.kind == "mutation":
@@ -751,23 +854,32 @@ class OutboundWorker:
         checks this claim. Only completion shares the file, so the send marker is set
         just before it, after a last Place check. Until the marker a failure that may
         change on retry takes a fresh slot, at most three uploads in all; after it an
-        unknown outcome stays uncertain and is never repeated.
+        unknown outcome stays uncertain and is never repeated. A Place hold is no
+        failure: the next claim continues the same upload, however long it waited.
         """
         artifact = pathlib.Path(str(item.payload.get("path") or ""))
+        attempt = _UploadAttempt.of(item)
+        if any(isinstance(entry, dict) and entry.get("completion") in {"started", "unknown"}
+               for entry in item.upload_attempts):
+            # No path queues such a row again; if one appears, the file may already be shared.
+            self.store.fail_outbox(item.row_id, item.lease_token, "completion_outcome_unknown", state="uncertain",
+                                   result={"uncertain": True})
+            return True
         if item.attempts > _MAX_UPLOAD_ATTEMPTS:
             # Earlier claims spent every upload, including any that stopped before a request.
             self.store.fail_outbox(item.row_id, item.lease_token, "upload_attempts_exhausted",
                                    result={"uncertain": False})
             _remove_staged(artifact)
             return True
-        attempt = _UploadAttempt(number=item.attempts)
         return await self._keep_lease(item, attempt, self._upload_attempt(item, artifact, attempt))
 
     async def _upload_attempt(self, item: OutboxItem, artifact: pathlib.Path, attempt: _UploadAttempt) -> bool:
         payload = item.payload
         filename = str(payload.get("filename") or "upload")
+        # Held after Slack accepted its bytes: this claim has just checked the place, so only completion is left.
+        accepted = attempt.bytes == "accepted"
         try:
-            source = UploadInput(artifact)
+            source = contextlib.nullcontext() if accepted else UploadInput(artifact)
         except SlackConfigurationError as exc:
             # Absent, empty or unreadable before any provider request: a definite local refusal.
             error = attempt.fail(exc, "local_input")
@@ -778,29 +890,43 @@ class OutboundWorker:
             return True
         with source:
             try:
-                attempt.declared_length, attempt.phase = source.length, "slot"
-                attempt.index = self.store.record_upload_attempt(item, *attempt.write())
-                file_id, upload_url = await self.slack.allocate_upload(filename=filename, length=source.length)
-                attempt.file_id, attempt.phase = file_id, "bytes"
-                # The slot's identity is durable before any byte leaves.
-                attempt.index = self.store.record_upload_attempt(item, *attempt.write())
-                if await self._upload_held(item, attempt):
-                    return True
-                # Durable before the POST: from here a crash or lost claim must not read as unsent.
-                attempt.bytes = "sending"
-                try:
+                recipient = _upload_address(item)[0]
+                if is_member_id(recipient):
+                    # The conversation this member's files go to has its own place, checked before any upload.
+                    attempt.phase = "recipient"
                     attempt.index = self.store.record_upload_attempt(item, *attempt.write())
-                except BaseException:
-                    attempt.bytes = "not_sent"  # The POST never started.
-                    raise
-                try:
-                    attempt.acknowledged_length = await self.slack.send_upload_bytes(upload_url, source)
-                finally:
-                    attempt.bytes_sent = source.sent
-                attempt.bytes, attempt.phase = "accepted", "completion"
-                attempt.index = self.store.record_upload_attempt(item, *attempt.write())
-                if await self._upload_held(item, attempt):
-                    return True
+                    opened = await self.slack.resolve_target(recipient)
+                    self.store.set_resolved_target(item, opened, item.provider_account_id)
+                    item = dataclasses.replace(item, resolved_channel=opened)
+                    if await self._held(item, item.target, attempt):
+                        return True
+                    if accepted:
+                        attempt.phase = "completion"
+                if not accepted:
+                    attempt.declared_length, attempt.phase = source.length, "slot"
+                    attempt.index = self.store.record_upload_attempt(item, *attempt.write())
+                    attempt.file_id, upload_url = await self.slack.allocate_upload(
+                        filename=filename, length=source.length)
+                    attempt.phase = "bytes"
+                    # The slot's identity is durable before any byte leaves.
+                    attempt.index = self.store.record_upload_attempt(item, *attempt.write())
+                    if await self._held(item, item.target, attempt):
+                        return True
+                    # Durable before the POST: from here a crash or lost claim must not read as unsent.
+                    attempt.bytes = "sending"
+                    try:
+                        attempt.index = self.store.record_upload_attempt(item, *attempt.write())
+                    except BaseException:
+                        attempt.bytes = "not_sent"  # The POST never started.
+                        raise
+                    try:
+                        attempt.acknowledged_length = await self.slack.send_upload_bytes(upload_url, source)
+                    finally:
+                        attempt.bytes_sent = source.sent
+                    attempt.bytes, attempt.phase = "accepted", "completion"
+                    attempt.index = self.store.record_upload_attempt(item, *attempt.write())
+                    if await self._held(item, item.target, attempt):
+                        return True
                 attempt.completion = "started"
                 try:
                     self.store.begin_send(item, upload_attempt=attempt.write())
@@ -808,9 +934,10 @@ class OutboundWorker:
                     attempt.completion = "not_sent"  # No marker, so no completion request.
                     raise
                 attempt.completion_started = True
+                channel, thread = _upload_address(item)  # what the last check just asked about
                 result = await self.slack.complete_upload(
-                    file_id=file_id, title=str(payload.get("title") or filename),
-                    channel=str(payload.get("channel") or ""), thread_ts=str(payload.get("thread_ts") or ""),
+                    file_id=attempt.file_id, title=str(payload.get("title") or filename),
+                    channel=channel, thread_ts=thread,
                     initial_comment=str(payload.get("initial_comment") or ""),
                 )
             except asyncio.CancelledError:
@@ -825,28 +952,20 @@ class OutboundWorker:
             self.store.complete_outbox(item.row_id, item.lease_token, result=result, upload_attempt=attempt.write())
         except OutboxLeaseLost:
             log.warning("Slack upload %s attempt %s shared file %s after its claim was lost; "
-                        "the row's current owner keeps its receipt", item.request_id, attempt.number, file_id)
+                        "the row's current owner keeps its receipt", item.request_id, attempt.number, attempt.file_id)
             raise
         except Exception:
             # The share happened but is not recorded. The durable marker stays: lease
             # recovery settles the row uncertain, and nothing is shared again.
             log.exception("Slack upload %s shared file %s but its receipt could not be recorded",
-                          item.request_id, file_id)
+                          item.request_id, attempt.file_id)
             return True
         _remove_staged(artifact)
         return True
 
-    async def _upload_held(self, item: OutboxItem, attempt: _UploadAttempt) -> bool:
-        """A Place hold after the slot was allocated: custody stays, this attempt's upload is spent."""
-        reason = await self._place_hold(item, item.target)
-        if not reason:
-            return False
-        attempt.outcome = "held"
-        attempt.failure = {"phase": attempt.phase, "class": "held", "error": reason}
-        self.store.hold_outbox(item, reason, spend_attempt=True, upload_attempt=attempt.write())
-        return True
-
     def _upload_cancelled(self, item: OutboxItem, artifact: pathlib.Path, attempt: _UploadAttempt) -> None:
+        if attempt.outcome == "held":
+            return  # Stopped during a Place check, which has already put the row back.
         if attempt.completion_started:
             # Cancellation never proves the completion did not share the file.
             attempt.completion, attempt.outcome = "unknown", "uncertain"
@@ -1070,8 +1189,11 @@ class BridgeRuntime:
         inbound_workers: int = 4,
         outbound_workers: int = 2,
         new_root_channels: Sequence[str] = (),
+        workspace_id: str = "",
     ) -> None:
         self.store = store
+        self.workspace_id = workspace_id
+        self.bot_user_id = bot_user_id
         self.slack = slack
         self.host = host
         if hasattr(host, "capabilities_listener"):
@@ -1095,7 +1217,8 @@ class BridgeRuntime:
         self.store.set_runtime(host_adapter_state=inbound_state)
         self._tasks = [asyncio.create_task(self.socket.run(), name="slack-socket-mode")]
         for index in range(self.outbound_workers):
-            worker = OutboundWorker(self.store, self.slack, self.host)
+            worker = OutboundWorker(self.store, self.slack, self.host, workspace_id=self.workspace_id,
+                                    bot_user_id=self.bot_user_id)
             self._tasks.append(
                 asyncio.create_task(
                     _worker_loop(worker, self._stop),

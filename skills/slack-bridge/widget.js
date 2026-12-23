@@ -688,7 +688,10 @@ var TransportKit = (function () {
                     + (reasons.length > 1 && count(reason.count) ? ' (' + num(count(reason.count)) + ')' : '') });
             });
             if (reasons.length > 4) out.lines.push('…and ' + plural(reasons.length - 4, 'more reason') + '.');
-            out.lines.push('Kept back until the reason clears, then sent by ' + (one ? 'itself.' : 'themselves.'));
+            // A file whose reason says to send it again never goes by itself.
+            var resend = reasons.filter(function (reason) { return / again\.$/.test(reason.reason || ''); }).length;
+            if (!resend || resend < reasons.length) out.lines.push('Kept back until the reason clears, then sent by '
+                + (one ? 'itself' : 'themselves') + (resend ? ', except where the reason says to send again.' : '.'));
             // "(listed above)" only for a message whose problem part is in the window, so its item is shown.
             var mixed = count(item.with_problem_parts);
             var recentMixed = item.with_recent_problem_parts === undefined ? mixed : Math.min(mixed, count(item.with_recent_problem_parts));

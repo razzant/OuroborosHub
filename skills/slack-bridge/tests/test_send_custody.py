@@ -37,7 +37,7 @@ def _enqueue(store, reporting, *, request_id="selection", operation="text", path
     else:
         path.write_bytes(b"immutable upload")
         store.enqueue_mutation(
-            request_id=request_id, operation="upload_file", delivery_reporting_version=reporting,
+            request_id=request_id, operation="upload_file", delivery_reporting_version=reporting, account_id="T1",
             payload={"path": str(path), "filename": path.name, "channel": "C1"},
         )
 
@@ -91,7 +91,7 @@ store.complete_outbox = lose_checkpoint
 async def run():
     async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
         slack = SlackClient('xoxb-test', 'xapp-test', http_client=http)
-        await OutboundWorker(store, slack).process_once()
+        await OutboundWorker(store, slack, workspace_id="T1").process_once()
 asyncio.run(run())
 """
 
@@ -147,7 +147,7 @@ def test_cancel_after_dispatch_records_uncertainty_without_resend(tmp_path, repo
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
             slack = SlackClient("xoxb-test", "xapp-test", http_client=http)
-            worker = OutboundWorker(store, slack)
+            worker = OutboundWorker(store, slack, workspace_id="T1")
             task = asyncio.create_task(worker.process_once())
             try:
                 await asyncio.wait_for(accepted.wait(), timeout=3)
@@ -156,7 +156,7 @@ def test_cancel_after_dispatch_records_uncertainty_without_resend(tmp_path, repo
                 with pytest.raises(asyncio.CancelledError):
                     await task
                 _expire(store)
-                restarted = OutboundWorker(BridgeStore(tmp_path), slack)
+                restarted = OutboundWorker(BridgeStore(tmp_path), slack, workspace_id="T1")
                 assert not await restarted.process_once()
                 part = store.delivery_receipt("selection")["parts"][0]
                 assert (part["state"], part["attempts"]) == ("uncertain", 1)
@@ -203,7 +203,7 @@ def test_cancel_before_message_dispatch_can_reclaim_the_unsent_lease(tmp_path, r
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
             slack = SlackClient("xoxb-test", "xapp-test", http_client=http)
-            worker = OutboundWorker(store, slack)
+            worker = OutboundWorker(store, slack, workspace_id="T1")
             task = asyncio.create_task(worker.process_once())
             try:
                 await asyncio.wait_for(resolving.wait(), timeout=3)
@@ -214,7 +214,7 @@ def test_cancel_before_message_dispatch_can_reclaim_the_unsent_lease(tmp_path, r
                 assert store.claim_report() is None
                 _expire(store)
                 paused = False
-                restarted = OutboundWorker(BridgeStore(tmp_path), slack)
+                restarted = OutboundWorker(BridgeStore(tmp_path), slack, workspace_id="T1")
                 assert await restarted.process_once()
                 assert len(calls) == 1
                 assert store.delivery_receipt("selection")["parts"][0]["state"] == "delivered"
@@ -245,14 +245,14 @@ def test_known_no_effect_clears_attempt_marker_before_retry(tmp_path, refusal, o
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
             slack = SlackClient("xoxb-test", "xapp-test", http_client=http)
-            worker = OutboundWorker(store, slack)
+            worker = OutboundWorker(store, slack, workspace_id="T1")
             assert await worker.process_once()
             row = _row(store)
             assert (row["state"], row["send_started"], row["report_payload_json"]) == ("pending", 0, "")
             assert store.claim_report() is None
             _expire(store)
             reopened = BridgeStore(tmp_path)
-            restarted = OutboundWorker(reopened, slack)
+            restarted = OutboundWorker(reopened, slack, workspace_id="T1")
             assert await restarted.process_once()
             part = reopened.delivery_receipt("selection")["parts"][0]
             assert (part["state"], part["attempts"], len(calls)) == ("delivered", 2, 2)
@@ -333,7 +333,7 @@ async def _local_refusal(tmp_path, operation, payload, error):
     store = BridgeStore(tmp_path)
     store.set_runtime(workspace_id="T1")
     arguments = dict(request_id="local-refusal", operation=operation, payload=payload,
-                     delivery_reporting_version=1)
+                     delivery_reporting_version=1, account_id="T1")
     assert store.enqueue_mutation(**arguments)
     calls = []
 
@@ -343,7 +343,7 @@ async def _local_refusal(tmp_path, operation, payload, error):
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
         slack = SlackClient("xoxb-test", "xapp-test", http_client=http)
-        worker = OutboundWorker(store, slack)
+        worker = OutboundWorker(store, slack, workspace_id="T1")
         assert await worker.process_once()
         assert calls == []  # Even upload URL allocation must not have happened.
         [part] = store.delivery_receipt("local-refusal")["parts"]
@@ -357,7 +357,7 @@ async def _local_refusal(tmp_path, operation, payload, error):
         _expire(store)
         reopened = BridgeStore(tmp_path)
         assert not reopened.enqueue_mutation(**arguments)
-        restarted = OutboundWorker(reopened, slack)
+        restarted = OutboundWorker(reopened, slack, workspace_id="T1")
         assert not await restarted.process_once()
         assert reopened.delivery_receipt("local-refusal")["parts"] == [part]
         assert calls == []
@@ -391,14 +391,14 @@ def test_failure_before_upload_completion_retries_with_a_fresh_slot(tmp_path, fa
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
             slack = SlackClient("xoxb-test", "xapp-test", http_client=http)
-            worker = OutboundWorker(store, slack)
+            worker = OutboundWorker(store, slack, workspace_id="T1")
             assert await worker.process_once()
             row = _row(store)
             assert (row["state"], row["send_started"], row["attempts"]) == ("pending", 0, 1)
             assert artifact.exists() and completed == []
             await worker.aclose()
             _expire(store)
-            restarted = OutboundWorker(BridgeStore(tmp_path), slack)
+            restarted = OutboundWorker(BridgeStore(tmp_path), slack, workspace_id="T1")
             assert await restarted.process_once()
             assert not await restarted.process_once()
             await restarted.aclose()
@@ -442,7 +442,7 @@ def test_dispatched_failure_stays_uncertain_without_resend(tmp_path, failure, ph
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
             slack = SlackClient("xoxb-test", "xapp-test", http_client=http)
-            worker = OutboundWorker(store, slack)
+            worker = OutboundWorker(store, slack, workspace_id="T1")
             assert await worker.process_once()
             expected_calls = {
                 "generic": ["/api/chat.postMessage"],
@@ -458,7 +458,7 @@ def test_dispatched_failure_stays_uncertain_without_resend(tmp_path, failure, ph
             await worker.aclose()
             _expire(store)
             reopened = BridgeStore(tmp_path)
-            restarted = OutboundWorker(reopened, slack)
+            restarted = OutboundWorker(reopened, slack, workspace_id="T1")
             assert not await restarted.process_once()
             assert reopened.delivery_receipt("selection")["parts"] == [part]
             assert calls == expected_calls

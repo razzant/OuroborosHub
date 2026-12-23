@@ -125,8 +125,8 @@ def _merged_upload_attempts(raw: str, index: int | None, facts: Mapping[str, Any
                             now: float) -> tuple[str, int]:
     """The row's upload facts with one attempt's entry added or replaced.
 
-    Only the claim that appended an entry rewrites it, by its index; every other
-    entry, an earlier attempt's unknown stage included, stays exactly as written.
+    Only the claim that appended an entry, or continues it after a hold, rewrites it, by its
+    index; every other entry, an earlier attempt's unknown stage included, stays exactly as written.
     """
     try:
         attempts = json.loads(raw) if raw else []
@@ -153,6 +153,43 @@ def _upload_attempts(raw: str) -> list[Any]:
     except json.JSONDecodeError:
         return [{"unreadable_facts": raw}]
     return value if isinstance(value, list) else [{"unreadable_facts": raw}]
+
+
+# Holds of a queued file whose destination is not the one it was queued for, or was never confirmed.
+# Waiting alone does not clear them, so such a file keeps its row and bytes but does not hold back its lane.
+UPLOAD_WORKSPACE_UNKNOWN = "Held: No record of the Slack workspace this file was queued for. Send it again."
+UPLOAD_ACCOUNT_CHANGED = "Held: This file was queued under another Slack workspace or bot."
+UPLOAD_PLACE_CHANGED = "Held: The Slack place for this file was reconnected or changed after it was queued. Send it again."
+UPLOAD_PLACE_UNANSWERED = "Held: Ouroboros did not say which Slack place this file belongs to when it was queued. Send it again."
+UPLOAD_PLACE_ABSENT = "Held: No Slack place in Circles covers this destination. Add it there, then send the file again."
+UPLOAD_PLACE_UNCHECKED = "Held: Ouroboros needs an update to check the place this file was queued for."
+UPLOAD_DESTINATION_HOLDS = (UPLOAD_WORKSPACE_UNKNOWN, UPLOAD_ACCOUNT_CHANGED, UPLOAD_PLACE_CHANGED,
+                            UPLOAD_PLACE_UNANSWERED, UPLOAD_PLACE_ABSENT, UPLOAD_PLACE_UNCHECKED)
+
+
+def _adopt_queued_uploads(db: sqlite3.Connection) -> None:
+    """Once, for uploads an earlier version left queued: uncount their holds and name their workspace.
+
+    Up to 1.13.1 each hold after a slot counted as an upload, one per ``held`` entry; every other
+    counted claim stays counted. A workspace is filled in only from a record of that time: the
+    sign-in that was current when the row was queued, else the event its author was answering. With
+    neither it stays empty and the file is held. Finished rows are not touched.
+    """
+    signed_in = db.execute("SELECT value_json,updated_at FROM runtime_state WHERE key='workspace_id'").fetchone()
+    for row in db.execute("""SELECT id,attempts,created_at,origin_json,provider_account_id,upload_attempts_json
+                             FROM outbox WHERE operation='upload_file' AND state IN ('pending','leased')""").fetchall():
+        held = sum(isinstance(entry, dict) and entry.get("outcome") == "held"
+                   for entry in _upload_attempts(str(row["upload_attempts_json"] or "")))
+        account = str(row["provider_account_id"])
+        if not account and signed_in is not None and row["created_at"] >= signed_in["updated_at"]:
+            account = str(json.loads(signed_in["value_json"]) or "")
+        if not account:
+            event = str(json.loads(row["origin_json"] or "{}").get("source_event_id") or "")
+            found = db.execute("SELECT team_id FROM inbox WHERE event_id=? OR (event_id='' AND envelope_id=?) LIMIT 1",
+                               (event, event)).fetchone() if event else None
+            account = str(found["team_id"]) if found else ""
+        db.execute("UPDATE outbox SET attempts=?,provider_account_id=? WHERE id=?",
+                   (max(0, int(row["attempts"]) - held), account, row["id"]))
 
 
 @dataclass(frozen=True)
@@ -221,6 +258,13 @@ class OutboxItem:
     operation: str = ""
     payload: dict[str, Any] = field(default_factory=dict)
     output_ref: str = ""
+    # An upload's receipt entries as this claim found them.
+    upload_attempts: list[Any] = field(default_factory=list)
+    # What ``lib.host_adapter.bind_place`` recorded about an upload's place when it was queued, replaced once by
+    # the Host's snapshot of the exact address. ``None``: an older row or Host, asked about as before.
+    place_binding: dict[str, Any] | None = None
+    # The bot user signed in when an upload was queued; "" where that was not recorded.
+    provider_bot_user_id: str = ""
 
     def delivery_report(self, state: str, *, result: Mapping[str, Any] | None = None,
                         error: str = "", conversation_kind: str = "") -> dict[str, Any] | None:
@@ -708,6 +752,9 @@ class BridgeStore:
                 # Per-attempt facts an upload observed (slot identity, phase, lengths, byte and
                 # completion outcomes). Observations for receipts, never permission to resend.
                 ("upload_attempts_json", "TEXT NOT NULL DEFAULT ''"),
+                # An upload's place and bot user when it was queued; '' on rows queued before 1.13.2.
+                ("place_binding_json", "TEXT NOT NULL DEFAULT ''"),
+                ("provider_bot_user_id", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if name not in outbox_columns:
                     db.execute(f"ALTER TABLE outbox ADD COLUMN {name} {declaration}")
@@ -715,6 +762,8 @@ class BridgeStore:
                 # A lease from an older bridge may already have crossed the
                 # physical send boundary. Its expiry cannot authorize a resend.
                 db.execute("UPDATE outbox SET send_started=1 WHERE state='leased'")
+            if "place_binding_json" not in outbox_columns:
+                _adopt_queued_uploads(db)
             db.execute("CREATE INDEX IF NOT EXISTS outbox_report_work ON outbox(report_state,report_available_at,id)")
             db.execute("CREATE INDEX IF NOT EXISTS outbox_message ON outbox(resolved_channel,provider_message_ts)")
             _lane_reactions_by_message(db)
@@ -817,7 +866,9 @@ class BridgeStore:
             " OR earlier.host_reference LIKE 'refused:%'"
             " OR earlier.host_reference LIKE 'retained:%')"
             if table == "inbox"
-            else ""
+            # A file held for a destination that is gone waits alone.
+            else "AND NOT (earlier.operation='upload_file' AND earlier.last_error IN ("
+                 + ",".join(f"'{hold}'" for hold in UPLOAD_DESTINATION_HOLDS) + "))"
         )
         return f"""
             SELECT q.id
@@ -1159,7 +1210,14 @@ class BridgeStore:
 
     def enqueue_mutation(self, *, request_id: str, operation: str, payload: Mapping[str, Any],
                          origin: Mapping[str, Any] | None = None,
-                         delivery_reporting_version: int = 0) -> bool:
+                         delivery_reporting_version: int = 0, account_id: str = "", bot_user_id: str = "",
+                         place_binding: Mapping[str, Any] | None = None) -> bool:
+        """Queue one mutation once per ``request_id``.
+
+        An upload can wait long enough for the bridge to sign in elsewhere. Its row keeps the account its
+        caller read once (``signed_in``) and the ``place_binding`` recorded for that account; neither is
+        read again here. A record that names no place starts out held, with its reason on the receipt.
+        """
         request_id, operation = str(request_id or uuid.uuid4().hex), str(operation or "").strip()
         if not operation:
             raise ValueError("Slack mutation operation is required")
@@ -1177,12 +1235,15 @@ class BridgeStore:
             cursor = db.execute(
                 """INSERT OR IGNORE INTO outbox
                    (request_id,chunk_index,chunk_count,target,thread_ts,text,ordering_key,kind,operation,payload_json,
-                    origin_json,delivery_reporting_version,created_at,updated_at)
-                   VALUES(?,0,1,?,?, '', ?, 'mutation', ?, ?, ?, ?, ?, ?)""",
+                    origin_json,delivery_reporting_version,created_at,updated_at,provider_account_id,
+                    provider_bot_user_id,place_binding_json,last_error)
+                   VALUES(?,0,1,?,?, '', ?, 'mutation', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (request_id, target, thread_ts, lane, operation,
                  json.dumps(dict(payload), ensure_ascii=False),
                  json.dumps(dict(origin or {}), ensure_ascii=False),
-                 1 if delivery_reporting_version == 1 else 0, now, now),
+                 1 if delivery_reporting_version == 1 else 0, now, now, str(account_id), str(bot_user_id),
+                 "" if place_binding is None else json.dumps(dict(place_binding), ensure_ascii=False),
+                 str((place_binding or {}).get("unresolved") or "")),
             )
             # This statement's own count: the connection's total_changes spans every earlier call.
             inserted = cursor.rowcount == 1
@@ -1279,6 +1340,9 @@ class BridgeStore:
             operation=operation,
             payload=payload,
             output_ref=str(claimed["output_ref"] or ""),
+            upload_attempts=_upload_attempts(str(claimed["upload_attempts_json"] or "")),
+            place_binding=json.loads(claimed["place_binding_json"] or "null"),
+            provider_bot_user_id=str(claimed["provider_bot_user_id"] or ""),
         )
 
     def _outbox_write(self, row_id: int, lease_token: str, assignments: Sequence[str], values: Sequence[Any], *,
@@ -1351,6 +1415,11 @@ class BridgeStore:
         self._leased_update("outbox", item.row_id, item.lease_token,
                             "resolved_channel=?,provider_account_id=?", (channel, account))
 
+    def set_place_binding(self, item: OutboxItem, binding: Mapping[str, Any]) -> None:
+        """Keep the Host's snapshot of this upload's exact address, under its claim."""
+        self._leased_update("outbox", item.row_id, item.lease_token, "place_binding_json=?",
+                            (json.dumps(dict(binding), ensure_ascii=False),))
+
     def complete_outbox(
         self,
         row_id: int,
@@ -1414,6 +1483,27 @@ class BridgeStore:
         with self._connect() as db:
             row = db.execute("SELECT value_json FROM runtime_state WHERE key=?", (key,)).fetchone()
         return json.loads(row[0]) if row else default
+
+    def signed_in(self) -> tuple[str, str]:
+        """``(workspace, bot user)`` of the current sign-in, read at once: never one of each from two sign-ins."""
+        with self._connect() as db:
+            rows = {str(row["key"]): json.loads(row["value_json"]) for row in db.execute(
+                "SELECT key,value_json FROM runtime_state WHERE key IN ('workspace_id','bot_user_id')")}
+        return str(rows.get("workspace_id") or ""), str(rows.get("bot_user_id") or "")
+
+    def direct_channel(self, account: str, member: str) -> str:
+        """The direct conversation Slack last named for this person in this workspace, "" when none is on record."""
+        with self._connect() as db:
+            row = db.execute(
+                """SELECT channel FROM (
+                       SELECT resolved_channel AS channel, updated_at AS seen FROM outbox
+                       WHERE resolved_channel>='D' AND resolved_channel<'E' AND provider_account_id=:account AND target=:member
+                       UNION ALL
+                       SELECT channel_id, created_at FROM inbox
+                       WHERE team_id=:account AND channel_id>='D' AND channel_id<'E' AND actor_user_id=:member)
+                   ORDER BY seen DESC LIMIT 1""",
+                {"account": str(account), "member": str(member)}).fetchone()
+        return str(row["channel"]) if row else ""
 
     def directory_snapshot(self, cache_key: str) -> dict[str, Any] | None:
         """Read directory observations without exposing them on the status route."""
@@ -1484,18 +1574,17 @@ class BridgeStore:
             upload_attempt=upload_attempt,
         )
 
-    def hold_outbox(self, item: OutboxItem, reason: str, *, spend_attempt: bool = False,
+    def hold_outbox(self, item: OutboxItem, reason: str, *, delay_seconds: float = 5.0,
                     upload_attempt: tuple[int | None, Mapping[str, Any]] | None = None) -> None:
-        """Keep custody and FIFO order; a hold before any provider effect spends no attempt.
+        """Keep custody and FIFO order; a hold precedes the send, so it spends no attempt.
 
-        ``spend_attempt`` keeps the attempt counted: an upload held after its slot was
-        allocated has used one of its physical uploads.
+        An upload's facts stay with the row: the claim that continues it never sends accepted bytes again.
         """
         self._outbox_write(
             item.row_id, item.lease_token,
             ("state='pending'", "lease_token=''", "lease_until=0", "send_started=0", "available_at=?",
-             *(() if spend_attempt else ("attempts=MAX(0,attempts-1)",)), "last_error=?"),
-            (time.time() + 5, redact(reason)),
+             "attempts=MAX(0,attempts-1)", "last_error=?"),
+            (time.time() + delay_seconds, redact(reason)),
             upload_attempt=upload_attempt,
         )
 

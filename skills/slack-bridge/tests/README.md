@@ -70,8 +70,9 @@ resending; the same faults at upload slot allocation or the byte POST, where
 nothing is shared yet, retry once with a fresh slot. This establishes the
 bridge's attempt boundary, not Slack exactly-once delivery.
 
-`test_upload_completion.py` owns completion response loss, 429, connection failure
-and explicit refusal, including fresh slot identities, phase facts and Retry-After.
+`test_upload_completion.py` owns completion response loss, 429, connection failure,
+an upload Slack no longer has and explicit refusal, including fresh slot identities,
+phase facts and Retry-After.
 Its `missing_scope` cases go from the registered upload tool to `slack_receipt`:
 slot and completion refusals, a completion left unknown, and an attempt stored
 before the scope facts existed. Direct calls cover which scope-list values are
@@ -82,19 +83,41 @@ outbound worker and the real client to a real local upload host
 the client wait on actual backpressure; the Web API is scripted and records
 each shared file. Cases cover 5 B, 300 KiB and 48 MiB byte for byte, a failure
 before completion at every phase (each retried on a fresh slot, at most three
-uploads), unknown completions that stay uncertain, explicit refusals, Place
-holds before and after a slot, failed checkpoints, cancellation, a child process
-killed mid-body, before the completion marker and after the share, and rows
-from 1.12.1. Two workers share one store whose clock runs 60 times faster: a
-6 MiB body at 2 MiB/s, a slow answer and a slow completion each outlast the
-lease while the second worker keeps claiming, and the file is shared once.
-With the first worker's lease extension disabled, the second takes over and the
-first never begins completion. `test_generic_completion_refusal.py` checks that
-`slack_api` refuses `files.completeUploadExternal` in every spelling, verb and
-effect, queued rows included, without a provider request, and that other
-methods are unchanged. The providers are synthetic: these cases establish the
-bridge's attempt and ownership boundaries, not Slack's behavior or the network
-cause of a field failure.
+uploads), unknown completions that stay uncertain, explicit refusals, failed
+checkpoints, cancellation, a child process killed mid-body, before the
+completion marker and after the share, and rows from 1.12.1. Place cases cover
+more unanswered checks than the upload limit, before the bytes and before
+completion, through the real Host adapter; a closed place and a stop at every
+check; a completion after a hold that is lost, refused or answered
+`file_not_found`; two claims of one held upload; the growing pause after unused
+slots; and rows 1.13.1 left: held ones with their whole provider budget, mixed
+ones that keep every attempt not known to be a hold, and finished ones.
+Two workers share one store whose clock only the test moves. A 6 MiB upload
+stops at a gate in its slot request, mid-body, before the answer and in
+completion; at each the clock passes more than two leases, the first worker's
+claim is extended under the same token, the second claims nothing, and the file
+is shared once. With the extension disabled, the second takes over and the first
+never begins completion.
+
+`test_upload_destination.py` queues through the tool and sends through the real
+worker and Host adapter. Its `RECORDED` table holds answers the Host's own
+`outbox_binding_facts` returned at Ouroboros commit fb7d4d9795bb: bound,
+confirmed unbound and unattributable at the call, and what a later check says
+about a paused place or thread, a reconnected place, and an unbound destination
+that gained a place. Longer cases use a stand-in for `/identity` and
+`/presence/place` that answers in the same shapes: a closed thread in an active
+channel or a slow Host at every phase and on a resumed completion, a place
+disconnected, connected again or replaced while the file waits, a file whose
+place nobody named and the card's words for it, the calling turn's own place, a
+person's conversation before and after Slack named it, another workspace or bot,
+a Host without place bindings, answers that cannot be read, and which records
+name an older row's workspace. It never contacts a running Host.
+`test_generic_completion_refusal.py` checks that `slack_api` refuses
+`files.completeUploadExternal` in every spelling, verb and effect, queued rows
+included, without a provider request, and that other methods are unchanged. The
+providers are synthetic: these cases establish the bridge's attempt and
+ownership boundaries, not Slack's behavior or the network cause of a field
+failure.
 
 Proactive initiation, explicit manual author continuation, Stop/Panic,
 cancellation during core reacquisition and a Host process restart remain core
