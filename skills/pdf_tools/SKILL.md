@@ -69,12 +69,16 @@ What the text may contain:
   `--title` is printed once.
 - Tables: a header row, then a row such as `|---|:---:|---:|` with the same
   number of cells, where colons set the alignment. `<br>` starts a new line
-  inside a cell and `\|` is a pipe. A long table continues on the next page
-  under a repeated header; a header that takes up half of the usable page height
-  or more is printed only once. A wide table gets smaller type, enough for ten to
-  fourteen narrow columns. Words and numbers are never cut (strings of more
-  than 30 characters, such as links, may be), so split a table that is wider
-  still into smaller ones.
+  inside a cell and `\|` is a pipe. A long table continues on the next page. Its
+  header is repeated there only while the wrapped header text, without cell
+  padding, is shorter than half of the usable page height. A wide table gets
+  smaller type, enough for ten to fourteen narrow columns; split a table that is
+  wider still into smaller ones.
+- Values in table cells: ordinary words and numbers of up to 30 characters, also
+  grouped ones such as `1 250 000`, stay whole; longer unbroken strings, such as
+  links, may be cut. To make a grouped number bold, mark the entire amount:
+  `**1 250 000**`. Leave spaces around a slash or dash between long values, so
+  that a line can end there: `1 250 000 / 1 300 000`.
 - Almost no emoji: ✅ ❌ ⭐ ❗ ❓ are printed as ✔ ✘ ★ ! ? and listed under
   `substitutions`. Leave other emoji out.
 
