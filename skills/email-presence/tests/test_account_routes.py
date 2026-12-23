@@ -102,6 +102,61 @@ def test_one_worker_failure_does_not_stop_other_accounts_or_spin_restarts(tmp_pa
     assert not running and len(closed) == 2
 
 
+def test_a_changed_mailbox_gets_its_new_worker_only_after_the_old_one_has_ended(tmp_path, monkeypatch):
+    """A starting worker ends the claims made under its own PID (EmailStore.expire_dead_claims): they must be an earlier one's."""
+    path = Path(__file__).resolve().parents[1] / "scripts/email_daemon.py"
+    spec = importlib.util.spec_from_file_location("mail_manager_handover_fixture", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    accounts = AccountStore(tmp_path)
+    account = accounts.save_imap(imap_values())
+    events = []
+
+    class Host:
+        async def aclose(self): pass
+
+    class Runtime:
+        def __init__(self, *args, **kwargs): pass
+        async def run(self, stop):
+            events.append("start")
+            await stop.wait()
+            if events.count("start") == 1:
+                events.append("asked to stop")
+                await released.wait()  # it still has a letter in hand
+            events.append("end")
+
+    monkeypatch.setattr(module, "MailClient", lambda settings: None)
+    monkeypatch.setattr(module, "EmailRuntime", Runtime)
+    monkeypatch.setattr(module, "create_host_adapter", lambda *a, **k: Host())
+
+    async def until(predicate):
+        async def wait():
+            while not predicate():
+                await asyncio.sleep(.005)
+        await asyncio.wait_for(wait(), 3)
+
+    async def exercise():
+        nonlocal released
+        released, stop = asyncio.Event(), asyncio.Event()
+        task = asyncio.create_task(module.manage_accounts(tmp_path, stop, refresh_seconds=.005))
+        try:
+            await until(lambda: events == ["start"])
+            accounts.update_preferences(account["id"], {"label": "renamed"})
+            await until(lambda: "asked to stop" in events)
+            await asyncio.sleep(.05)  # ten passes of the manager
+            assert events == ["start", "asked to stop"]
+            released.set()
+            await until(lambda: events.count("start") == 2)
+            assert events == ["start", "asked to stop", "end", "start"]
+        finally:
+            released.set()
+            stop.set()
+            await task
+
+    released = None
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize('defect', [KeyError('fixture defect'), sqlite3.OperationalError('no such table: fixture')])
 def test_following_the_host_retries_a_busy_registry_and_ends_the_companion_on_any_other_failure(tmp_path, monkeypatch, defect):
     path = Path(__file__).resolve().parents[1] / "scripts/email_daemon.py"

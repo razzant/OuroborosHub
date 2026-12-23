@@ -1,7 +1,7 @@
 ---
 name: email-presence
 description: Multi-account Gmail API, Exchange EWS and IMAP/SMTP mail tools with optional Presence intake and durable delivery.
-version: 0.11.1
+version: 0.11.2
 type: extension
 entry: plugin.py
 plugin_api: "2.5"
@@ -676,6 +676,11 @@ as `delivery_support.presence_continuation_version`.
   poll therefore never holds new mail, of its thread or any other, and a
   continuous inflow of new mail never holds observation. No daemon, scheduler
   or queue is added.
+- Mail that a stopped companion was passing on, or whose answer it was reading,
+  continues as soon as the mailbox's next worker starts, in its thread's order
+  and as the same event. The claim of a process that still runs, or whose end the
+  system does not confirm, lasts its 35 minutes. Outgoing mail follows its own
+  rules and is never sent again by this.
 - `status: "completed"` with `outcome: "silent"` means the mail was heard or
   delivered as context to the thread's live author. It is finished, and any
   reply arrives through that author's poll.
