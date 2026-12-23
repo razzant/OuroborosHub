@@ -129,7 +129,8 @@ def test_an_answer_a_dead_process_was_reading_is_read_again_and_sent_once(tmp_pa
 @pytest.mark.parametrize(("error", "gone"), [(None, False), (ProcessLookupError, True), (PermissionError, False),
                                              (OSError, False)])
 def test_posix_calls_a_process_gone_only_when_there_is_none(monkeypatch, error, gone):
-    def signal(_pid, _number):
+    def signal(pid, number):
+        assert (pid, number) == (4242, 0)  # 0 asks; any other number would reach the process
         if error:
             raise error()
 
@@ -143,13 +144,17 @@ def test_posix_calls_a_process_gone_only_when_there_is_none(monkeypatch, error, 
     (7, 0, 0, True), (7, 0, 259, False), (7, 0, None, False),  # it has ended, it runs, its state could not be read
 ])
 def test_windows_calls_a_process_gone_only_on_a_clear_answer(monkeypatch, handle, error, code, gone):
-    closed = []
+    asked, closed = [], []
+
+    def open_process(*asks):
+        asked.append(asks)
+        return handle
 
     def exit_code(_handle, answer):
         answer.value = code
         return code is not None
 
-    kernel32 = SimpleNamespace(OpenProcess=lambda *_: handle, GetExitCodeProcess=exit_code,
+    kernel32 = SimpleNamespace(OpenProcess=open_process, GetExitCodeProcess=exit_code,
                                CloseHandle=lambda value: closed.append(value))
     wintypes = SimpleNamespace(DWORD=SimpleNamespace, BOOL=None, HANDLE=None)
     ctypes = SimpleNamespace(WinDLL=lambda *_, **__: kernel32, POINTER=lambda kind: kind, byref=lambda value: value,
@@ -159,4 +164,4 @@ def test_windows_calls_a_process_gone_only_on_a_clear_answer(monkeypatch, handle
     monkeypatch.setattr(store_module, "_IS_WINDOWS", True)
     monkeypatch.setattr(store_module.os, "kill", lambda *_: pytest.fail("no signal on Windows: it would end the process"))
     assert store_module._process_gone(4242) is gone
-    assert closed == ([handle] if handle else [])
+    assert asked == [(0x1000, False, 4242)] and closed == ([handle] if handle else [])

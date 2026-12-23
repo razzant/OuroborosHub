@@ -714,7 +714,8 @@ class EmailStore:
 
     def expire_dead_claims(self, *, gone=_process_gone):
         """Received mail claimed by a process that is gone counts as unclaimed at once; returns how many. For this
-        mailbox's worker before its loops start: it has claimed nothing yet, and a mailbox has one worker at a time.
+        mailbox's worker before its loops start: it has claimed nothing yet, and a mailbox has one worker at a time, so a
+        claim under this very PID is an earlier worker's and ends as well.
 
         Nobody works on such mail any more, and waiting out its claim would hold its thread for up to 35 minutes. The
         claim of a process that still runs stays: a crash of the app can leave an old companion working beside this one.
