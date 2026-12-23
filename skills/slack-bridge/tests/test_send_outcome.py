@@ -425,8 +425,9 @@ def test_a_refusal_that_a_retry_would_only_repeat_ends_a_text_at_once(scene, cod
 
 @pytest.mark.parametrize("person,said", [
     ("C1", "ratelimited"), ("C1", "something_new"), ("C1", httpx.ConnectError("refused")),
+    ("C1", {"error": "access_denied"}),  # a proxy's page: Slack's own answers say "ok": false
     ("U5", "internal_error"), ("U5", LOST),  # opening the chat again is harmless: nothing was sent
-], ids=["rate-limit", "unlisted-code", "no-connection", "server-error", "lost-answer"])
+], ids=["rate-limit", "unlisted-code", "no-connection", "a-proxy", "server-error", "lost-answer"])
 def test_what_may_pass_keeps_the_bounded_retry(scene, person, said):
     scene.slack_opens, scene.slack_says = (said, []) if person == "U5" else (None, [said] * 9)
     assert scene.send(scene.step, channel_or_user=person)["state"] == "queued"

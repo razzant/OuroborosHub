@@ -789,7 +789,8 @@ class OutboundWorker:
             raise
         except SlackApiError as exc:
             uncertain = send_started and mutation_may_have_applied(exc)
-            if uncertain or exc.error in _TEXT_REFUSALS or item.attempts >= _MAX_OUTBOX_ATTEMPTS:
+            refused = exc.error in _TEXT_REFUSALS and exc.details.get("ok") is False  # Slack's own words, not a proxy's
+            if uncertain or refused or item.attempts >= _MAX_OUTBOX_ATTEMPTS:
                 state = "uncertain" if uncertain else "failed"
                 self.store.fail_outbox(item.row_id, item.lease_token, exc.error, state=state,
                                        report_payload=_delivery_report(item, state, error=exc.error))

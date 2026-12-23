@@ -6,7 +6,7 @@
     "Slack"
   ],
   "description": "Slack connector for workspace places, with typed conversation facts, durable replies, files, and live place-state delivery holds.",
-  "digest": "9688528758705ec8b166300b397093b3e4f7cac2994052a994c631d7d80895b3",
+  "digest": "121238e903ff86f0e55b5b7eb26a24fccbfa198e7ba88fa73e36f8eda1abedbd",
   "icon": "ui/icon.svg",
   "install_specs": [
     "httpx",
