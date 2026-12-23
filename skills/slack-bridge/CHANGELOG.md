@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.13.2
+
+- A queued file now waits for Ouroboros the way a text message does. The bridge asks whether the place is open before
+  the slot, before the bytes and before completion. When an overloaded Ouroboros did not answer the
+  second or third check in time, the claim was counted as one of the three uploads, so three late
+  answers closed the file as `upload_attempts_exhausted`: either before any byte was sent, or after
+  Slack had accepted the whole file three times and shared nothing. A Place hold no longer counts
+  at any check, and neither does stopping the bridge during one, for text messages and other writes
+  too. Silent, Paused and refused places hold a send as before.
+- An upload held after Slack accepted its bytes goes straight to `files.completeUploadExternal`
+  with the same `file_id` once the place is open: the bytes are not sent again and the file is
+  shared once. A completion with an unknown outcome still stays `uncertain` and is never repeated.
+  A completion answered with `file_not_found` shared nothing, because Slack cannot find that
+  upload; the file is now uploaded again, within the same limit of three, instead of failing.
+- Every upload check names the thread, including the check before a completion that waited: a
+  Silent or Paused thread now holds a file even where its channel is Active. A file sent to a
+  member ID is checked, uploaded and completed in that member's direct conversation.
+- A waiting file keeps the Slack account it was queued under (workspace and bot) and, where
+  Ouroboros supports it, Ouroboros's own record of the place that covers its destination. After a
+  sign-in as another account, or once that place was disconnected or connected again, the file is
+  held and does not go to the new destination; later messages in the conversation pass it. An address
+  with no covering place still waits for one to become Active.
+- If Ouroboros is unreachable as the file is queued, the worker retries the first check for the
+  same account and address. A calling turn's own place still pins that connection for a file to
+  its conversation and thread. A reply that cannot attribute the address holds the file with a
+  reason in the receipt. Before the first sign-in the tool queues nothing.
+- A hold between the slot and the bytes leaves that slot unused, so repeated ones wait 5, 10, 20,
+  40 and then 60 seconds. `upload_attempts` counts them in `unused_slots`.
+- `slack_receipt` keeps one `upload_attempts` entry for an upload through its holds. Uploads that
+  1.13.1 left queued continue under these rules: attempts it spent on holds are given back, so the
+  first real Slack refusal still leaves two uploads. Attempts that ended otherwise, or left no
+  record, stay counted. Their workspace is taken only from the bridge's own records of that time;
+  without one the file is held and has to be sent again. A request already recorded as failed stays
+  failed: send it again with a new `request_id`.
+
 ## 1.13.1
 
 - A file upload that Slack refuses with `missing_scope` now says which scope in its receipt:

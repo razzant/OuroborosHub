@@ -29,12 +29,25 @@ from urllib.parse import parse_qsl
 import httpx
 
 
+class Gate:
+    """A point where the provider side waits, so a test acts in that phase however fast the machine is."""
+
+    def __init__(self) -> None:
+        self.arrived, self.opened = threading.Event(), threading.Event()
+
+    def hold(self) -> None:
+        self.arrived.set()
+        self.opened.wait(timeout=60)
+
+
 @dataclass
 class SlotPlan:
     read_rate: float | None = None  # body bytes per second; None reads as fast as possible
     close_after: int | None = None  # reset the connection after this many body bytes
     close_before_answer: bool = False  # read the whole body, then close without answering
     answer_delay: float = 0.0  # seconds between the last body byte and the answer
+    body_gate: tuple[int, Gate] | None = None  # wait here once this many body bytes were read
+    answer_gate: Gate | None = None  # wait here between the last body byte and the answer
     trickle: float = 0.0  # seconds between the answer's body bytes
     status: int = 200
     body: str | None = None  # default: "OK - <bytes received>"
@@ -139,6 +152,8 @@ class UploadHost:
             digest.update(piece)
             record.received += len(piece)
             record.timeline.append((time.monotonic(), record.received))
+            if plan.body_gate is not None and record.received >= plan.body_gate[0]:
+                plan.body_gate[1].hold()  # returns at once after it was opened
             if plan.read_rate:
                 time.sleep(len(piece) / plan.read_rate)
         record.sha256 = digest.hexdigest()
@@ -146,6 +161,8 @@ class UploadHost:
         if plan.close_before_answer:
             connection.close()
             return
+        if plan.answer_gate is not None:
+            plan.answer_gate.hold()
         if plan.answer_delay:
             time.sleep(plan.answer_delay)
         answer = (plan.body if plan.body is not None else f"OK - {record.received}").encode("ascii")
@@ -192,15 +209,22 @@ class FakeSlack:
         self.slot_answers = list(slot_answers or [])
         self.complete_answers = list(complete_answers or [])
         self.complete_delay = complete_delay
+        self.gates: dict[str, Gate] = {}  # by Web API method
         self.slots: list[str] = []
         self.declared: dict[str, int] = {}
         self.slot_requests = 0
         self.completion_requests: list[dict[str, Any]] = []
         self.published: list[str] = []
+        self.opened: list[dict[str, Any]] = []
         self.other: list[str] = []
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         method = request.url.path.rsplit("/", 1)[-1]
+        if method in self.gates:
+            await asyncio.to_thread(self.gates[method].hold)
+        if method == "conversations.open":
+            self.opened.append(dict(json.loads(request.content)))
+            return httpx.Response(200, json={"ok": True, "channel": {"id": "D1"}})
         if method == "files.getUploadURLExternal":
             self.slot_requests += 1
             answer = self.slot_answers.pop(0) if self.slot_answers else None

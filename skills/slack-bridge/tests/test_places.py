@@ -381,6 +381,37 @@ def test_held_outbox_resumes_without_losing_identity_or_attempts(tmp_path, monke
     asyncio.run(run())
 
 
+def test_a_stop_before_the_host_answers_returns_a_send_uncounted(tmp_path, monkeypatch):
+    async def run():
+        clock = [1000.0]
+        monkeypatch.setattr("time.time", lambda: clock[0])
+        class Host:
+            waiting = asyncio.Event()
+            answers = False
+            async def place_hold(self, account, conversation):
+                self.waiting.set()
+                if not self.answers:
+                    await asyncio.Event().wait()
+                return ""
+        host, slack, store = Host(), _Slack(), BridgeStore(tmp_path)
+        store.enqueue_outbox(request_id="stopped", target="C1", thread_ts="root", chunks=["bytes"])
+        worker = OutboundWorker(store, slack, host)
+        task = asyncio.create_task(worker.process_once())
+        await asyncio.wait_for(host.waiting.wait(), timeout=20)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        part = store.delivery_receipt("stopped")["parts"][0]
+        assert (part["state"], part["attempts"], part["error"]) == ("held", 0, PLACE_POLICY_UNREAD)
+        host.answers = True
+        clock[0] += 6
+        assert await worker.process_once()
+        assert slack.posts == [("C1", "bytes", "root")]
+        part = store.delivery_receipt("stopped")["parts"][0]
+        assert (part["state"], part["attempts"]) == ("delivered", 1)
+    asyncio.run(run())
+
+
 def test_upload_rechecks_after_bytes_before_publication(tmp_path, monkeypatch):
     from lib.slack_api import SlackClient
     async def run():
@@ -404,8 +435,9 @@ def test_upload_rechecks_after_bytes_before_publication(tmp_path, monkeypatch):
             return httpx.Response(200, json={"ok": True, "files": [{"id": "F1"}]})
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
             slack = SlackClient("xoxb-test", "xapp-test", http_client=http)
-            store.enqueue_mutation(request_id="file", operation="upload_file", payload={"path": str(artifact), "channel": "C1"})
-            worker = OutboundWorker(store, slack, host)
+            store.enqueue_mutation(request_id="file", operation="upload_file", account_id="T1",
+                                   payload={"path": str(artifact), "channel": "C1"})
+            worker = OutboundWorker(store, slack, host, workspace_id="T1")
             assert await worker.process_once()
             assert not any(path.endswith("completeUploadExternal") for path in paths)
             assert artifact.read_bytes() == b"immutable"

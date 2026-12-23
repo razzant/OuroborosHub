@@ -396,11 +396,16 @@ def test_message_edit_block_fields_survive_registration_queue_and_provider_reque
 
 def test_slack_file_upload_copies_immutable_bytes_into_existing_outbox(tool_json, tmp_path):
     module = _load_plugin()
+    module.bind_place = lambda *address: None  # a Host without place bindings
     api = _Api(tmp_path)
     module.register(api)
     source = tmp_path / "source.txt"
     source.write_bytes(b"bytes before enqueue")
     handler, _metadata = api.tools["slack_file_upload"]
+    refused = tool_json(handler(file_path=str(source), channel_id="C1", request_id="upload-1"))
+    assert refused["ok"] is False and "has not signed in" in refused["error"]
+    assert not (tmp_path / "outbound").exists() and BridgeStore(tmp_path).claim_outbox() is None
+    BridgeStore(tmp_path).set_runtime(workspace_id="T1")
     result = tool_json(handler(file_path=str(source), channel_id="C1", request_id="upload-1"))
     assert result["state"] == "queued"
     source.write_bytes(b"changed after enqueue")
@@ -431,7 +436,8 @@ def _upload_provider(calls):
 def _deliver_outbox(state: Path, calls: list) -> None:
     async def run():
         async with httpx.AsyncClient(transport=httpx.MockTransport(_upload_provider(calls))) as http:
-            worker = OutboundWorker(BridgeStore(state), SlackClient("xoxb-test", "xapp-test", http_client=http))
+            worker = OutboundWorker(BridgeStore(state), SlackClient("xoxb-test", "xapp-test", http_client=http),
+                                    workspace_id="T1")
             assert await worker.process_once()
             assert not await worker.process_once()
 
@@ -461,9 +467,11 @@ def test_upload_request_id_is_only_an_outbox_key(tool_json, tmp_path, kind):
     source.parent.mkdir()
     source.write_bytes(b"first bytes")
     module = _load_plugin()
+    module.bind_place = lambda *address: None  # a Host without place bindings
     api = _Api(state)
     module.register(api)
     upload, _metadata = api.tools["slack_file_upload"]
+    BridgeStore(state).set_runtime(workspace_id="T1")
 
     def files():
         return sorted(
@@ -503,7 +511,7 @@ def test_upload_queued_with_a_legacy_staged_name_is_delivered_as_stored(tmp_path
     staged.parent.mkdir(parents=True)
     staged.write_bytes(b"legacy bytes")
     BridgeStore(tmp_path).enqueue_mutation(
-        request_id="legacy-1", operation="upload_file",
+        request_id="legacy-1", operation="upload_file", account_id="T1",
         payload={"path": str(staged), "filename": "report.txt", "title": "", "channel": "C1",
                  "thread_ts": "", "initial_comment": ""},
     )
@@ -535,10 +543,10 @@ def test_upload_completion_transport_loss_is_terminally_uncertain(tmp_path):
     staged.write_bytes(b"staged bytes")
     store = BridgeStore(tmp_path)
     store.enqueue_mutation(
-        request_id="upload-uncertain", operation="upload_file",
+        request_id="upload-uncertain", operation="upload_file", account_id="T1",
         payload={"path": str(staged), "filename": "file.txt", "channel": "C1"},
     )
-    assert asyncio.run(OutboundWorker(store, _UncertainSlack()).process_once()) is True
+    assert asyncio.run(OutboundWorker(store, _UncertainSlack(), workspace_id="T1").process_once()) is True
     status = store.status()
     assert status["mutations_uncertain"] == 1 and status["mutations_pending"] == 0
     [attempt] = store.delivery_receipt("upload-uncertain")["parts"][0]["upload_attempts"]

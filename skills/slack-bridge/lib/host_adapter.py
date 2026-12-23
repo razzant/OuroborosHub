@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import time
 from copy import Error as CopyError
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable, Mapping, Protocol
@@ -14,7 +15,9 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
-from .store import InboxItem
+from .store import (
+    UPLOAD_PLACE_ABSENT, UPLOAD_PLACE_CHANGED, UPLOAD_PLACE_UNANSWERED, UPLOAD_PLACE_UNCHECKED, InboxItem,
+)
 from .presence import _staged_path, slack_presence_event as slack_presence_event, slack_wake_facts as slack_wake_facts
 
 try:
@@ -412,6 +415,92 @@ def _initial_outputs(receipt: Mapping[str, Any]) -> tuple[HostOutput, ...]:
     return (HostOutput(_output_identity(output_ref, f"initial:{ref}"), text, ref, output_ref),)
 
 
+# Try to capture the place at enqueue; the durable worker handles a slow Host.
+_BIND_SECONDS = 5.0
+
+
+def _place_query(operation: str, account_id: str, conversation_id: str, thread_id: str,
+                 binding: Mapping[str, Any] | None = None) -> dict[str, str]:
+    return {"operation": operation, "provider": "slack", "account_id": account_id,
+            "conversation_id": conversation_id, "thread_id": thread_id,
+            **({"binding": json.dumps(dict(binding), separators=(",", ":"))} if binding else {})}
+
+
+def _place_versions(identity: Mapping[str, Any]) -> tuple[int, int]:
+    """Whether this Host answers place lookups, and place bindings v1; a JSON true is no version."""
+    places, bindings = identity.get("places_version"), identity.get("presence_place_binding_version")
+    return int(type(places) is int and places >= 1), int(type(bindings) is int and bindings == 1)
+
+
+def _read_place(query: Mapping[str, str], http_status: int, answer: Any) -> tuple[dict[str, Any], str]:
+    """``(snapshot, hold)`` from one ``bind`` or ``check`` answer; ``hold`` is ``""`` when the send is allowed.
+
+    The snapshot is the Host's own v1 record for exactly the address asked about. An empty ``place_id`` means
+    no connection was observed at enqueue; as with the old lookup, file delivery waits for an Active place.
+    ``{}`` means the address or answer could not be read; neither allows anything.
+    """
+    answer = answer if isinstance(answer, dict) else {}
+    code, state, kept = answer.get("code"), answer.get("state"), answer.get("binding")
+    unattributed = code in {"place_unattributable", "place_not_connected"}
+    if code == "presence_auth_blocked":
+        return {}, SKILL_ACCESS_REFUSED
+    if code in {"place_disconnected", "place_scope_changed", "place_binding_invalid"}:
+        return {}, UPLOAD_PLACE_CHANGED
+    if http_status != 200 or answer.get("ok") is not True:
+        return {}, PLACE_POLICY_UNREAD
+    if kept is None and unattributed:
+        return {}, UPLOAD_PLACE_ABSENT
+    if not (isinstance(kept, dict) and type(kept.get("version")) is int and kept["version"] == 1
+            and isinstance(kept.get("connector"), str) and kept["connector"]
+            and all(kept.get(key) == query[key] for key in ("provider", "account_id", "conversation_id", "thread_id"))
+            and isinstance(kept.get("place_id"), str)
+            and type(kept.get("connected_revision")) is int and kept["connected_revision"] >= 0):
+        return {}, PLACE_POLICY_UNREAD
+    if answer.get("allowed") is True and state == "active":
+        return kept, ""
+    if state in {"silent", "paused"}:
+        return kept, f"Held: {answer.get('label') or 'Slack'} is {state}"
+    if unattributed or state == "unbound" and not kept["place_id"]:
+        return kept, "Held: Add this place in Circles."
+    return kept, PLACE_POLICY_UNREAD
+
+
+def bind_place(token: "SkillToken | str | None", account_id: str, conversation_id: str,
+               thread_id: str = "") -> dict[str, Any] | None:
+    """Ask the Host, from a tool call, which Place connection a file is being queued for.
+
+    Returns the Host's snapshot, bound or confirmed unbound, whatever that place allows right now;
+    ``None`` for a Host without place bindings, whose files are asked about as before;
+    a pending record with the address asked about when transport timed out;
+    or ``{"unresolved": reason}`` for a missing credential or an unusable answer.
+    """
+    unanswered = {"unresolved": UPLOAD_PLACE_UNANSWERED}
+    token = _as_skill_token(token)
+    host = (os.environ.get("HOST_SERVICE_URL")
+            or f"http://127.0.0.1:{os.environ.get('OUROBOROS_HOST_SERVICE_PORT') or 8767}").rstrip("/")
+    if token is None or not _is_loopback_url(host):
+        return unanswered
+    query, deadline = _place_query("bind", account_id, conversation_id, thread_id), time.monotonic() + _BIND_SECONDS
+
+    def ask(path: str, params: Mapping[str, str] | None = None) -> tuple[int, Any]:
+        response = httpx.get(f"{host}{path}", headers={"X-Skill-Token": token.use_in_request()}, params=params,
+                             timeout=max(0.1, deadline - time.monotonic()), trust_env=False)
+        return response.status_code, response.json()
+
+    try:
+        status, identity = ask("/identity")
+        if status != 200 or not isinstance(identity, dict):
+            return unanswered
+        if not all(_place_versions(identity)):
+            return None
+        snapshot, hold = _read_place(query, *ask("/presence/place", query))
+    except httpx.TransportError:
+        return {"pending": True, "conversation_id": conversation_id, "thread_id": thread_id}
+    except (httpx.HTTPError, ValueError):
+        return unanswered
+    return snapshot or ({"unresolved": hold} if hold == UPLOAD_PLACE_ABSENT else unanswered)
+
+
 class LoopbackPresenceHostAdapter:
     def __init__(
         self,
@@ -446,6 +535,7 @@ class LoopbackPresenceHostAdapter:
         # 2 when ``presence_continuation_versions`` lists it, else the scalar 1, else 0.
         self.continuation_version = 0
         self.places_version = 0
+        self.place_binding_version = 0
         self.presence_identity = 0
         self.reaction_context = 0
         self.explicit_completion = 0
@@ -508,8 +598,7 @@ class LoopbackPresenceHostAdapter:
                 timeout=5.0,
             )
             payload = await self._json_response(response)
-            version = payload.get("places_version")
-            self.places_version = int(type(version) is int and version >= 1)
+            self.places_version, self.place_binding_version = _place_versions(payload)
             self.presence_identity = int(payload.get("presence_identity") == 1)
             # A JSON true is not the capability; bool compares equal to 1 in Python.
             self.reaction_context = int(type(payload.get("presence_reaction_context")) is int
@@ -572,6 +661,48 @@ class LoopbackPresenceHostAdapter:
         if not state:
             return PLACE_POLICY_UNREAD
         return "" if state == "active" else f"Held: {place.get('label') or 'Slack'} is {state}"
+
+    async def bound_place_hold(self, binding: Mapping[str, Any], account_id: str, conversation_id: str,
+                               thread_id: str = "") -> tuple[dict[str, Any], str]:
+        """``place_hold`` for a file that waits with what ``bind_place`` recorded when it was queued.
+
+        An unanswered bind has no connection to replace. Retry the first bind for the exact queued
+        address, before contacting Slack. An observed snapshot is only checked: a reconnect is another
+        connection. The turn's own place or a person whose conversation was not known yet gives way to
+        this address's snapshot when the Host names a connection that existed then; a later one
+        has a higher ``connected_revision``. A record of no place follows the current places, as the Host's
+        own check of one does. Returns the record to keep and the hold.
+        """
+        binding = dict(binding)
+        pending = binding.get("pending") is True
+        await self.discover_delivery_support()
+        if self.delivery_reporting_status == "unavailable":
+            return binding, PLACE_POLICY_UNREAD
+        if not (self.places_version and self.place_binding_version):
+            if pending:
+                return binding, await self.place_hold(account_id, conversation_id, thread_id)
+            return binding, UPLOAD_PLACE_UNCHECKED
+        own = "version" in binding and (binding["conversation_id"], binding["thread_id"]) == (conversation_id, thread_id)
+        query = _place_query("check" if own else "bind", account_id, conversation_id, thread_id, binding if own else None)
+        try:
+            response = await self._http.get(
+                f"{self.host_service_url}/presence/place",
+                headers={"X-Skill-Token": self._skill_token.use_in_request()}, params=query, timeout=10,
+            )
+            snapshot, hold = _read_place(query, response.status_code, response.json())
+        except (httpx.HTTPError, ValueError):
+            return binding, PLACE_POLICY_UNREAD
+        if pending:
+            if hold == UPLOAD_PLACE_ABSENT:
+                return {"unresolved": hold}, hold
+            return snapshot or binding, hold
+        if own or not snapshot:
+            return binding, hold
+        known = binding["revision"] if "revision" in binding else binding["connected_revision"]
+        if binding["place_id"] and (snapshot["place_id"] != binding["place_id"] or snapshot["connected_revision"] > known):
+            # For a person whose conversation was not known yet, the Host could only name a place of the workspace.
+            return binding, UPLOAD_PLACE_CHANGED if binding["conversation_id"] else UPLOAD_PLACE_UNANSWERED
+        return snapshot, hold
 
     async def report_delivery(self, payload: Mapping[str, Any]) -> None:
         if self._skill_token is None:

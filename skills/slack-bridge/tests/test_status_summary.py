@@ -8,7 +8,7 @@ import pytest
 
 import lib.store as store_mod
 from lib.status_summary import SKILL_ACCESS_REFUSED, TONE_RANK, attention_items, summarize
-from lib.store import BridgeStore
+from lib.store import UPLOAD_DESTINATION_HOLDS, BridgeStore
 
 
 def _quiet(**overrides):
@@ -332,6 +332,7 @@ def test_an_older_payload_uses_last_error_only_for_its_own_state_and_count():
     ("Held: Ops room is paused", "muted"),
     ("Held: Team room is silent", "muted"),
     ("Held: It retries by itself.", "muted"),
+    *((hold, "warn") for hold in UPLOAD_DESTINATION_HOLDS),
 ])
 def test_a_hold_is_amber_only_when_its_reason_needs_the_owner(note, tone):
     payload = _quiet(outbox_held=1, outbound_text_chunks={"held": 1}, outbound_messages={"held": 1},
