@@ -214,20 +214,23 @@ def test_start_returns_the_inbox_claims_of_dead_processes_only(tmp_path, clock, 
     store.complete_inbox(held["running"].row_id, held["running"].lease_token)  # its process still finishes the row
 
 
-def test_an_exiting_companion_returns_its_own_inbox_claims_and_no_other(tmp_path, clock, monkeypatch):
-    store, own = BridgeStore(tmp_path), os.getpid()
-    mine = _claimed(store, lease_seconds=2100)
-    _ingest(store, event_id="Ev-2", channel="D2")
-    with monkeypatch.context() as patch:
-        patch.setattr(os, "getpid", lambda: 10**8 + 2)
-        other = store.claim_inbox(lease_seconds=2100)
-    before = _row(store, mine.row_id), _row(store, other.row_id)
-    store.set_runtime(companion_pid=10**8 + 2)  # a successor that already recorded itself keeps its state
+def test_the_claims_of_an_exited_companion_go_back_though_its_pid_is_in_use_again(tmp_path, clock, monkeypatch):
+    store, held, exited, running = BridgeStore(tmp_path), [], 10**8 + 1, 10**8 + 2
+    for owner in (exited, running):
+        _ingest(store, event_id=f"Ev-{owner}", channel=f"D-{owner}")
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "getpid", lambda: owner)
+            held.append(store.claim_inbox(lease_seconds=2100).row_id)
+    before = [_row(store, row_id) for row_id in held]
+    store.set_runtime(companion_pid=running)  # a successor that already recorded itself keeps its state
 
-    assert store.finish_companion(own, socket_state="disconnected") is False
+    assert store.finish_companion(exited, socket_state="disconnected") is False
+    assert store.claim_inbox() is None  # still nobody's to take before the next start
+    # A restarted container has given the old PID to some other process.
+    assert store.return_dead_claims(pid_alive=lambda pid: pid in (exited, running)) == 1
 
-    assert _row(store, mine.row_id) == {**before[0], "state": "pending", "lease_token": "", "lease_until": 0}
-    assert _row(store, other.row_id) == before[1] and store.runtime_value("companion_pid") == 10**8 + 2
+    assert _row(store, held[0]) == {**before[0], "state": "pending", "lease_token": "", "lease_until": 0}
+    assert _row(store, held[1]) == before[1] and store.runtime_value("companion_pid") == running
 
 
 class _Slack:

@@ -31,15 +31,16 @@ Host/transport failures is retained, and unrelated errors raised by the failure
 or retry handlers still propagate. Outbound lease handling is unchanged.
 
 Cancellation neither releases nor retries a row. Every claim's token names the
-process that made it. A companion that ends in order returns its own inbox
-claims to the queue once its workers have stopped. A killed one leaves them
-behind: before its workers begin, a starting companion returns those of dead
-processes. The claim of a process that still runs stays until it expires: a
-crash of the app can leave the old companion working beside the new one. So does
-a claim without proof that its process is gone: the OS gave no answer, another
-process has since got the PID, or it was made before 1.13.3 and names nobody. A
-returned row changes nothing but its claim: event, order, attempts, times,
-staged files and Host reference stay. Outbound claims keep their own expiry.
+process that made it. Right before its workers begin, a starting companion
+returns the inbox claims of dead processes to the queue. A companion that ends
+in order marks its own with PID 0, nobody's, once its workers have stopped, so
+the next start returns them whoever has the old PID by then. The claim of a
+process that still runs stays until it expires: a crash of the app can leave the
+old companion working beside the new one. So does a claim without proof that its
+process is gone: the OS gave no answer, another process has since got the PID,
+or it was made before 1.13.3 and names nobody. A returned row changes nothing
+but its claim: event, order, attempts, times, staged files and Host reference
+stay. Outbound claims keep their own expiry.
 
 `test_inbound_lease.py` checks current/stale ownership, mutation preservation,
 handler boundaries and genuine-error propagation for the single-claim worker, and
