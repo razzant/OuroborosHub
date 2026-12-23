@@ -1,10 +1,17 @@
 from __future__ import annotations
 
+import email.message
+import http.client
 import importlib.util
+import io
 import json
 from pathlib import Path
+import socket
+import ssl
+from types import SimpleNamespace
 import unittest
 import urllib.error
+import urllib.response
 from unittest.mock import patch
 
 
@@ -14,10 +21,17 @@ plugin = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
 SPEC.loader.exec_module(plugin)
 
+URL, KEY = plugin._SETTINGS
+ADDRESS = "https://search.example.test/v1/search"
+SAVED = {URL: ADDRESS, KEY: "synthetic-key"}
+HIT = {"title": "Погода", "url": "https://example.test/kazan", "snippet": "Снег"}
+
 
 class _Response:
-    def __init__(self, payload: dict):
-        self.payload = json.dumps(payload).encode()
+    """A reply of the service: JSON, raw bytes, or the failure that interrupts its body."""
+
+    def __init__(self, payload):
+        self.payload = payload if isinstance(payload, (bytes, Exception)) else json.dumps(payload).encode()
 
     def __enter__(self):
         return self
@@ -26,7 +40,48 @@ class _Response:
         return False
 
     def read(self, _limit: int):
+        if isinstance(self.payload, Exception):
+            raise self.payload
         return self.payload
+
+
+class _Host:
+    """The two PluginAPI reads web_search makes and the requests it sends, in the order they happen."""
+
+    def __init__(self, status="ok", values=SAVED, missing=(), stop="continue"):
+        self.settings = {"status": status, "values": dict(values), "missing": list(missing)}
+        self.stop = {"status": stop, "reason": "synthetic", "note": "Stop state of this test"}
+        self.events = []
+        self.requests = []
+
+    def get_settings_state(self, keys):
+        self.events.append(("settings", keys))
+        return self.settings
+
+    def get_stop_state(self):
+        self.events.append("stop")
+        return self.stop
+
+    def search(self, reply, query="погода в Казани завтра"):
+        """One web_search; ``reply`` is what the service answers or the failure of the connection."""
+
+        def open_direct(request, timeout):
+            self.events.append("request")
+            self.requests.append(request)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply if isinstance(reply, _Response) else _Response(reply)
+
+        def prepared(make):
+            def record(*args, **kwargs):
+                self.events.append("prepared")
+                return make(*args, **kwargs)
+            return record
+
+        opener = SimpleNamespace(open=open_direct)
+        with patch.object(plugin.urllib.request, "Request", prepared(plugin.urllib.request.Request)), \
+                patch.object(plugin.urllib.request, "build_opener", prepared(lambda *_handlers: opener)):
+            return plugin.web_search(self, query)
 
 
 class GigaSearchTests(unittest.TestCase):
@@ -175,13 +230,28 @@ class GigaSearchTests(unittest.TestCase):
         self.assertEqual(result["status"], "error")
         self.assertIn("401", result["error"])
 
-    def test_registers_preferred_search_description(self):
+    def test_tool_failures_keep_their_envelope(self):
+        cases = [
+            (urllib.error.HTTPError(ADDRESS, 503, "Synthetic outage", {}, None),
+             "GigaSearch HTTP 503: Synthetic outage"),
+            (urllib.error.URLError("Synthetic offline"), "GigaSearch network error: Synthetic offline"),
+            (TimeoutError(), "GigaSearch timed out after 30s"),
+            (ConnectionResetError("Synthetic reset"),
+             "GigaSearch request failed: ConnectionResetError: Synthetic reset"),
+        ]
+        for failure, message in cases:
+            with self.subTest(message=message), \
+                    patch.object(plugin.urllib.request, "urlopen", side_effect=failure):
+                self.assertEqual(plugin._search("query", 5, ADDRESS, "synthetic-key"),
+                                 {"ok": False, "status": "error", "error": message})
+
+    def test_registers_existing_tool_and_internal_provider_without_claiming_priority(self):
         class API:
             def __init__(self):
-                self.tool = None
+                self.tools = {}
 
-            def register_tool(self, **tool):
-                self.tool = tool
+            def register_tool(self, name, **tool):
+                self.tools[name] = tool
 
             def log(self, *_args):
                 pass
@@ -191,26 +261,231 @@ class GigaSearchTests(unittest.TestCase):
                 return {"GIGASEARCH_API_URL": "https://example.test/search",
                         "GIGASEARCH_API_KEY": "test-key"}
 
+            def get_runtime_info(self):
+                return {"plugin_api_version": "2.9"}
+
         api = API()
         plugin.register(api)
-        required = (
-            "Основной веб-поиск этой установки. Для обычного поиска внешней "
-            "информации сначала используй GigaSearch."
-        )
-        self.assertEqual(api.tool["name"], "gigasearch_search")
-        self.assertTrue(api.tool["description"].startswith(required))
-        self.assertLessEqual(len(required), 120)
+        self.assertEqual(set(api.tools), {"gigasearch_search", "web_search_provider"})
+        public = api.tools["gigasearch_search"]
+        self.assertTrue(public["description"].startswith("Поиск в вебе через сервис GigaSearch."))
+        for text in (public["description"], MODULE_PATH.with_name("SKILL.md").read_text(encoding="utf-8")):
+            self.assertNotIn("Основной веб-поиск", text)
+            self.assertNotIn("knowledge_write", text)
         with patch.object(plugin, "_search", return_value={"ok": True, "status": "empty"}) as search:
-            result = json.loads(api.tool["handler"](query="query", limit=3))
+            result = json.loads(public["handler"](query="query", limit=3))
             self.assertTrue(result["ok"])
             search.assert_called_once_with("query", 3, "https://example.test/search", "test-key")
             self.assertEqual(api.requested_settings, list(plugin._SETTINGS))
+
+        provider = api.tools["web_search_provider"]
+        self.assertEqual(set(provider["schema"]["properties"]), {"query"})
+        self.assertEqual(provider["schema"]["required"], ["query"])
+        expected = {"status": "ok", "results": [HIT]}
+        with patch.object(plugin, "web_search", return_value=expected) as adapter:
+            self.assertEqual(json.loads(provider["handler"](query="  Снег\n")), expected)
+            with self.assertRaises(TypeError):
+                provider["handler"](query="Снег", limit=3)
+            adapter.assert_called_once_with(api, "  Снег\n")
+
+    def test_internal_provider_needs_negotiated_plugin_api_2_9(self):
+        class Host:
+            def __init__(self):
+                self.tools = {}
+
+            def register_tool(self, name, **tool):
+                self.tools[name] = tool
+
+            def log(self, *_args):
+                pass
+
+        def failing():
+            raise RuntimeError("Synthetic runtime failure")
+
+        standalone = {"gigasearch_search"}
+        # None: the host API has no get_runtime_info at all.
+        cases = [("no call", None, False), ("failing call", failing, False), ("no version", lambda: {}, False)]
+        cases += [(version, lambda version=version: {"plugin_api_version": version}, version in ("2.9", "2.10"))
+                  for version in ("", "2", "2.x", "2.0", "2.8", "3.0", "2.9", "2.10")]
+        for label, runtime_info, offered in cases:
+            with self.subTest(label):
+                host = Host()
+                if runtime_info is not None:
+                    host.get_runtime_info = runtime_info
+                plugin.register(host)
+                self.assertEqual(set(host.tools), standalone | {"web_search_provider"} if offered else standalone)
+
+    def test_manifest_declares_the_source_outside_contributes(self):
+        manifest = MODULE_PATH.with_name("SKILL.md").read_text(encoding="utf-8").split("---", 2)[1]
+        self.assertIn("\nweb_search_provider:\n  title: GigaSearch\n  version: 1\n  tool: web_search_provider\n"
+                      "  endpoint:\n    setting: GIGASEARCH_API_URL\n  required_settings: [GIGASEARCH_API_KEY]\n",
+                      manifest)
+        self.assertNotIn("\ncontributes:", manifest)
 
     def test_configuration_errors_are_explicit(self):
         with patch.object(plugin.urllib.request, "urlopen", return_value=_Response({"results": []})):
             self.assertEqual(plugin._search("q", 5, "http://example.test", "key")["status"], "empty")
         self.assertEqual(plugin._search("q", 5, "ftp://example.test", "key")["status"], "error")
         self.assertEqual(plugin._search("q", 5, "https://example.test", "")["status"], "error")
+        self.assertNotIn("synthetic", plugin._search("q", 5, "https://example.test", "synthetic\nkey")["error"])
+
+
+class SearchSourceTests(unittest.TestCase):
+    """web_search: the same search in the format Ouroboros's search sources share."""
+
+    def test_returns_the_shared_object_and_asks_stop_last(self):
+        host = _Host()
+        query = "  погода в Казани завтра\n"
+        result = host.search({"results": [{**HIT, "published_at": "2026-12-22"}]}, query)
+        self.assertEqual(result, {"status": "ok", "results": [HIT]})
+        # The request and its opener are ready before Stop is asked; only the opening follows it.
+        self.assertEqual(host.events, [("settings", [URL, KEY]), "prepared", "prepared", "stop", "request"])
+        request = host.requests[0]
+        self.assertEqual(request.full_url, ADDRESS)
+        self.assertEqual(json.loads(request.data), {"query": query, "limit": 5})
+        self.assertEqual(request.get_header("Authorization"), "Bearer synthetic-key")
+
+    def test_keeps_what_can_be_used(self):
+        cited = {"title": "Источник", "url": "https://example.test/cited"}
+        summary = {"summary": "Ожидается снег", "summary_kind": "model_generated"}
+        cases = [
+            ({"results": []}, {"status": "empty", "results": []}),
+            ({"results": [HIT, {"title": "No address"}]}, {"status": "partial", "results": [HIT]}),
+            ({"results": [HIT, {"url": "ftp://example.test/file"}]}, {"status": "partial", "results": [HIT]}),
+            ({"answer": "Ожидается снег"}, {"status": "ok", "results": [], **summary}),
+            # The service named no sources of its own, so none are derived from the hits.
+            ({"answer": "Ожидается снег", "results": [HIT]}, {"status": "ok", "results": [HIT], **summary}),
+            ({"answer": "Ожидается снег", "results": [HIT], "citations": [cited]},
+             {"status": "ok", "results": [HIT], "sources": [cited], **summary}),
+            ({"answer": "Ожидается снег", "results": [HIT], "citations": [cited, {"title": "No address"}]},
+             {"status": "partial", "results": [HIT], "sources": [cited], **summary}),
+        ]
+        for reply, expected in cases:
+            with self.subTest(reply=reply):
+                self.assertEqual(_Host().search(reply), expected)
+
+    def test_a_reply_without_anything_usable_is_not_empty(self):
+        unreadable = [
+            {"results": [{"title": "No address"}]}, {"results": [{"url": "/relative"}]},
+            {"results": [{"url": "https://example.test:port/"}]}, {"detail": "unknown shape"}, "text", b"{",
+            b" " * (plugin._MAX_RESPONSE_BYTES + 1),
+        ]
+        refused = [{"status": "error", "message": "Synthetic quota"}, {"error": "Synthetic quota"}]
+        for status, replies in (("unparsed", unreadable), ("error", refused)):
+            for reply in replies:
+                with self.subTest(status=status, reply=repr(reply)[:60]):
+                    result = _Host().search(reply)
+                    self.assertEqual({**result, "error": ""}, {
+                        "status": status, "results": [], "error": "", "reason_code": "provider_response_failed"})
+                    self.assertTrue(result["error"])
+
+    def test_source_bounds_escaped_output_and_keeps_complete_links(self):
+        payload = {"summary": '"' * 10_000, "results": [
+            {**HIT, "url": f"https://example.test/{index}", "snippet": '\\' * 3000}
+            for index in range(10)
+        ]}
+        result = _Host().search(payload)
+        self.assertEqual(result["status"], "partial")
+        self.assertLessEqual(len(json.dumps(result, ensure_ascii=False)), plugin._SOURCE_RESPONSE_CHARS)
+        self.assertTrue(result["results"])
+        self.assertTrue(all(row["url"] in {hit["url"] for hit in payload["results"]} for row in result["results"]))
+        summary_only = _Host().search({"summary": "\x00" * 10_000})
+        self.assertEqual(summary_only["status"], "partial")
+        self.assertLessEqual(len(json.dumps(summary_only, ensure_ascii=False)), plugin._SOURCE_RESPONSE_CHARS)
+
+    def test_source_errors_do_not_echo_remote_diagnostics(self):
+        for reply in ({"error": "synthetic-provider-detail" * 1000},
+                      urllib.error.HTTPError(ADDRESS, 403, "synthetic-provider-detail", {}, None)):
+            with self.subTest(kind=type(reply).__name__):
+                self.assertNotIn("synthetic-provider-detail", _Host().search(reply)["error"])
+
+    def test_settings_that_cannot_be_used_send_nothing(self):
+        cases = [
+            (_Host(status="unknown", values={}), "settings_unknown"),
+            (_Host(status="access_closed", values={}), "access_closed"),
+            (_Host(values={}, missing=[URL, KEY]), "not_configured"),
+            (_Host(values={URL: ADDRESS}, missing=[KEY]), "not_configured"),
+            # In neither list: saved, but the owner has not granted it to the skill.
+            (_Host(values={URL: ADDRESS}), "missing_grants"),
+            (_Host(values={KEY: "synthetic-key"}), "missing_grants"),
+            (_Host(values={**SAVED, URL: "ftp://example.test"}), "not_configured"),
+            (_Host(values={**SAVED, URL: "https://example.test/v1 search"}), "not_configured"),
+            (_Host(values={**SAVED, URL: "https://user:synthetic@example.test"}), "not_configured"),
+            (_Host(values={**SAVED, KEY: "synthetic\nkey"}), "auth_rejected"),
+        ]
+        for host, reason_code in cases:
+            with self.subTest(settings=host.settings):
+                result = host.search({"results": [HIT]})
+                self.assertEqual((result["status"], result["results"], result["reason_code"]),
+                                 ("error", [], reason_code))
+                self.assertNotIn("synthetic", result["error"])
+                self.assertEqual(host.events, [("settings", [URL, KEY])])
+
+    def test_a_refused_settings_read_ends_the_search_before_any_request(self):
+        """The host raises when the settings differ from the ones it approved; nothing here may absorb that."""
+        host = _Host()
+        with patch.object(host, "get_settings_state", side_effect=ValueError("Synthetic change")), \
+                self.assertRaises(ValueError):
+            host.search({"results": [HIT]})
+        self.assertEqual(host.events, [])
+
+    def test_only_continue_lets_the_request_leave(self):
+        for stop in ("stop", "unbound"):
+            with self.subTest(stop=stop):
+                host = _Host(stop=stop)
+                result = host.search({"results": [HIT]})
+                self.assertEqual((result["status"], result["reason_code"]), ("error", "stopped"))
+                self.assertIn("Stop state of this test", result["error"])
+                self.assertEqual(host.requests, [])
+
+    def test_failures_say_whether_the_query_may_have_arrived(self):
+        cases = [(urllib.error.HTTPError(ADDRESS, code, "Synthetic refusal", {}, None), reason_code)
+                 for code, reason_code in ((401, "auth_rejected"), (403, "auth_rejected"), (429, "rate_limited"),
+                                           (307, "redirect_refused"), (500, "provider_response_failed"))]
+        cases += [(urllib.error.URLError(reason), "provider_unreachable")
+                  for reason in (socket.gaierror(8, "Synthetic name failure"),
+                                 ConnectionRefusedError(61, "Synthetic refusal"),
+                                 ssl.SSLCertVerificationError(1, "Synthetic certificate failure"))]
+        cases += [(failure, "provider_outcome_unknown")
+                  for failure in (urllib.error.URLError(TimeoutError("Synthetic timeout")), TimeoutError(),
+                                  http.client.RemoteDisconnected("Synthetic disconnect"),
+                                  _Response(http.client.IncompleteRead(b"")))]
+        for reply, reason_code in cases:
+            with self.subTest(reply=repr(reply), reason_code=reason_code):
+                host = _Host()
+                result = host.search(reply)
+                self.assertEqual((result["status"], result["results"], result["reason_code"]),
+                                 ("error", [], reason_code))
+                self.assertEqual("may have reached" in result["error"], reason_code == "provider_outcome_unknown")
+                self.assertEqual(len(host.requests), 1)
+
+    def test_query_is_checked_before_the_host_is_asked(self):
+        for query in ("", " \n", None, 7, "я" * 2001):
+            with self.subTest(query=str(query)[:10]):
+                host = _Host()
+                self.assertEqual(host.search({"results": []}, query)["reason_code"], "query_limit")
+                self.assertEqual(host.events, [])
+        host = _Host()
+        self.assertEqual(host.search({"results": []}, "я" * 2000)["status"], "empty")
+        self.assertEqual(json.loads(host.requests[0].data)["query"], "я" * 2000)
+
+    def test_redirect_is_reported_and_not_followed(self):
+        for location in ("https://elsewhere.test/search", "http://[broken"):
+            asked = []
+
+            def https_open(_handler, request):
+                asked.append(request.full_url)
+                headers = email.message.Message()
+                headers["Location"] = location
+                response = urllib.response.addinfourl(io.BytesIO(), headers, request.full_url, 302)
+                response.msg = "Found"
+                return response
+
+            with self.subTest(location=location), \
+                    patch.object(plugin.urllib.request.HTTPSHandler, "https_open", https_open), \
+                    patch.object(plugin.urllib.request, "getproxies", dict):
+                self.assertEqual(plugin.web_search(_Host(), "query")["reason_code"], "redirect_refused")
+                self.assertEqual(asked, [ADDRESS])
 
 
 if __name__ == "__main__":

@@ -78,6 +78,9 @@ class PluginAPI:
     def get_state_dir(self):
         return self.state_dir
 
+    def get_runtime_info(self):
+        return {"plugin_api_version": "2.9"}
+
     def register_tool(self, name, **spec):
         self.tools[name] = spec
 
@@ -123,7 +126,7 @@ class KeenableWidgetTests(unittest.TestCase):
             return self.route("fetch", request)
 
     def test_registration_keeps_tools_and_routes_and_uses_auto_sized_module(self):
-        self.assertEqual(set(self.api.tools), {"search_web_pages", "fetch_page_content"})
+        self.assertEqual(set(self.api.tools), {"search_web_pages", "fetch_page_content", "web_search_provider"})
         for name in ("search", "fetch"):
             self.assertEqual(tuple(self.api.routes[name]["methods"]), ("POST",))
         self.assertEqual(set(self.api.routes["state"]["methods"]), {"GET", "POST"})
@@ -135,6 +138,35 @@ class KeenableWidgetTests(unittest.TestCase):
         self.assertEqual(self.api.tools["search_web_pages"]["schema"]["properties"]
                          ["mode"]["enum"], ["pro", "realtime"])
         self.assertIs(self.api.unload, plugin._on_unload)
+
+    def test_registered_search_source_has_only_query_and_returns_json_object(self):
+        provider = self.api.tools["web_search_provider"]
+        self.assertEqual(provider["schema"]["required"], ["query"])
+        self.assertEqual(set(provider["schema"]["properties"]), {"query"})
+        expected = {"status": "ok", "results": SEARCH["results"]}
+        with patch.object(plugin, "web_search", return_value=expected) as adapter:
+            self.assertEqual(json.loads(provider["handler"](query="  источники\n")), expected)
+            with self.assertRaises(TypeError):
+                provider["handler"](query="источники", mode="realtime")
+            adapter.assert_called_once_with(self.api, "  источники\n")
+
+    def test_search_source_needs_negotiated_plugin_api_2_9_and_the_rest_does_not(self):
+        def failing():
+            raise RuntimeError("Synthetic runtime failure")
+
+        standalone = {"search_web_pages", "fetch_page_content"}
+        cases = [("failing call", failing, False), ("no version", lambda: {}, False)]
+        cases += [(version, lambda version=version: {"plugin_api_version": version}, version in ("2.9", "2.10"))
+                  for version in ("2.x", "2.0", "2.8", "3.0", "2.9", "2.10")]
+        for label, runtime_info, offered in cases:
+            with self.subTest(label):
+                api = PluginAPI(self.state_dir)
+                api.get_runtime_info = runtime_info
+                plugin.register(api)
+                self.assertEqual(set(api.tools), standalone | {"web_search_provider"} if offered else standalone)
+                self.assertEqual(set(api.routes), {"search", "fetch", "state", "author-kit"})
+                self.assertEqual(set(api.tabs), {"keenable"})
+                self.assertIs(api.unload, plugin._on_unload)
 
     def test_empty_state_does_not_invent_results_or_create_files(self):
         restored = self.state()

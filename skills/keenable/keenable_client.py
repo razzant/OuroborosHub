@@ -12,7 +12,8 @@ Protocol, probed live against ``POST https://api.keenable.ai/mcp``:
 The observed vendor responses carry text blocks, so search results are parsed
 here; a structured-only response is not claimed to be supported. A tool-level failure arrives as HTTP 200 with
 ``result.isError = true``. An expired session arrives as HTTP 404 with JSON-RPC
-``-32001``; when a session ID was sent, we re-initialize and retry once.
+``-32001``; when a session ID was sent, we re-initialize and retry once, unless
+the caller allows no second send (``resend=False``).
 Successful initialization without a session ID is cached too. Subsequent requests
 carry the negotiated protocol version in both modes.
 
@@ -43,9 +44,11 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import http.client
 import json
 import re
 import socket
+import ssl
 import threading
 import time
 import urllib.error
@@ -239,11 +242,14 @@ _SESSION: Dict[str, Optional[str]] = {"id": None, "key_fp": None, "protocol_vers
 class KeenableError(Exception):
     """Typed vendor/transport failure carrying the code the agent will see."""
 
-    def __init__(self, code: str, message: str, http_status: Optional[int] = None) -> None:
+    def __init__(
+        self, code: str, message: str, http_status: Optional[int] = None, session_id: Optional[str] = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.http_status = http_status
+        self.session_id = session_id  # set for ``keenable_session_lost``: the session the server no longer knows
 
     def to_dict(self, tool: str, auth: str) -> Dict[str, Any]:
         """Failure envelope.
@@ -277,25 +283,61 @@ def _key_fingerprint(key: str) -> str:
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
 
 
-def reset_session_cache() -> None:
-    """Forget the cached MCP session (used by on_unload and on session loss)."""
+def reset_session_cache(lost: Optional[str] = None) -> None:
+    """Forget the cached MCP session (used by on_unload and on session loss).
+
+    With ``lost``, forget only that session: an overlapping call may have cached a newer one since.
+    """
     with _LOCK:
+        if lost is not None and _SESSION["id"] != lost:
+            return
         _SESSION["id"] = None
         _SESSION["key_fp"] = None
         _SESSION["protocol_version"] = None
 
 
 def _urllib_transport(
-    url: str, body: bytes, headers: Dict[str, str], timeout: float
+    url: str, body: bytes, headers: Dict[str, str], timeout: float,
+    open_url: Optional[Callable[..., Any]] = None,
 ) -> Tuple[int, Dict[str, str], str]:
     request = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with (open_url or urllib.request.urlopen)(request, timeout=timeout) as response:
             raw = _read_bounded(response)
             return int(response.status), _lower_headers(response.headers), raw
     except urllib.error.HTTPError as exc:  # a real HTTP status, not a transport failure
         raw = _read_bounded(exc) if hasattr(exc, "read") else ""
         return int(exc.code), _lower_headers(getattr(exc, "headers", {}) or {}), raw
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Following a redirect would carry the query and the key away from ``MCP_URL``, so a 3xx stays an HTTP error."""
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        return None
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def direct_transport(
+    url: str, body: bytes, headers: Dict[str, str], timeout: float, before_open: Callable[[], None],
+) -> Tuple[int, Dict[str, str], str]:
+    """``_urllib_transport`` that follows no redirect: a 3xx is returned as the answer.
+
+    ``before_open`` runs last, with the request and its opener ready; if it raises, nothing is sent.
+    """
+    opener = urllib.request.build_opener(_NoRedirect)
+
+    def open_url(request: urllib.request.Request, timeout: float) -> Any:
+        before_open()
+        return opener.open(request, timeout=timeout)
+
+    return _urllib_transport(url, body, headers, timeout, open_url)
+
+
+#: What ``URLError.reason`` can hold only before the request leaves: no address, no connection, an untrusted
+#: certificate. Any other failure of a transport may follow a request that was already sent.
+NOT_SENT = (socket.gaierror, ConnectionRefusedError, ssl.SSLCertVerificationError)
 
 
 def _read_bounded(stream: Any) -> str:
@@ -373,7 +415,7 @@ def _raise_for_status(status: int, text: str, has_key: bool, session_id: Optiona
             status,
         )
     if status == 404 and session_id:
-        raise KeenableError("keenable_session_lost", f"MCP session not found (404): {detail}", status)
+        raise KeenableError("keenable_session_lost", f"MCP session not found (404): {detail}", status, session_id)
     if status == 429:
         raise KeenableError(
             "keenable_rate_limited",
@@ -423,6 +465,13 @@ def _request(
     if protocol_version:
         headers["MCP-Protocol-Version"] = protocol_version
     if key:
+        if not (key.isascii() and key.isprintable()):
+            # Left to urllib, this becomes a ValueError that quotes the key.
+            raise KeenableError(
+                "keenable_auth_invalid_key",
+                "KEENABLE_API_KEY contains characters an HTTP header cannot carry. Remove or correct "
+                "the key in Settings -> Secrets",
+            )
         headers["X-API-Key"] = key
     body = json.dumps(payload).encode("utf-8")
     # Computed BEFORE the call and reported in the timeout message, so the message
@@ -437,7 +486,7 @@ def _request(
         if isinstance(reason, (TimeoutError, socket.timeout)):
             raise KeenableError("keenable_timeout", f"Keenable did not respond within {leg_timeout:g}s") from exc
         raise KeenableError("keenable_transport_error", f"could not reach Keenable: {reason}") from exc
-    except OSError as exc:
+    except (OSError, http.client.HTTPException) as exc:
         raise KeenableError("keenable_transport_error", f"could not reach Keenable: {exc}") from exc
 
     _raise_for_status(status, text, bool(key), session_id)
@@ -447,7 +496,7 @@ def _request(
         code = error.get("code")
         message = str(error.get("message") or "unknown JSON-RPC error")
         if code == -32001 and session_id:
-            raise KeenableError("keenable_session_lost", f"MCP session not found: {message}", status)
+            raise KeenableError("keenable_session_lost", f"MCP session not found: {message}", status, session_id)
         raise KeenableError("keenable_protocol_error", f"JSON-RPC error {code}: {message}", status)
     decoded["_headers"] = _lower_headers(response_headers)
     return decoded
@@ -567,7 +616,10 @@ def _first_text(content: Any) -> str:
     return "\n".join(part for part in parts if part).strip()
 
 
-def call_tool(name: str, arguments: Dict[str, Any], key: str = "", transport: Optional[Transport] = None) -> str:
+def call_tool(
+    name: str, arguments: Dict[str, Any], key: str = "", transport: Optional[Transport] = None, *,
+    resend: bool = True,
+) -> str:
     """Call one vendor tool, re-initializing the session at most once.
 
     ONE deadline covers the whole operation -- the first attempt, the session
@@ -575,6 +627,10 @@ def call_tool(name: str, arguments: Dict[str, Any], key: str = "", transport: Op
     budget: the point is to bound what the host is waiting for, and a second full
     budget would double exactly the number that must stay under the registered tool
     timeout.
+
+    ``resend=False`` sends the call once: the server may have accepted it before the
+    session was lost. The loss is raised as ``keenable_session_lost``, and only the
+    next separate call re-initializes.
     """
     active = transport or _urllib_transport
     deadline = time.monotonic() + OPERATION_BUDGET_SEC
@@ -582,6 +638,9 @@ def call_tool(name: str, arguments: Dict[str, Any], key: str = "", transport: Op
         return _call_once(name, arguments, key, active, deadline)
     except KeenableError as first:
         if first.code != "keenable_session_lost":
+            raise
+        if not resend:
+            reset_session_cache(first.session_id)
             raise
     reset_session_cache()
     try:
@@ -1212,8 +1271,11 @@ def _bound_records(records: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]],
     return kept, max(0, len(records) - len(kept))
 
 
-def search(arguments: Dict[str, Any], key: str = "", transport: Optional[Transport] = None) -> Dict[str, Any]:
-    """Normalized search envelope. Never raises for a vendor/transport failure."""
+def search(
+    arguments: Dict[str, Any], key: str = "", transport: Optional[Transport] = None, *, preserve_query: bool = False,
+    resend: bool = True,
+) -> Dict[str, Any]:
+    """Normalized search envelope. Never raises for a vendor/transport failure. ``resend``: see ``call_tool``."""
     auth = "api_key" if key else "keyless"
     # Normalized ONCE, here, rather than with `arguments or {}` at each use: the
     # later `arguments.get("include_raw")` read the caller's object directly, so
@@ -1232,9 +1294,11 @@ def search(arguments: Dict[str, Any], key: str = "", transport: Optional[Transpo
     include_raw = bool(local_args.get("include_raw", False))
     if not str(vendor_args.get("query") or "").strip():
         return KeenableError("keenable_bad_request", "query is required").to_dict("search_web_pages", auth)
+    if preserve_query:
+        vendor_args["query"] = arguments["query"]  # validated above; source v1 forwards the original text
     vendor_args.setdefault("snippet_max_length", DEFAULT_SNIPPET_MAX_LENGTH)
     try:
-        text = call_tool("search_web_pages", vendor_args, key, transport)
+        text = call_tool("search_web_pages", vendor_args, key, transport, resend=resend)
     except KeenableError as exc:
         return exc.to_dict("search_web_pages", auth)
 
