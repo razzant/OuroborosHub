@@ -6,7 +6,7 @@
     "Email"
   ],
   "description": "Multi-account Gmail API, Exchange EWS and IMAP/SMTP mail tools with optional Presence intake and durable delivery.",
-  "digest": "877bb3c71416615c5f224d01651b6edff0d6b65934f0cfe32ec0242414d70a52",
+  "digest": "b1f3f01d42ec8ccc75fb7c9ee7cd519763ee088c3143dcf0d04a1e66654a6a39",
   "icon": "ui/icon.svg",
   "install_specs": [
     "httpx",
@@ -27,7 +27,7 @@
   },
   "title": "Email inbox",
   "type": "extension",
-  "version": "0.11.1",
+  "version": "0.11.2",
   "when_to_use": "User wants to read, compose, organize or configure mailboxes, or receive and reply to incoming mail through a Place.",
   "withdrawn": null
 }
