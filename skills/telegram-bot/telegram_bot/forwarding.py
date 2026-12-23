@@ -599,6 +599,12 @@ def confirmed_messages(payload: Mapping[str, Any]) -> List[Mapping[str, Any]]:
     return messages
 
 
+def own_words(payload: Mapping[str, Any]) -> str:
+    """The words of a repost that are this bot's own: a copy's new caption. Everything else is its senders'."""
+    change = payload.get("caption") if payload.get("mode") == "copy" else None
+    return str(change.get("text") or "") if isinstance(change, Mapping) and change.get("action") == "replace" else ""
+
+
 def refused_words(payload: Mapping[str, Any]) -> str:
     refusal = payload.get(REFUSED_KEY) if isinstance(payload.get(REFUSED_KEY), Mapping) else {}
     return (f"Not sent: Telegram refused the {refusal.get('method') or provider_method(payload)} "

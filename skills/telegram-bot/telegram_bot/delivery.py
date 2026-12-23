@@ -122,12 +122,11 @@ def delivery_report(delivery_id, payload, *, part_id, state, receipt=None, text=
         # provider receipt stays local; edits and sends keep reporting as they always have.
         return None
     if payload.get("kind") == forwarding.FORWARD_KIND:
-        # The outbox has projected Telegram's answer once; ``text`` is only what this bot itself wrote there
-        # (a copy's new caption), "" otherwise.
-        message = forwarding.report_message(payload, reposted, part_id)
+        # The outbox has projected Telegram's answer once; the report's text is only what this bot itself wrote there.
+        message, text = forwarding.report_message(payload, reposted, part_id), forwarding.own_words(payload)
         if error:
             message.update(error=error, confirmed_parts=len(forwarding.confirmed_messages(payload)))
-        return _report(delivery_id, payload, reporting, part_id, state, text, fmt if text else "", message)
+        return _report(delivery_id, payload, reporting, part_id, state, text, "plain" if text else "", message)
     if error:
         text, fmt = undelivered_words(payload)
     receipt = receipt or {}

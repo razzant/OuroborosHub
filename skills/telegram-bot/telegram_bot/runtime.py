@@ -3657,17 +3657,14 @@ async def _deliver_forward(
     if end == "uncertain":
         calls.checkpoint({**payload, "_sent_media": answer, CALL_STARTED: calls.open})
         raise UnconfirmedSend(method)
-    change = payload.get("caption") if payload.get("mode") == "copy" else None
-    # Only a copy's new caption is this bot's own words; everything else repeated is its senders'.
-    words = str(change.get("text") or "") if isinstance(change, dict) and change.get("action") == "replace" else ""
+    words = forwarding.own_words(payload)
     reports, rows, receipts = [], [], []
     answered = {**payload, "_sent_media": answer}
     for index, message in enumerate(messages):
         snapshot = (forwarding.snapshot_from_message(message, account_id, forwarding.FORWARDED)
                     if forwarding.is_full_message(message) else None)
         reposted = forwarding.receipt_message(message, words=True, snapshot=snapshot)
-        reports.append(delivery_report(lease.delivery_id, answered, part_id=index, state="delivered", reposted=reposted,
-                                       text=words, fmt="plain"))
+        reports.append(delivery_report(lease.delivery_id, answered, part_id=index, state="delivered", reposted=reposted))
         rows.append(_own_message(account_id, chat_id, topic_id, message, words,
                                  known_as=forwarding.FORWARDED, snapshot=snapshot))
         receipts.append(reposted)

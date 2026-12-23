@@ -909,6 +909,25 @@ def test_copy_keeps_removes_or_replaces_captions_only_as_asked(tmp_path):
     assert "old words" not in json.dumps(first_parts) and '"first"' not in json.dumps(first_parts)
 
 
+@pytest.mark.parametrize("telegram_said,state", [(403, "failed"), (TimeoutError("lost"), "uncertain")],
+                         ids=["failed", "uncertain"])
+@pytest.mark.parametrize("caption,words", [("New words", "New words"), ("", ""), (None, "")],
+                         ids=["replaced", "removed", "kept"])
+def test_a_copy_that_did_not_arrive_reports_its_new_caption_and_no_words_of_others(tmp_path, caption, words,
+                                                                                  telegram_said, state):
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    heard(value.store, video(20, 11, caption="old words"))
+    queue(forward_tool(tmp_path), account_id=BOT, chat_id=DM, from_chat_id="-200", mode="copy", message_ids=[11],
+          request_id="r", **({} if caption is None else {"caption": caption}))
+    wire.answer("copyMessage", telegram_said)
+    drain(value)
+    (report,) = reports(value)
+    valid_receipt(report)
+    assert (report["state"], report["text"], report["format"]) == (state, words, "plain" if words else "")
+    assert "old words" not in json.dumps(report)
+
+
 # -- The source changing --------------------------------------------------------------------------------------------
 
 def test_a_newer_description_after_queueing_ends_the_repost_unsent(tmp_path):
