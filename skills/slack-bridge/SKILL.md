@@ -23,7 +23,7 @@ tools:
     target: channel_or_user
     conversation: channel_or_user
     thread: thread_ts
-    description: Queue a proactive Slack message or threaded reply with explicit Markdown, Slack mrkdwn, or plain text format, and answer with its outcome when that is known within ten seconds.
+    description: Queue a proactive Slack message or threaded reply with explicit Markdown, Slack mrkdwn, or plain text format, and answer with its outcome when that is known within ten seconds; a live call or a request_id used before is answered at once.
   - name: slack_user_info
     effect: read
     target: user_id
@@ -845,13 +845,13 @@ References: [conversations.list](https://docs.slack.dev/reference/methods/conver
 ## What a send answers (1.14.0)
 
 `slack_send` waits up to ten seconds for its message and answers with what became of it.
-In a live call it does not wait.
+A live call and a `request_id` used before are answered at once.
 
 | `state` | Meaning |
 | --- | --- |
 | `delivered` | Slack accepted it. `channel` and `confirmed_message_ts` name the new messages, as the edit and reaction tools take them. |
 | `failed`, `ok: false` | It did not arrive, for the reason in `error`, and is not tried again. A corrected message needs a new `request_id`. |
-| `uncertain`, `ok: false` | Nobody can tell: it may already have reached the person. Nothing is sent again. |
+| `uncertain`, `ok: false` | Nobody can tell: it may already have reached the person. Nothing is sent again. Read that conversation before repeating it. |
 | `queued`, or `held` with the `reason` | Still open: an earlier message of that conversation is not finished, Slack limits the rate, the place is Silent or Paused, or the bridge is not running. |
 | `saved` | The message is saved, but whether it is still open or has ended could not be read just then. |
 
@@ -859,31 +859,37 @@ In a live call it does not wait.
 its parts. If only some have arrived, `note` says how many Slack confirmed, and
 `confirmed_message_ts` names them. The first part that ends badly ends the wait and is
 the answer, and `note` says which it is. The other parts are tried all the same, so read
-`slack_receipt` before sending anything again.
+`slack_receipt` and send again only what is missing.
 
-For an open message `note` says how its end becomes known. On an Ouroboros whose
-`/identity` says `presence_undelivered_return: 1`, a message that then fails or ends
-`uncertain` comes back to the work that sent it: to the work itself while it runs, later
-to its room or its result. Of several parts, the first that ended badly comes back. A
-delivered message is not announced. Everywhere else, and for a message queued before the
-bridge had met this Ouroboros, `note` gives the `slack_receipt` call that reads it.
+For an open message `note` says how its end becomes known. Either it gives the
+`slack_receipt` call that reads it, or it promises that a bad end comes back to the work
+that sent the message: to the work itself while it runs, later to its room or its result.
+Of several parts, the first to end badly comes back. A delivered message is not
+announced. The promise is made only when all of this holds:
+
+- a work made the call, with a `request_id` not used before;
+- when the message was queued, the bridge knew an Ouroboros whose `/identity` says
+  `presence_delivery_version: 1` and `presence_undelivered_return: 1`;
+- the last look could read the message and found no part that had ended badly.
 
 A `request_id` used before queues nothing: the answer is the saved message's present
 state, or `request_id_conflict` when that ID belongs to another conversation or thread,
-an upload or another action.
+an upload or another action. A blank one counts as none, and the answer names the new one.
 
 Uploads, edits, deletes, reactions, pins, bookmarks, joins and `slack_api` writes answer
-at once, as before. A bad end of an upload or an edit is reported to nobody:
-`slack_receipt` shows it.
+at once, as before. A bad end of any of them but a reaction, a `slack_api` message
+included, is reported to nobody: `slack_receipt` shows it.
 
-The parts still open when the tool answered are marked. The first of them to end `failed`
-or `uncertain` has its report written, in the same step, with `message.answered: true`,
-the cause in `message.error` and, in `text`, the words that did not arrive. The other
-parts' reports, and that of an end the tool answered itself, never carry the mark. The
-companion keeps what `/identity` advertises in the bridge's store
+The last look of the first call marks the parts still open. The first of them to end
+`failed` or `uncertain` has its report written, in the same step, with
+`message.answered: true`, the cause in `message.error`, which part it is in
+`message.part` ("2 of 3") and, in `text`, the words that did not arrive. The other parts'
+reports, and that of an end the tool answered itself, never carry the mark.
+
+The companion keeps what `/identity` advertises in the bridge's store
 (`presence_undelivered_return`), where the tool reads it, and clears it whenever it starts
-and stops. It asks a Host that answered once, so after an update or a rollback of
-Ouroboros the bridge has to start again, as it does with Ouroboros itself.
+and stops. It asks only until Ouroboros has answered. Another version of Ouroboros is
+known once the bridge starts again, which it does whenever Ouroboros restarts.
 
 **Upgrade.** The outbox gains the column `answered`, 0 for every earlier row. After a
 rollback 1.13.3 queues and sends from the same file and reports what is already written
@@ -1148,10 +1154,11 @@ interpretation; retries retain the same text, chunks, target, thread and format.
 An ambiguous provider error never triggers a second send in another format;
 it settles the item as uncertain. Known no-effect retries preserve the format.
 
-The existing lossless 3,900-character chunker stays in use. Very long code fences
+The existing 3,900-character chunker stays in use. Very long code fences
 or other markup spanning a chunk boundary may render separately; keep formatted
 sections within a chunk or use plain text when exact literal presentation matters.
-No message characters are silently dropped.
+No message characters are silently dropped, but `slack_send` does not send a piece of
+white space alone.
 
 Reference: [chat.postMessage formatting fields](https://docs.slack.dev/reference/methods/chat.postMessage/).
 
