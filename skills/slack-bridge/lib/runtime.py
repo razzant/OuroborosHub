@@ -7,6 +7,7 @@ import functools
 import hashlib
 import json
 import logging
+import os
 import pathlib
 import re
 
@@ -76,6 +77,15 @@ _REACTION_REFUSALS = frozenset({
     "not_allowed_token_type", "not_authed", "not_reactable", "team_access_not_granted", "thread_locked",
     "token_expired", "token_revoked", "too_many_emoji", "too_many_reactions", "two_factor_setup_required",
 })
+# A text refused with one of those, or with one of these of chat.postMessage and conversations.open (which opens a
+# person's chat), is not tried again: the same request meets the same answer until somebody changes the channel, the
+# person or the app, and a new one can send then. Any other code keeps the bounded retry:
+# https://docs.slack.dev/reference/methods/chat.postMessage/#errors
+_TEXT_REFUSALS = _REACTION_REFUSALS | {
+    "messages_tab_disabled", "msg_too_long", "no_text", "not_in_channel", "restricted_action",
+    "restricted_action_non_threadable_channel", "restricted_action_read_only_channel", "restricted_action_thread_locked",
+    "restricted_action_thread_only_channel", "user_disabled", "user_not_found", "user_not_visible",
+}
 # A Host without explicit completion could count the report as speech; the provider receipt stays local.
 _REACTION_HISTORY_UNAVAILABLE = "Held: Ouroboros records this reaction after an update."
 # Provider observations, not new effects: the requested state already held.
@@ -113,6 +123,8 @@ def _record_capabilities(host: Any, store: BridgeStore, mode: int | None = None)
     "events are not passed to Ouroboros" without an extra request or a write per status read. Availability never
     turns back off within one companion, so only "active" is written here; the start value is written by run().
     """
+    if store.runtime_value("companion_pid") not in (None, os.getpid()):
+        return  # A newer companion is current: what this one still hears is not written over its words.
     mode = getattr(host, "delivery_reporting_version", 0) if mode is None else mode
     adapter = {"host_adapter_state": "active"} if getattr(host, "available", None) is True else {}
     store.set_runtime(
@@ -120,6 +132,7 @@ def _record_capabilities(host: Any, store: BridgeStore, mode: int | None = None)
         presence_delivery_version=mode,
         presence_continuation_version=getattr(host, "continuation_version", 0),
         presence_identity=getattr(host, "presence_identity", 0),
+        presence_undelivered_return=getattr(host, "undelivered_return", 0),  # what slack_send may promise
         connector_identity=getattr(host, "connector_identity", {}),
         history_reporting_state=getattr(host, "delivery_reporting_status", "unsupported"),
         # Why "unavailable": no Host credential (nothing is asked) or a request without an answer (asked again).
@@ -779,7 +792,8 @@ class OutboundWorker:
             raise
         except SlackApiError as exc:
             uncertain = send_started and mutation_may_have_applied(exc)
-            if uncertain or item.attempts >= _MAX_OUTBOX_ATTEMPTS:
+            refused = exc.error in _TEXT_REFUSALS and exc.details.get("ok") is False  # Slack's own words, not a proxy's
+            if uncertain or refused or item.attempts >= _MAX_OUTBOX_ATTEMPTS:
                 state = "uncertain" if uncertain else "failed"
                 self.store.fail_outbox(item.row_id, item.lease_token, exc.error, state=state,
                                        report_payload=_delivery_report(item, state, error=exc.error))
@@ -800,7 +814,7 @@ class OutboundWorker:
             uncertain = send_started and not before_request
             if uncertain or item.attempts >= _MAX_OUTBOX_ATTEMPTS:
                 state = "uncertain" if uncertain else "failed"
-                self.store.fail_outbox(item.row_id, item.lease_token, str(exc), state=state,
+                self.store.fail_outbox(item.row_id, item.lease_token, str(exc) or type(exc).__name__, state=state,
                                        report_payload=_delivery_report(item, state, error=type(exc).__name__))
                 log.warning("Slack outbox item %s ended %s after %s attempts: %s",
                             item.row_id, state, item.attempts, exc)

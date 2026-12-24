@@ -106,6 +106,20 @@ def _lane_reactions_by_message(db: sqlite3.Connection) -> None:
         db.execute("UPDATE outbox SET ordering_key=? WHERE id=?", (lane, row_id))
 
 
+# The report of a part's bad end, written by the UPDATE that ends it: the first of its two ``_bad_report`` texts when its
+# tool has already answered (``delivery_receipt``) and it is the first part of its message to end badly. Parts go one
+# after another, so none before it can still do so.
+_BAD_REPORT = """report_payload_json=CASE WHEN answered AND NOT EXISTS (SELECT 1 FROM outbox AS earlier
+    WHERE earlier.request_id=outbox.request_id AND earlier.chunk_index<outbox.chunk_index
+    AND earlier.state IN ('failed','uncertain')) THEN ? ELSE ? END"""
+
+
+def _bad_report(report: Mapping[str, Any] | None) -> tuple[str, str]:
+    """A bad end's report with the mark that sends it back to who sent the message, and without it."""
+    marked = report and {**report, "message": {**report["message"], "answered": True}}
+    return tuple(json.dumps(one, ensure_ascii=False) if one else "" for one in (marked, report))
+
+
 # A delivery report due for its callback, oldest first.
 _DUE_REPORT = """SELECT id,report_payload_json,report_attempts FROM outbox
    WHERE report_payload_json<>'' AND report_available_at<=?
@@ -285,6 +299,8 @@ class OutboxItem:
             message["output_ref"] = self.output_ref
         if error:
             message["error"] = error
+            if self.chunk_count > 1:  # so that one lost part never reads as the whole message
+                message["part"] = f"{self.chunk_index + 1} of {self.chunk_count}"
         return redact_report({
             "schema_version": 1, "delivery_id": self.request_id, "part_id": str(self.chunk_index),
             "state": state, "provider": "slack", "account_id": self.provider_account_id,
@@ -760,6 +776,7 @@ class BridgeStore:
                 # An upload's place and bot user when it was queued; '' on rows queued before 1.13.2.
                 ("place_binding_json", "TEXT NOT NULL DEFAULT ''"),
                 ("provider_bot_user_id", "TEXT NOT NULL DEFAULT ''"),
+                ("answered", "INTEGER NOT NULL DEFAULT 0"),  # 1.14.0 (delivery_receipt); earlier inserts leave it 0
             ):
                 if name not in outbox_columns:
                     db.execute(f"ALTER TABLE outbox ADD COLUMN {name} {declaration}")
@@ -1176,11 +1193,11 @@ class BridgeStore:
         origin: Mapping[str, Any] | None = None,
         delivery_reporting_version: int = 0,
         output_ref: str = "",
-    ) -> int:
+    ) -> bool:
         """Queue one logical message once per ``request_id``, whatever its text.
 
-        A repeated request id returns the existing row count, so neither a retried
-        poll nor a provider failure recorded for that id ever queues it again.
+        ``False`` for a repeated request id: neither a retried poll nor a provider
+        failure recorded for that id ever queues it again.
         """
         text_format = normalize_text_format(text_format)
         request_id = str(request_id or uuid.uuid4().hex)
@@ -1194,15 +1211,9 @@ class BridgeStore:
         ordering_key = f"{target}:{str(thread_ts or '')}"
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            existing = int(
-                db.execute(
-                    "SELECT COUNT(*) AS count FROM outbox WHERE request_id=?",
-                    (request_id,),
-                ).fetchone()["count"]
-            )
-            if existing:
+            if db.execute("SELECT 1 FROM outbox WHERE request_id=? LIMIT 1", (request_id,)).fetchone():
                 db.commit()
-                return existing
+                return False
             for index, chunk in enumerate(clean_chunks):
                 db.execute(
                     """
@@ -1229,7 +1240,7 @@ class BridgeStore:
                     ),
                 )
             db.commit()
-        return len(clean_chunks)
+        return True
 
     def enqueue_mutation(self, *, request_id: str, operation: str, payload: Mapping[str, Any],
                          origin: Mapping[str, Any] | None = None,
@@ -1297,18 +1308,17 @@ class BridgeStore:
                 (now,),
             ).fetchall()
             for lost in expired:
-                report = str(lost["report_payload_json"] or "")
-                if not report and lost["kind"] == "text":
+                payload = json.loads(lost["report_payload_json"] or "null")
+                if not payload and lost["kind"] == "text":
                     # Pre-marker leased rows did not prepare a report. Rebuild
                     # it from their immutable delivery identity during migration.
                     payload = self._outbox_item(lost).delivery_report("uncertain", error="send_result_unrecorded")
-                    report = json.dumps(payload, ensure_ascii=False) if payload else ""
                 db.execute(
-                    """UPDATE outbox SET state='uncertain',lease_token='',lease_until=0,
+                    f"""UPDATE outbox SET state='uncertain',lease_token='',lease_until=0,
                            send_started=0,last_error='send_result_unrecorded',updated_at=?,
-                           result_json='{"uncertain":true}',report_payload_json=?,report_state=?
+                           result_json='{{"uncertain":true}}',{_BAD_REPORT},report_state=?
                        WHERE id=? AND state='leased' AND send_started=1 AND lease_until<=?""",
-                    (now, report, "pending" if report else "", lost["id"], now),
+                    (now, *_bad_report(payload), "pending" if payload else "", lost["id"], now),
                 )
             # Opening the store moved earlier rows; this also moves one an older process queued since.
             _lane_reactions_by_message(db)
@@ -1469,8 +1479,8 @@ class BridgeStore:
         self._outbox_write(
             row_id, lease_token,
             ("state=?", "lease_token=''", "lease_until=0", "send_started=0", "last_error=?",
-             "report_payload_json=?", "report_state=?", "result_json=?"),
-            (state, redact(error, limit=1000), json.dumps(report_payload, ensure_ascii=False) if report_payload else "",
+             _BAD_REPORT, "report_state=?", "result_json=?"),
+            (state, redact(error, limit=1000), *_bad_report(report_payload),
              "pending" if report_payload else "", json.dumps(dict(result or {}), ensure_ascii=False)),
             upload_attempt=upload_attempt,
         )
@@ -1555,19 +1565,31 @@ class BridgeStore:
                 WHERE excluded.observed_at >= directory_cache.observed_at""",
                        (cache_key, json.dumps(dict(value), ensure_ascii=False), float(value["observed_at"])))
 
-    def delivery_receipt(self, request_id: str) -> dict[str, Any]:
+    def delivery_receipt(self, request_id: str, *, owe_bad_end: bool = False) -> dict[str, Any]:
+        """The request's parts as they stand. ``owe_bad_end`` is its send tool's last look, before it answers: in the
+        same transaction the open parts are marked ``answered``, so that a bad end goes back to who sent the message, by
+        its report (``_BAD_REPORT``). Not when a part has already ended badly: the tool tells that end itself."""
         with self._connect() as db:
+            if owe_bad_end:
+                db.execute("BEGIN IMMEDIATE")
             rows = db.execute(
-                """SELECT kind,operation,chunk_index,state,attempts,target,resolved_channel,
-                          provider_message_ts,result_json,last_error,report_state,report_error,upload_attempts_json
+                """SELECT kind,operation,chunk_index,attempts,target,thread_ts,resolved_channel,
+                          provider_message_ts,result_json,last_error,report_state,report_error,upload_attempts_json,
+                          -- A yes that named no message, as a version before 1.14.0 kept it, proves none.
+                          CASE WHEN kind='text' AND state='delivered' AND provider_message_ts='' THEN 'uncertain'
+                               ELSE state END AS state
                    FROM outbox WHERE request_id=? ORDER BY chunk_index""",
                 (str(request_id),),
             ).fetchall()
+            if owe_bad_end and not any(row["state"] in ("failed", "uncertain") for row in rows):
+                db.execute("UPDATE outbox SET answered=1 WHERE request_id=? AND state IN ('pending','leased')",
+                           (str(request_id),))
         if not rows:
             return {"state": "not_found", "request_id": str(request_id)}
         parts = [{"part_id": str(row["chunk_index"]), "state": "held" if str(row["last_error"]).startswith("Held:") and row["state"] == "pending" else str(row["state"]),
                   "attempts": int(row["attempts"]),
                   "target": str(row["target"]).strip() if row["operation"] in _REACTION_OPERATIONS else str(row["target"]),
+                  "thread_ts": str(row["thread_ts"]),
                   "resolved_channel": str(row["resolved_channel"]),
                   "provider_message_ts": str(row["provider_message_ts"]),
                   "provider_result": json.loads(row["result_json"] or "{}"),
