@@ -1270,11 +1270,15 @@ def _bound_field(record: Dict[str, Any], field: str, limit: int) -> int:
     return len(value)
 
 
-def _bound_records(records: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], int]:
+def _bound_records(
+    records: List[Dict[str, Any]], *, accept_link: Optional[Callable[[str], bool]] = None,
+) -> Tuple[List[Dict[str, Any]], int]:
     """Bound record COUNT and record SIZE, disclosing every cut.
 
     Returns (kept, omitted). Each clipped field carries ``<field>_truncated`` and
-    ``<field>_chars_total`` so no reduction is silent.
+    ``<field>_chars_total`` so no reduction is silent. With ``accept_link``, a
+    rejected link or one that cannot fit whole counts as omitted, but spends
+    neither a result slot nor any text budget.
 
     ``RESULTS_TEXT_BUDGET`` is enforced before EVERY field write, not once per
     record: checking it only at record start let a record that began just under
@@ -1289,8 +1293,12 @@ def _bound_records(records: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]],
     kept: List[Dict[str, Any]] = []
     used = 0
     for record in records:
-        if len(kept) >= MAX_RESULTS or RESULTS_TEXT_BUDGET - used < MIN_VIABLE_RECORD_CHARS:
+        remaining = RESULTS_TEXT_BUDGET - used
+        if len(kept) >= MAX_RESULTS or remaining < MIN_VIABLE_RECORD_CHARS:
             break
+        url_limit = min(FIELD_CHAR_LIMIT, remaining)
+        if accept_link is not None and (len(record["url"]) > url_limit or not accept_link(record["url"])):
+            continue
         bounded = dict(record)
         # `url` is bounded FIRST, before the title can eat the remaining budget.
         # A clipped url is the one field whose truncation is invisible downstream:
@@ -1301,7 +1309,7 @@ def _bound_records(records: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]],
         # refuses to linkify a url flagged `url_truncated`, so the two guards are
         # independent.
         for field, field_limit in (
-            ("url", FIELD_CHAR_LIMIT),
+            ("url", url_limit),
             ("title", FIELD_CHAR_LIMIT),
             ("published", FIELD_CHAR_LIMIT),
             ("acquired", FIELD_CHAR_LIMIT),
@@ -1345,10 +1353,10 @@ def _bound_records(records: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]],
 
 def search(
     arguments: Dict[str, Any], key: str = "", transport: Optional[Transport] = None, *, preserve_query: bool = False,
-    resend: bool = True, match_reply: bool = False,
+    resend: bool = True, match_reply: bool = False, accept_link: Optional[Callable[[str], bool]] = None,
 ) -> Dict[str, Any]:
     """Normalized search envelope. Never raises for a vendor/transport failure. ``resend``, ``match_reply``: see
-    ``call_tool``."""
+    ``call_tool``. ``accept_link`` opts in to retaining only whole links accepted by the caller."""
     auth = "api_key" if key else "keyless"
     # Normalized ONCE, here, rather than with `arguments or {}` at each use: the
     # later `arguments.get("include_raw")` read the caller's object directly, so
@@ -1377,7 +1385,7 @@ def search(
         return exc.to_dict("search_web_pages", auth)
 
     records, accounting = parse_search_text(text, content_parts=content_parts)
-    kept, omitted = _bound_records(records)
+    kept, omitted = _bound_records(records, accept_link=accept_link)
     # `filters_requested`, not `filters`: these are the arguments WE sent. The
     # vendor's enforcement of them is a separate, observed question below.
     # Bounded because these are ECHOES of caller input, which has no length limit of

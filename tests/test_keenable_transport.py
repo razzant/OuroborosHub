@@ -703,6 +703,36 @@ class KeenableSourceTests(unittest.TestCase):
                 self.assertEqual(self.search(peer), {"status": status, "results": rows})
                 self.assertEqual(peer.methods, LEGS)
 
+    def test_source_link_eligibility_precedes_result_count_limit(self):
+        rejected = (
+            "Title: No address",
+            "Title: Not HTTP\nURL: ftp://example.org/a",
+            f"Title: Over field limit\nURL: https://example.org/{'a' * client.FIELD_CHAR_LIMIT}",
+        )
+        rows = [{"title": title, "url": f"https://example.org/{title}", "snippet": ""}
+                for title in ("First", "Second")]
+        for block in rejected:
+            with self.subTest(record=block.splitlines()[0]):
+                parts = [block] * client.MAX_RESULTS + [f"Title: {row['title']}\nURL: {row['url']}" for row in rows]
+                reply = tool_reply("", content=[{"type": "text", "text": part} for part in parts])
+                peer = MCPTransport()
+                peer.tool_responses = [reply]
+                self.assertEqual(self.search(peer), {"status": "partial", "results": rows})
+                self.assertEqual(peer.methods, LEGS)
+
+    def test_source_skips_a_link_that_would_be_shortened_by_remaining_budget(self):
+        first = {"title": "", "url": "https://example.org/first", "snippet": "x" * 250}
+        last = {"title": "Last", "url": "https://example.org/last", "snippet": ""}
+        oversized = "https://example.org/" + "a" * 250  # valid and under the per-field limit
+        peer = MCPTransport()
+        peer.tool_responses = [tool_reply("\n\n---\n\n".join((
+            f"URL: {first['url']}\nSnippets: {first['snippet']}", f"URL: {oversized}",
+            f"Title: {last['title']}\nURL: {last['url']}",
+        )))]
+        with patch.object(client, "RESULTS_TEXT_BUDGET", 500):
+            self.assertEqual(self.search(peer), {"status": "partial", "results": [first, last]})
+        self.assertEqual(peer.methods, LEGS)
+
     def test_standalone_tools_retain_their_text_projection(self):
         first = "Title: First\nURL: https://example.org/first\nSnippets: First snippet"
         second = "Title: Second\nURL: https://example.org/second\nSnippets: Second snippet"

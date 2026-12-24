@@ -283,19 +283,18 @@ def web_search(api: Any, query: str) -> Dict[str, Any]:
         if len(query) > _SOURCE_QUERY_LIMIT:
             raise _Refused(f"query is too long (max {_SOURCE_QUERY_LIMIT} characters)", "query_limit")
         found = client_search({"query": query}, _source_key(api), _guarded(api), preserve_query=True, resend=False,
-                              match_reply=True)
+                              match_reply=True, accept_link=_is_link)
         if not found["ok"]:
             status = found["http_status"] or 0
             reason = _SOURCE_REASONS.get(found["error"], "provider_response_failed")
             message = _SOURCE_ERRORS.get(reason, "Keenable could not complete the search")
             raise _Refused(f"{message} (HTTP {status})" if status else message, reason)
-        rows = found["results"]
-        links = [row for row in rows if _is_link(row["url"]) and not row.get("url_truncated")]
+        links = found["results"]
         if not links:
             if found.get("explicit_empty"):
                 return {"status": "empty", "results": []}
             raise _Refused("Keenable returned no complete HTTP(S) link", status="unparsed")
-        complete = (found["parse_status"] == "records" and not found["results_omitted"] and len(links) == len(rows)
+        complete = (found["parse_status"] == "records" and not found["results_omitted"]
                     and not any(row.get("title_truncated") or row.get("snippet_truncated") for row in links))
         return {"status": "ok" if complete else "partial",
                 "results": [{"title": row["title"], "url": row["url"], "snippet": row["snippet"]} for row in links]}
