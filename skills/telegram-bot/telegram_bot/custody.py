@@ -111,7 +111,8 @@ CREATE TABLE {name}(
     report_due_at REAL NOT NULL DEFAULT 0,
     transfer_json TEXT NOT NULL DEFAULT '',
     hold_kind TEXT NOT NULL DEFAULT '',
-    hold_kind_due REAL NOT NULL DEFAULT 0
+    hold_kind_due REAL NOT NULL DEFAULT 0,
+    answered INTEGER NOT NULL DEFAULT 0
 )"""
 
 
@@ -1530,6 +1531,13 @@ class CustodyStore:
             (delivery_id, _json(payload), "direct_pending" if conditional else "pending", now, now),
         )
 
+    def owe_bad_end(self, delivery_id: str) -> bool:
+        """The send tool answers while this row is open: a bad end of it then goes back to who sent it, by its report
+        (_add_reports). ``False``, with nothing marked, when the row has ended: that end is the tool's answer."""
+        with self._connect() as conn:
+            return conn.execute("UPDATE outbox SET answered=1 WHERE delivery_id=? AND state NOT IN ('delivered','failed')",
+                                (delivery_id,)).rowcount == 1
+
     def claim_work(self, *, lease_sec: float = 90.0) -> Optional[WorkLease]:
         now = time.time()
         with self._connect() as conn:
@@ -1934,10 +1942,13 @@ class CustodyStore:
     def _add_reports(self, conn, delivery_id, reports):
         if not reports:
             return
-        row = conn.execute("SELECT reports_json FROM outbox WHERE delivery_id=?", (delivery_id,)).fetchone()
-        entries = json.loads(row[0])
+        row = conn.execute("SELECT reports_json, answered FROM outbox WHERE delivery_id=?", (delivery_id,)).fetchone()
+        entries = json.loads(row["reports_json"])
         keys = {(x["payload"]["part_id"], x["payload"]["state"]) for x in entries}
         for report in reports:
+            if row["answered"] and report["state"] in ("failed", "uncertain"):
+                # Written in the commit that ends the row, so whichever version sends it carries the same facts.
+                report = {**report, "message": {**report["message"], "answered": True}}
             key = (report["part_id"], report["state"])
             if key not in keys:
                 entries.append({"payload": report, "acked": False, "attempts": 0, "available_at": time.time(), "error": ""})
@@ -2134,6 +2145,9 @@ class CustodyStore:
         answers = stored_answers(payload)
         provider_receipt = json.loads(row["provider_receipt_json"] or "{}")
         error = str(row["last_error"])
+        delivered_at = row["delivered_at"]
+        if state == "delivered" and provider_receipt.get("messages") == []:  # a text 0.18.0 refuses (text_blank)
+            state, error, delivered_at = "failed", "Nothing was sent: the rendered text is blank.", None
         note = ""
         if payload.get("kind") == forwarding.FORWARD_KIND:
             if state == "failed" and payload.get("_terminal_outcome") != "uncertain":
@@ -2179,10 +2193,11 @@ class CustodyStore:
                       else "uncertain" if uncertain else state),
             "attempts": int(row["attempts"]),
             "queued_at": _timestamp(row["created_at"]),
-            "delivered_at": _timestamp(row["delivered_at"]),
+            "delivered_at": _timestamp(delivered_at),
             "provider_receipt": provider_receipt,
             **({"confirmed_messages": answers[0], **({"answers_without_message_id": answers[1]} if answers[1] else {})}
                if answers is not None and state != "delivered" else {}),
+            **({"parts": len(chunks)} if len(chunks := payload.get("_rendered_chunks") or ()) > 1 else {}),
             **({"files": files} if files else {}),
             **_transfer_receipt(row["transfer_json"]),
             "error": error,
@@ -2473,6 +2488,7 @@ class CustodyStore:
                 ("transfer_json", "TEXT NOT NULL DEFAULT ''"),
                 ("hold_kind", "TEXT NOT NULL DEFAULT ''"),
                 ("hold_kind_due", "REAL NOT NULL DEFAULT 0"),
+                ("answered", "INTEGER NOT NULL DEFAULT 0"),  # 0.18.0 (owe_bad_end); earlier versions' inserts leave it 0
             ):
                 if column not in columns:
                     conn.execute(f"ALTER TABLE outbox ADD COLUMN {column} {definition}")
@@ -2480,7 +2496,7 @@ class CustodyStore:
                 fields = (
                     "rowid, delivery_id, payload_json, state, attempts, available_at, lease_until, created_at, "
                     "delivered_at, failed_at, provider_receipt_json, last_error, reports_json, report_due_at, "
-                    "transfer_json, hold_kind, hold_kind_due"
+                    "transfer_json, hold_kind, hold_kind_due, answered"
                 )
                 conn.execute(_OUTBOX_TABLE.format(name="outbox_with_direct_states"))
                 conn.execute(f"INSERT INTO outbox_with_direct_states({fields}) SELECT {fields} FROM outbox")

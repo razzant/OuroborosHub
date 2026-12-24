@@ -6,12 +6,13 @@ from dataclasses import dataclass
 import pathlib
 import re
 import sqlite3
+import time
 from typing import Any, Callable, Optional
 
 from . import forwarding, outbox_files
 from .api import CLOUD_PHOTO_UPLOAD_LIMIT, CLOUD_UPLOAD_LIMIT, MEDIA_METHODS
 from .custody import CustodyStore
-from .delivery import tool_origin
+from .delivery import names_message, tool_origin
 from .formatting import prepare_caption
 from .senders import ANSWERS, SKILL_EVENT_ID, linked_event, normalized_chat
 from .owner_feed import (
@@ -37,6 +38,61 @@ ACCOUNT_ID_SCHEMA = {
         "owner-bot group feed so the Host guard checks that exact place; omit for legacy standalone bot calls."
     ),
 }
+
+
+# A send answers with what became of its message when that is known this soon.
+OUTCOME_WAIT_SECONDS = 10.0
+_ENDS = ("delivered", "failed", "uncertain")
+COMES_BACK = ("Queued; its outcome is not known yet. If it fails, or nobody can tell, that comes back here while this "
+              "work runs, later to its room or its result.")
+
+
+def with_outcome(operation: str, facts: dict, store: CustodyStore, ctx: Any, *, queued: bool) -> dict[str, Any]:
+    """A send's answer (``facts`` name the message): what became of its saved row, looked up five times a second. A row
+    still open after the wait is marked, so a bad end goes back to who sent it (CustodyStore.owe_bad_end); COMES_BACK
+    says so only when the row does: it met its bot under an Ouroboros that returns such messages
+    (runtime._resolved_reporting). No wait in a live call, where a person listens, or for a request ID used before."""
+    delivery_id = f"telegram-{operation}:{facts['request_id']}"
+    metadata = getattr(ctx, "task_metadata", None) or {}
+    until = time.monotonic() + (OUTCOME_WAIT_SECONDS if queued and metadata.get("execution_transport") is None else 0)
+
+    def ask(question: Callable[[str], Any], unanswered: Any) -> Any:
+        try:
+            return question(delivery_id)
+        except (OSError, sqlite3.Error, ValueError):
+            return unanswered  # The message is saved, whatever the store says now: never an error that reads as unsent.
+
+    unread = {"state": "saved"}
+    while (row := ask(store.delivery_receipt, unread))["state"] not in _ENDS and time.monotonic() < until:
+        time.sleep(0.2)
+    marked = ask(store.owe_bad_end, None) if queued and row["state"] not in _ENDS else None
+    if marked is False:
+        row = ask(store.delivery_receipt, unread)  # it ended after the last look
+    state, sent = row["state"], row.get("provider_receipt") or {}
+    ids = [part["message_id"] for part in row.get("confirmed_messages") or sent.get("messages") or [sent.get("message")]
+           if names_message(part)]
+    notes = [] if queued else ["Nothing new was queued; this is about the message saved before under this request_id."]
+    if 0 < len(ids) < row.get("parts", 0):
+        notes.append(f"Telegram confirmed {len(ids)} of its {row['parts']} parts.")
+    if state == "failed":
+        notes.append("It is not tried again: a corrected message needs a new request_id.")
+    elif state == "uncertain":
+        notes.append("It may already have reached the person.")
+    elif marked and row.get("delivery_reporting", {}).get("undelivered_return") == 1 and getattr(ctx, "task_id", None):
+        notes.append(COMES_BACK)
+    elif state != "delivered":
+        lookup = ", ".join(f"{key}={value!r}" for key, value in {"operation": operation, **facts}.items()
+                           if key in ("operation", "request_id", "account_id"))
+        notes.append(("The message is saved, but its state could not be read now" if row is unread else
+                      "Queued is not sent") + f": telegram_receipt({lookup}) reads what Telegram did.")
+    return {
+        "ok": state not in ("failed", "uncertain"),
+        "state": {"pending": "queued", "leased": "queued"}.get(state, state),
+        **({"note": " ".join(notes)} if notes else {}), **facts,
+        **({"confirmed_message_ids": ids} if ids else {}),
+        **({"error": row["error"]} if state in ("failed", "uncertain") else
+           {"reason": row["error"]} if state == "held" else {}),
+    }
 
 
 class SendRefused(ValueError):
@@ -841,8 +897,7 @@ TELEGRAM_FORWARD_SCHEMA = {
         "request_id": {
             "type": "string",
             "description": (
-                "Stable identity of this repost; reuse it only to ask for the same repost again. Its outcome is "
-                "telegram_receipt(operation=\"forward\")."
+                "Stable identity of this repost; reuse it only to ask for the same repost again."
             ),
         },
     },
@@ -913,16 +968,13 @@ def _owner_bot_cannot_repost() -> SendRefused:
     )
 
 
-def _forward_answer(state: str, receipt: str, request: dict[str, Any]) -> dict[str, Any]:
+def _forward_facts(receipt: str, request: dict[str, Any]) -> dict[str, Any]:
     return {
-        "ok": True,
-        "state": state,
         "request_id": receipt,
         "account_id": request["account_id"],
         "chat_id": request["chat_id"],
         "mode": request["mode"],
         "message_ids": list(request["message_ids"]),
-        "note": "Queued is not sent: telegram_receipt(operation=\"forward\") reads what Telegram did.",
     }
 
 
@@ -1035,7 +1087,7 @@ def make_forward_tool(
                     return {"ok": False, "code": "request_id_conflict", "request_id": receipt,
                             "error": "This request ID belongs to a different saved request. Nothing was queued; use a "
                                      "new request_id for a new repost."}
-                return _forward_answer("already_queued", receipt, held)
+                return with_outcome("forward", _forward_facts(receipt, held), store, ctx, queued=False)
             records = store.forward_sources(account, origin_chat, ids)
         except (OSError, sqlite3.Error, ValueError):
             return {"ok": False, "code": "source_records_unavailable",
@@ -1118,8 +1170,8 @@ def make_forward_tool(
             if not isinstance(held, dict) or any(held.get(key) != request.get(key) for key in _FORWARD_IDENTITY):
                 return {"ok": False, "code": "request_id_conflict", "request_id": receipt,
                         "error": "This request ID belongs to a different saved request. Nothing was queued."}
-            return _forward_answer("already_queued", receipt, held)
-        return _forward_answer("queued", receipt, request)
+            return with_outcome("forward", _forward_facts(receipt, held), store, ctx, queued=False)
+        return with_outcome("forward", _forward_facts(receipt, request), store, ctx, queued=True)
 
     return telegram_forward
 
@@ -1128,12 +1180,27 @@ def make_forward_tool(
 RECEIPT_OPERATIONS = ("send", "moderate", "operation", "forward")
 
 
-def _receipt_matches_account(receipt: dict[str, Any], account_id: str) -> bool:
+def _receipt_account(receipt: dict[str, Any]) -> str:
+    """The bot a saved row names, ``""`` when it names none."""
     reporting = receipt.get("delivery_reporting")
-    recorded = canonical_bot_id(receipt.get("account_id")) or canonical_bot_id(
-        reporting.get("account_id") if isinstance(reporting, dict) else ""
-    )
-    return bool(recorded and recorded == account_id)
+    return canonical_bot_id(receipt.get("account_id")) or canonical_bot_id(
+        reporting.get("account_id") if isinstance(reporting, dict) else "")
+
+
+def used_in_other_role(root: pathlib.Path, source: ToolSource, delivery_id: str,
+                       standalone_account: Callable[[], str]) -> bool:
+    """Whether this skill's other store holds this ID for the same bot, which had that role before, or for one nobody
+    can name. The Host knows a message by its bot and ID, whatever the role, and would refuse a second one's report. A
+    row that names no bot is sent by today's separate bot. A store that cannot be read stops no send."""
+    path = owner_store_path(root) if source.source == SOURCE_STANDALONE else root / "custody.sqlite3"
+    try:
+        receipt = CustodyStore.shared(path).delivery_receipt(delivery_id) if path.is_file() else {"state": "not_found"}
+    except (OSError, sqlite3.Error, ValueError):
+        return False
+    if receipt["state"] == "not_found":
+        return False
+    bot = _receipt_account(receipt) or standalone_account()
+    return not bot or not source.account_id or bot == source.account_id
 
 
 def make_receipt_tool(api: Any):
@@ -1153,7 +1220,7 @@ def make_receipt_tool(api: Any):
                 # A retained turn in this store knows its own bot, even if the same request_id exists in B.
                 account = _turn_account_id(ctx)
                 receipt = CustodyStore.shared(owner_store_path(root)).delivery_receipt(delivery_id)
-                return receipt if _receipt_matches_account(receipt, account) else {"state": "not_found"}
+                return receipt if account and _receipt_account(receipt) == account else {"state": "not_found"}
             # Ordinary lookups keep the legacy standalone default, also for rows that named no bot.
             receipt = CustodyStore.shared(standalone_store).delivery_receipt(delivery_id)
             if receipt.get("state") == "not_found" and owner_store_exists(root):
@@ -1169,7 +1236,7 @@ def make_receipt_tool(api: Any):
             for path in (standalone_store, owner_store_path(root)):
                 if path.is_file():
                     receipt = CustodyStore.shared(path).delivery_receipt(delivery_id)
-                    if _receipt_matches_account(receipt, req):
+                    if _receipt_account(receipt) == req:
                         matches.append(receipt)
         except (OSError, sqlite3.Error, ValueError):
             return {"ok": False, "code": "receipt_source_unavailable",

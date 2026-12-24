@@ -560,7 +560,8 @@ def test_standalone_tool_reply_without_an_account_keeps_its_conversations_bot(tm
     ctx = SimpleNamespace(task_id="turn-1", task_metadata={"presence": {"event": event.to_dict()}})
     send = plugin._make_telegram_send(api, standalone_account=lambda: "2002", standalone_configured=lambda: True)
     receipt = send(ctx, chat_id="-100500", topic_id="9", reply_to_message_id="15", text="Hi Bob", request_id="reply")
-    assert receipt == {"ok": True, "state": "queued", "request_id": "reply", "chat_id": "-100500", "kind": "message"}
+    assert receipt == {"ok": True, "state": "queued", "request_id": "reply", "chat_id": "-100500", "kind": "message",
+                       "note": receipt["note"]}
     payload = store.outbox_payload("telegram-send:reply")
     assert (payload["account_id"], payload["topic_id"], payload["reply_to_message_id"]) == ("2002", "9", "15")
     assert send(ctx, account_id="2002", chat_id="-100500", topic_id="9", text="Hi Bob",

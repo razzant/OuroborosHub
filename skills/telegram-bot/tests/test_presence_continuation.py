@@ -933,7 +933,7 @@ def test_a_chunk_telegram_took_whose_answer_was_lost_is_never_spoken_again(tmp_p
             (long_id, "0", "delivered"), (long_id, "1", "delivered"), (long_id, "status", "uncertain"),
             (done_id, "0", "delivered")])
         status = next(r for r in host.reports if r["part_id"] == "status")
-        assert status["message"]["confirmed_parts"] == 2 and status["text"] == ""
+        assert status["message"]["confirmed_parts"] == 2 and status["text"] == "Part two."
 
     asyncio.run(run())
 

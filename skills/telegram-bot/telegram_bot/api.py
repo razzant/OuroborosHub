@@ -38,6 +38,8 @@ REPOST_METHODS = frozenset({"forwardMessage", "forwardMessages", "copyMessage", 
 # "wrong file_id or the file is temporarily unavailable", which usually passes and stays a retry.
 _FILE_TOO_BIG = re.compile(r"file is too big", re.IGNORECASE)
 _FILE_ID_UNREADABLE = re.compile(r"invalid file[ _]?id|wrong remote file identifier|can'?t unserialize", re.IGNORECASE)
+# Stands for an HTTP error whose body is no JSON, such as a proxy's page: its status is not Telegram's own word.
+HTTP_ERROR_PAGE = "HTTP error"
 # No whole answer arrived: no network, a timeout, a refused or reset connection, or an HTTP exchange that broke off.
 # A body cut short raises http.client.IncompleteRead, which is no OSError.
 _NO_ANSWER = (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException)
@@ -888,7 +890,7 @@ def _open_json(request: urllib.request.Request, timeout_sec: float, *, strict: b
         except _NO_ANSWER + (ValueError, TelegramApiError):
             if strict:
                 raise TelegramApiError("request", f"HTTP {exc.code} without a Bot API answer") from exc
-            payload = {"ok": False, "error_code": exc.code, "description": "HTTP error"}
+            payload = {"ok": False, "error_code": exc.code, "description": HTTP_ERROR_PAGE}
         if strict and not _bot_api_refusal(payload, exc.code):
             raise TelegramApiError("request", f"HTTP {exc.code} without a Bot API answer") from exc
         return payload

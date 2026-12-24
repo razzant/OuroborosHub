@@ -300,7 +300,10 @@ def test_a_received_message_is_forwarded_once_after_its_recorded_description_is_
     assert shown["message_id"] == 7 and len(shown["revision"]) == 64
     assert outbox_rows(tmp_path) == []  # nothing queued yet
 
-    assert tool(**retry)["state"] == "queued"
+    first = tool(**retry)
+    assert first["state"] == "queued" and first["note"] == (
+        f"Queued is not sent: telegram_receipt(operation='forward', request_id='r1', account_id='{BOT}') reads what "
+        "Telegram did.")
     drain(value)
     assert wire.sent("forwardMessage") == [{"chat_id": DM, "from_chat_id": "-200", "message_id": 7}]
 
@@ -325,7 +328,9 @@ def test_a_received_message_is_forwarded_once_after_its_recorded_description_is_
 
     # The same repost again is answered from its row, never asked of Telegram twice.
     again = tool(**retry)
-    assert again["ok"] and again["state"] == "already_queued"
+    assert again == {"ok": True, "state": "delivered", "request_id": "r1", "account_id": BOT, "chat_id": DM,
+                     "mode": "forward", "message_ids": [7], "confirmed_message_ids": [new["message_id"]],
+                     "note": "Nothing new was queued; this is about the message saved before under this request_id."}
     drain(value)
     assert len(wire.sent("forwardMessage")) == 1
     assert make_receipt_tool(SimpleNamespace(get_state_dir=lambda: str(tmp_path)))(
@@ -670,8 +675,8 @@ def test_one_request_id_is_one_repost_across_restarts_and_another_request_under_
                   request_id="same")
     drain(value)
     later = forward_tool(tmp_path)  # a new process's tool on the same custody file
-    assert later(**retry)["state"] == "already_queued"
-    assert later(**{**retry, "source": None})["state"] == "already_queued"  # the row decides, not the call
+    for call in (retry, {**retry, "source": None}):  # the row decides, not the call
+        assert later(**call)["note"].startswith("Nothing new was queued")
     for change in ({"message_ids": [8]}, {"chat_id": "-200"}, {"mode": "copy"}, {"topic_id": 4}):
         answer = later(**{**retry, **change})
         assert answer["code"] == "request_id_conflict" and "Nothing was queued" in answer["error"]
@@ -904,6 +909,25 @@ def test_copy_keeps_removes_or_replaces_captions_only_as_asked(tmp_path):
                                                                  "caption": {"action": "remove"}}
     assert first_parts["telegram-forward:replace"]["message"]["caption"] == {"action": "replace"}
     assert "old words" not in json.dumps(first_parts) and '"first"' not in json.dumps(first_parts)
+
+
+@pytest.mark.parametrize("telegram_said,state", [(403, "failed"), (TimeoutError("lost"), "uncertain")],
+                         ids=["failed", "uncertain"])
+@pytest.mark.parametrize("caption,words", [("New words", "New words"), ("", ""), (None, "")],
+                         ids=["replaced", "removed", "kept"])
+def test_a_copy_that_did_not_arrive_reports_its_new_caption_and_no_words_of_others(tmp_path, caption, words,
+                                                                                  telegram_said, state):
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    heard(value.store, video(20, 11, caption="old words"))
+    queue(forward_tool(tmp_path), account_id=BOT, chat_id=DM, from_chat_id="-200", mode="copy", message_ids=[11],
+          request_id="r", **({} if caption is None else {"caption": caption}))
+    wire.answer("copyMessage", telegram_said)
+    drain(value)
+    (report,) = reports(value)
+    valid_receipt(report)
+    assert (report["state"], report["text"], report["format"]) == (state, words, "plain" if words else "")
+    assert "old words" not in json.dumps(report)
 
 
 # -- The source changing --------------------------------------------------------------------------------------------

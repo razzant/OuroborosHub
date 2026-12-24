@@ -162,19 +162,19 @@ def test_blocked_report_does_not_block_single_provider_worker(tmp_path):
 
 def test_partial_chunks_report_only_success_and_remaining_failure(tmp_path):
     async def run():
-        provider = Provider([None] + [TelegramApiError("sendMessage", "rejected", 400)] * 10)
+        provider = Provider([None, TelegramApiError("sendMessage", "rejected", 400)])
         host = ReportingHost()
         w = worker(tmp_path, provider, host)
         send_tool(tmp_path)(chat_id="4", text="x" * 4096 + "y" * 100, markdown=False, request_id="partial")
-        for _ in range(5):
-            await w.process_one_outbox()
-            ready_again(w.store)
+        assert await w.process_one_outbox()
+        ready_again(w.store)
+        assert not await w.process_one_outbox()  # a refusal is final
         while await w.process_one_delivery_report():
             pass
         speech = [r for r in host.calls if r["state"] == "delivered"]
         status = [r for r in host.calls if r["state"] == "failed"]
         assert len(speech) == 1 and speech[0]["text"] == "x" * 4096
-        assert len(status) == 1 and status[0]["text"] == ""
+        assert len(status) == 1 and (status[0]["text"], status[0]["format"]) == ("y" * 100, "plain")
         assert status[0]["message"]["confirmed_parts"] == 1
     asyncio.run(run())
 
