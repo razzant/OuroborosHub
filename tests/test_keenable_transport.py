@@ -426,6 +426,12 @@ class KeenableSourceTests(unittest.TestCase):
         permissions = re.search(r"^permissions: \[(.*)\]$", manifest, re.MULTILINE)[1].split(", ")
         self.assertLessEqual({"net", "tool", "read_settings"}, set(permissions))
 
+    def test_only_the_internal_query_declares_a_read(self):
+        manifest = (ROOT / "skills/keenable/SKILL.md").read_text(encoding="utf-8").split("---", 2)[1]
+        block = re.search(r"^tools:\n((?:  .*\n)+)", manifest, re.MULTILINE)
+        self.assertIsNotNone(block)
+        self.assertEqual(block[1], "  - {name: web_search_provider, effect: read}\n")
+
     def test_requests_name_the_release_that_sends_them(self):
         skill = (ROOT / "skills/keenable/SKILL.md").read_text(encoding="utf-8")
         version = re.search(r"^version: (\S+)$", skill.split("---", 2)[1], re.MULTILINE)[1]
@@ -671,6 +677,49 @@ class KeenableSourceTests(unittest.TestCase):
         for block in unusable:
             with self.subTest(alone=block[:30]):
                 self.assertRefused(answer(block), "provider_response_failed", status="unparsed")
+
+    def test_built_in_search_keeps_mcp_content_block_boundaries(self):
+        first = {"title": "First", "url": "https://example.org/first", "snippet": "First snippet"}
+        second = {"title": "Second", "url": "https://example.org/second", "snippet": "Second snippet"}
+
+        def text(row):
+            return {"type": "text", "text": f"Title: {row['title']}\nURL: {row['url']}\nSnippets: {row['snippet']}"}
+
+        malformed = (
+            {"type": "text", "text": "Title: Broken\nSnippets: No URL"},
+            {"type": "text", "text": "Provider notice"},
+            {"type": "text", "text": ""},
+            {"type": "text", "text": {"unexpected": "not text"}},
+            {"type": "resource", "resource": {"uri": "https://example.org/note"}},
+        )
+        cases = [([text(first), text(second)], "ok", [first, second]),
+                 ([text(first), {"type": "text", "text": "\n\n---\n\n".join(
+                     (text(second)["text"], text(first)["text"]))}], "ok", [first, second, first])]
+        cases += [([text(first), block], "partial", [first]) for block in malformed]
+        for blocks, status, rows in cases:
+            with self.subTest(blocks=blocks):
+                peer = MCPTransport()
+                peer.tool_responses = [tool_reply("", content=blocks)]
+                self.assertEqual(self.search(peer), {"status": status, "results": rows})
+                self.assertEqual(peer.methods, LEGS)
+
+    def test_standalone_tools_retain_their_text_projection(self):
+        first = "Title: First\nURL: https://example.org/first\nSnippets: First snippet"
+        second = "Title: Second\nURL: https://example.org/second\nSnippets: Second snippet"
+        reply = tool_reply("", content=[{"type": "text", "text": part} for part in (first, second)])
+        client.reset_session_cache()
+        peer = MCPTransport()
+        peer.tool_responses = [reply, reply]
+        with patch.object(client, "_urllib_transport", peer), patch.object(plugin, "_api_key", return_value=""):
+            result = json.loads(plugin._tool_search(query="Synthetic test", include_raw=True))
+            page = json.loads(plugin._tool_fetch(url="https://example.org/first"))
+        self.assertTrue(result["ok"])
+        self.assertEqual((result["parse_status"], result["count"], result["raw"]),
+                         ("records", 1, f"{first}\n{second}"))
+        self.assertEqual(result["results"][0]["snippet"], f"First snippet\n{second}")
+        self.assertTrue(page["ok"])
+        self.assertIn(second, page["content"])
+        self.assertEqual(peer.methods, [*LEGS, "tools/call"])
 
     def test_only_the_confirmed_no_match_form_is_empty(self):
         marker = {"type": "text", "text": "No results found."}

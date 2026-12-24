@@ -7,6 +7,8 @@ runtime: python3
 entry: plugin.py
 plugin_api: "2.0"
 permissions: [net, tool, read_settings]
+tools:
+  - {name: web_search_provider, effect: read}
 env_from_settings: [GIGASEARCH_API_URL, GIGASEARCH_API_KEY]
 requested_keys:
   - key: GIGASEARCH_API_URL

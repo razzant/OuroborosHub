@@ -10,6 +10,8 @@ permissions: [net, tool, route, widget, read_settings]
 env_from_settings: [KEENABLE_API_KEY]
 when_to_use: Focused fact checks, finding primary sources, documentation lookup, reading a known URL, site/date-filtered retrieval, or supplying sources for Ouroboros's own research. Use live fetch for current pages and a focused extraction question for a section beyond the excerpt. Choose a broader research workflow when the task needs many searches and a synthesized report.
 timeout_sec: 90
+tools:
+  - {name: web_search_provider, effect: read}
 web_search_provider:
   title: Keenable
   version: 1
@@ -149,7 +151,8 @@ original page.
 
 The internal `web_search_provider`, registered for those apps, sends one `query`
 to `https://api.keenable.ai/mcp`, once, and follows no redirect. It returns
-`results` (`title`, `url`, `snippet`) and a `status`:
+`results` (`title`, `url`, `snippet`) and a `status`. Each MCP content block is
+read separately, including when one block ends with a snippet:
 
 - `ok`: every record was readable and has a complete HTTP(S) link.
 - `partial`: some records were unreadable, had no such link, or were shortened

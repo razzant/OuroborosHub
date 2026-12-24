@@ -337,6 +337,7 @@ class GigaSearchTests(unittest.TestCase):
             "title": "GigaSearch", "version": 1, "tool": "web_search_provider",
             "endpoint": {"setting": URL}, "required_settings": [KEY],
         })
+        self.assertEqual(manifest["tools"], [{"name": "web_search_provider", "effect": "read"}])
         self.assertNotIn("contributes", manifest)
         self.assertEqual(manifest["env_from_settings"], [URL, KEY])
         self.assertLessEqual({"net", "tool", "read_settings"}, set(manifest["permissions"]))
@@ -400,9 +401,11 @@ class SearchSourceTests(unittest.TestCase):
             ({"answer": "Ожидается снег", "results": "invalid"}, {"status": "partial", "results": [], **summary}),
             ({"answer": "Ожидается снег", "citations": "invalid"}, {"status": "partial", "results": [], **summary}),
             ({"results": "invalid", "items": [HIT]}, {"status": "partial", "results": [HIT]}),
+            ({"results": [None], "items": [{"url": "https://example.org/"}]},
+             {"status": "partial", "results": [{"title": "", "url": "https://example.org/", "snippet": ""}]}),
             ({"results": [HIT], "items": "invalid"}, {"status": "partial", "results": [HIT]}),
             ({"results": [HIT], "items": [{**HIT, "url": "https://example.test/alternate"}]},
-             {"status": "partial", "results": [HIT]}),
+             {"status": "partial", "results": [HIT, {**HIT, "url": "https://example.test/alternate"}]}),
             ({"results": [HIT], "items": [HIT]}, {"status": "ok", "results": [HIT]}),
             ({"results": [HIT], "status": True}, {"status": "partial", "results": [HIT]}),
             ({"answer": "Ожидается снег", "data": {"summary": 42}},
@@ -418,6 +421,25 @@ class SearchSourceTests(unittest.TestCase):
         for reply, expected in cases:
             with self.subTest(reply=reply):
                 self.assertEqual(_Host().search(reply), expected)
+
+    def test_mixed_lists_keep_priority_row_order_and_duplicates_but_not_mirrors(self):
+        second = {**HIT, "url": "https://example.test/second"}
+        third = {**HIT, "url": "https://example.test/third"}
+        first_list = [HIT, None, HIT]
+        second_list = [second, HIT]
+        reply = {"data": {"documents": [third]}, "documents": second_list,
+                 "items": {"items": second_list}, "results": first_list}
+        self.assertEqual(_Host().search(reply), {
+            "status": "partial", "results": [HIT, HIT, second, HIT, third]})
+        self.assertEqual(_Host().search({"citations": reply}), {
+            "status": "partial", "results": [HIT, HIT, second, HIT, third],
+            "sources": [{"title": item["title"], "url": item["url"]}
+                        for item in (HIT, HIT, second, HIT, third)],
+        })
+
+    def test_invalid_links_do_not_use_up_the_limit_before_a_later_alias(self):
+        reply = {"results": [{"url": "/relative"}] * plugin._MAX_LIMIT, "items": [HIT]}
+        self.assertEqual(_Host().search(reply), {"status": "partial", "results": [HIT]})
 
     def test_a_reply_without_anything_usable_is_not_empty(self):
         unreadable = [
@@ -476,6 +498,9 @@ class SearchSourceTests(unittest.TestCase):
             (_Host(values={**SAVED, URL: "ftp://example.test"}), "not_configured"),
             (_Host(values={**SAVED, URL: "https://example.test/v1 search"}), "not_configured"),
             (_Host(values={**SAVED, URL: "https://user:synthetic@example.test"}), "not_configured"),
+            (_Host(values={**SAVED, URL: [ADDRESS]}), "not_configured"),
+            (_Host(values={**SAVED, KEY: 123456}), "not_configured"),
+            (_Host(values={**SAVED, KEY: {"value": "synthetic-value"}}), "not_configured"),
             (_Host(values={**SAVED, KEY: "synthetic\nkey"}), "auth_rejected"),
         ]
         for host, reason_code in cases:
@@ -484,6 +509,7 @@ class SearchSourceTests(unittest.TestCase):
                 self.assertEqual((result["status"], result["results"], result["reason_code"]),
                                  ("error", [], reason_code))
                 self.assertNotIn("synthetic", result["error"])
+                self.assertNotIn("123456", result["error"])
                 self.assertEqual(host.events, [("settings", [URL, KEY])])
 
     def test_a_refused_settings_read_ends_the_search_before_any_request(self):

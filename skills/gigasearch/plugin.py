@@ -195,9 +195,12 @@ def _reports_failure(part: dict[str, Any]) -> bool:
 
 
 def _gather(payload: Any, bad: list[str]) -> tuple[list[Any] | None, list[dict[str, Any]]]:
-    """The first filled list of a reply (an empty one if every list is empty, None without any) and every object on
-    the way, the outermost first. Record malformed containers and disagreeing populated lists in ``bad``."""
+    """Collect rows in alias order and objects outermost first; identical list mirrors count once.
+
+    None means no list was present. Disagreeing populated lists still mark an incomplete reply.
+    """
     rows, parts = None, []
+    filled: set[str] = set()
     waiting = [("data", payload)]
     while waiting:
         name, value = waiting.pop()
@@ -208,9 +211,15 @@ def _gather(payload: Any, bad: list[str]) -> tuple[list[Any] | None, list[dict[s
                 bad.append(name)
             waiting.extend(reversed(inner))
         elif isinstance(value, list):
-            if rows and value and rows != value:
-                bad.append(name)
-            rows = rows or value
+            if rows is None:
+                rows = []
+            if value:
+                signature = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+                if signature not in filled:
+                    if filled:
+                        bad.append(name)
+                    filled.add(signature)
+                    rows.extend(value)
         else:
             bad.append(name)
     return rows, parts
@@ -292,7 +301,10 @@ def _source_answer(
     remaining = _SOURCE_RESPONSE_CHARS - len(json.dumps(answer, ensure_ascii=False))
     for field, items, text_fields in (("results", results, ("title", "snippet")),
                                       ("sources", sources or (), ("title",))):
-        for item in items[:_MAX_LIMIT]:
+        for item in items:
+            if len(answer[field]) == _MAX_LIMIT:
+                partial = True
+                break
             if not _is_link(item["url"]):
                 partial = True
                 continue
@@ -305,7 +317,6 @@ def _source_answer(
                 partial |= any(len(row[key]) < len(item[key]) for key in text_fields)
             else:
                 partial = True
-        partial |= len(items) > _MAX_LIMIT
     if not answer["results"] and not answer.get("sources") and not summary:
         if failed:
             raise _Failed(_SERVICE_ERROR)
@@ -425,6 +436,8 @@ def _address_and_key(api: Any) -> list[str]:
         if name not in state["values"]:
             raise _Failed(f"{name} is saved in Settings but not granted to GigaSearch. Use Grant access on its card in "
                           "Skills", "missing_grants")
+        if not isinstance(state["values"][name], str):
+            raise _Failed(f"{name} must be saved as text in Settings → Secrets", "not_configured")
     return [state["values"][name] for name in _SETTINGS]
 
 

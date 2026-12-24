@@ -617,7 +617,7 @@ def _call_once(
     transport: Transport,
     deadline: Optional[float] = None,
     match_reply: bool = False,
-) -> Tuple[str, bool]:
+) -> Tuple[str, bool, Optional[List[str]]]:
     session_id, version = _ensure_session(key, transport, deadline)
     decoded = _request(
         {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
@@ -635,7 +635,8 @@ def _call_once(
     if not isinstance(result, dict):
         raise KeenableError("keenable_protocol_error", "tools/call returned no result object")
     content = result.get("content")
-    text = _first_text(content, typed_only=match_reply)
+    parts = _text_parts(content, typed_only=match_reply)
+    text = "\n".join(part for part in parts if part).strip()
     if result.get("isError"):
         raise KeenableError("keenable_tool_error", text or "Keenable reported a tool error")
     if not text:
@@ -648,19 +649,24 @@ def _call_once(
         and result.get("isError", False) is False
         and text in {"No results found", "No results found."}
     )
-    return text, explicit_empty
+    return text, explicit_empty, parts if match_reply else None
 
 
-def _first_text(content: Any, *, typed_only: bool = False) -> str:
+def _text_parts(content: Any, *, typed_only: bool) -> List[str]:
     if not isinstance(content, list):
-        return ""
-    parts = [
+        return []
+    if typed_only:
+        # Keep one slot per MCP content block, including any unreadable block.
+        return [
+            block["text"] if isinstance(block, dict) and block.get("type") == "text"
+            and isinstance(block.get("text"), str) else ""
+            for block in content
+        ]
+    return [
         str(block.get("text") or "")
         for block in content
         if isinstance(block, dict) and block.get("type") == "text"
-        and (not typed_only or isinstance(block.get("text"), str))
     ]
-    return "\n".join(part for part in parts if part).strip()
 
 
 def call_tool(
@@ -674,7 +680,7 @@ def call_tool(
 def _call_tool(
     name: str, arguments: Dict[str, Any], key: str, transport: Optional[Transport], *,
     resend: bool, match_reply: bool,
-) -> Tuple[str, bool]:
+) -> Tuple[str, bool, Optional[List[str]]]:
     """Call one vendor tool, re-initializing the session at most once.
 
     ONE deadline covers the whole operation -- the first attempt, the session
@@ -688,7 +694,8 @@ def _call_tool(
     next separate call re-initializes.
 
     ``match_reply=True`` accepts a result only from a reply that names JSON-RPC 2.0 and
-    this request's id; anything else is a ``keenable_protocol_error``.
+    this request's id; anything else is a ``keenable_protocol_error``. A matched
+    reply also carries the content boundaries for built-in search.
     """
     active = transport or _urllib_transport
     deadline = time.monotonic() + OPERATION_BUDGET_SEC
@@ -961,7 +968,7 @@ def incompleteness_indicators(measured: Dict[str, Any], extraction_mode: str) ->
     return found
 
 
-def parse_search_text(text: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+def parse_search_text(text: str, *, content_parts: Optional[List[str]] = None) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Vendor text blob -> records plus parse ACCOUNTING.
 
     Returns (records, accounting). Accounting exists because a single good record
@@ -977,8 +984,15 @@ def parse_search_text(text: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
                      lands here -- a legitimate empty answer, NOT a parse failure)
       ``unparsed``   record-shaped text that yielded no usable record
     """
-    blocks = [block.strip() for block in (text or "").split("\n\n---\n\n")]
-    blocks = [block for block in blocks if block]
+    # A single text item can contain several vendor records. Another MCP item
+    # always starts fresh, including when the previous item ended in a snippet.
+    blocks = []
+    for part in [text or ""] if content_parts is None else content_parts:
+        records_in_part = [block.strip() for block in part.split("\n\n---\n\n") if block.strip()]
+        if records_in_part:
+            blocks.extend(records_in_part)
+        elif content_parts is not None:
+            blocks.append("")  # count a wholly unreadable MCP item as one discarded block
     records = [_parse_record(block) for block in blocks]
     usable = [record for record in records if record["url"] or record["title"]]
 
@@ -1357,12 +1371,12 @@ def search(
         vendor_args["query"] = arguments["query"]  # validated above; source v1 forwards the original text
     vendor_args.setdefault("snippet_max_length", DEFAULT_SNIPPET_MAX_LENGTH)
     try:
-        text, explicit_empty = _call_tool("search_web_pages", vendor_args, key, transport,
-                                         resend=resend, match_reply=match_reply)
+        text, explicit_empty, content_parts = _call_tool("search_web_pages", vendor_args, key, transport,
+                                                        resend=resend, match_reply=match_reply)
     except KeenableError as exc:
         return exc.to_dict("search_web_pages", auth)
 
-    records, accounting = parse_search_text(text)
+    records, accounting = parse_search_text(text, content_parts=content_parts)
     kept, omitted = _bound_records(records)
     # `filters_requested`, not `filters`: these are the arguments WE sent. The
     # vendor's enforcement of them is a separate, observed question below.
