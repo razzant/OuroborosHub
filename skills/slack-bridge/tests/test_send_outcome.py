@@ -35,7 +35,8 @@ READER = "slack_receipt(request_id='r') reads what Slack did."
 READ_IT = f"Queued is not sent: {READER}"
 NOTHING_NEW = "Nothing new was queued; this is about the message saved before under this request_id."
 NOT_AGAIN = "It is not tried again: a corrected message needs a new request_id."
-MAYBE = "It may already have reached the person."
+MAYBE = "It may already have reached the person. Read that conversation before repeating it."
+THE_REST = f"The other parts are tried all the same: {READER} Send again only what is missing, under a new request_id."
 LOST = httpx.ReadTimeout("the answer was lost")
 
 
@@ -358,8 +359,7 @@ def test_the_first_bad_part_is_the_answer_and_nothing_goes_back(scene):
     answer = scene.send(scene.step, scene.step, text=THREE)
     assert answer == {"ok": False, "state": "failed", **named(chunks_queued=3), "channel": "C1",
                       "confirmed_message_ts": ["1700.1"], "error": "msg_too_long",
-                      "note": f"Slack confirmed 1 of its 3 parts. {NOT_AGAIN} This is about part 2 of 3; the others "
-                              f"are tried all the same: {READER}"}
+                      "note": f"Slack confirmed 1 of its 3 parts. Part 2 of 3 is not tried again. {THE_REST}"}
     assert list(answer)[:3] == ["ok", "state", "note"]  # what the answer is about stands first
     assert scene.marked() == [0, 0, 0]
     assert scene.work() == [("0", "delivered", None), ("1", "failed", None), ("2", "failed", None)]
@@ -369,7 +369,7 @@ def test_an_unknown_part_says_that_it_may_have_arrived_and_which_it_is(scene):
     scene.slack_says = [LOST]
     answer = scene.send(scene.step, text=THREE)
     assert (answer["ok"], answer["state"], answer["error"]) == (False, "uncertain", "ReadTimeout")
-    assert answer["note"] == f"{MAYBE} This is about part 1 of 3; the others are tried all the same: {READER}"
+    assert answer["note"] == MAYBE.replace("It", "Part 1 of 3") + f" {THE_REST}"
 
 
 def test_a_text_that_wholly_arrived_names_every_message(scene):
@@ -386,6 +386,8 @@ def test_only_the_open_parts_are_marked_and_the_first_bad_one_comes_back(scene):
     assert scene.marked() == [0, 1, 1]
     scene.slack_says = [LOST, "msg_too_long"]
     assert scene.work() == [("0", "delivered", None), ("1", "uncertain", True), ("2", "failed", None)]
+    # Each bad one says which it is, so that a letter about one part never reads as the whole message.
+    assert [report["message"].get("part") for report in scene.reports] == [None, "2 of 3", "3 of 3"]
 
 
 def test_one_message_gives_one_marked_report_also_after_restarts(scene):
@@ -416,6 +418,7 @@ def test_a_bad_end_after_the_answer_carries_the_mark_and_a_good_one_none(scene, 
     if reported[2]:
         assert (report["text"], report["format"], report["thread_id"]) == (WORDS, "markdown", "1700.0")
         assert report["message"]["error"] == ("ReadTimeout" if slack_said is LOST else slack_said)
+        assert "part" not in report["message"]  # the whole message
         assert report["origin"] == {"kind": "tool", "task_id": "work-1"}
         validate = pytest.importorskip("ouroboros.presence_delivery").validate_delivery
         assert validate(report) == report  # an older Ouroboros keeps the mark as one more fact of the message

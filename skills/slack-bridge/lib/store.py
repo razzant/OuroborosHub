@@ -299,6 +299,8 @@ class OutboxItem:
             message["output_ref"] = self.output_ref
         if error:
             message["error"] = error
+            if self.chunk_count > 1:  # so that one lost part never reads as the whole message
+                message["part"] = f"{self.chunk_index + 1} of {self.chunk_count}"
         return redact_report({
             "schema_version": 1, "delivery_id": self.request_id, "part_id": str(self.chunk_index),
             "state": state, "provider": "slack", "account_id": self.provider_account_id,
@@ -1209,13 +1211,7 @@ class BridgeStore:
         ordering_key = f"{target}:{str(thread_ts or '')}"
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            existing = int(
-                db.execute(
-                    "SELECT COUNT(*) AS count FROM outbox WHERE request_id=?",
-                    (request_id,),
-                ).fetchone()["count"]
-            )
-            if existing:
+            if db.execute("SELECT 1 FROM outbox WHERE request_id=? LIMIT 1", (request_id,)).fetchone():
                 db.commit()
                 return False
             for index, chunk in enumerate(clean_chunks):
