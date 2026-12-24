@@ -15,7 +15,8 @@
   and the receipt said `delivered`; it now says `failed`.
 - The delivery report of a message that did not arrive carries its words; of a repost, only a copy's new caption.
 - A `request_id` used before is answered with the saved message's own state instead of `already_queued`, or with
-  `request_id_conflict` when that message went to another chat or topic.
+  `request_id_conflict` when that message went to another chat or topic, or when the same bot sent it in its other role
+  (the separate bot, the owner's bot).
 - The outbox gains one column; 0.17.1 still works on the same file after a rollback.
 
 ## 0.17.1 — 2026-12-23

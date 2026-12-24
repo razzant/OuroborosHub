@@ -359,8 +359,12 @@ A text that is blank once rendered, such as a link without a label, is refused w
 An earlier version queued it, sent nothing and kept the row `delivered`; such a row is now shown `failed`.
 
 A `request_id` used before queues nothing: the answer is the saved message's present state, or `request_id_conflict`
-if that message went to another chat or topic. A file is checked before the saved message is looked up, so when the
-original has moved, the repeated call is refused with `file_missing`; `telegram_receipt` still reads that message.
+if that message went to another chat or topic. `telegram_send` also answers `request_id_conflict` when the same bot used
+the ID in its other role, as the separate bot or as the owner's: each role keeps its own store, but Ouroboros knows a
+message by its bot and ID and would refuse the report of a second one. Two different bots may use the same ID.
+
+A file is checked before the saved message is looked up, so when the original has moved, the repeated call is refused
+with `file_missing`; `telegram_receipt` still reads that message.
 
 The row of a message that was open when the tool answered is marked. If it ends `failed` or `uncertain`, its report is
 written with the mark in the same commit: `message.answered: true`, the cause in `message.error` and, in `text`, the
