@@ -58,6 +58,7 @@ from .telegram_bot.tools import (
     turn_place_or_bind,
     turn_target,
     upload_path,
+    used_in_other_role,
     with_outcome,
     ALBUM_KINDS,
     MODERATION_SCHEMA,
@@ -352,7 +353,8 @@ def _make_telegram_send(
         delivery_id, store = f"telegram-send:{receipt}", None
         try:
             store = CustodyStore.shared(source.store_path, owner_bot=source.source == SOURCE_OWNER_BOT)
-            inserted = store.enqueue_outbox(delivery_id, payload, conditional=owner_dm is not None)
+            elsewhere = bool(request_id) and used_in_other_role(root, source, delivery_id, standalone_account)
+            inserted = not elsewhere and store.enqueue_outbox(delivery_id, payload, conditional=owner_dm is not None)
         except BaseException:
             # The row may be committed already: a copy goes only when no row is known to name it.
             discard_unqueued(payload.get("_frozen") or [], state_dir, store, delivery_id)
@@ -364,6 +366,8 @@ def _make_telegram_send(
                 record = store.outbox_request_record(delivery_id)
             except (OSError, sqlite3.Error, ValueError):
                 record = None
+            if elsewhere and record is None:
+                record = {}, False  # only the bot's other role has this ID, so the call repeats nothing saved here
             if record is None or not isinstance(record[0], dict):
                 return {"ok": False, "code": "receipt_source_unavailable",
                         "error": "Could not verify the saved request. No new send was queued."}

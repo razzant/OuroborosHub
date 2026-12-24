@@ -94,6 +94,12 @@ class Scene:
         self.bot.client_factory = lambda token: feed.TelegramClient(token, transport=self.telegram)
         self.bot.store.release_own_leases()
 
+    def activate_owner(self):
+        async def activate():
+            self.owner._activate_owner_client(await self.owner.owner_feed.identity())
+
+        asyncio.run(activate())
+
     def send(self, *meanwhile, step=5.0, ctx=WORK, **arguments):
         """The tool's answer; each of ``meanwhile`` runs once the row is saved, as the server's process does. The tool's
         first pause ends when they are done, and every pause moves its clock ``step`` seconds."""
@@ -293,7 +299,8 @@ def test_a_stored_success_that_sent_nothing_is_not_shown_as_delivered(scene):
     assert asyncio.run(scene.bot.process_one_outbox())
     assert scene.send() == {"ok": False, "state": "failed", "note": f"{NOTHING_NEW} {AGAIN}", **named(),
                             "error": "Nothing was sent: the rendered text is blank."}
-    assert scene.api.tools["telegram_receipt"][0](WORK, request_id="r")["state"] == "failed" and spoken(scene) == []
+    receipt = scene.api.tools["telegram_receipt"][0](WORK, request_id="r")
+    assert (receipt["state"], receipt["delivered_at"]) == ("failed", "") and spoken(scene) == []
 
 
 @pytest.mark.parametrize("telegram_said,state", [(None, "delivered"), (403, "failed"), ("open", "queued")])
@@ -322,6 +329,41 @@ def test_a_request_id_of_another_conversation_is_a_conflict_that_shows_nothing_o
         "ok": False, "code": "request_id_conflict",
         "error": "This request ID belongs to a different saved send. No new send was queued."}
     assert scene.marked() == [True]
+
+
+@pytest.mark.parametrize("now,kept_for,separate,conflict", [
+    (OWNER_BOT, OWNER_BOT, BOT, True),  # the separate bot became the owner's
+    (BOT, BOT, BOT, True),  # or the owner's bot the separate one
+    (OWNER_BOT, BOT, BOT, False),
+    (BOT, OWNER_BOT, BOT, False),
+    (OWNER_BOT, "", BOT, False),  # not sent yet: it goes through today's separate bot
+    (OWNER_BOT, "", "", True),  # and nobody can say which bot that is
+], ids=["was-separate", "was-the-owners", "two-bots", "two-bots-reversed", "unsent", "unsent-by-an-unknown-bot"])
+def test_a_request_id_the_same_bot_used_in_its_other_role_is_a_conflict(scene, now, kept_for, separate, conflict):
+    """The Host knows a message by its bot and ID, whatever the role: it would refuse the report of a second one."""
+    scene.activate_owner()
+    if separate:
+        scene.bot.store.record_confirmed_bot(f"{BOT}:synthetic", separate)
+    here, other = (scene.owner.store, scene.bot.store) if now == OWNER_BOT else (scene.bot.store, scene.owner.store)
+    earlier = {"kind": "message", "chat_id": OTHER, "text": "Before", "_reporting": {"version": 1, "account_id": kept_for}}
+    other.enqueue_outbox("telegram-send:r", earlier)
+    answer = scene.send(account_id=now)
+    if not conflict:
+        assert answer["state"] == "queued" and scene.marked(here) == [True]
+        return
+    assert answer == {"ok": False, "code": "request_id_conflict",
+                      "error": "This request ID belongs to a different saved send. No new send was queued."}
+    assert scene.marked(here) == []
+    # 0.17.1 queued such an ID in both stores: the message of this role is still answered as the same one.
+    here.enqueue_outbox("telegram-send:r", {**earlier, "chat_id": GROUP})
+    assert scene.send(account_id=now)["note"].startswith(NOTHING_NEW)
+
+
+def test_the_other_role_stops_no_send_with_a_fresh_id_or_while_its_store_cannot_be_read(scene, monkeypatch):
+    monkeypatch.setattr(scene.owner.store, "delivery_receipt", locked)
+    assert scene.send()["state"] == "queued"
+    monkeypatch.setattr(plugin, "used_in_other_role", None)  # not even asked: a call of it would raise
+    assert scene.send(request_id="")["state"] == "queued"
 
 
 def test_a_delivered_message_kept_without_its_id_is_shown_without_one(scene):
@@ -363,11 +405,7 @@ def test_a_bad_end_after_the_answer_carries_the_mark_and_a_good_one_none(scene, 
 
 def test_the_owners_bot_promises_from_its_own_row_and_a_look_at_it_names_that_bot(scene):
     scene.host.owner_places[(OWNER_BOT, GROUP)]["state"] = "silent"
-
-    async def activate():
-        scene.owner._activate_owner_client(await scene.owner.owner_feed.identity())
-
-    asyncio.run(activate())
+    scene.activate_owner()
     held = {"ok": True, "state": "held", **named(account_id=OWNER_BOT), "reason": "Held: Team is silent"}
     assert scene.send(scene.owner.process_one_outbox, account_id=OWNER_BOT) == {**held, "note": TOOLS.COMES_BACK}
     assert scene.marked(scene.owner.store) == [True] and scene.marked() == []  # the separate bot had no part in it

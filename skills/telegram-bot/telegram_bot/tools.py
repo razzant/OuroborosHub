@@ -1180,12 +1180,27 @@ def make_forward_tool(
 RECEIPT_OPERATIONS = ("send", "moderate", "operation", "forward")
 
 
-def _receipt_matches_account(receipt: dict[str, Any], account_id: str) -> bool:
+def _receipt_account(receipt: dict[str, Any]) -> str:
+    """The bot a saved row names, ``""`` when it names none."""
     reporting = receipt.get("delivery_reporting")
-    recorded = canonical_bot_id(receipt.get("account_id")) or canonical_bot_id(
-        reporting.get("account_id") if isinstance(reporting, dict) else ""
-    )
-    return bool(recorded and recorded == account_id)
+    return canonical_bot_id(receipt.get("account_id")) or canonical_bot_id(
+        reporting.get("account_id") if isinstance(reporting, dict) else "")
+
+
+def used_in_other_role(root: pathlib.Path, source: ToolSource, delivery_id: str,
+                       standalone_account: Callable[[], str]) -> bool:
+    """Whether this skill's other store holds this ID for the same bot, which had that role before, or for one nobody
+    can name. The Host knows a message by its bot and ID, whatever the role, and would refuse a second one's report. A
+    row that names no bot is sent by today's separate bot. A store that cannot be read stops no send."""
+    path = owner_store_path(root) if source.source == SOURCE_STANDALONE else root / "custody.sqlite3"
+    try:
+        receipt = CustodyStore.shared(path).delivery_receipt(delivery_id) if path.is_file() else {"state": "not_found"}
+    except (OSError, sqlite3.Error, ValueError):
+        return False
+    if receipt["state"] == "not_found":
+        return False
+    bot = _receipt_account(receipt) or standalone_account()
+    return not bot or not source.account_id or bot == source.account_id
 
 
 def make_receipt_tool(api: Any):
@@ -1205,7 +1220,7 @@ def make_receipt_tool(api: Any):
                 # A retained turn in this store knows its own bot, even if the same request_id exists in B.
                 account = _turn_account_id(ctx)
                 receipt = CustodyStore.shared(owner_store_path(root)).delivery_receipt(delivery_id)
-                return receipt if _receipt_matches_account(receipt, account) else {"state": "not_found"}
+                return receipt if account and _receipt_account(receipt) == account else {"state": "not_found"}
             # Ordinary lookups keep the legacy standalone default, also for rows that named no bot.
             receipt = CustodyStore.shared(standalone_store).delivery_receipt(delivery_id)
             if receipt.get("state") == "not_found" and owner_store_exists(root):
@@ -1221,7 +1236,7 @@ def make_receipt_tool(api: Any):
             for path in (standalone_store, owner_store_path(root)):
                 if path.is_file():
                     receipt = CustodyStore.shared(path).delivery_receipt(delivery_id)
-                    if _receipt_matches_account(receipt, req):
+                    if _receipt_account(receipt) == req:
                         matches.append(receipt)
         except (OSError, sqlite3.Error, ValueError):
             return {"ok": False, "code": "receipt_source_unavailable",
