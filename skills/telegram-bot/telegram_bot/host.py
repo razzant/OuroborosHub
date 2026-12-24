@@ -334,6 +334,7 @@ class HostCapabilities:
     continuation_version: int = 0
     telegram_group_feed: int = 0
     telegram_group_poll_claim: int = 0
+    undelivered_return: int = 0
     checked_at: float = 0.0
     # Set when the check made no request (UNASKED_SKILL_TOKEN). Its status stays "unavailable", so every gate (place
     # holds, reactions, reports) acts as for an unanswered check; only the words differ: Ouroboros was not asked.
@@ -379,6 +380,8 @@ class PresenceHostClient:
     continuation_version = property(lambda self: self.capabilities.continuation_version)
     telegram_group_feed = property(lambda self: self.capabilities.telegram_group_feed)
     telegram_group_poll_claim = property(lambda self: self.capabilities.telegram_group_poll_claim)
+    # A tool's message that did not arrive goes back to the work that sent it.
+    presence_undelivered_return = property(lambda self: self.capabilities.undelivered_return)
     # When the last /identity check ended (answered or not): the card words its capabilities as that past check.
     identity_checked_at = property(lambda self: self.capabilities.checked_at)
 
@@ -433,6 +436,8 @@ class PresenceHostClient:
                                         and response["telegram_group_feed"] == 1),
                 telegram_group_poll_claim=int(type(response.get("telegram_group_poll_claim")) is int
                                               and response["telegram_group_poll_claim"] == 1),
+                undelivered_return=int(type(response.get("presence_undelivered_return")) is int
+                                       and response["presence_undelivered_return"] == 1),
                 checked_at=time.time())
         except (PresenceHostError, OSError, TimeoutError, asyncio.TimeoutError):
             # No answer: a fresh record, nothing carried from any earlier one; the next caller asks again.

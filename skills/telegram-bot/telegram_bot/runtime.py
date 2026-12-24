@@ -17,6 +17,7 @@ from typing import Any, Awaitable, Callable, Coroutine, Dict, FrozenSet, List, O
 
 from . import forwarding, outbox_files
 from .api import (
+    HTTP_ERROR_PAGE,
     MEDIA_METHODS,
     CallWithheld,
     TelegramApiError,
@@ -110,8 +111,8 @@ _BOT_ID = re.compile(r"[1-9][0-9]*")
 _REACTION_KINDS = frozenset({"message_reaction", "message_reaction_count"})
 REACTION_METHOD = "setMessageReaction"
 # Telegram's "the request is wrong" and "you may not" (https://core.telegram.org/api/errors; the
-# Bot API documents no reaction-specific code and keeps its description as the explanation).
-_REACTION_REFUSALS = frozenset({400, 403})
+# Bot API documents no reaction-specific code and keeps its description as the explanation). They end a message too.
+_REFUSALS = frozenset({400, 403})
 # Telegram answered that it did not do this now: bad token or address, or flood wait. Only these
 # permit another call. Any other answer, such as a 408 or an unreadable one, says nothing about the effect.
 _REACTION_NOT_DONE = frozenset({401, 404, 429})
@@ -2225,6 +2226,11 @@ class TelegramTransportRuntime:
                 return True
             if calls.recorded and self._settled_by_stored_record(lease, exc):
                 return True
+            if (recorded_calls(lease.payload) and isinstance(exc, TelegramApiError) and exc.error_code in _REFUSALS
+                    and exc.endpoint == _send_method(lease.payload) and exc.description != HTTP_ERROR_PAGE):
+                # Telegram itself refused this message's own call: it is not tried again here, and the lane moves on.
+                self._end_unsent(lease.delivery_id, _error(exc), attempts=calls.fence)
+                return True
             if lease.attempts >= _MAX_OUTBOX_ATTEMPTS:
                 payload = self.store.outbox_payload(lease.delivery_id)
                 if _edit_may_have_applied(payload):
@@ -2646,6 +2652,8 @@ class TelegramTransportRuntime:
             if _is_reaction(payload) and discover:
                 await discover()
             reporting["explicit_completion"] = getattr(self.submitter, "presence_explicit_completion", 0)
+            # For the send tools' promise (tools.with_outcome): a message that does not arrive goes back to its sender.
+            reporting["undelivered_return"] = getattr(self.submitter, "presence_undelivered_return", 0)
         return reporting
 
     async def _check_place(
@@ -2857,7 +2865,7 @@ class TelegramTransportRuntime:
             return
         code = exc.error_code if isinstance(exc, TelegramApiError) else None
         if known.get(_REACTION_MARKER):
-            if code in _REACTION_REFUSALS:
+            if code in _REFUSALS:
                 # Telegram answered and refused: no retry can change it, so the lane moves on.
                 self._settle_reaction(lease, known, state="failed", error=_error(exc))
                 return
@@ -3646,17 +3654,14 @@ async def _deliver_forward(
     if end == "uncertain":
         calls.checkpoint({**payload, "_sent_media": answer, CALL_STARTED: calls.open})
         raise UnconfirmedSend(method)
-    change = payload.get("caption") if payload.get("mode") == "copy" else None
-    # Only a copy's new caption is this bot's own words; everything else repeated is its senders'.
-    words = str(change.get("text") or "") if isinstance(change, dict) and change.get("action") == "replace" else ""
+    words = forwarding.own_words(payload)
     reports, rows, receipts = [], [], []
     answered = {**payload, "_sent_media": answer}
     for index, message in enumerate(messages):
         snapshot = (forwarding.snapshot_from_message(message, account_id, forwarding.FORWARDED)
                     if forwarding.is_full_message(message) else None)
         reposted = forwarding.receipt_message(message, words=True, snapshot=snapshot)
-        reports.append(delivery_report(lease.delivery_id, answered, part_id=index, state="delivered", reposted=reposted,
-                                       text=words, fmt="plain"))
+        reports.append(delivery_report(lease.delivery_id, answered, part_id=index, state="delivered", reposted=reposted))
         rows.append(_own_message(account_id, chat_id, topic_id, message, words,
                                  known_as=forwarding.FORWARDED, snapshot=snapshot))
         receipts.append(reposted)

@@ -154,7 +154,7 @@ def test_telegram_send_queues_text_and_deduplicates(tmp_path):
     )
 
     assert first["state"] == "queued"
-    assert second["state"] == "already_queued"
+    assert second["state"] == "queued" and second["note"].startswith("Nothing new was queued")
     lease = CustodyStore(tmp_path / "custody.sqlite3").claim_outbox()
     assert lease is not None
     assert lease.payload == {

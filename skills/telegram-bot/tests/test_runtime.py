@@ -411,8 +411,8 @@ def test_untyped_blocked_and_retry_refusals_keep_the_event_first(tmp_path, statu
 class FailingDeliveryClient(RuntimeClient):
     async def send_message(self, chat_id, text, **kwargs):
         if text == "never delivers":
-            # Telegram's own refusal: it did nothing, so the bounded retry may ask again (0.12.1).
-            raise TelegramApiError("sendMessage", "Bad Request: chat not found", 400)
+            # Telegram's answer that it did nothing now: the bounded retry may ask again (0.12.1).
+            raise TelegramApiError("sendMessage", "Unauthorized", 401)
         return await super().send_message(chat_id, text, **kwargs)
 
 

@@ -58,6 +58,8 @@ from .telegram_bot.tools import (
     turn_place_or_bind,
     turn_target,
     upload_path,
+    used_in_other_role,
+    with_outcome,
     ALBUM_KINDS,
     MODERATION_SCHEMA,
     RECEIPT_OPERATIONS,
@@ -332,6 +334,9 @@ def _make_telegram_send(
                     return {"ok": False, "error": "text is required for a message"}
                 payload["text"] = str(text)
                 payload["_rendered_chunks"] = prepare_text(str(text), markdown=markdown)
+                if not payload["_rendered_chunks"]:
+                    raise SendRefused("text_blank", "The rendered text is blank: a link shows only its label. Give it "
+                                      "one, or pass markdown=false to send the text as written. Nothing was queued.")
             elif selected_kind == "album":
                 payload["items"], payload["_rendered_items"], payload["_frozen"] = album_items(
                     items, str(caption or text or ""), markdown, state_dir)
@@ -348,42 +353,39 @@ def _make_telegram_send(
         delivery_id, store = f"telegram-send:{receipt}", None
         try:
             store = CustodyStore.shared(source.store_path, owner_bot=source.source == SOURCE_OWNER_BOT)
-            inserted = store.enqueue_outbox(delivery_id, payload, conditional=owner_dm is not None)
+            elsewhere = bool(request_id) and used_in_other_role(root, source, delivery_id, standalone_account)
+            inserted = not elsewhere and store.enqueue_outbox(delivery_id, payload, conditional=owner_dm is not None)
         except BaseException:
             # The row may be committed already: a copy goes only when no row is known to name it.
             discard_unqueued(payload.get("_frozen") or [], state_dir, store, delivery_id)
             raise
-        ack_payload = payload
         if not inserted:
             # The retained request won; this call's staged copy is not referenced.
             discard_files(payload.get("_frozen") or [], state_dir)
-            if source.source == SOURCE_STANDALONE:
-                try:
-                    record = store.outbox_request_record(delivery_id)
-                except (OSError, sqlite3.Error, ValueError):
-                    record = None
-                if record is None or not isinstance(record[0], dict):
-                    return {"ok": False, "code": "receipt_source_unavailable",
-                            "error": "Could not verify the saved request. No new send was queued."}
-                saved, direct_open = record
-                if owner_dm is not None or direct_open or OWNER_DM in saved:
-                    same = owner_dm is not None and saved.get(OWNER_DM) == payload[OWNER_DM] and all(
-                        saved.get(key) == payload.get(key) for key in (
-                            "account_id", "chat_id", "topic_id", "kind", "reply_to_message_id", "text", "markdown",
-                        )
+            try:
+                record = store.outbox_request_record(delivery_id)
+            except (OSError, sqlite3.Error, ValueError):
+                record = None
+            if elsewhere and record is None:
+                record = {}, False  # only the bot's other role has this ID, so the call repeats nothing saved here
+            if record is None or not isinstance(record[0], dict):
+                return {"ok": False, "code": "receipt_source_unavailable",
+                        "error": "Could not verify the saved request. No new send was queued."}
+            saved, direct_open = record
+            same = all(str(saved.get(key) or "") == str(payload.get(key) or "") for key in ("chat_id", "topic_id"))
+            if owner_dm is not None or direct_open or OWNER_DM in saved:
+                same = same and owner_dm is not None and saved.get(OWNER_DM) == payload[OWNER_DM] and all(
+                    saved.get(key) == payload.get(key) for key in (
+                        "account_id", "kind", "reply_to_message_id", "text", "markdown",
                     )
-                    if not same:
-                        return {"ok": False, "code": "request_id_conflict",
-                                "error": "This request ID belongs to a different saved send. No new send was queued."}
-                    ack_payload = saved
-        return {
-            "ok": True,
-            "state": "queued" if inserted else "already_queued",
-            "request_id": receipt,
-            "chat_id": ack_payload["chat_id"],
-            "kind": ack_payload["kind"],
-            **({"account_id": ack_payload["account_id"]} if source.expose_account else {}),
-        }
+                )
+            if not same:  # its address stays unnamed: it may be a conversation this call has no part in
+                return {"ok": False, "code": "request_id_conflict",
+                        "error": "This request ID belongs to a different saved send. No new send was queued."}
+            payload = saved
+        shown = ("chat_id", "kind", *(("account_id",) if source.expose_account else ()))
+        return with_outcome("send", {"request_id": receipt, **{key: payload[key] for key in shown if key in payload}},
+                            store, ctx, queued=inserted)
 
     return telegram_send
 
@@ -628,7 +630,8 @@ def register(api: Any) -> None:
         description=(
             "Durably queue a proactive Telegram send for an exact numeric chat, with optional topic and reply ids: "
             "text, or a file as photo, document, video, audio, voice (OGG/Opus, MP3 or M4A), animation (GIF or "
-            "silent MP4) or album (2-10 items: photos with videos, or only audio, or only documents). Pass explicit "
+            "silent MP4) or album (2-10 items: photos with videos, or only audio, or only documents). The answer says "
+            "what became of the message when that is known within ten seconds. Pass explicit "
             "account_id when targeting the connected owner-bot group feed. A bot uploads "
             "at most 50 MB per file and 10 MB per photo; a larger file or a caption over 1024 characters is refused, "
             "never cut. A file is copied when queued, and that copy is what Telegram receives; later changes to the "
@@ -707,8 +710,8 @@ def register(api: Any) -> None:
             "else is added. Until a call names the bot and both conversations, it queues nothing and answers "
             "needs_arguments with them in retry_arguments; the next answers with the chosen messages' recorded "
             "description (source). Retry with exactly those. Protected messages (forward and copy alike), messages "
-            "this bot does not know and the owner's bot are refused. Queued is not sent: read "
-            "telegram_receipt(operation=\"forward\", request_id=...)."
+            "this bot does not know and the owner's bot are refused. The answer to the queueing call says what became "
+            "of the repost, as telegram_send's does."
         ),
         schema=TELEGRAM_FORWARD_SCHEMA,
     )

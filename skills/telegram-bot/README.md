@@ -1,4 +1,4 @@
-# Telegram Bot 0.17.0
+# Telegram Bot 0.18.0
 
 A public Telegram bot connector for private-chat, group and channel places,
 separate from the built-in owner-control Telegram bridge. It keeps incoming
@@ -68,6 +68,9 @@ bot also sends video, audio, voice, GIFs and albums, and shows "typing…". See
 The separate bot reads display dimensions from supported MP4 uploads, including videos in albums, without
 converting the file or needing extra arguments. See [Outgoing media](SKILL.md#outgoing-media-and-typing-0120).
 
+A send answers with what became of its message when that is known within ten seconds; on a
+compatible Ouroboros a message that fails later goes back to the work that sent it. See
+[What a send answers](SKILL.md#what-a-send-answers-0180).
 A send whose outcome is unknown, such as a lost answer or a restart during the
 call, ends `uncertain` and is never made again. A file is copied when queued and
 goes out as those bytes, streamed in pieces with the receipt showing the last
