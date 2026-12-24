@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.machinery
 import json
 import sys
 from pathlib import Path
@@ -10,6 +11,20 @@ import pytest
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 if str(SKILL_ROOT) not in sys.path:
     sys.path.insert(0, str(SKILL_ROOT))
+
+
+# slack_send waits for its message's outcome, and these tests drive the worker after the call. They load plugin.py under
+# names of their own, so every copy starts without that wait, and names the shipped one.
+_execute = importlib.machinery.SourceFileLoader.exec_module
+
+
+def _without_the_wait(loader, module):
+    _execute(loader, module)
+    if hasattr(module, "OUTCOME_WAIT_SECONDS"):
+        module.shipped_wait_seconds, module.OUTCOME_WAIT_SECONDS = module.OUTCOME_WAIT_SECONDS, 0
+
+
+importlib.machinery.SourceFileLoader.exec_module = _without_the_wait
 
 
 def pytest_configure(config):

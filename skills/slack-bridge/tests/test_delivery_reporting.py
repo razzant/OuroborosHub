@@ -268,7 +268,7 @@ def test_crash_after_host_acceptance_retries_report_without_provider_send(tmp_pa
 
 
 @pytest.mark.parametrize("error,state", [
-    (SlackApiError("invalid_arguments"), "failed"),
+    (SlackApiError("temporary_failure"), "failed"),  # a code Slack does not document: the bounded retry
     (httpx.ReadTimeout("unknown"), "uncertain"),
     (SlackApiError("http_503", status_code=503), "uncertain"),
     (SlackApiError("invalid_json", status_code=200), "uncertain"),

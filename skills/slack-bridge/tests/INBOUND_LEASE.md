@@ -30,14 +30,30 @@ programming errors are not converted to lease loss. Existing handling of ordinar
 Host/transport failures is retained, and unrelated errors raised by the failure
 or retry handlers still propagate. Outbound lease handling is unchanged.
 
+Cancellation neither releases nor retries a row. Every claim's token names the
+process that made it. Right before its workers begin, a starting companion
+returns the inbox claims of dead processes to the queue. A companion that ends
+in order marks its own with PID 0, nobody's, once its workers have stopped, so
+the next start returns them whoever has the old PID by then. The claim of a
+process that still runs stays until it expires: a crash of the app can leave the
+old companion working beside the new one. So does a claim without proof that its
+process is gone: the OS gave no answer, another process has since got the PID,
+or it was made before 1.13.3 and names nobody. A returned row changes nothing
+but its claim: event, order, attempts, times, staged files and Host reference
+stay. Outbound claims keep their own expiry.
+
 `test_inbound_lease.py` checks current/stale ownership, mutation preservation,
-handler boundaries and genuine-error propagation for the single-claim worker.
+handler boundaries and genuine-error propagation for the single-claim worker, and
+whose claims a start returns.
 `test_inbound_lease_runtime.py` uses the actual store, adapter, Slack client and
 the companion's four input, four observation and two outbound loops, with
 synthetic HTTP transports and a logical store clock. It checks the
 finite-overhead case: the input claim never reports the queue or polls, and the
 early output is durable before the observer claims the row. It also checks
-immediate output and an observer takeover after a lease expires inside a GET.
+immediate output, an observer takeover after a lease expires inside a GET, a
+companion stopped inside a submit or a poll whose successor continues that row
+without waiting for the claim to expire, and a start beside a real process that
+holds an event: one that has ended and one that still runs.
 The stale observer's checkpoint is contained while an input loop still admits a
 new conversation. Existing continuation tests cover independent author/child
 polls, replay, corrections, reporting modes and delivery identity.

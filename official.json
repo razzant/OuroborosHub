@@ -61,7 +61,7 @@
       "recommended": false
     },
     {
-      "digest": "877bb3c71416615c5f224d01651b6edff0d6b65934f0cfe32ec0242414d70a52",
+      "digest": "b1f3f01d42ec8ccc75fb7c9ee7cd519763ee088c3143dcf0d04a1e66654a6a39",
       "name": "email-presence",
       "recommended": false
     },
@@ -106,7 +106,7 @@
       "recommended": false
     },
     {
-      "digest": "8b2690b873214888ad38a6b554a47e3c9c1c25ffa1382626eb026ad186c7731b",
+      "digest": "af8a8771f35ede2a60b1c63b5e0bc50f3a6ca16bfd0816f003c6867e43e85e1c",
       "name": "slack-bridge",
       "recommended": false
     },
@@ -116,7 +116,7 @@
       "recommended": true
     },
     {
-      "digest": "cb2b829047702a20a4867796ee4bee85212ab68b61bd4702670756183111adcf",
+      "digest": "3d28da424f2a646f07e9a407777e07446c9664b7e7f37053b82348089ebaf114",
       "name": "telegram-bot",
       "recommended": false
     },

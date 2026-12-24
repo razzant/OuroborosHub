@@ -234,23 +234,17 @@ def test_expired_lease_is_reclaimed_after_worker_loss(tmp_path) -> None:
 
 def test_outbox_request_dedupe_is_immutable_and_chunks_stay_fifo(tmp_path) -> None:
     store = BridgeStore(tmp_path)
-    assert (
-        store.enqueue_outbox(
-            request_id="request-1",
-            target="C1",
-            thread_ts="thread-1",
-            chunks=("first", "second"),
-        )
-        == 2
+    assert store.enqueue_outbox(
+        request_id="request-1",
+        target="C1",
+        thread_ts="thread-1",
+        chunks=("first", "second"),
     )
-    assert (
-        store.enqueue_outbox(
-            request_id="request-1",
-            target="C2",
-            thread_ts="different",
-            chunks=("replacement", "must", "not", "appear"),
-        )
-        == 2
+    assert not store.enqueue_outbox(
+        request_id="request-1",
+        target="C2",
+        thread_ts="different",
+        chunks=("replacement", "must", "not", "appear"),
     )
 
     first = store.claim_outbox()

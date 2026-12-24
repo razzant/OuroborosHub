@@ -106,6 +106,20 @@ def _lane_reactions_by_message(db: sqlite3.Connection) -> None:
         db.execute("UPDATE outbox SET ordering_key=? WHERE id=?", (lane, row_id))
 
 
+# The report of a part's bad end, written by the UPDATE that ends it: the first of its two ``_bad_report`` texts when its
+# tool has already answered (``delivery_receipt``) and it is the first part of its message to end badly. Parts go one
+# after another, so none before it can still do so.
+_BAD_REPORT = """report_payload_json=CASE WHEN answered AND NOT EXISTS (SELECT 1 FROM outbox AS earlier
+    WHERE earlier.request_id=outbox.request_id AND earlier.chunk_index<outbox.chunk_index
+    AND earlier.state IN ('failed','uncertain')) THEN ? ELSE ? END"""
+
+
+def _bad_report(report: Mapping[str, Any] | None) -> tuple[str, str]:
+    """A bad end's report with the mark that sends it back to who sent the message, and without it."""
+    marked = report and {**report, "message": {**report["message"], "answered": True}}
+    return tuple(json.dumps(one, ensure_ascii=False) if one else "" for one in (marked, report))
+
+
 # A delivery report due for its callback, oldest first.
 _DUE_REPORT = """SELECT id,report_payload_json,report_attempts FROM outbox
    WHERE report_payload_json<>'' AND report_available_at<=?
@@ -285,6 +299,8 @@ class OutboxItem:
             message["output_ref"] = self.output_ref
         if error:
             message["error"] = error
+            if self.chunk_count > 1:  # so that one lost part never reads as the whole message
+                message["part"] = f"{self.chunk_index + 1} of {self.chunk_count}"
         return redact_report({
             "schema_version": 1, "delivery_id": self.request_id, "part_id": str(self.chunk_index),
             "state": state, "provider": "slack", "account_id": self.provider_account_id,
@@ -330,6 +346,7 @@ def _iso_z(epoch: float) -> str:
 _IS_WINDOWS = os.name == "nt"
 _WINDOWS_STILL_ACTIVE = 259
 _WINDOWS_ACCESS_DENIED = 5
+_WINDOWS_NO_SUCH_PID = 87  # ERROR_INVALID_PARAMETER, OpenProcess's answer for a PID nobody has
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
 
@@ -361,7 +378,7 @@ def _pid_is_alive(pid: Any) -> bool | None:
         kernel32 = _windows_kernel32(ctypes, wintypes)
         handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if not handle:
-            return ctypes.get_last_error() == _WINDOWS_ACCESS_DENIED
+            return {_WINDOWS_ACCESS_DENIED: True, _WINDOWS_NO_SUCH_PID: False}.get(ctypes.get_last_error())
         try:
             exit_code = wintypes.DWORD()
             if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
@@ -372,8 +389,12 @@ def _pid_is_alive(pid: Any) -> bool | None:
     try:
         os.kill(pid, 0)
         return True
-    except OSError:
+    except ProcessLookupError:
         return False
+    except PermissionError:  # it runs, under an account this one may not signal
+        return True
+    except OSError:
+        return None
 
 
 def derive_link_state(payload: Mapping[str, Any], *, companion_alive: bool | None) -> dict[str, Any]:
@@ -755,6 +776,7 @@ class BridgeStore:
                 # An upload's place and bot user when it was queued; '' on rows queued before 1.13.2.
                 ("place_binding_json", "TEXT NOT NULL DEFAULT ''"),
                 ("provider_bot_user_id", "TEXT NOT NULL DEFAULT ''"),
+                ("answered", "INTEGER NOT NULL DEFAULT 0"),  # 1.14.0 (delivery_receipt); earlier inserts leave it 0
             ):
                 if name not in outbox_columns:
                     db.execute(f"ALTER TABLE outbox ADD COLUMN {name} {declaration}")
@@ -897,7 +919,7 @@ class BridgeStore:
         single-worker behavior: new input by capture time, admitted work by due time.
         """
         now = time.time()
-        token = uuid.uuid4().hex
+        token = f"{os.getpid()}:{uuid.uuid4().hex}"  # whose claim it is, for ``return_dead_claims``
         scope, order = {
             None: ("", "CASE WHEN q.host_reference = '' THEN q.created_at ELSE q.available_at END, q.id"),
             False: ("AND q.host_reference = ''", "q.id"),
@@ -1108,6 +1130,24 @@ class BridgeStore:
             "inbox", row_id, lease_token, "lease_until=?", (time.time() + lease_seconds,)
         )
 
+    def return_dead_claims(self, *, pid_alive: Callable[[Any], bool | None] | None = None) -> int:
+        """Inbox claims whose process is dead go back to the queue; returns how many. For a companion that is about
+        to start its workers and has claimed nothing yet.
+
+        Nobody works on such a row any more, and waiting out its budget would hold the conversation for up to 35
+        minutes. The claim of a process that still runs stays: a crash of the app can leave an old companion working
+        beside this one. So does a claim without proof that its process is gone: the OS did not answer, another
+        process has since got its PID, or it was made before 1.13.3 and names none. A claim that stays expires as
+        before. A returned row changes nothing but its claim. The outbox is left alone: a write in flight may already
+        be in Slack, and ``claim_outbox`` settles it.
+        """
+        with self._connect() as db:
+            tokens = [str(row[0]) for row in db.execute("SELECT lease_token FROM inbox WHERE state='leased'")]
+            owners = {int(token.split(":")[0]) for token in tokens if ":" in token}
+            return sum(db.execute("UPDATE inbox SET state='pending', lease_token='', lease_until=0 "
+                                  "WHERE state='leased' AND lease_token LIKE ?", (f"{pid}:%",)).rowcount
+                       for pid in owners if pid == os.getpid() or (pid_alive or _pid_is_alive)(pid) is False)
+
     def complete_inbox(self, row_id: int, lease_token: str) -> None:
         self._terminal_update("inbox", row_id, lease_token, "delivered", "")
 
@@ -1153,11 +1193,11 @@ class BridgeStore:
         origin: Mapping[str, Any] | None = None,
         delivery_reporting_version: int = 0,
         output_ref: str = "",
-    ) -> int:
+    ) -> bool:
         """Queue one logical message once per ``request_id``, whatever its text.
 
-        A repeated request id returns the existing row count, so neither a retried
-        poll nor a provider failure recorded for that id ever queues it again.
+        ``False`` for a repeated request id: neither a retried poll nor a provider
+        failure recorded for that id ever queues it again.
         """
         text_format = normalize_text_format(text_format)
         request_id = str(request_id or uuid.uuid4().hex)
@@ -1171,15 +1211,9 @@ class BridgeStore:
         ordering_key = f"{target}:{str(thread_ts or '')}"
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            existing = int(
-                db.execute(
-                    "SELECT COUNT(*) AS count FROM outbox WHERE request_id=?",
-                    (request_id,),
-                ).fetchone()["count"]
-            )
-            if existing:
+            if db.execute("SELECT 1 FROM outbox WHERE request_id=? LIMIT 1", (request_id,)).fetchone():
                 db.commit()
-                return existing
+                return False
             for index, chunk in enumerate(clean_chunks):
                 db.execute(
                     """
@@ -1206,7 +1240,7 @@ class BridgeStore:
                     ),
                 )
             db.commit()
-        return len(clean_chunks)
+        return True
 
     def enqueue_mutation(self, *, request_id: str, operation: str, payload: Mapping[str, Any],
                          origin: Mapping[str, Any] | None = None,
@@ -1274,18 +1308,17 @@ class BridgeStore:
                 (now,),
             ).fetchall()
             for lost in expired:
-                report = str(lost["report_payload_json"] or "")
-                if not report and lost["kind"] == "text":
+                payload = json.loads(lost["report_payload_json"] or "null")
+                if not payload and lost["kind"] == "text":
                     # Pre-marker leased rows did not prepare a report. Rebuild
                     # it from their immutable delivery identity during migration.
                     payload = self._outbox_item(lost).delivery_report("uncertain", error="send_result_unrecorded")
-                    report = json.dumps(payload, ensure_ascii=False) if payload else ""
                 db.execute(
-                    """UPDATE outbox SET state='uncertain',lease_token='',lease_until=0,
+                    f"""UPDATE outbox SET state='uncertain',lease_token='',lease_until=0,
                            send_started=0,last_error='send_result_unrecorded',updated_at=?,
-                           result_json='{"uncertain":true}',report_payload_json=?,report_state=?
+                           result_json='{{"uncertain":true}}',{_BAD_REPORT},report_state=?
                        WHERE id=? AND state='leased' AND send_started=1 AND lease_until<=?""",
-                    (now, report, "pending" if report else "", lost["id"], now),
+                    (now, *_bad_report(payload), "pending" if payload else "", lost["id"], now),
                 )
             # Opening the store moved earlier rows; this also moves one an older process queued since.
             _lane_reactions_by_message(db)
@@ -1446,8 +1479,8 @@ class BridgeStore:
         self._outbox_write(
             row_id, lease_token,
             ("state=?", "lease_token=''", "lease_until=0", "send_started=0", "last_error=?",
-             "report_payload_json=?", "report_state=?", "result_json=?"),
-            (state, redact(error, limit=1000), json.dumps(report_payload, ensure_ascii=False) if report_payload else "",
+             _BAD_REPORT, "report_state=?", "result_json=?"),
+            (state, redact(error, limit=1000), *_bad_report(report_payload),
              "pending" if report_payload else "", json.dumps(dict(result or {}), ensure_ascii=False)),
             upload_attempt=upload_attempt,
         )
@@ -1532,19 +1565,31 @@ class BridgeStore:
                 WHERE excluded.observed_at >= directory_cache.observed_at""",
                        (cache_key, json.dumps(dict(value), ensure_ascii=False), float(value["observed_at"])))
 
-    def delivery_receipt(self, request_id: str) -> dict[str, Any]:
+    def delivery_receipt(self, request_id: str, *, owe_bad_end: bool = False) -> dict[str, Any]:
+        """The request's parts as they stand. ``owe_bad_end`` is its send tool's last look, before it answers: in the
+        same transaction the open parts are marked ``answered``, so that a bad end goes back to who sent the message, by
+        its report (``_BAD_REPORT``). Not when a part has already ended badly: the tool tells that end itself."""
         with self._connect() as db:
+            if owe_bad_end:
+                db.execute("BEGIN IMMEDIATE")
             rows = db.execute(
-                """SELECT kind,operation,chunk_index,state,attempts,target,resolved_channel,
-                          provider_message_ts,result_json,last_error,report_state,report_error,upload_attempts_json
+                """SELECT kind,operation,chunk_index,attempts,target,thread_ts,resolved_channel,
+                          provider_message_ts,result_json,last_error,report_state,report_error,upload_attempts_json,
+                          -- A yes that named no message, as a version before 1.14.0 kept it, proves none.
+                          CASE WHEN kind='text' AND state='delivered' AND provider_message_ts='' THEN 'uncertain'
+                               ELSE state END AS state
                    FROM outbox WHERE request_id=? ORDER BY chunk_index""",
                 (str(request_id),),
             ).fetchall()
+            if owe_bad_end and not any(row["state"] in ("failed", "uncertain") for row in rows):
+                db.execute("UPDATE outbox SET answered=1 WHERE request_id=? AND state IN ('pending','leased')",
+                           (str(request_id),))
         if not rows:
             return {"state": "not_found", "request_id": str(request_id)}
         parts = [{"part_id": str(row["chunk_index"]), "state": "held" if str(row["last_error"]).startswith("Held:") and row["state"] == "pending" else str(row["state"]),
                   "attempts": int(row["attempts"]),
                   "target": str(row["target"]).strip() if row["operation"] in _REACTION_OPERATIONS else str(row["target"]),
+                  "thread_ts": str(row["thread_ts"]),
                   "resolved_channel": str(row["resolved_channel"]),
                   "provider_message_ts": str(row["provider_message_ts"]),
                   "provider_result": json.loads(row["result_json"] or "{}"),
@@ -1654,12 +1699,15 @@ class BridgeStore:
     def finish_companion(self, pid: int, **values: Any) -> bool:
         """An exiting companion's last write: ``values`` (its final socket state and error) and clearing its PID, in
         one transaction and only while the stored PID is still its own (one keyed lookup). A successor that already
-        wrote its PID keeps its state; nothing is written then."""
+        wrote its PID keeps its state; nothing is written then. In either case its workers have ended, and its inbox
+        claims now name PID 0, which is nobody's: the next start returns them even when another process has got the
+        old PID, as in a restarted container."""
         values = {key: redact(value) if key in _REDACTED_RUNTIME_KEYS and isinstance(value, str) else value
                   for key, value in values.items()}
         now = time.time()
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE inbox SET lease_token='0:' WHERE state='leased' AND lease_token LIKE ?", (f"{pid}:%",))
             row = db.execute("SELECT value_json FROM runtime_state WHERE key='companion_pid'").fetchone()
             if row is None or row[0] != json.dumps(pid, ensure_ascii=False):
                 db.commit()

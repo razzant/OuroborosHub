@@ -64,9 +64,10 @@ def test_each_media_kind_is_queued_sent_once_and_reported(tmp_path, kind, name, 
     assert kind in schemas["telegram_send"]["schema"]["properties"]["kind"]["enum"]
     queued = tools["telegram_send"](chat_id=CHAT, kind=kind, file_path=_file(tmp_path, name), caption="**look**",
                                     reply_to_message_id="41", request_id=f"r-{kind}")
-    assert queued == {"ok": True, "state": "queued", "request_id": f"r-{kind}", "chat_id": CHAT, "kind": kind}
+    assert queued == {"ok": True, "state": "queued", "request_id": f"r-{kind}", "chat_id": CHAT, "kind": kind,
+                      "note": queued["note"]}
     again = tools["telegram_send"](chat_id=CHAT, kind=kind, file_path=_file(tmp_path, name), request_id=f"r-{kind}")
-    assert again["state"] == "already_queued"  # request_id deduplicates the same logical send
+    assert again["note"].startswith("Nothing new was queued")  # request_id deduplicates the same logical send
     telegram = FakeBotApi()
     runtime = _runtime(tmp_path, telegram)
     assert asyncio.run(runtime.process_one_outbox())

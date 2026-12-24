@@ -541,6 +541,8 @@ class LoopbackPresenceHostAdapter:
         self.explicit_completion = 0
         # A Host without ``presence_wake_signals: 1`` refuses an event naming a signal.
         self.wake_signals = 0
+        # 1 when a tool's message that did not arrive goes back to the work that sent it.
+        self.undelivered_return = 0
         self.connector_identity = dict(identity or {})
         # Called once whenever a discovery changes what the adapter knows (set by the runtime to record it in the
         # store), whichever caller ran the discovery: a submit, a place check or a report, not only a recheck.
@@ -553,7 +555,7 @@ class LoopbackPresenceHostAdapter:
     def _capabilities(self) -> tuple[Any, ...]:
         return (self.available, self.delivery_reporting_status, self.delivery_reporting_version,
                 self.continuation_version, self.places_version, self.presence_identity, self.reaction_context,
-                self.explicit_completion, self.wake_signals, self.delivery_reporting_cause)
+                self.explicit_completion, self.wake_signals, self.undelivered_return, self.delivery_reporting_cause)
 
     def _publish(self) -> None:
         """Record what the adapter knows when it differs from what was last recorded.
@@ -607,6 +609,8 @@ class LoopbackPresenceHostAdapter:
                                            and payload["presence_explicit_completion"] == 1)
             self.wake_signals = int(type(payload.get("presence_wake_signals")) is int
                                     and payload["presence_wake_signals"] == 1)
+            self.undelivered_return = int(type(payload.get("presence_undelivered_return")) is int
+                                          and payload["presence_undelivered_return"] == 1)
             self.available = bool(self._skill_token and (self.binding_id or self.places_version))
             self.delivery_reporting_version = 1 if payload.get("presence_delivery_version") == 1 else 0
             self.continuation_version = _continuation_version(payload)
@@ -624,6 +628,7 @@ class LoopbackPresenceHostAdapter:
             self.reaction_context = 0
             self.explicit_completion = 0
             self.wake_signals = 0
+            self.undelivered_return = 0
             self.delivery_reporting_status = "unavailable"
         return self.delivery_reporting_version
 

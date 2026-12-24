@@ -676,6 +676,9 @@ class EmailRuntime:
 
     async def run(self, stop):
         await self.discover_support()
+        taken_up = self.store.expire_dead_claims()
+        if taken_up:
+            log.info("Mail inbox: %s messages a stopped companion was passing on are taken up again", taken_up)
         async def wait(seconds):
             try:
                 await asyncio.wait_for(stop.wait(), seconds)

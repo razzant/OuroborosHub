@@ -70,6 +70,15 @@ resending; the same faults at upload slot allocation or the byte POST, where
 nothing is shared yet, retry once with a fresh slot. This establishes the
 bridge's attempt boundary, not Slack exactly-once delivery.
 
+`test_send_outcome.py` drives `slack_send` to its answer. The registered tool runs in a
+thread of its own with the test's clock, while the real worker, client and Host adapter
+act on scripted Slack and Host HTTP. It covers each end seen during the wait and at the
+last look, texts sent as several messages, what is marked, the one report that carries
+the mark through lost acknowledgements and restarts, the refusals that end a text at once
+and the failures that stay retried, what the real companion records of the Host's
+advertisement from its start to its stop, and stores before and after a rollback. For
+every other test `conftest.py` sets the tool's wait to 0.
+
 `test_upload_completion.py` owns completion response loss, 429, connection failure,
 an upload Slack no longer has and explicit refusal, including fresh slot identities,
 phase facts and Retry-After.
