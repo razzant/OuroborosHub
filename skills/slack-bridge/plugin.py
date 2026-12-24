@@ -72,6 +72,11 @@ def _validate_target(target: str) -> str:
     return clean
 
 
+def _request_id(given: Any) -> str:
+    """The caller's own ID as it is; a blank one is none: Ouroboros takes no report under it."""
+    return str(given) if str(given or "").strip() else uuid.uuid4().hex
+
+
 # slack_send answers with what became of its message when that is known this soon.
 OUTCOME_WAIT_SECONDS = 10.0
 _ENDS = ("delivered", "failed", "uncertain")
@@ -130,8 +135,8 @@ def _with_outcome(facts: dict[str, Any], store: BridgeStore, *, queued: bool, li
         "ok": state not in ("failed", "uncertain"),
         "state": {"pending": "queued", "leased": "queued"}.get(state, state),
         **({"note": " ".join(notes)} if notes else {}), **facts,
-        **({"channel": sent[0]["resolved_channel"], "confirmed_message_ts": [one["provider_message_ts"] for one in sent]}
-           if sent else {}),
+        **({"channel": sent[0]["resolved_channel"] or facts["target"],
+            "confirmed_message_ts": [one["provider_message_ts"] for one in sent]} if sent else {}),
         **({"error": part["error"]} if state in ("failed", "uncertain") else
            {"reason": part["error"]} if state == "held" else {}),
     }
@@ -149,10 +154,10 @@ def _make_slack_send(api: Any):
     ) -> dict[str, Any]:
         target = _validate_target(channel_or_user)
         text_format = normalize_text_format(text_format)
-        chunks = chunk_message(text)
-        if not "".join(chunks).strip():  # Slack has no message to show for white space
+        chunks = [chunk for chunk in chunk_message(text) if chunk.strip()]  # white space alone shows nobody anything
+        if not chunks:
             return {"ok": False, "error": "text is required"}
-        receipt = str(request_id or uuid.uuid4().hex)
+        receipt = _request_id(request_id)
         origin = {"kind": "tool"}
         task_id = str(getattr(ctx, "task_id", "") or "")
         if task_id:
@@ -267,7 +272,7 @@ def _tool_origin(ctx: Any) -> dict[str, str]:
 
 def _enqueue_mutation(api: Any, operation: str, payload: dict[str, Any], request_id: str = "", ctx: Any = None,
                       **row: Any) -> dict[str, Any]:
-    request_id = str(request_id or uuid.uuid4().hex)
+    request_id = _request_id(request_id)
     store = BridgeStore(_state_dir(api))
     inserted = store.enqueue_mutation(
         request_id=request_id, operation=operation, payload=payload,
@@ -340,7 +345,7 @@ def _make_file_upload(api: Any):
             return {"ok": False, "error": "Slack has not signed in yet, so this file has no workspace to go to. "
                                           "Nothing was queued."}
         place = _upload_place(api, store, ctx, account, channel, thread)
-        receipt = str(request_id or uuid.uuid4().hex)
+        receipt = _request_id(request_id)
         staged_root = _state_dir(api) / "outbound" / "files"
         staged_root.mkdir(parents=True, exist_ok=True)
         # Request IDs are opaque outbox keys, never filesystem components.

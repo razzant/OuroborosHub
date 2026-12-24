@@ -63,7 +63,7 @@ class Scene:
         self.worker = OutboundWorker(self.store, slack, self.host, workspace_id="T1", bot_user_id="U_BOT")
         self.plugin, api = _load_plugin(), _Api(self.root)
         self.plugin.register(api)
-        self.tool = api.tools["slack_send"][0]
+        self.tools = {name: handler for name, (handler, _metadata) in api.tools.items()}
         asyncio.run(_discover_reporting(self.host, self.store))
 
     def answer_as_slack(self, request):
@@ -116,7 +116,7 @@ class Scene:
         self.monkeypatch.setattr(self.plugin, "OUTCOME_WAIT_SECONDS", self.plugin.shipped_wait_seconds)
 
         async def run():
-            answer = asyncio.create_task(asyncio.to_thread(self.tool, ctx, **call))
+            answer = asyncio.create_task(asyncio.to_thread(self.tools["slack_send"], ctx, **call))
             while meanwhile and "parts" not in self.store.delivery_receipt("r"):
                 await asyncio.sleep(0.01)
             for act in meanwhile:
@@ -299,6 +299,8 @@ def test_a_reused_request_id_queues_nothing_and_shows_the_saved_message(scene, s
     else:
         scene.slack_says = [slack_said]
         scene.send(scene.step, thread_ts="1700.0")
+    # Rows of the first versions kept no chat of their own: the answer names the one they were sent to.
+    scene.sql("UPDATE outbox SET resolved_channel=''")
     assert scene.send(thread_ts="1700.0", text=THREE) == {**named(thread_ts="1700.0"), **facts}
     assert scene.pauses == [] and scene.marked() == [0]  # one message, and no promise about another call's
 
@@ -319,6 +321,24 @@ def test_a_request_id_of_another_request_is_a_conflict_that_shows_nothing_of_it(
 @pytest.mark.parametrize("text", ["", " \n\t "])
 def test_a_text_with_nothing_to_show_is_refused_before_it_is_queued(scene, text):
     assert scene.send(text=text) == {"ok": False, "error": "text is required"} and scene.marked() == []
+
+
+def test_a_blank_last_piece_of_a_long_text_is_not_a_message_of_its_own(scene):
+    assert scene.send(scene.step, text="a" * 3900 + "\n \n") == {
+        "ok": True, "state": "delivered", **named(), "channel": "C1", "confirmed_message_ts": ["1700.1"]}
+    assert [body["markdown_text"] for _method, body in scene.calls] == ["a" * 3900]
+
+
+def test_a_blank_request_id_is_none_so_the_promise_can_be_kept(scene):
+    """Ouroboros takes no report under a blank ID: the promised return would never come."""
+    answers = [scene.send(request_id=" \n"), scene.send(request_id=" \n")]
+    assert [answer["note"] for answer in answers] == [scene.plugin.COMES_BACK] * 2  # two messages, not one repeated
+    scene.slack_says = ["is_archived"] * 2
+    assert scene.work() == [("0", "failed", True)] * 2
+    assert [report["delivery_id"] for report in scene.reports] == [answer["request_id"] for answer in answers]
+    assert all(report["delivery_id"].strip() for report in scene.reports)
+    reaction = json.loads(scene.tools["slack_reaction_add"](WORK, channel="C1", ts="1.0", name="eyes", request_id=" "))
+    assert reaction["request_id"].strip()  # its report has the same rule
 
 
 def test_a_yes_that_names_no_message_proves_none(scene):
