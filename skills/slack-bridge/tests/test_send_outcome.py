@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -513,6 +514,17 @@ def test_the_running_companion_says_what_this_ouroboros_advertises_and_nothing_a
 def test_an_older_companion_that_ends_late_leaves_what_the_newer_one_said(scene):
     scene.store.set_runtime(companion_pid=2)
     assert scene.store.finish_companion(1, presence_undelivered_return=0) is False
+    assert _advertised(scene.store) == 1
+
+
+def test_an_older_companion_that_hears_late_writes_nothing_over_the_newer_one(tmp_path, monkeypatch):
+    scene = Scene(tmp_path, monkeypatch, httpx.ConnectError("Ouroboros is starting"))
+    scene.store.set_runtime(companion_pid=os.getpid() + 1, presence_undelivered_return=0)  # the newer one has started
+    scene.identity = RETURNS
+    asyncio.run(scene.host.discover_delivery_support())
+    assert scene.host.undelivered_return == 1 and _advertised(scene.store) == 0
+    scene.store.set_runtime(companion_pid=os.getpid())
+    scene.start()
     assert _advertised(scene.store) == 1
 
 

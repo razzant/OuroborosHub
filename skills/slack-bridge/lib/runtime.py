@@ -7,6 +7,7 @@ import functools
 import hashlib
 import json
 import logging
+import os
 import pathlib
 import re
 
@@ -122,6 +123,8 @@ def _record_capabilities(host: Any, store: BridgeStore, mode: int | None = None)
     "events are not passed to Ouroboros" without an extra request or a write per status read. Availability never
     turns back off within one companion, so only "active" is written here; the start value is written by run().
     """
+    if store.runtime_value("companion_pid") not in (None, os.getpid()):
+        return  # A newer companion is current: what this one still hears is not written over its words.
     mode = getattr(host, "delivery_reporting_version", 0) if mode is None else mode
     adapter = {"host_adapter_state": "active"} if getattr(host, "available", None) is True else {}
     store.set_runtime(
