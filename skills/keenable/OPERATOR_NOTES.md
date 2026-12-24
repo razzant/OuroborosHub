@@ -53,10 +53,16 @@ negotiation; this repair does not guess that every invalid request is a lost
 session.
 
 One 80-second operation budget covers initialization, notification, call and
-any permitted recovery. HTTP legs are capped at 45 seconds and remaining budget;
-the notification has a 10-second cap. Tools register 90 seconds for dispatch.
-These are separate from the host's module-source loading timeout; a widget fetch
-must not introduce a shorter bound that abandons the still-running operation.
+any permitted recovery. It starts with the first request. Each request gets a
+socket timeout of 45 seconds (10 for the notification) or the budget left,
+whichever is smaller, and no request starts with 2 seconds or less left. These
+are socket timeouts: they limit the connection attempt and each wait for bytes.
+Name resolution is outside them, and a reply that keeps arriving slowly can
+outlast them; its size is limited to 2,000,000 bytes. The tools and the search
+source register a separate 90-second dispatch timeout with the host. It is
+not a client-side deadline for the HTTP read. These are separate from the host's
+module-source loading timeout; a widget fetch must not introduce a shorter bound
+that abandons the still-running operation.
 
 References: [MCP transports](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports)
 and [lifecycle](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle).
@@ -92,27 +98,47 @@ the ordinary search envelope; the public tools, their envelopes, the routes and
 the widget stay available as before.
 
 - **Key.** `KEENABLE_API_KEY` comes from one `get_settings_state` read. The public
-  tier is used only when that read lists the key as missing, absent or empty. An
-  unreadable document (`settings_unknown`), a skill without access
-  (`access_closed`) and a saved key without a grant (`missing_grants`) end the
-  search before any request; a rejected key is `auth_rejected`. None of these
-  becomes a keyless request.
+  tier is used only when that read lists the key as missing. An unreadable
+  document or a listed value that is not text (`settings_unknown`), a skill
+  without access (`access_closed`) and a saved key without a grant
+  (`missing_grants`) end the search before any request. A key that no HTTP header
+  can carry is `auth_rejected`, also before any request. None of these becomes a
+  keyless request.
 - **Stop.** `get_stop_state` is asked before every HTTP leg, last: the request and
   its opener are ready by then. Any answer but `continue` ends the search as
-  `stopped`.
-- **Address.** Redirects are not followed; a 3xx is `redirect_refused`. The tools
-  and the widget keep the ordinary opener, which follows 301, 302 and 303.
+  `stopped`, and so does a check that raises or answers in another form. Nothing
+  is sent in either case, so a failed check before `tools/call` is `stopped`,
+  never an unknown outcome. Stop is not read while a request is under way.
+- **Address.** `direct_transport` follows no redirect. The tools and the widget
+  keep the ordinary opener, which follows 301, 302 and 303.
+- **Answers the status settles.** On every leg, a 3xx is `redirect_refused`, a
+  429 `rate_limited`, and a 401 or 403 `auth_rejected` when the request carried
+  the key, `not_configured` when it carried none. The body of such an answer is
+  not read, and no later leg is sent. This includes `notifications/initialized`,
+  whose other failures stay advisory as in the tools; its 202 is unchanged.
 - **Lost connection.** Once `tools/call` may have left, a timeout or a broken
-  connection is `provider_outcome_unknown`. A failure in an earlier leg, or one
-  that precedes sending, is `provider_unreachable`. Neither is sent again.
+  connection is `provider_outcome_unknown`. So is a 2xx reply shorter than its
+  `Content-Length`, which is checked before the body is parsed: Python returns
+  such a body without an error. A failure in an earlier leg, or one that precedes
+  sending, is `provider_unreachable`. Neither is sent again.
 - **Lost session.** The query is sent once, so a session the server no longer knows
   ends the search as `provider_outcome_unknown`. The next search opens a new
   session, or uses the one another call has opened meanwhile.
-- **Reply.** A reply without one complete HTTP(S) link is `unparsed`, including
-  the vendor's text for an empty search. A 429 is `rate_limited`; other refusals
-  and malformed MCP replies are `provider_response_failed`.
+- **Reply.** A result counts only in a reply that names JSON-RPC 2.0 and the
+  request's id. A successful reply with a single text block saying
+  `No results found` (with or without a full stop) and no structured content
+  is `empty`. Other notices and records without a complete HTTP(S) link are
+  `unparsed`. Another
+  reply, a tool error and any other HTTP status are `provider_response_failed`.
+  A reply cut off without a declared length cannot be told from a malformed one
+  and is `provider_response_failed` as well.
 
-The 80-second operation budget applies unchanged, so the caller needs a longer one.
+The separate `search_web_pages` tool keeps these notices as `raw` with its
+unchanged `no_records` parser status.
+
+A search sends at most three requests, or one with a cached negotiation, within
+the bounds described under Transport and session state. The settings read comes
+before the budget starts, and each Stop check adds its own time to a request.
 
 ## Widget architecture
 
@@ -154,7 +180,9 @@ stateful sessions, cache/reset, malformed responses, errors, the shared budget a
 the search source. It also invokes the existing `verify_envelope_bounds.py`,
 so its 45 checks are no longer just a manual script. Test fakes return valid
 InitializeResults; production validation is never weakened to accommodate an
-incomplete fake.
+incomplete fake. The search-source cases run the shipped `direct_transport` and
+replace only the HTTPS exchange, so the opener, the redirect handler and the
+handling of a reply's status, length and body are the shipped ones.
 
 Widget tests cover route/state ownership and the module contract. Visual checks
 must run the actual host frame/bridge with the candidate, in light/dark and narrow

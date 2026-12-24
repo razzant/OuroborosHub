@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import socket
@@ -12,12 +13,21 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 
 
+_VERSION = "0.2.0"  # the manifest's version, sent as the client's own
 _SETTINGS = ("GIGASEARCH_API_URL", "GIGASEARCH_API_KEY")
 _DEFAULT_LIMIT = 5
 _MAX_LIMIT = 20
 _TIMEOUT_SEC = 30
+_LIST_FIELDS = ("results", "items", "documents", "data")
 _MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 _SOURCE_RESPONSE_CHARS = 13_500
+_SERVICE_ERROR = "GigaSearch reported a service error"
+# What web_search reads from a record, each under the service's possible names.
+_ROW_FIELDS = {
+    "title": ("title", "name", "source_title"),
+    "url": ("url", "link", "href", "source_url"),
+    "snippet": ("snippet", "text", "content", "description", "passage"),
+}
 # A summary fits on its own even at six JSON characters per code point (control escapes).
 _SOURCE_TEXT_CHARS = {"title": 500, "snippet": 1200, "summary": 2000}
 # urllib reports these only before the request leaves: no address, no connection, an untrusted certificate.
@@ -70,7 +80,7 @@ def _result_list(payload: Any) -> list[Any] | None:
     if not isinstance(payload, dict):
         return None
     empty = None
-    for key in ("results", "items", "documents", "data"):
+    for key in _LIST_FIELDS:
         value = payload.get(key)
         if isinstance(value, list):
             nested = value
@@ -107,25 +117,22 @@ def _normalise_result(item: Any) -> dict[str, str] | None:
     return result
 
 
-def _read_reply(payload: Any) -> tuple[list[dict[str, str]], list[dict[str, str]] | None, str, str]:
-    """One reading of a reply for the tool and for web_search: hits, explicit references (None when the service gave
-    none), the model's summary, and the first thing that could not be read. Raises when nothing is readable."""
+def _normalise_response(query: str, payload: Any) -> dict[str, Any]:
+    """The gigasearch_search answer. web_search reads the same shapes more strictly in ``_read_source``."""
     if not isinstance(payload, (dict, list)):
-        raise _Failed("GigaSearch returned an unsupported JSON payload", status="unparsed")
+        return _error("GigaSearch returned an unsupported JSON payload")
 
     if isinstance(payload, dict):
         service_error = _pick(payload, "error", "errors")
         failed = str(payload.get("status") or "").lower() in {"error", "failed"}
         if service_error or failed:
             message = service_error or _pick(payload, "message", "detail")
-            raise _Failed(f"GigaSearch service error: {message or 'unspecified error'}",
-                          source_message="GigaSearch reported a service error")
+            return _error(f"GigaSearch service error: {message or 'unspecified error'}")
 
-    problem = ""
     raw_results = _result_list(payload)
     results = [result for item in raw_results or [] if (result := _normalise_result(item))]
     if raw_results is not None and len(results) != len(raw_results):
-        problem = "GigaSearch returned an invalid result record; expected an object with a URL"
+        return _error("GigaSearch returned an invalid result record; expected an object with a URL")
     answer = ""
     if isinstance(payload, dict):
         answer = str(_pick(payload, "answer", "summary")).strip()
@@ -141,34 +148,21 @@ def _read_reply(payload: Any) -> tuple[list[dict[str, str]], list[dict[str, str]
             if isinstance(references, dict):
                 references = _result_list(references)
             if not isinstance(references, list):
-                problem = problem or f"GigaSearch returned invalid {key}; expected a list"
-                continue
+                return _error(f"GigaSearch returned invalid {key}; expected a list")
             if sources is None:
                 sources = []
             for reference in references:
                 item = _normalise_result(reference)
                 if item is None:
-                    problem = problem or f"GigaSearch returned an invalid {key} record; expected an object with a URL"
-                else:
-                    sources.append(item)
+                    return _error(f"GigaSearch returned an invalid {key} record; expected an object with a URL")
+                sources.append(item)
         source_payload = source_payload.get("data")
 
     if raw_results is None:
         if sources is not None:
             results = sources
         elif not answer:
-            raise _Failed(problem or "GigaSearch returned an unsupported response structure", status="unparsed")
-    return results, sources, answer, problem
-
-
-def _normalise_response(query: str, payload: Any) -> dict[str, Any]:
-    """The gigasearch_search answer: anything unreadable makes the whole reply an error."""
-    try:
-        results, sources, answer, problem = _read_reply(payload)
-    except _Failed as exc:
-        return _error(str(exc))
-    if problem:
-        return _error(problem)
+            return _error("GigaSearch returned an unsupported response structure")
     if not results and not answer and not sources:
         return {"ok": True, "status": "empty", "query": query, "results": [], "count": 0}
 
@@ -193,11 +187,100 @@ def _normalise_response(query: str, payload: Any) -> dict[str, Any]:
     return response
 
 
+def _reports_failure(part: dict[str, Any]) -> bool:
+    status = part.get("status")
+    return (isinstance(status, str) and status.strip().lower() in {"error", "failed"}
+            or any(isinstance(value, (str, bool, list, dict)) and value
+                   for value in (part.get("error"), part.get("errors"))))
+
+
+def _gather(payload: Any, bad: list[str]) -> tuple[list[Any] | None, list[dict[str, Any]]]:
+    """The first filled list of a reply (an empty one if every list is empty, None without any) and every object on
+    the way, the outermost first. Record malformed containers and disagreeing populated lists in ``bad``."""
+    rows, parts = None, []
+    waiting = [("data", payload)]
+    while waiting:
+        name, value = waiting.pop()
+        if isinstance(value, dict):
+            parts.append(value)
+            inner = [(key, value[key]) for key in _LIST_FIELDS if value.get(key) is not None]
+            if not inner and name != "data":  # "data" may hold only a summary or service details
+                bad.append(name)
+            waiting.extend(reversed(inner))
+        elif isinstance(value, list):
+            if rows and value and rows != value:
+                bad.append(name)
+            rows = rows or value
+        else:
+            bad.append(name)
+    return rows, parts
+
+
+def _text(item: dict[str, Any], names: tuple[str, ...], bad: list[str]) -> str:
+    """The first of these fields with words in it. A value that is not text goes to ``bad``, never into the answer."""
+    text = ""
+    for name in names:
+        value = item.get(name)
+        if isinstance(value, str):
+            text = text or value.strip()
+        elif value is not None:
+            bad.append(name)
+    return text
+
+
+def _source_rows(name: str, items: list[Any], bad: list[str]) -> list[dict[str, str]]:
+    rows = []
+    for item in items:
+        row = {key: _text(item, names, bad) for key, names in _ROW_FIELDS.items()} if isinstance(item, dict) else {}
+        if row.get("url"):
+            rows.append(row)
+        else:
+            bad.append(name)
+    return rows
+
+
+def _read_source(payload: Any) -> tuple[list[dict[str, str]], list[dict[str, str]] | None, str, list[str], bool]:
+    """A reply as web_search uses it: hits, explicit references (None when the service gave none), the model's summary,
+    the fields that could not be read, and whether an inner object reports a failure."""
+    bad: list[str] = []
+    found, parts = _gather(payload, bad)
+    if isinstance(payload, dict) and _reports_failure(payload):
+        raise _Failed(_SERVICE_ERROR)
+    results = _source_rows("results", found or [], bad)
+    sources, summary, failed = None, "", False
+    for part in parts:
+        status = part.get("status")
+        if status is not None and not isinstance(status, str):
+            bad.append("status")
+        for name in ("error", "errors"):
+            value = part.get(name)
+            if value is not None and not isinstance(value, (str, bool, list, dict)):
+                bad.append(name)
+        for name in ("sources", "citations"):
+            if part.get(name) is None:
+                continue
+            references, inner = _gather(part[name], bad)
+            if references is None or any(map(_reports_failure, inner)):
+                bad.append(name)
+            if references is not None:
+                sources = (sources or []) + _source_rows(name, references, bad)
+        if _reports_failure(part):
+            failed = True  # its words describe the failure; they are no summary
+        else:
+            candidate = _text(part, ("answer", "summary"), bad)
+            summary = summary or candidate
+    if found is None:
+        if sources is None and not summary and not bad and not failed:
+            raise _Failed("GigaSearch returned an unsupported response structure", status="unparsed")
+        results = sources or []
+    return results, sources, summary, bad, failed
+
+
 def _source_answer(
-    results: list[dict[str, str]], sources: list[dict[str, str]] | None, summary: str, problem: str,
+    results: list[dict[str, str]], sources: list[dict[str, str]] | None, summary: str, bad: list[str], failed: bool,
 ) -> dict[str, Any]:
     """The web_search answer: what can be used, marked ``partial`` when anything was left out."""
-    partial = bool(problem)
+    partial = bool(bad) or failed
     answer: dict[str, Any] = {"status": "partial", "results": []}
     if sources is not None:
         answer["sources"] = []
@@ -224,8 +307,11 @@ def _source_answer(
                 partial = True
         partial |= len(items) > _MAX_LIMIT
     if not answer["results"] and not answer.get("sources") and not summary:
+        if failed:
+            raise _Failed(_SERVICE_ERROR)
         if partial:
-            raise _Failed(problem or "GigaSearch returned no complete HTTP(S) link that fit", status="unparsed")
+            raise _Failed(f"GigaSearch returned an unreadable {bad[0]} field" if bad else
+                          "GigaSearch returned no complete HTTP(S) link that fit", status="unparsed")
         return {"status": "empty", "results": []}
     answer["status"] = "partial" if partial else "ok"
     return answer
@@ -257,7 +343,7 @@ def _request(query: str, limit: int, api_url: str, api_key: str) -> urllib.reque
             "Accept": "application/json",
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
-            "User-Agent": "Ouroboros-GigaSearch/0.1",
+            "User-Agent": f"Ouroboros-GigaSearch/{_VERSION}",
         },
         method="POST",
     )
@@ -276,6 +362,11 @@ def _send(request: urllib.request.Request, open_url: Callable[..., Any]) -> Any:
     try:
         with open_url(request, timeout=_TIMEOUT_SEC) as response:
             raw = response.read(_MAX_RESPONSE_BYTES + 1)
+            # A bounded read ends quietly when the connection does. ``length`` is what the declared size still lacks;
+            # it is None for a reply without one, and a chunked reply reports its own interruption.
+            missing = getattr(response, "length", None)
+            if missing and len(raw) <= _MAX_RESPONSE_BYTES:
+                raise http.client.IncompleteRead(raw, missing)
     except urllib.error.HTTPError as exc:
         raise _Failed(f"GigaSearch HTTP {exc.code}: {exc.reason}", _http_reason(exc.code),
                       source_message=f"GigaSearch returned HTTP {exc.code}") from None
@@ -293,7 +384,7 @@ def _send(request: urllib.request.Request, open_url: Callable[..., Any]) -> Any:
         raise _Failed("GigaSearch response exceeds 4 MiB", status="unparsed")
     try:
         return json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         raise _Failed("GigaSearch returned invalid JSON", status="unparsed") from None
 
 
@@ -352,10 +443,17 @@ def web_search(api: Any, query: str) -> dict[str, Any]:
     try:
         request = _request(_checked_query(query), _DEFAULT_LIMIT, *_address_and_key(api))
         open_direct = urllib.request.build_opener(_NoRedirect).open
-        stop = api.get_stop_state()  # asked last, with the request and its opener ready
-        if stop["status"] != "continue":
-            raise _Failed(f"The search was not sent: {stop['note'] or stop['reason']}", "stopped")
-        return _source_answer(*_read_reply(_send(request, open_direct)))
+        try:
+            stop = api.get_stop_state()  # asked last, with the request and its opener ready
+            status = stop["status"]
+            if not isinstance(status, str) or not status.strip():
+                raise ValueError("Stop status is unreadable")
+            why = "" if status == "continue" else str(stop.get("note") or stop.get("reason") or status)
+        except Exception:
+            raise _Failed("The search was not sent: Ouroboros could not check Stop", "stopped") from None
+        if status != "continue":
+            raise _Failed(f"The search was not sent: {why}", "stopped")
+        return _source_answer(*_read_source(_send(request, open_direct)))
     except _Failed as exc:
         return {"status": exc.status, "results": [], "error": exc.source_message + _ADVICE.get(exc.reason_code, ""),
                 "reason_code": exc.reason_code}

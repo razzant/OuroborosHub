@@ -18,7 +18,7 @@ from typing import Any, Dict, Optional
 from urllib.parse import urlsplit
 
 from .keenable_client import (
-    CONTENT_CHAR_LIMIT, DEFAULT_FETCH_MAX_CHARS, DEFAULT_SNIPPET_MAX_LENGTH, NOT_SENT, Transport,
+    CONTENT_CHAR_LIMIT, DEFAULT_FETCH_MAX_CHARS, DEFAULT_SNIPPET_MAX_LENGTH, NOT_SENT, DirectRefusal, Transport,
     direct_transport, fetch as client_fetch, reset_session_cache, search as client_search,
 )
 
@@ -29,7 +29,8 @@ _SEARCH_DESCRIPTION = (
     "Find candidate sources for a focused fact check, documentation lookup, or a step "
     "in your own research. Returns ranked links and snippets for you to inspect and "
     "synthesize. Useful for explicit source selection, site/publication/index-date "
-    "filters, an alternate retrieval route, or keyless web access. Describe the desired "
+    "filters, an alternate retrieval route, or keyless web access. It cannot corroborate "
+    "a web_search that Keenable itself answered: that is the same provider. Describe the desired "
     "page, including language and version when relevant; inspect original pages before "
     "relying on snippets. A broad multi-part report calls for an agentic or deep-research "
     "workflow, which may use Keenable sources. Browser tools suit JavaScript, interaction "
@@ -159,18 +160,17 @@ def _tool_fetch(ctx: Any = None, **kwargs: Any) -> str:
 
 _SOURCE_QUERY_LIMIT = 2000
 #: The client's failures in the words search sources share; any other is ``provider_response_failed``. The timeouts
-#: and broken connections that get here left no query unanswered: ``_guarded`` reports those that did.
+#: and broken connections that get here left no query unanswered: ``_guarded`` reports those that did, and it ends
+#: a search on a redirect, 401, 403 or 429 before the client sees that answer.
 _SOURCE_REASONS = {
     "keenable_timeout": "provider_unreachable",
     "keenable_transport_error": "provider_unreachable",
-    "keenable_auth_invalid_key": "auth_rejected",
-    "keenable_rate_limited": "rate_limited",
+    "keenable_auth_invalid_key": "auth_rejected",  # here only a key no HTTP header can carry; nothing was sent
     "keenable_session_lost": "provider_outcome_unknown",
 }
 _SOURCE_ERRORS = {
     "provider_unreachable": "Keenable could not complete the connection for this query",
-    "auth_rejected": "Keenable authentication failed. Check KEENABLE_API_KEY in Settings",
-    "rate_limited": "Keenable reported a rate limit",
+    "auth_rejected": "The saved KEENABLE_API_KEY cannot be sent as a key. Correct or delete it in Settings",
     "provider_outcome_unknown": "Keenable reported an expired session instead of an answer. The query may have reached "
                                 "it; it was not sent again",
 }
@@ -200,34 +200,54 @@ def _source_key(api: Any) -> str:
     if name not in state["values"]:
         raise _Refused(f"{name} is saved in Settings but not granted to Keenable. Use Grant access on its card in "
                        "Skills, or delete the key to search without one", "missing_grants")
-    return str(state["values"][name]).strip()
+    key = state["values"][name]
+    if not isinstance(key, str) or not key.strip():  # never the text "None" as a key, and never a keyless search
+        raise _Refused(f"Ouroboros returned {name} in a form that is not a key, so no search was sent",
+                       "settings_unknown")
+    return key.strip()
+
+
+def _status_refusal(status: int, keyed: bool) -> _Refused:
+    """What a redirect, 401, 403 or 429 means for one search; ``keyed`` says whether the request carried the key."""
+    if 300 <= status < 400:
+        return _Refused(f"Keenable answered HTTP {status} with a redirect, which is not followed", "redirect_refused")
+    if status == 429:
+        return _Refused("Keenable reported a rate limit (HTTP 429)", "rate_limited")
+    if keyed:
+        return _Refused(f"Keenable rejected the saved KEENABLE_API_KEY (HTTP {status}). Correct or delete it in "
+                        "Settings", "auth_rejected")
+    return _Refused(f"Keenable refused a search without a key (HTTP {status}). Save KEENABLE_API_KEY in Settings to "
+                    "search with one", "not_configured")
 
 
 def _guarded(api: Any) -> Transport:
     """``direct_transport`` that asks Stop last before every request and reports a query left without an answer."""
 
     def ask_stop() -> None:
-        stop = api.get_stop_state()
-        if stop["status"] != "continue":
-            raise _Refused(f"The next request to Keenable was not sent: {stop['note'] or stop['reason']}", "stopped")
+        try:
+            stop = api.get_stop_state()
+            status = stop["status"]
+            if not isinstance(status, str) or not status.strip():
+                raise ValueError("Stop status is unreadable")
+            why = "" if status == "continue" else str(stop.get("note") or stop.get("reason") or status)
+        except Exception:  # an unanswered Stop check permits nothing, and it is not the provider's failure
+            raise _Refused("The next request to Keenable was not sent: Ouroboros could not check Stop",
+                           "stopped") from None
+        if status != "continue":
+            raise _Refused(f"The next request to Keenable was not sent: {why}", "stopped")
 
     def send(url: str, body: bytes, headers: Dict[str, str], timeout: float) -> Any:
         try:
-            reply = direct_transport(url, body, headers, timeout, ask_stop)
+            return direct_transport(url, body, headers, timeout, ask_stop)
+        except DirectRefusal as refusal:
+            # On every leg: the client would let the advisory notification pass an address, key or quota refusal.
+            raise _status_refusal(refusal.status, "X-API-Key" in headers) from None
         except (OSError, http.client.HTTPException) as exc:
             reason = getattr(exc, "reason", None) or exc
             if json.loads(body)["method"] != "tools/call" or isinstance(reason, NOT_SENT):
                 raise  # the query did not leave; the client words this failure itself
             raise _Refused("Keenable did not return a complete reply. The query may have reached it; it was not sent "
                            "again", "provider_outcome_unknown") from None
-        status = reply[0]
-        # An advisory MCP leg can ignore protocol failures. It must not ignore an address or authentication refusal.
-        if 300 <= status < 400:
-            raise _Refused(f"Keenable answered HTTP {status} with a redirect; the query was not sent elsewhere",
-                           "redirect_refused")
-        if status in {401, 403}:
-            raise _Refused(f"{_SOURCE_ERRORS['auth_rejected']} (HTTP {status})", "auth_rejected")
-        return reply
 
     return send
 
@@ -253,15 +273,17 @@ def web_search(api: Any, query: str) -> Dict[str, Any]:
     session.
 
     Returns ``status`` and ``results`` (``title``, ``url``, ``snippet``). ``ok`` and ``partial`` (part of the reply
-    was unusable or did not fit) carry links; ``unparsed`` (it replied, no link was readable) and ``error`` add
-    ``error`` and ``reason_code``. Never ``empty``: the reply has no reliable sign of an empty search.
+    was unusable or did not fit) carry links. ``empty`` is Keenable's explicit no-match reply.
+    ``unparsed`` (no readable link or unrecognized notice) and ``error`` add
+    ``error`` and ``reason_code``.
     """
     try:
         if not isinstance(query, str) or not query.strip():
             raise _Refused("query is empty", "query_limit")
         if len(query) > _SOURCE_QUERY_LIMIT:
             raise _Refused(f"query is too long (max {_SOURCE_QUERY_LIMIT} characters)", "query_limit")
-        found = client_search({"query": query}, _source_key(api), _guarded(api), preserve_query=True, resend=False)
+        found = client_search({"query": query}, _source_key(api), _guarded(api), preserve_query=True, resend=False,
+                              match_reply=True)
         if not found["ok"]:
             status = found["http_status"] or 0
             reason = _SOURCE_REASONS.get(found["error"], "provider_response_failed")
@@ -270,6 +292,8 @@ def web_search(api: Any, query: str) -> Dict[str, Any]:
         rows = found["results"]
         links = [row for row in rows if _is_link(row["url"]) and not row.get("url_truncated")]
         if not links:
+            if found.get("explicit_empty"):
+                return {"status": "empty", "results": []}
             raise _Refused("Keenable returned no complete HTTP(S) link", status="unparsed")
         complete = (found["parse_status"] == "records" and not found["results_omitted"] and len(links) == len(rows)
                     and not any(row.get("title_truncated") or row.get("snippet_truncated") for row in links))

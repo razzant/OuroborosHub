@@ -3,7 +3,7 @@
     "search"
   ],
   "description": "Веб-поиск через GigaSearch: заголовки, ссылки и фрагменты. На совместимых версиях Ouroboros его можно явно выбрать источником штатного веб-поиска.",
-  "digest": "6d68d455af89cd506bd7a6218d21e32f1cac6c486c87b6baaab0c0425bb6a0e8",
+  "digest": "3af35780da924d6bbb65ae41569c89ef57d26a77aa20e9c365dcf6242da276f1",
   "name": "gigasearch",
   "owner": "komsikov",
   "schema_version": 2,

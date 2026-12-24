@@ -14,6 +14,11 @@ import urllib.error
 import urllib.response
 from unittest.mock import patch
 
+try:
+    import yaml
+except ImportError:  # the Hub's checks install it; the other tests need only the standard library
+    yaml = None
+
 
 MODULE_PATH = Path(__file__).with_name("plugin.py")
 SPEC = importlib.util.spec_from_file_location("gigasearch_plugin", MODULE_PATH)
@@ -60,6 +65,8 @@ class _Host:
 
     def get_stop_state(self):
         self.events.append("stop")
+        if isinstance(self.stop, Exception):
+            raise self.stop
         return self.stop
 
     def search(self, reply, query="погода в Казани завтра"):
@@ -70,7 +77,7 @@ class _Host:
             self.requests.append(request)
             if isinstance(reply, Exception):
                 raise reply
-            return reply if isinstance(reply, _Response) else _Response(reply)
+            return reply if isinstance(reply, (_Response, http.client.HTTPResponse)) else _Response(reply)
 
         def prepared(make):
             def record(*args, **kwargs):
@@ -245,6 +252,14 @@ class GigaSearchTests(unittest.TestCase):
                 self.assertEqual(plugin._search("query", 5, ADDRESS, "synthetic-key"),
                                  {"ok": False, "status": "error", "error": message})
 
+    def test_tool_reports_a_reply_shorter_than_declared(self):
+        reply = _Response({"results": [HIT]})
+        reply.length = 5  # what http.client leaves of the declared size after the last read
+        with patch.object(plugin.urllib.request, "urlopen", return_value=reply):
+            result = plugin._search("query", 5, ADDRESS, "synthetic-key")
+        self.assertEqual((result["ok"], result["status"]), (False, "error"))
+        self.assertIn("5 more expected", result["error"])
+
     def test_registers_existing_tool_and_internal_provider_without_claiming_priority(self):
         class API:
             def __init__(self):
@@ -315,12 +330,27 @@ class GigaSearchTests(unittest.TestCase):
                 plugin.register(host)
                 self.assertEqual(set(host.tools), standalone | {"web_search_provider"} if offered else standalone)
 
+    @unittest.skipIf(yaml is None, "PyYAML reads the manifest")
     def test_manifest_declares_the_source_outside_contributes(self):
-        manifest = MODULE_PATH.with_name("SKILL.md").read_text(encoding="utf-8").split("---", 2)[1]
-        self.assertIn("\nweb_search_provider:\n  title: GigaSearch\n  version: 1\n  tool: web_search_provider\n"
-                      "  endpoint:\n    setting: GIGASEARCH_API_URL\n  required_settings: [GIGASEARCH_API_KEY]\n",
-                      manifest)
-        self.assertNotIn("\ncontributes:", manifest)
+        manifest = yaml.safe_load(MODULE_PATH.with_name("SKILL.md").read_text(encoding="utf-8").split("---", 2)[1])
+        self.assertEqual(manifest["web_search_provider"], {
+            "title": "GigaSearch", "version": 1, "tool": "web_search_provider",
+            "endpoint": {"setting": URL}, "required_settings": [KEY],
+        })
+        self.assertNotIn("contributes", manifest)
+        self.assertEqual(manifest["env_from_settings"], [URL, KEY])
+        self.assertLessEqual({"net", "tool", "read_settings"}, set(manifest["permissions"]))
+        self.assertEqual(manifest["plugin_api"], "2.0")  # an older app still loads the standalone tool
+        request = plugin._request("query", 5, ADDRESS, "synthetic-key")
+        self.assertEqual(request.get_header("User-agent"), f"Ouroboros-GigaSearch/{manifest['version']}")
+
+    def test_standalone_tool_keeps_its_own_reading(self):
+        """What only web_search reads more strictly stays as it was in gigasearch_search."""
+        nested = plugin._normalise_response("query", {"data": {"answer": "Summary", "items": []}})
+        self.assertEqual((nested["ok"], nested["status"]), (True, "empty"))
+        mixed = plugin._normalise_response("query", {"results": "invalid", "items": [HIT]})
+        self.assertEqual((mixed["status"], mixed["results"]), ("ok", [HIT]))
+        self.assertEqual(plugin._normalise_response("query", {"answer": 42})["summary"], "42")
 
     def test_configuration_errors_are_explicit(self):
         with patch.object(plugin.urllib.request, "urlopen", return_value=_Response({"results": []})):
@@ -359,7 +389,32 @@ class SearchSourceTests(unittest.TestCase):
              {"status": "ok", "results": [HIT], "sources": [cited], **summary}),
             ({"answer": "Ожидается снег", "results": [HIT], "citations": [cited, {"title": "No address"}]},
              {"status": "partial", "results": [HIT], "sources": [cited], **summary}),
+            # The service's inner object is read like the outer one.
+            ({"data": {"answer": "Ожидается снег", "items": []}}, {"status": "ok", "results": [], **summary}),
+            ({"data": {"summary": "Ожидается снег", "items": [HIT], "citations": [cited]}},
+             {"status": "ok", "results": [HIT], "sources": [cited], **summary}),
+            ({"answer": "Ожидается снег", "data": {"summary": "Второй пересказ"}},
+             {"status": "ok", "results": [], **summary}),
+            # Usable parts of a reply that is damaged or failed inside.
+            ({"data": {"error": "Synthetic shard", "items": [HIT]}}, {"status": "partial", "results": [HIT]}),
+            ({"answer": "Ожидается снег", "results": "invalid"}, {"status": "partial", "results": [], **summary}),
+            ({"answer": "Ожидается снег", "citations": "invalid"}, {"status": "partial", "results": [], **summary}),
+            ({"results": "invalid", "items": [HIT]}, {"status": "partial", "results": [HIT]}),
+            ({"results": [HIT], "items": "invalid"}, {"status": "partial", "results": [HIT]}),
+            ({"results": [HIT], "items": [{**HIT, "url": "https://example.test/alternate"}]},
+             {"status": "partial", "results": [HIT]}),
+            ({"results": [HIT], "items": [HIT]}, {"status": "ok", "results": [HIT]}),
+            ({"results": [HIT], "status": True}, {"status": "partial", "results": [HIT]}),
+            ({"answer": "Ожидается снег", "data": {"summary": 42}},
+             {"status": "partial", "results": [], **summary}),
+            ({"answer": {"text": "Ожидается снег"}, "results": [HIT]}, {"status": "partial", "results": [HIT]}),
+            ({"answer": ["draft"], "summary": "Ожидается снег"}, {"status": "partial", "results": [], **summary}),
+            ({"results": [{**HIT, "title": {"ru": "Погода"}}]},
+             {"status": "partial", "results": [{**HIT, "title": ""}]}),
         ]
+        cases += [(reply, {"status": "empty", "results": []}) for reply in (
+            [], {"data": {"items": []}}, {"results": [], "data": {"total": 0}}, {"results": [], "answer": None},
+            {"results": [], "answer": "", "error": None, "errors": []})]
         for reply, expected in cases:
             with self.subTest(reply=reply):
                 self.assertEqual(_Host().search(reply), expected)
@@ -369,8 +424,16 @@ class SearchSourceTests(unittest.TestCase):
             {"results": [{"title": "No address"}]}, {"results": [{"url": "/relative"}]},
             {"results": [{"url": "https://example.test:port/"}]}, {"detail": "unknown shape"}, "text", b"{",
             b" " * (plugin._MAX_RESPONSE_BYTES + 1),
+            {"results": "invalid", "items": []}, {"results": {"total": 0}, "items": []}, {"results": [], "data": "text"},
+            {"answer": 42}, {"results": [], "answer": {"text": "Synthetic"}}, {"results": [None]},
+            {"results": [{"url": [HIT["url"]]}]}, {"results": [], "citations": "invalid"},
+            {"results": [], "status": {}}, {"results": [], "errors": 0},
         ]
-        refused = [{"status": "error", "message": "Synthetic quota"}, {"error": "Synthetic quota"}]
+        refused = [{"status": "error", "message": "Synthetic quota"}, {"error": "Synthetic quota"},
+                   {"error": False, "errors": ["Synthetic quota"]},
+                   {"data": {"error": "Synthetic quota", "items": []}},
+                   {"results": {"status": "failed", "items": []}},
+                   {"results": [], "data": {"status": "failed", "summary": "Synthetic quota"}}]
         for status, replies in (("unparsed", unreadable), ("error", refused)):
             for reply in replies:
                 with self.subTest(status=status, reply=repr(reply)[:60]):
@@ -395,6 +458,8 @@ class SearchSourceTests(unittest.TestCase):
 
     def test_source_errors_do_not_echo_remote_diagnostics(self):
         for reply in ({"error": "synthetic-provider-detail" * 1000},
+                      {"data": {"error": "synthetic-provider-detail", "items": []}},
+                      {"results": "synthetic-provider-detail"},
                       urllib.error.HTTPError(ADDRESS, 403, "synthetic-provider-detail", {}, None)):
             with self.subTest(kind=type(reply).__name__):
                 self.assertNotIn("synthetic-provider-detail", _Host().search(reply)["error"])
@@ -438,6 +503,25 @@ class SearchSourceTests(unittest.TestCase):
                 self.assertIn("Stop state of this test", result["error"])
                 self.assertEqual(host.requests, [])
 
+    def test_a_missing_or_failed_stop_answer_never_becomes_a_provider_attempt(self):
+        for stop, message in (
+            ({"status": "stop", "reason": "paused"}, "paused"),
+            ({"status": "stop"}, "stop"),
+            (None, "could not check Stop"),
+            ({"status": None}, "could not check Stop"),
+            ({}, "could not check Stop"),
+            (OSError("Opaque host failure"), "could not check Stop"),
+        ):
+            with self.subTest(stop=repr(stop)):
+                host = _Host()
+                host.stop = stop
+                result = host.search({"results": [HIT]})
+                self.assertEqual((result["status"], result["results"], result["reason_code"]), ("error", [], "stopped"))
+                self.assertIn(message, result["error"])
+                self.assertNotIn("Opaque host failure", result["error"])
+                self.assertEqual(host.events, [("settings", [URL, KEY]), "prepared", "prepared", "stop"])
+                self.assertEqual(host.requests, [])
+
     def test_failures_say_whether_the_query_may_have_arrived(self):
         cases = [(urllib.error.HTTPError(ADDRESS, code, "Synthetic refusal", {}, None), reason_code)
                  for code, reason_code in ((401, "auth_rejected"), (403, "auth_rejected"), (429, "rate_limited"),
@@ -457,6 +541,31 @@ class SearchSourceTests(unittest.TestCase):
                 self.assertEqual((result["status"], result["results"], result["reason_code"]),
                                  ("error", [], reason_code))
                 self.assertEqual("may have reached" in result["error"], reason_code == "provider_outcome_unknown")
+                self.assertEqual(len(host.requests), 1)
+
+    def test_a_reply_cut_short_is_unknown_and_other_framings_still_read(self):
+        body = json.dumps({"results": [HIT]}).encode()
+        chunks = b"%x\r\n%b\r\n" % (len(body), body)
+        sized, chunked = b"Content-Length: %d\r\n", b"Transfer-Encoding: chunked\r\n"
+        unknown = ("error", "provider_outcome_unknown")
+        cases = [
+            ("declared size", sized % len(body), body, ("ok", None)),
+            ("no declared size", b"", body, ("ok", None)),
+            ("chunked", chunked, chunks + b"0\r\n\r\n", ("ok", None)),
+            ("declared size, cut", sized % len(body), body[:-5], unknown),
+            ("declared size, readable JSON", sized % (len(body) + 5), body, unknown),
+            ("declared size, nothing came", sized % len(body), b"", unknown),
+            ("chunked, no end", chunked, chunks, unknown),
+        ]
+        for label, header, sent, expected in cases:
+            with self.subTest(label):
+                wire = io.BytesIO(b"HTTP/1.1 200 OK\r\nConnection: close\r\n" + header + b"\r\n" + sent)
+                reply = http.client.HTTPResponse(SimpleNamespace(makefile=lambda _mode, wire=wire: wire), method="POST")
+                reply.begin()
+                host = _Host()
+                result = host.search(reply)
+                self.assertEqual((result["status"], result.get("reason_code")), expected)
+                self.assertEqual(result["results"], [HIT] if expected[0] == "ok" else [])
                 self.assertEqual(len(host.requests), 1)
 
     def test_query_is_checked_before_the_host_is_asked(self):

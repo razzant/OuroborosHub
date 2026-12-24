@@ -230,6 +230,19 @@ class KeenableWidgetTests(unittest.TestCase):
                                  if helper == "client_fetch" else {})
         self.assertEqual(list(self.state_dir.iterdir()), [])
 
+    def test_routes_keep_the_ordinary_client_call_and_never_the_search_source_transport(self):
+        """Only web_search sends once, follows no redirect and matches the reply's id; the widget keeps recovery."""
+        with patch.object(plugin, "client_search", return_value=copy.deepcopy(SEARCH)) as searched, \
+                patch.object(plugin, "client_fetch", return_value=copy.deepcopy(PAGE)) as fetched, \
+                patch.object(plugin, "direct_transport") as direct:
+            self.route("search", {"query": "Primary sources"})
+            self.route("fetch", {"url": PAGE["url"]})
+        self.assertEqual((searched.call_args.args, searched.call_args.kwargs),
+                         (({"query": "Primary sources"}, "synthetic-key"), {}))
+        self.assertEqual((fetched.call_args.args, fetched.call_args.kwargs),
+                         (({"url": PAGE["url"]}, "synthetic-key"), {"content_char_limit": plugin.CONTENT_CHAR_LIMIT}))
+        direct.assert_not_called()
+
     def test_author_kit_is_read_at_request_time_and_returns_css_only(self):
         assets = {"css": ".ouro-ui { color: inherit; }", "javascript": "not needed"}
         read_assets = Mock(return_value=assets)
