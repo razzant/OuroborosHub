@@ -1,7 +1,7 @@
 {
   "description": "Official Ouroboros skills catalog.",
   "name": "OuroborosHub",
-  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/b68af6baee291fcd033e7e50b87c1b559380cf9f",
+  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/6c9bfaa25d43448c2dc07dbb9601ddb9c7d6cbce",
   "schema_version": 1,
   "skills": [
     {
@@ -2534,28 +2534,28 @@
       "when_to_use": "User asks about geopolitical events, conflict data, news stories, entities, energy infrastructure, macro-finance indicators, prediction markets, or needs real-time structured intelligence. Covers: armed clashes, protests, disasters, political events, CAMEO+ coded events, clustered news stories with article evidence, entity profiles, GEM energy assets, macro-finance quotes/series, Kalshi prediction market probabilities, and web research with source extraction."
     },
     {
-      "description": "Основной веб-поиск этой установки. Для обычного поиска внешней информации сначала используй GigaSearch; при явном выборе пользователя или недоступности сервиса выбери подходящую альтернативу.",
+      "description": "Веб-поиск через GigaSearch: заголовки, ссылки и фрагменты. На совместимых версиях Ouroboros его можно явно выбрать источником штатного веб-поиска.",
       "files": [
         {
           "path": "SKILL.md",
-          "sha256": "48eed09170f3a27bbea27b16c16dbecafc3ac16935c3d9bbb459830abde22bae",
-          "size": 5578
+          "sha256": "aa9478300103d5f8a78f528e0c91ac9afde88b5f1759a228b92441c804fc20f5",
+          "size": 7684
         },
         {
           "path": "plugin.py",
-          "sha256": "ff04e5c038e83e2768c874f994cbfb06f74eefebaebd0afd02ac9747a448c2af",
-          "size": 8974
+          "sha256": "eede15cda3bd5db6629ec30e6e87b95c8e0b01e887523c0cc6cf7c58d62a46d7",
+          "size": 23796
         },
         {
           "path": "test_gigasearch.py",
-          "sha256": "37ca6babf5fe17a8849676ca0b7a9dbc740e3479065e6c0f4ab6dd8996b23dbe",
-          "size": 9908
+          "sha256": "5dcaa989cbd1166e3d26495886f41927a2ddc59024573c130902aba09be6d53a",
+          "size": 34550
         }
       ],
       "name": "gigasearch",
       "slug": "gigasearch",
       "type": "extension",
-      "version": "0.1.1"
+      "version": "0.2.0"
     },
     {
       "connects": [
@@ -2972,27 +2972,27 @@
       "when_to_use": "Пользователь просит создать или изменить изображение либо видео (генерация, не поиск). Граница и пограничные случаи: если просят НАЙТИ готовое изображение в интернете, ОПИСАТЬ или распознать содержимое присланного фото, либо построить график по числам — это НЕ сюда. «Аватарка/аватар как картинка профиля» — обычная генерация изображения (kandinsky_image), а не kandinsky_avatar. Маршрут по глаголу: «отфотошопь, поправь, дорисуй, замени фон, замени лицо» существующее фото → kandinsky_edit_image; «улучши качество, увеличь, апскейл» → kandinsky_upscale; «оживи картинку, добавь движение» (без звука) → kandinsky_animate; «заставь фото говорить, липсинк, озвучь по аудио» (нужны фото и аудиофайл) → kandinsky_avatar."
     },
     {
-      "description": "Focused web search and source reading, with site/date filters and a searchable page reader.",
+      "description": "Focused web search and source reading, with site/date filters and a searchable page reader. Can be selected as the Web search source on compatible Ouroboros releases.",
       "files": [
         {
           "path": "OPERATOR_NOTES.md",
-          "sha256": "f93294e5e6b40a82d4830a9dce5a9d4b4eb14b3cdede1df0bfd2e0b97e752289",
-          "size": 7780
+          "sha256": "64962ce441f8634c0aeee4dcbf78352672c6ee6bef7ee5def844b9ad1676d435",
+          "size": 12090
         },
         {
           "path": "SKILL.md",
-          "sha256": "4d3f392c28080aa87138c0719df1420f0a3dc86a5e6672c1fce525d581b2176e",
-          "size": 11719
+          "sha256": "1b2b2b728057c984a07b14f95bfd98501fe0236db15164f3b4f450e5e81eb98c",
+          "size": 14589
         },
         {
           "path": "keenable_client.py",
-          "sha256": "98787fb57f89167446ccf1967754dcdca3adcc59be5ad5edf321f3fe1003d43b",
-          "size": 65370
+          "sha256": "3d10239c5b075b9319c664a126b527a3abbcff1a6742d3e238cbc5873a4a13e5",
+          "size": 73032
         },
         {
           "path": "plugin.py",
-          "sha256": "19d18f23ee0d4cbf8c517b4303f96db48cbe9f923831ab69313541a755e63b90",
-          "size": 15923
+          "sha256": "55ed5c19036134e9bc22c4ac5ac1fc299a2740bce579c6d408f7eeb483bbe65a",
+          "size": 25282
         },
         {
           "path": "verify_envelope_bounds.py",
@@ -3008,7 +3008,7 @@
       "name": "keenable",
       "slug": "keenable",
       "type": "extension",
-      "version": "0.4.0",
+      "version": "0.5.0",
       "when_to_use": "Focused fact checks, finding primary sources, documentation lookup, reading a known URL, site/date-filtered retrieval, or supplying sources for Ouroboros's own research. Use live fetch for current pages and a focused extraction question for a section beyond the excerpt. Choose a broader research workflow when the task needs many searches and a synthesized report."
     },
     {
