@@ -2,8 +2,8 @@
   "category": [
     "search"
   ],
-  "description": "Основной веб-поиск этой установки. Для обычного поиска внешней информации сначала используй GigaSearch; при явном выборе пользователя или недоступности сервиса выбери подходящую альтернативу.",
-  "digest": "891f7685618edced87fa164b27ee05443fa486e43dca47f82b4cfe4e9c2f1c48",
+  "description": "Веб-поиск через GigaSearch: заголовки, ссылки и фрагменты. На совместимых версиях Ouroboros его можно явно выбрать источником штатного веб-поиска.",
+  "digest": "71decf2a7c714cf723417828c3248075719cd934c2411e11143189ee319cddde",
   "name": "gigasearch",
   "owner": "komsikov",
   "schema_version": 2,
@@ -12,6 +12,6 @@
     "path": "skills/gigasearch"
   },
   "type": "extension",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "withdrawn": null
 }

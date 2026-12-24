@@ -2,19 +2,24 @@
 
 Agent envelopes stay unchanged. Routes add plain presentation notes and retain
 one latest result per operation; drafts have a separate file and writer.
+On PluginAPI 2.9+ ``web_search_provider`` answers one query in the shared
+search-source format.
 """
 from __future__ import annotations
 
 import asyncio
+import http.client
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 from typing import Any, Dict, Optional
+from urllib.parse import urlsplit
 
 from .keenable_client import (
-    CONTENT_CHAR_LIMIT, DEFAULT_FETCH_MAX_CHARS, DEFAULT_SNIPPET_MAX_LENGTH,
-    fetch as client_fetch, reset_session_cache, search as client_search,
+    CONTENT_CHAR_LIMIT, DEFAULT_FETCH_MAX_CHARS, DEFAULT_SNIPPET_MAX_LENGTH, NOT_SENT, DirectRefusal, Transport,
+    direct_transport, fetch as client_fetch, reset_session_cache, search as client_search,
 )
 
 _api: Optional[Any] = None
@@ -24,7 +29,8 @@ _SEARCH_DESCRIPTION = (
     "Find candidate sources for a focused fact check, documentation lookup, or a step "
     "in your own research. Returns ranked links and snippets for you to inspect and "
     "synthesize. Useful for explicit source selection, site/publication/index-date "
-    "filters, an alternate retrieval route, or keyless web access. Describe the desired "
+    "filters, an alternate retrieval route, or keyless web access. It cannot corroborate "
+    "a web_search that Keenable itself answered: that is the same provider. Describe the desired "
     "page, including language and version when relevant; inspect original pages before "
     "relying on snippets. A broad multi-part report calls for an agentic or deep-research "
     "workflow, which may use Keenable sources. Browser tools suit JavaScript, interaction "
@@ -150,6 +156,150 @@ def _tool_search(ctx: Any = None, **kwargs: Any) -> str:
 
 def _tool_fetch(ctx: Any = None, **kwargs: Any) -> str:
     return json.dumps(client_fetch(kwargs, _api_key(), content_char_limit=CONTENT_CHAR_LIMIT), ensure_ascii=False)
+
+
+_SOURCE_QUERY_LIMIT = 2000
+#: The client's failures in the words search sources share; any other is ``provider_response_failed``. The timeouts
+#: and broken connections that get here left no query unanswered: ``_guarded`` reports those that did, and it ends
+#: a search on a redirect, 401, 403 or 429 before the client sees that answer.
+_SOURCE_REASONS = {
+    "keenable_timeout": "provider_unreachable",
+    "keenable_transport_error": "provider_unreachable",
+    "keenable_auth_invalid_key": "auth_rejected",  # here only a key no HTTP header can carry; nothing was sent
+    "keenable_session_lost": "provider_outcome_unknown",
+}
+_SOURCE_ERRORS = {
+    "provider_unreachable": "Keenable could not complete the connection for this query",
+    "auth_rejected": "The saved KEENABLE_API_KEY cannot be sent as a key. Correct or delete it in Settings",
+    "provider_outcome_unknown": "Keenable reported an expired session instead of an answer. The query may have reached "
+                                "it; it was not sent again",
+}
+
+
+class _Refused(Exception):
+    """Ends one web_search with words and a reason code. Not a KeenableError, so no step of the client absorbs it."""
+
+    def __init__(self, message: str, reason_code: str = "provider_response_failed", status: str = "error") -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+        self.status = status
+
+
+def _source_key(api: Any) -> str:
+    """The saved key, or "" for the public tier: only a setting this skill can read and finds empty means keyless."""
+    name = "KEENABLE_API_KEY"
+    state = api.get_settings_state([name])
+    if state["status"] == "access_closed":
+        raise _Refused("Keenable may not read its settings now: the skill is unloading or lost that permission",
+                       "access_closed")
+    if state["status"] != "ok":
+        raise _Refused("Ouroboros could not read its settings, so it is unknown whether a Keenable key is saved",
+                       "settings_unknown")
+    if name in state["missing"]:
+        return ""
+    if name not in state["values"]:
+        raise _Refused(f"{name} is saved in Settings but not granted to Keenable. Use Grant access on its card in "
+                       "Skills, or delete the key to search without one", "missing_grants")
+    key = state["values"][name]
+    if not isinstance(key, str) or not key.strip():  # never the text "None" as a key, and never a keyless search
+        raise _Refused(f"Ouroboros returned {name} in a form that is not a key, so no search was sent",
+                       "settings_unknown")
+    return key.strip()
+
+
+def _status_refusal(status: int, keyed: bool) -> _Refused:
+    """What a redirect, 401, 403 or 429 means for one search; ``keyed`` says whether the request carried the key."""
+    if 300 <= status < 400:
+        return _Refused(f"Keenable answered HTTP {status} with a redirect, which is not followed", "redirect_refused")
+    if status == 429:
+        return _Refused("Keenable reported a rate limit (HTTP 429)", "rate_limited")
+    if keyed:
+        return _Refused(f"Keenable rejected the saved KEENABLE_API_KEY (HTTP {status}). Correct or delete it in "
+                        "Settings", "auth_rejected")
+    return _Refused(f"Keenable refused a search without a key (HTTP {status}). Save KEENABLE_API_KEY in Settings to "
+                    "search with one", "not_configured")
+
+
+def _guarded(api: Any) -> Transport:
+    """``direct_transport`` that asks Stop last before every request and reports a query left without an answer."""
+
+    def ask_stop() -> None:
+        try:
+            stop = api.get_stop_state()
+            status = stop["status"]
+            if not isinstance(status, str) or not status.strip():
+                raise ValueError("Stop status is unreadable")
+            why = "" if status == "continue" else str(stop.get("note") or stop.get("reason") or status)
+        except Exception:  # an unanswered Stop check permits nothing, and it is not the provider's failure
+            raise _Refused("The next request to Keenable was not sent: Ouroboros could not check Stop",
+                           "stopped") from None
+        if status != "continue":
+            raise _Refused(f"The next request to Keenable was not sent: {why}", "stopped")
+
+    def send(url: str, body: bytes, headers: Dict[str, str], timeout: float) -> Any:
+        try:
+            return direct_transport(url, body, headers, timeout, ask_stop)
+        except DirectRefusal as refusal:
+            # On every leg: the client would let the advisory notification pass an address, key or quota refusal.
+            raise _status_refusal(refusal.status, "X-API-Key" in headers) from None
+        except (OSError, http.client.HTTPException) as exc:
+            reason = getattr(exc, "reason", None) or exc
+            if json.loads(body)["method"] != "tools/call" or isinstance(reason, NOT_SENT):
+                raise  # the query did not leave; the client words this failure itself
+            raise _Refused("Keenable did not return a complete reply. The query may have reached it; it was not sent "
+                           "again", "provider_outcome_unknown") from None
+
+    return send
+
+
+def _is_link(url: str) -> bool:
+    """Whether this is a complete http(s) address."""
+    if not url.isprintable() or any(ch.isspace() for ch in url):
+        return False
+    try:
+        parts = urlsplit(url)
+        return (parts.scheme in {"http", "https"} and bool(parts.hostname) and parts.username is None
+                and (parts.port is None or parts.port > 0))
+    except ValueError:
+        return False
+
+
+def web_search(api: Any, query: str) -> Dict[str, Any]:
+    """One search in the shared format of Ouroboros's search sources, through the same client as search_web_pages.
+
+    The host's search-source binding supplies the settings view for this call, read once. Stop is asked right before
+    each request. The endpoint is fixed and no redirect is followed; a key that is unreadable or rejected never turns
+    into a keyless search. The query is sent once: an expired session ends this search, and the next one opens a new
+    session.
+
+    Returns ``status`` and ``results`` (``title``, ``url``, ``snippet``). ``ok`` and ``partial`` (part of the reply
+    was unusable or did not fit) carry links. ``empty`` is Keenable's explicit no-match reply.
+    ``unparsed`` (no readable link or unrecognized notice) and ``error`` add
+    ``error`` and ``reason_code``.
+    """
+    try:
+        if not isinstance(query, str) or not query.strip():
+            raise _Refused("query is empty", "query_limit")
+        if len(query) > _SOURCE_QUERY_LIMIT:
+            raise _Refused(f"query is too long (max {_SOURCE_QUERY_LIMIT} characters)", "query_limit")
+        found = client_search({"query": query}, _source_key(api), _guarded(api), preserve_query=True, resend=False,
+                              match_reply=True, accept_link=_is_link)
+        if not found["ok"]:
+            status = found["http_status"] or 0
+            reason = _SOURCE_REASONS.get(found["error"], "provider_response_failed")
+            message = _SOURCE_ERRORS.get(reason, "Keenable could not complete the search")
+            raise _Refused(f"{message} (HTTP {status})" if status else message, reason)
+        links = found["results"]
+        if not links:
+            if found.get("explicit_empty"):
+                return {"status": "empty", "results": []}
+            raise _Refused("Keenable returned no complete HTTP(S) link", status="unparsed")
+        complete = (found["parse_status"] == "records" and not found["results_omitted"]
+                    and not any(row.get("title_truncated") or row.get("snippet_truncated") for row in links))
+        return {"status": "ok" if complete else "partial",
+                "results": [{"title": row["title"], "url": row["url"], "snippet": row["snippet"]} for row in links]}
+    except _Refused as exc:
+        return {"status": exc.status, "results": [], "error": str(exc), "reason_code": exc.reason_code}
 
 
 def _notes(payload: Dict[str, Any]) -> list[str]:
@@ -320,6 +470,16 @@ def _on_unload() -> None:
     _state_dir = None
 
 
+def _host_takes_search_sources(api: Any) -> bool:
+    """Whether the negotiated PluginAPI is 2.9 or a later 2.x. An older app, or one that cannot say, does not."""
+    try:
+        version = api.get_runtime_info().get("plugin_api_version")
+    except Exception:  # without runtime info the tools and widget must still register
+        return False
+    match = re.fullmatch(r"2\.([0-9]+)", str(version))
+    return match is not None and int(match.group(1)) >= 9
+
+
 def register(api: Any) -> None:
     global _api, _state_dir
     _api = api
@@ -329,6 +489,18 @@ def register(api: Any) -> None:
         _state_dir = None
     api.register_tool("search_web_pages", handler=_tool_search, description=_SEARCH_DESCRIPTION, schema=_SEARCH_SCHEMA, timeout_sec=90)
     api.register_tool("fetch_page_content", handler=_tool_fetch, description=_FETCH_DESCRIPTION, schema=_FETCH_SCHEMA, timeout_sec=90)
+
+    def tool_provider(*, query: str) -> str:
+        return json.dumps(web_search(api, query), ensure_ascii=False)
+
+    if _host_takes_search_sources(api):
+        api.register_tool(
+            "web_search_provider", handler=tool_provider,
+            description="Run one Keenable query for the built-in web search.",
+            schema={"type": "object", "properties": {"query": {"type": "string"}},
+                    "required": ["query"], "additionalProperties": False},
+            timeout_sec=90,
+        )
     api.register_route("search", handler=_route_search, methods=("POST",))
     api.register_route("fetch", handler=_route_fetch, methods=("POST",))
     api.register_route("state", handler=_route_state, methods=("GET", "POST"))

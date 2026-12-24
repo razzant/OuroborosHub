@@ -12,7 +12,8 @@ Protocol, probed live against ``POST https://api.keenable.ai/mcp``:
 The observed vendor responses carry text blocks, so search results are parsed
 here; a structured-only response is not claimed to be supported. A tool-level failure arrives as HTTP 200 with
 ``result.isError = true``. An expired session arrives as HTTP 404 with JSON-RPC
-``-32001``; when a session ID was sent, we re-initialize and retry once.
+``-32001``; when a session ID was sent, we re-initialize and retry once, unless
+the caller allows no second send (``resend=False``).
 Successful initialization without a session ID is cached too. Subsequent requests
 carry the negotiated protocol version in both modes.
 
@@ -43,9 +44,11 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import http.client
 import json
 import re
 import socket
+import ssl
 import threading
 import time
 import urllib.error
@@ -56,7 +59,7 @@ from urllib.parse import urlsplit
 MCP_URL = "https://api.keenable.ai/mcp"
 PROTOCOL_VERSION = "2025-06-18"
 CLIENT_NAME = "ouroboros-keenable-skill"
-CLIENT_VERSION = "0.4.0"
+CLIENT_VERSION = "0.5.0"
 
 #: Per-request vendor timeout. Named on purpose: the 600s outer tool timeout is far
 #: too coarse, and a route handler must not hold the event loop for minutes.
@@ -239,11 +242,14 @@ _SESSION: Dict[str, Optional[str]] = {"id": None, "key_fp": None, "protocol_vers
 class KeenableError(Exception):
     """Typed vendor/transport failure carrying the code the agent will see."""
 
-    def __init__(self, code: str, message: str, http_status: Optional[int] = None) -> None:
+    def __init__(
+        self, code: str, message: str, http_status: Optional[int] = None, session_id: Optional[str] = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.http_status = http_status
+        self.session_id = session_id  # set for ``keenable_session_lost``: the session the server no longer knows
 
     def to_dict(self, tool: str, auth: str) -> Dict[str, Any]:
         """Failure envelope.
@@ -277,16 +283,21 @@ def _key_fingerprint(key: str) -> str:
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
 
 
-def reset_session_cache() -> None:
-    """Forget the cached MCP session (used by on_unload and on session loss)."""
+def reset_session_cache(lost: Optional[str] = None) -> None:
+    """Forget the cached MCP session (used by on_unload and on session loss).
+
+    With ``lost``, forget only that session: an overlapping call may have cached a newer one since.
+    """
     with _LOCK:
+        if lost is not None and _SESSION["id"] != lost:
+            return
         _SESSION["id"] = None
         _SESSION["key_fp"] = None
         _SESSION["protocol_version"] = None
 
 
 def _urllib_transport(
-    url: str, body: bytes, headers: Dict[str, str], timeout: float
+    url: str, body: bytes, headers: Dict[str, str], timeout: float,
 ) -> Tuple[int, Dict[str, str], str]:
     request = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
@@ -298,7 +309,71 @@ def _urllib_transport(
         return int(exc.code), _lower_headers(getattr(exc, "headers", {}) or {}), raw
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Following a redirect would carry the query and the key away from ``MCP_URL``, so a 3xx stays an HTTP error."""
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        return None
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+class DirectRefusal(Exception):
+    """``direct_transport`` met a redirect (3xx), a refused or missing key (401, 403) or a rate limit (429).
+
+    The status line settles each of them, so the body stays unread. Not a ``KeenableError``: no leg of the client,
+    the advisory notification included, absorbs it.
+    """
+
+    def __init__(self, status: int) -> None:
+        super().__init__(f"HTTP {status}")
+        self.status = status
+
+
+def direct_transport(
+    url: str, body: bytes, headers: Dict[str, str], timeout: float, before_open: Callable[[], None],
+) -> Tuple[int, Dict[str, str], str]:
+    """One POST that follows no redirect, for a caller that must know where its query went and whether it arrived.
+
+    ``before_open`` runs last, with the request and its opener ready; if it raises, nothing is sent. A redirect,
+    401, 403 or 429 raises ``DirectRefusal`` with the body unread. A 2xx body shorter than its declared
+    ``Content-Length`` raises ``http.client.IncompleteRead`` instead of being parsed: ``HTTPResponse.read(n)``
+    returns such a body without complaint. Any other answer comes back as ``_urllib_transport`` returns it.
+    """
+    opener = urllib.request.build_opener(_NoRedirect)
+    request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    before_open()
+    try:
+        response = opener.open(request, timeout=timeout)
+    except urllib.error.HTTPError as exc:  # a real HTTP status, not a transport failure
+        response = exc
+    try:
+        status = int(response.code)
+        if 300 <= status < 400 or status in (401, 403, 429):
+            raise DirectRefusal(status)
+        reply_headers = _lower_headers(response.headers)
+        raw = _read_bytes(response)
+    finally:
+        try:
+            response.close()
+        except (AttributeError, KeyError, OSError):
+            pass  # an HTTPError built without a body has nothing to close
+    declared = reply_headers.get("content-length", "").strip()
+    if 200 <= status < 300 and declared.isascii() and declared.isdigit() and len(raw) < int(declared):
+        raise http.client.IncompleteRead(raw, int(declared) - len(raw))
+    return status, reply_headers, raw.decode("utf-8", "replace")
+
+
+#: What ``URLError.reason`` can hold only before the request leaves: no address, no connection, an untrusted
+#: certificate. Any other failure of a transport may follow a request that was already sent.
+NOT_SENT = (socket.gaierror, ConnectionRefusedError, ssl.SSLCertVerificationError)
+
+
 def _read_bounded(stream: Any) -> str:
+    return _read_bytes(stream).decode("utf-8", "replace")
+
+
+def _read_bytes(stream: Any) -> bytes:
     """Read at most ``MAX_RESPONSE_BYTES`` and FAIL if the body exceeded it.
 
     The extra byte is read on purpose: it is how we detect the overflow. Returning
@@ -317,7 +392,7 @@ def _read_bounded(stream: Any) -> str:
             f"Keenable response exceeded the {MAX_RESPONSE_BYTES}-byte read bound; "
             "refusing to parse a partial body as if it were complete",
         )
-    return raw.decode("utf-8", "replace")
+    return raw
 
 
 def _lower_headers(headers: Any) -> Dict[str, str]:
@@ -373,7 +448,7 @@ def _raise_for_status(status: int, text: str, has_key: bool, session_id: Optiona
             status,
         )
     if status == 404 and session_id:
-        raise KeenableError("keenable_session_lost", f"MCP session not found (404): {detail}", status)
+        raise KeenableError("keenable_session_lost", f"MCP session not found (404): {detail}", status, session_id)
     if status == 429:
         raise KeenableError(
             "keenable_rate_limited",
@@ -423,6 +498,13 @@ def _request(
     if protocol_version:
         headers["MCP-Protocol-Version"] = protocol_version
     if key:
+        if not (key.isascii() and key.isprintable()):
+            # Left to urllib, this becomes a ValueError that quotes the key.
+            raise KeenableError(
+                "keenable_auth_invalid_key",
+                "KEENABLE_API_KEY contains characters an HTTP header cannot carry. Remove or correct "
+                "the key in Settings -> Secrets",
+            )
         headers["X-API-Key"] = key
     body = json.dumps(payload).encode("utf-8")
     # Computed BEFORE the call and reported in the timeout message, so the message
@@ -437,7 +519,7 @@ def _request(
         if isinstance(reason, (TimeoutError, socket.timeout)):
             raise KeenableError("keenable_timeout", f"Keenable did not respond within {leg_timeout:g}s") from exc
         raise KeenableError("keenable_transport_error", f"could not reach Keenable: {reason}") from exc
-    except OSError as exc:
+    except (OSError, http.client.HTTPException) as exc:
         raise KeenableError("keenable_transport_error", f"could not reach Keenable: {exc}") from exc
 
     _raise_for_status(status, text, bool(key), session_id)
@@ -447,7 +529,7 @@ def _request(
         code = error.get("code")
         message = str(error.get("message") or "unknown JSON-RPC error")
         if code == -32001 and session_id:
-            raise KeenableError("keenable_session_lost", f"MCP session not found: {message}", status)
+            raise KeenableError("keenable_session_lost", f"MCP session not found: {message}", status, session_id)
         raise KeenableError("keenable_protocol_error", f"JSON-RPC error {code}: {message}", status)
     decoded["_headers"] = _lower_headers(response_headers)
     return decoded
@@ -534,7 +616,8 @@ def _call_once(
     key: str,
     transport: Transport,
     deadline: Optional[float] = None,
-) -> str:
+    match_reply: bool = False,
+) -> Tuple[str, bool, Optional[List[str]]]:
     session_id, version = _ensure_session(key, transport, deadline)
     decoded = _request(
         {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
@@ -545,29 +628,59 @@ def _call_once(
         deadline,
         version,
     )
+    if match_reply and (decoded.get("jsonrpc") != "2.0" or type(decoded.get("id")) is not int or decoded["id"] != 2):
+        raise KeenableError("keenable_protocol_error", "tools/call reply does not carry this request's JSON-RPC "
+                                                       "version and id")
     result = decoded.get("result")
     if not isinstance(result, dict):
         raise KeenableError("keenable_protocol_error", "tools/call returned no result object")
-    text = _first_text(result.get("content"))
+    content = result.get("content")
+    parts = _text_parts(content, typed_only=match_reply)
+    text = "\n".join(part for part in parts if part).strip()
     if result.get("isError"):
         raise KeenableError("keenable_tool_error", text or "Keenable reported a tool error")
     if not text:
         raise KeenableError("keenable_protocol_error", "tools/call returned no text content")
-    return text
+    # A notice without labelled records is not a confirmed miss. Check the original
+    # content blocks: the joined text alone cannot tell whether a block was ignored.
+    explicit_empty = (
+        match_reply and isinstance(content, list) and len(content) == 1
+        and "structuredContent" not in result and "error" not in decoded
+        and result.get("isError", False) is False
+        and text in {"No results found", "No results found."}
+    )
+    return text, explicit_empty, parts if match_reply else None
 
 
-def _first_text(content: Any) -> str:
+def _text_parts(content: Any, *, typed_only: bool) -> List[str]:
     if not isinstance(content, list):
-        return ""
-    parts = [
+        return []
+    if typed_only:
+        # Keep one slot per MCP content block, including any unreadable block.
+        return [
+            block["text"] if isinstance(block, dict) and block.get("type") == "text"
+            and isinstance(block.get("text"), str) else ""
+            for block in content
+        ]
+    return [
         str(block.get("text") or "")
         for block in content
         if isinstance(block, dict) and block.get("type") == "text"
     ]
-    return "\n".join(part for part in parts if part).strip()
 
 
-def call_tool(name: str, arguments: Dict[str, Any], key: str = "", transport: Optional[Transport] = None) -> str:
+def call_tool(
+    name: str, arguments: Dict[str, Any], key: str = "", transport: Optional[Transport] = None, *,
+    resend: bool = True, match_reply: bool = False,
+) -> str:
+    """Return the vendor tool's text; see ``_call_tool`` for session and reply matching."""
+    return _call_tool(name, arguments, key, transport, resend=resend, match_reply=match_reply)[0]
+
+
+def _call_tool(
+    name: str, arguments: Dict[str, Any], key: str, transport: Optional[Transport], *,
+    resend: bool, match_reply: bool,
+) -> Tuple[str, bool, Optional[List[str]]]:
     """Call one vendor tool, re-initializing the session at most once.
 
     ONE deadline covers the whole operation -- the first attempt, the session
@@ -575,17 +688,28 @@ def call_tool(name: str, arguments: Dict[str, Any], key: str = "", transport: Op
     budget: the point is to bound what the host is waiting for, and a second full
     budget would double exactly the number that must stay under the registered tool
     timeout.
+
+    ``resend=False`` sends the call once: the server may have accepted it before the
+    session was lost. The loss is raised as ``keenable_session_lost``, and only the
+    next separate call re-initializes.
+
+    ``match_reply=True`` accepts a result only from a reply that names JSON-RPC 2.0 and
+    this request's id; anything else is a ``keenable_protocol_error``. A matched
+    reply also carries the content boundaries for built-in search.
     """
     active = transport or _urllib_transport
     deadline = time.monotonic() + OPERATION_BUDGET_SEC
     try:
-        return _call_once(name, arguments, key, active, deadline)
+        return _call_once(name, arguments, key, active, deadline, match_reply)
     except KeenableError as first:
         if first.code != "keenable_session_lost":
             raise
+        if not resend:
+            reset_session_cache(first.session_id)
+            raise
     reset_session_cache()
     try:
-        return _call_once(name, arguments, key, active, deadline)
+        return _call_once(name, arguments, key, active, deadline, match_reply)
     except KeenableError as second:
         if second.code == "keenable_session_lost":
             raise KeenableError(
@@ -844,7 +968,7 @@ def incompleteness_indicators(measured: Dict[str, Any], extraction_mode: str) ->
     return found
 
 
-def parse_search_text(text: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+def parse_search_text(text: str, *, content_parts: Optional[List[str]] = None) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Vendor text blob -> records plus parse ACCOUNTING.
 
     Returns (records, accounting). Accounting exists because a single good record
@@ -860,8 +984,15 @@ def parse_search_text(text: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
                      lands here -- a legitimate empty answer, NOT a parse failure)
       ``unparsed``   record-shaped text that yielded no usable record
     """
-    blocks = [block.strip() for block in (text or "").split("\n\n---\n\n")]
-    blocks = [block for block in blocks if block]
+    # A single text item can contain several vendor records. Another MCP item
+    # always starts fresh, including when the previous item ended in a snippet.
+    blocks = []
+    for part in [text or ""] if content_parts is None else content_parts:
+        records_in_part = [block.strip() for block in part.split("\n\n---\n\n") if block.strip()]
+        if records_in_part:
+            blocks.extend(records_in_part)
+        elif content_parts is not None:
+            blocks.append("")  # count a wholly unreadable MCP item as one discarded block
     records = [_parse_record(block) for block in blocks]
     usable = [record for record in records if record["url"] or record["title"]]
 
@@ -1139,11 +1270,15 @@ def _bound_field(record: Dict[str, Any], field: str, limit: int) -> int:
     return len(value)
 
 
-def _bound_records(records: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], int]:
+def _bound_records(
+    records: List[Dict[str, Any]], *, accept_link: Optional[Callable[[str], bool]] = None,
+) -> Tuple[List[Dict[str, Any]], int]:
     """Bound record COUNT and record SIZE, disclosing every cut.
 
     Returns (kept, omitted). Each clipped field carries ``<field>_truncated`` and
-    ``<field>_chars_total`` so no reduction is silent.
+    ``<field>_chars_total`` so no reduction is silent. With ``accept_link``, a
+    rejected link or one that cannot fit whole counts as omitted, but spends
+    neither a result slot nor any text budget.
 
     ``RESULTS_TEXT_BUDGET`` is enforced before EVERY field write, not once per
     record: checking it only at record start let a record that began just under
@@ -1158,8 +1293,12 @@ def _bound_records(records: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]],
     kept: List[Dict[str, Any]] = []
     used = 0
     for record in records:
-        if len(kept) >= MAX_RESULTS or RESULTS_TEXT_BUDGET - used < MIN_VIABLE_RECORD_CHARS:
+        remaining = RESULTS_TEXT_BUDGET - used
+        if len(kept) >= MAX_RESULTS or remaining < MIN_VIABLE_RECORD_CHARS:
             break
+        url_limit = min(FIELD_CHAR_LIMIT, remaining)
+        if accept_link is not None and (len(record["url"]) > url_limit or not accept_link(record["url"])):
+            continue
         bounded = dict(record)
         # `url` is bounded FIRST, before the title can eat the remaining budget.
         # A clipped url is the one field whose truncation is invisible downstream:
@@ -1170,7 +1309,7 @@ def _bound_records(records: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]],
         # refuses to linkify a url flagged `url_truncated`, so the two guards are
         # independent.
         for field, field_limit in (
-            ("url", FIELD_CHAR_LIMIT),
+            ("url", url_limit),
             ("title", FIELD_CHAR_LIMIT),
             ("published", FIELD_CHAR_LIMIT),
             ("acquired", FIELD_CHAR_LIMIT),
@@ -1212,8 +1351,12 @@ def _bound_records(records: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]],
     return kept, max(0, len(records) - len(kept))
 
 
-def search(arguments: Dict[str, Any], key: str = "", transport: Optional[Transport] = None) -> Dict[str, Any]:
-    """Normalized search envelope. Never raises for a vendor/transport failure."""
+def search(
+    arguments: Dict[str, Any], key: str = "", transport: Optional[Transport] = None, *, preserve_query: bool = False,
+    resend: bool = True, match_reply: bool = False, accept_link: Optional[Callable[[str], bool]] = None,
+) -> Dict[str, Any]:
+    """Normalized search envelope. Never raises for a vendor/transport failure. ``resend``, ``match_reply``: see
+    ``call_tool``. ``accept_link`` opts in to retaining only whole links accepted by the caller."""
     auth = "api_key" if key else "keyless"
     # Normalized ONCE, here, rather than with `arguments or {}` at each use: the
     # later `arguments.get("include_raw")` read the caller's object directly, so
@@ -1232,14 +1375,17 @@ def search(arguments: Dict[str, Any], key: str = "", transport: Optional[Transpo
     include_raw = bool(local_args.get("include_raw", False))
     if not str(vendor_args.get("query") or "").strip():
         return KeenableError("keenable_bad_request", "query is required").to_dict("search_web_pages", auth)
+    if preserve_query:
+        vendor_args["query"] = arguments["query"]  # validated above; source v1 forwards the original text
     vendor_args.setdefault("snippet_max_length", DEFAULT_SNIPPET_MAX_LENGTH)
     try:
-        text = call_tool("search_web_pages", vendor_args, key, transport)
+        text, explicit_empty, content_parts = _call_tool("search_web_pages", vendor_args, key, transport,
+                                                        resend=resend, match_reply=match_reply)
     except KeenableError as exc:
         return exc.to_dict("search_web_pages", auth)
 
-    records, accounting = parse_search_text(text)
-    kept, omitted = _bound_records(records)
+    records, accounting = parse_search_text(text, content_parts=content_parts)
+    kept, omitted = _bound_records(records, accept_link=accept_link)
     # `filters_requested`, not `filters`: these are the arguments WE sent. The
     # vendor's enforcement of them is a separate, observed question below.
     # Bounded because these are ECHOES of caller input, which has no length limit of
@@ -1287,6 +1433,8 @@ def search(arguments: Dict[str, Any], key: str = "", transport: Optional[Transpo
         "vendor_limits": VENDOR_LIMITS,
     }
     payload.update(accounting)
+    if explicit_empty:
+        payload["explicit_empty"] = True  # internal, matched search only; never a standalone envelope field
     _bound_echo(payload, "query")
     # Raw vendor text accompanies anything short of a clean full parse, so
     # discarded blocks stay inspectable instead of vanishing behind one good
