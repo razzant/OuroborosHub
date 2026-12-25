@@ -29,14 +29,19 @@ TOOL_DESCRIPTIONS = {
     "cal_events": (
         "События за период (по умолчанию сегодня), уже развёрнутые повторения (≤50, есть next_offset). start/end — ISO 8601 "
         "(без offset = местное время владельца). calendars — явные id/имена; алиас или имя провайдера работает только при однозначном выборе. 'all' — default плюс набор публикации, не весь аккаунт. Без calendars читаются все. query — поиск. "
-        "include_hidden=true (по умолчанию) показывает и служебные события-распорядок. id — одно событие с назначениями; при конфликте читает текущую версию провайдера и возвращает local/provider и resolution_token."
+        "include_hidden=true (по умолчанию) показывает и служебные события-распорядок. id — одно событие с назначениями, у события Google также event_url (его страница) и google_meet; при конфликте читает текущую версию провайдера и возвращает local/provider и resolution_token."
     ),
     "cal_create": (
         "Создать событие владельца. calendars: '' — календарь по умолчанию; 'all'/'busy_set' — календарь по умолчанию плюс сохранённый набор "
         "публикации занятости (не все календари подряд); список id/имён — конкретные (первый получает полное содержание, остальные — копии по правилу календаря, "
         "обычно «Занят»). hidden=true — служебное событие (распорядок/заметка планировщика, в виджете по переключателю); "
         "availability: busy | free | soft (soft = «обычно», гибкое предпочтение). reminders — минуты до начала. rrule — RFC 5545 "
-        "(FREQ=WEEKLY;BYDAY=MO). Разовое или постоянное поручение задаёт основание действия; confirm=true применяет предварительно выбранное действие. Приглашения участникам — send_invites."
+        "(FREQ=WEEKLY;BYDAY=MO). Разовое или постоянное поручение задаёт основание действия; confirm=true применяет предварительно выбранное действие. Приглашения участникам — send_invites. "
+        "google_meet=true — добавить ссылку Google Meet, когда о ней просят; первым должен быть календарь Google с правом записи. "
+        "Предпросмотр вернёт событие, destinations (куда оно ляжет) и request_id, выданный именно для них: передай его с confirm=true и теми же аргументами. "
+        "Без него или если событие либо календари с тех пор изменились, ничего не создаётся — придёт новый предпросмотр. "
+        "После обрыва повтори этот же вызов — он вернёт то же событие и состояние каждого календаря. "
+        "Ответ: event_url (у Google) и google_meet.status = ready (есть url) | pending | failed | cancelled | unknown."
     ),
     "cal_update": (
         "Изменить событие: перенос (start/end/duration_min), название, описание, место, скрытость, availability, "
@@ -124,6 +129,9 @@ SCHEMAS = {
         "availability": {"type": "string", "enum": ["busy", "free", "soft"]}, "description": {"type": "string"}, "location": {"type": "string"},
         "attendees": _ATTENDEES, "attendee_addresses": _ATTENDEE_ADDRESSES, "send_invites": {"type": "boolean", "default": False},
         "reminders": {"type": "array", "items": {"type": "integer"}}, "rrule": {"type": "string"},
+        "google_meet": {"type": "boolean", "default": False},
+        "request_id": {"type": "string", "pattern": "^(meet_[0-9a-f]{12}_[0-9a-f]{16})?$",
+                       "description": "Only with google_meet=true: copy it unchanged from the preview, never make one up; a repeat returns the same event."},
         "confirm": {"type": "boolean", "default": False}}, "required": ["title", "start", "confirm"]},
     "cal_update": {"type": "object", "properties": {
         "id": {"type": "string"}, "start": {"type": "string"}, "end": {"type": "string"}, "duration_min": {"type": "integer"},

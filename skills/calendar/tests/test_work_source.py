@@ -108,7 +108,7 @@ def test_registered_read_handler_works_without_host_and_leaves_no_rules(case, mo
     manifest = yaml.safe_load((Path(plugin.__file__).parent / 'SKILL.md').read_text(encoding='utf-8').split('---')[1])
     declared = {d['name']: d for d in manifest['tools']}
     assert len(handlers) == len(declared) == 11 and 'cal_work_rule' not in handlers
-    assert manifest['version'] == '2.2.1' and manifest['plugin_api'] == '2.0'
+    assert manifest['version'] == '2.2.2' and manifest['plugin_api'] == '2.0'
     assert set(manifest['permissions']) == {'tool', 'route', 'widget', 'net', 'read_settings', 'companion_process', 'notify_owner'}
     assert declared['cal_work'] == {'name': 'cal_work', 'effect': 'read', 'target': ['event_id', 'series_ids']}
     with case.store._conn() as conn:

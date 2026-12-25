@@ -14,6 +14,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import secrets as pysecrets
 import urllib.error
 import urllib.parse
@@ -267,11 +268,13 @@ class GoogleAdapter:
             self._for_write = False
 
     def _request(self, method: str, path: str, params: Optional[Dict[str, Any]] = None, body: Optional[Dict[str, Any]] = None,
-                 headers: Optional[Dict[str, str]] = None, _retry: bool = True) -> Tuple[int, Dict[str, str], Dict[str, Any]]:
+                 headers: Optional[Dict[str, str]] = None, _retry: bool = True, compose=None) -> Tuple[int, Dict[str, str], Dict[str, Any]]:
         is_write = method not in ('GET', 'HEAD')
         prepared = self._prepare_write() if is_write and _retry else False
         if not prepared and (not self.access_token or now_utc() >= self.expires_at - timedelta(seconds=60)):
             self._refresh_for_request(for_write=is_write)
+        if compose is not None:   # (params, body) as they are now that the token is ready, also after a 401 cost another one
+            params, body = compose()
         url = API + path
         if params:
             url += "?" + urllib.parse.urlencode({k: v for k, v in params.items() if v not in (None, "")}, doseq=True)
@@ -312,7 +315,7 @@ class GoogleAdapter:
                 pass
             if exc.code == 401 and _retry:
                 self._refresh_for_request(rejected=self.access_token or None, for_write=is_write)
-                return self._request(method, path, params, body, headers, _retry=False)
+                return self._request(method, path, params, body, headers, _retry=False, compose=compose)
             if exc.code == 401:
                 raise ProviderError("auth", "Google не принял токен даже после обновления — переподключи аккаунт", 401)
             if exc.code == 403 and reason in ("rateLimitExceeded", "userRateLimitExceeded", "quotaExceeded"):
@@ -512,23 +515,39 @@ class GoogleAdapter:
         return item.get("status") != "cancelled"
 
     def create(self, calendar: Dict[str, Any], event: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]:
-        body = row_to_gevent(event, mute=bool(payload.get("mute_provider_reminders")))
-        body["id"] = _google_id(event)
-        attendees = json.loads(event.get("attendees_json") or "[]")
-        params = {"sendUpdates": "all" if (payload.get("send_updates") and attendees) else "none"}
+        external_id, claim = _google_id(event), payload.get('_claim')
+        def compose():
+            nonlocal event, payload
+            if claim:
+                event, payload = claim()
+            body = {**row_to_gevent(event, mute=bool(payload.get("mute_provider_reminders"))), "id": external_id}
+            params = {"sendUpdates": "all" if (payload.get("send_updates") and json.loads(event.get("attendees_json") or "[]")) else "none"}
+            if payload.get("google_meet"):
+                # The event ID is stable across retries, so Google sees one conference request, not a new one per attempt.
+                params["conferenceDataVersion"] = 1
+                body["conferenceData"] = {"createRequest": {"requestId": external_id, "conferenceSolutionKey": {"type": "hangoutsMeet"}}}
+            return params, body
+        path = f"/calendars/{urllib.parse.quote(calendar['external_id'], safe='')}/events"
         try:
-            _, headers, data = self._request("POST", f"/calendars/{urllib.parse.quote(calendar['external_id'], safe='')}/events", params, body)
+            _, headers, data = self._request("POST", path, compose=compose) if claim else self._request("POST", path, *compose())
         except ProviderError as exc:
-            if exc.kind == "conflict" or (exc.kind == "http" and exc.status == 409):
+            if not exc.unsent and (exc.kind == "conflict" or (exc.kind == "http" and exc.status == 409)):
                 # Read first. The caller binds a conditional revival or checks a
                 # lost-create receipt; this adapter does not overwrite on 409.
-                _, _, data = self._request("GET", f"/calendars/{urllib.parse.quote(calendar['external_id'], safe='')}/events/{body['id']}")
-                zone = get_tz(event.get('tz') or '')
-                matched = created_content_matches(gevent_to_row(body, calendar['id'], zone), gevent_to_row(data, calendar['id'], zone))
-                return {**_native_write_result(data, {}, body['id']), "href": "",
-                        "existed": True, 'matches': matched, 'cancelled': str(data.get('status') or '') == 'cancelled'}
+                return self.read_creation(calendar, event, payload)
             raise
-        return {**_native_write_result(data, headers, body['id']), 'href': ''}
+        return {**_native_write_result(data, headers, external_id), 'href': ''}
+
+    def read_creation(self, calendar: Dict[str, Any], event: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]:
+        """What Google holds under the stable ID of this creation, and whether it is what this creation says."""
+        external_id = _google_id(event)
+        _, _, data = self._request("GET", f"/calendars/{urllib.parse.quote(calendar['external_id'], safe='')}/events/{external_id}")
+        zone = get_tz(event.get('tz') or '')
+        asked = {**row_to_gevent(event, mute=bool(payload.get("mute_provider_reminders"))), "id": external_id}
+        requested = gevent_to_row(asked, calendar['id'], zone)
+        found = _guests_as_requested(requested, gevent_to_row(_without_own_echo(asked, data), calendar['id'], zone))
+        return {**_native_write_result(data, {}, external_id), "href": "", "existed": True,
+                'matches': created_content_matches(requested, found), 'cancelled': str(data.get('status') or '') == 'cancelled'}
 
     def created_identity(self, calendar: Dict[str, Any], event: Dict[str, Any]) -> Dict[str, str]:
         """The id a create of this event uses (stable from its UID), so a lost answer stays addressable."""
@@ -536,13 +555,14 @@ class GoogleAdapter:
             raise ProviderError("parse", "у события нет uid")
         return {"external_id": _google_id(event), "href": ""}
 
-    def lookup_created(self, calendar: Dict[str, Any], event: Dict[str, Any]) -> Optional[Dict[str, str]]:
-        """Identity and etag of what a create of this event wrote; None when Google has none (or only a cancelled tombstone)."""
+    def lookup_created(self, calendar: Dict[str, Any], event: Dict[str, Any], *, explicit: bool = False) -> Optional[Dict[str, str]]:
+        """Identity and etag of what a create of this event wrote; None when Google has none (or only a cancelled tombstone).
+        ``explicit``: a 404, which also hides a calendar no longer shown to us, is raised instead of read as absence."""
         identity = self.created_identity(calendar, event)
         try:
             _, _, data = self._request("GET", f"/calendars/{urllib.parse.quote(calendar['external_id'], safe='')}/events/{identity['external_id']}")
         except ProviderError as exc:
-            if exc.kind in ("not_found", "gone"):
+            if exc.kind == "gone" or exc.kind == "not_found" and not explicit:
                 return None
             raise
         if str(data.get("status") or "") == "cancelled":
@@ -754,6 +774,60 @@ def _native_write_result(data, headers, external_id):
     if data.get('id') and data.get('status') in ('tentative', 'confirmed', 'cancelled'):
         result['_native_payload'] = json.dumps(data, ensure_ascii=False)
     return result
+
+
+def _without_own_echo(asked, item):
+    """Google may list the calendar that owns an event among its guests, unasked. Only that one guest, named by Google
+    itself as the event's organizer on this very calendar, is left out of a comparison with what was asked."""
+    organizer = item.get('organizer') or {}
+    own = str(organizer.get('email') or '').lower() if organizer.get('self') is True else ''
+    if not own or any(str(guest.get('email') or '').lower() == own for guest in asked.get('attendees') or []):
+        return item
+    return {**item, 'attendees': [guest for guest in item.get('attendees') or [] if str(guest.get('email') or '').lower() != own]}
+
+
+def _guests_as_requested(requested, observed):
+    """The observed row with its guests in request order, minus the name, reply and self mark Google filled in unasked.
+
+    Every value the request did supply, and any guest it did not name, still counts as a difference."""
+    if not requested or not observed:
+        return observed
+    def address(guest):
+        return str(guest.get('email') or '').strip().lower()
+    wanted = {address(guest): (n, guest) for n, guest in enumerate(json.loads(requested['attendees_json']))}
+    guests = []
+    for guest in sorted(json.loads(observed['attendees_json']), key=lambda g: wanted.get(address(g), (len(wanted), None))[0]):
+        asked = wanted.get(address(guest), (0, None))[1]
+        guests.append(guest if asked is None else {
+            **guest, 'email': asked['email'], **{key: asked[key] for key in ('name', 'status', 'self') if not asked[key]}})
+    return {**observed, 'attendees_json': json.dumps(guests, ensure_ascii=False)}
+
+
+def google_meet_outcome(item: Dict[str, Any], own_request: bool = True) -> Optional[Dict[str, str]]:
+    """The Meet in the last accepted Google object: ready | pending | failed | cancelled | unknown; None without an object.
+
+    Google may leave out ``conferenceSolution`` and ``createRequest``. What it does return has to be a Google Meet, the one
+    this event was created with (``own_request``): someone may have replaced the conference since. Only then is a link given."""
+    if not item.get('id'):
+        return None
+    if item.get('status') == 'cancelled':
+        return {'status': 'cancelled', 'message': 'Событие отменено в Google.'}
+    conference = item.get('conferenceData') or {}
+    request = conference.get('createRequest') or {}
+    kinds = [((conference.get('conferenceSolution') or {}).get('key') or {}).get('type'), (request.get('conferenceSolutionKey') or {}).get('type')]
+    if any(kind and kind != 'hangoutsMeet' for kind in kinds) or (
+            own_request and request.get('requestId') and request['requestId'] != (item.get('recurringEventId') or item['id'])):
+        return {'status': 'unknown', 'message': 'У события в Google не та видеовстреча, которую запрашивали; проверь его по event_url.'}
+    code = (request.get('status') or {}).get('statusCode')
+    if code == 'failure':
+        return {'status': 'failed', 'message': 'Событие есть, но Google не смог создать для него Meet.'}
+    if code == 'pending':
+        return {'status': 'pending', 'message': 'Google ещё создаёт Meet; ссылка появится после синхронизации, её покажет этот же вызов.'}
+    url = str(next((point.get('uri') for point in conference.get('entryPoints') or [] if point.get('entryPointType') == 'video'), '')
+              or item.get('hangoutLink') or '')
+    if re.fullmatch(r'https://meet\.google\.com/[^/\s]\S*', url):
+        return {'status': 'ready', 'url': url}
+    return {'status': 'unknown', 'message': 'Google вернул событие без ссылки Google Meet и без её состояния; проверь его по event_url.'}
 
 
 def _google_id(event: Dict[str, Any]) -> str:

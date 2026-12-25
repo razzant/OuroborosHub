@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import socket
 import links
 from datetime import datetime, timedelta, timezone
@@ -19,13 +20,13 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from model import (
     AVAIL_BUSY, AVAIL_FREE, AVAIL_SOFT, BUSY_COPY_TITLE, INTENT_CONFLICT, INTENT_DONE, INTENT_FAILED, INTENT_PENDING,
-    PROVIDER_LOCAL, CALDAV_PROVIDERS, LOCAL_OCCURRENCE_RSVP, PUBLISH_BUSY, PUBLISH_FULL, SCOPES, SCOPE_ALL, SCOPE_FOLLOWING, SCOPE_THIS, VISIBILITY_SHOWN,
+    PROVIDER_GOOGLE, PROVIDER_LOCAL, CALDAV_PROVIDERS, calendar_address, LOCAL_OCCURRENCE_RSVP, PUBLISH_BUSY, PUBLISH_FULL, SCOPES, SCOPE_ALL, SCOPE_FOLLOWING, SCOPE_THIS, VISIBILITY_SHOWN,
     get_tz, iso_utc, new_id, new_uid, overlaps, own_reminders, parse_stored, reminders_to_json, routine_time, calendar_time, event_field_value, normalize_rrule_until, has_recurrence, event_time_kind, stage_event_times,
     held_series, native_instance, instance_slot, effective_response,
     shift_event_time as _shift_instant, recurrence_time_delta, shift_recurrence_time,
     validate_rrule_interval, shifted_rrule, following_series_start, series_move_changes,
 )
-from store import depends_on_caldav_address, moves_occurrence_address, require_intent
+from store import Store, depends_on_caldav_address, moves_occurrence_address, require_intent
 
 RETRY_BACKOFF_SEC = (30, 120, 600, 1800, 7200)
 MAX_ATTEMPTS = len(RETRY_BACKOFF_SEC)
@@ -1079,16 +1080,130 @@ def _stage_link_event(store, event_id, action, scope, expected_series_id=None):
             'unmatched_occurrences': unmatched, 'link': links.inspect(store, store.get_event(row['id']))}
 
 
+def meet_calendar_error(store, calendar_id: str) -> str:
+    """Why this exact calendar cannot hold a new Google Meet event; '' when it can. Another one is never substituted."""
+    cal = store.get_calendar(calendar_id)
+    if cal is None or cal.get("deleted_at"):
+        return f"Календарь {calendar_id} не найден; событие с Google Meet не создано. Выбери существующий календарь Google первым."
+    if cal["provider"] != PROVIDER_GOOGLE:
+        return f"Google Meet создаётся только в календаре Google, а первым выбран «{cal['name']}». Событие не создано: поставь календарь Google первым."
+    if not cal.get("writable", True):
+        return f"Календарь «{cal['name']}» только для чтения; событие с Google Meet не создано. Выбери первым календарь Google с правом записи."
+    return ""
+
+
+MEET_KEY = re.compile(r"meet_[0-9a-f]{12}_[0-9a-f]{16}")   # the only accepted request_id: short enough to come back whole
+
+
+def google_place(store, cal: Optional[Dict[str, Any]]) -> str:
+    """The physical Google calendar behind a stored one: the same for every account that reaches it, '' for the rest.
+
+    ``primary`` is each account's own calendar, never a shared one."""
+    address = str((cal or {}).get("external_id") or "").lower() if (cal or {}).get("provider") == PROVIDER_GOOGLE else ""
+    return str((store.get_account(cal["account_id"]) or {}).get("login") or cal["account_id"]).lower() if address == "primary" else address
+
+
+def google_calendar_deleted(store, calendar_id: str) -> bool:
+    """The provider confirmed that cal_manage deleted this calendar, for Google by whichever account. A disconnect proves
+    nothing of the kind. The history is read only when a calendar at this place was retired here."""
+    cal = store.get_calendar(calendar_id) or {"deleted_at": True}
+    place = google_place(store, cal)
+    if place:
+        retired = {other["id"] for other in store.list_calendars(include_deleted=True, provider=PROVIDER_GOOGLE)
+                   if other["deleted_at"] and google_place(store, other) == place}
+    else:
+        retired = {calendar_id} if cal["deleted_at"] else set()
+    return bool(retired) and not retired.isdisjoint(store.deleted_calendars())
+
+
+def _one_route_each(store, calendar_ids: Sequence[str], members) -> Tuple[List[str], str]:
+    """``calendar_ids`` with one route to each Google calendar: the one that already holds this event, else the first.
+
+    The second value says why another route cannot take the event over when the owner named only that one: the event
+    keeps the account and the content rule of the route it was written through."""
+    routes: Dict[str, str] = {}
+    for member in sorted(members, key=lambda member: not member.get("is_primary")):
+        held = store.get_calendar(member["calendar_id"]) or {}
+        if not held.get("deleted_at"):   # a disconnected account is no route any more
+            routes.setdefault(google_place(store, held), member["calendar_id"])
+    out = []
+    for cal_id in calendar_ids:
+        cal = store.get_calendar(cal_id) or {}
+        place = google_place(store, cal)
+        if place and cal.get("writable", True) and not cal.get("deleted_at"):
+            routes.setdefault(place, cal_id)
+        route = routes.get(place, cal_id) if place else cal_id
+        if route not in calendar_ids:
+            return [], (f"«{cal.get('name') or cal_id}» ({cal_id}) и {route} — один и тот же календарь Google. Событие уже записано в нём через {route} "
+                        f"и останется с его содержанием; {cal_id} его не заменит. Назначения не изменены: укажи {route} или удали событие и создай его через {cal_id}")
+        out.append(route)
+    return list(dict.fromkeys(out)), ""
+
+
+def _same_google_event(store, target: Dict[str, Any]) -> bool:
+    """Another live member of this group is the very same Google event, reached through another connected account."""
+    def place(row):
+        cal = store.get_calendar(row["calendar_id"]) or {}
+        return "" if cal.get("deleted_at") else google_place(store, cal)
+    return bool(place(target)) and any(
+        (member["uid"] == target["uid"] or member.get("external_id") and member["external_id"] == target.get("external_id")) and place(member) == place(target)
+        for member in store.group_masters(target.get("link_group_id") or "")
+        if member["id"] != target["id"] and not store.delete_requested(member["id"]))
+
+
+def meet_destinations(store, calendar_ids: Sequence[str]) -> List[Dict[str, Any]]:
+    """Where a Meet event goes, in order. One Google calendar reached through two accounts is one place: its first
+    writable route takes the event and names the others in ``same_calendar``."""
+    places: List[Dict[str, Any]] = []
+    taken: Dict[str, Dict[str, Any]] = {}
+    for cal_id in calendar_ids:
+        cal = store.get_calendar(cal_id) or {}
+        address = google_place(store, cal)
+        if address in taken:
+            taken[address].setdefault("same_calendar", []).append(cal_id)
+            continue
+        places.append({"calendar_id": cal_id, "calendar_name": cal.get("name") or "", "account_id": cal.get("account_id") or "",
+                       "external_id": cal.get("external_id") or "", "mode": cal.get("publish_mode") if places else PUBLISH_FULL})
+        if address and cal.get("writable", True) and not cal.get("deleted_at"):
+            taken[address] = places[-1]
+    return places
+
+
+def meet_request_id(places: List[Dict[str, Any]], spec: Dict[str, Any], key: str = "") -> str:
+    """``key`` when it was issued for exactly this event in exactly these ordered places, otherwise a new one.
+
+    ``spec`` is what would be stored, with its times resolved, so a preview read in another time zone is another event."""
+    event = {k: v for k, v in spec.items() if k not in ("google_meet", "calendar_ids")}
+    def issued(nonce):
+        shown = [nonce, event, [[place[k] for k in ("calendar_id", "account_id", "external_id", "mode")] for place in places]]
+        return f"{nonce}_{hashlib.sha256(json.dumps(shown, sort_keys=True).encode('utf-8')).hexdigest()[:16]}"
+    return key if MEET_KEY.fullmatch(key) and issued(key[:-17]) == key else issued(new_id("meet"))
+
+
 def _stage_create_event(store, spec: Dict[str, Any], owner: str = "") -> Dict[str, Any]:
     """``spec``: title, start_utc, end_utc, tz, all_day, calendar_ids (ordered, first = primary — full content;
     the rest follow each calendar's ``publish_mode``, default busy), visibility, availability, description,
-    location, attendees, reminders (offsets, minutes), rrule. Returns event + per-calendar assignments."""
+    location, attendees, reminders (offsets, minutes), rrule. Returns event + per-calendar assignments.
+
+    ``google_meet`` = {request_id, request} asks for a Meet conference on the primary only. Its request_id is the create
+    intent's ID, so a concurrent or repeated command finds that intent here, under the write lock, and stages nothing;
+    neither does a request_id whose preview showed another event or other calendars than this command would write now."""
     calendar_ids: List[str] = [c for c in spec.get("calendar_ids") or [] if c]
     if not calendar_ids:
         default = store.default_calendar()
         if default is None:
             raise ValueError('Календарь по умолчанию удалён или отключён; выбери календарь явно или задай новый default.')
         calendar_ids = [default["id"]]
+    meet = spec.get("google_meet") or {}
+    if meet:
+        prior = store.get_intent(meet["request_id"])
+        refusal = "" if prior else meet_calendar_error(store, calendar_ids[0])
+        if prior or refusal:
+            return {"event": None, "assignments": [], "prior_intent": prior, "refusal": refusal}
+        places = meet_destinations(store, calendar_ids)
+        if meet_request_id(places, spec, meet["request_id"]) != meet["request_id"]:
+            return {"event": None, "assignments": [], "unbound": True}
+        calendar_ids = [place["calendar_id"] for place in places]
     link_group = new_id("lg") if len(calendar_ids) > 1 else ""
     uid = new_uid()
     op_id = new_id("op")
@@ -1124,9 +1239,16 @@ def _stage_create_event(store, spec: Dict[str, Any], owner: str = "") -> Dict[st
         if cal["provider"] == PROVIDER_LOCAL:
             assignments.append({"calendar_id": cal_id, "calendar_name": cal["name"], "event_id": saved["id"], "status": INTENT_DONE})
             continue
-        intent = store.add_intent("create", cal["account_id"], cal_id, saved["id"], {"send_updates": bool(spec.get("send_invites")) and not is_copy}, op_id=op_id)
+        wanted = {"google_meet": True, "request": meet["request"]} if meet and not is_copy else {}
+        intent = store.add_intent("create", cal["account_id"], cal_id, saved["id"], {"send_updates": bool(spec.get("send_invites")) and not is_copy, **wanted},
+                                  op_id=op_id, intent_id=meet["request_id"] if wanted else "")
         result = {"status": INTENT_PENDING, "_intent_ids": [intent["id"]]}
         assignments.append({"calendar_id": cal_id, "calendar_name": cal["name"], "event_id": saved["id"], **result})
+    if meet:
+        # Every answer to this request reads its calendars from here, also one that refused the event and has no row.
+        store.amend_payload(meet["request_id"], assignments=[
+            {**{k: v for k, v in item.items() if k != "_intent_ids"}, **({"same_calendar": place["same_calendar"]} if "same_calendar" in place else {})}
+            for item, place in zip(assignments, places)])
     return {"event": primary_row, "assignments": assignments, "link_group_id": link_group}
 
 
@@ -1293,8 +1415,8 @@ def _stage_update_event(store, event_id: str, changes: Dict[str, Any], scope: st
             continue
         store.update_event(target["id"], {"sync_state": "pending"})
         write_kind = "create" if (not target.get("external_id") and not target.get("href") and not target.get("master_id")) else "update"
-        birth = next((i for i in store.intents_for_event(target['id'])
-                      if i['kind'] == 'create' and i['state'] in (INTENT_PENDING, INTENT_FAILED, INTENT_CONFLICT, 'uncertain')), None)
+        births = [i for i in store.intents_for_event(target['id']) if i['kind'] == 'create']
+        birth = next((i for i in births if i['state'] in (INTENT_PENDING, INTENT_FAILED, INTENT_CONFLICT, 'uncertain')), None)
         recover_birth = _recover_failed_create(store, birth, explicit_edit=not from_source) if birth else False
         if birth:
             write_kind = 'update'
@@ -1311,6 +1433,14 @@ def _stage_update_event(store, event_id: str, changes: Dict[str, Any], scope: st
             payload = {"scope": scope, "changes": {k: v for k, v in target_changes.items() if k != "my_response"}, "send_updates": bool(send_updates)}
             if restore_kept_slot:
                 payload['restore_kept_slot'] = True
+            if kind == 'update' and 'attendees' in target_changes:
+                # A guest an earlier write took out here may still be at the provider: a date edited after its series names them too.
+                dropped = (_guest_addresses(before.get(target['id']) or before.get(target.get('master_id')))
+                           | store.guests_being_removed(target)) - _guest_addresses(store.get_event(target['id']))
+                if dropped:
+                    payload['drops_guests'] = sorted(dropped)   # until the provider makes it, nothing later may reach them
+            if kind == 'create' and births and json.loads(births[-1]['payload_json']).get('google_meet'):
+                payload['google_meet'] = True   # the draft of a withdrawn Meet creation still asks for its Meet
             payload['family_root_id'] = roots[cal['id']]
             if occ_key and scope == SCOPE_FOLLOWING and target['id'] == roots[cal['id']]:
                 payload['truncate_before'] = occ_key
@@ -1364,8 +1494,10 @@ def _stage_update_event(store, event_id: str, changes: Dict[str, Any], scope: st
 
 def _stage_delete_event(store, event_id: str, scope: str = SCOPE_THIS, send_updates: bool = False,
                  cascade: bool = True, from_source: bool = False, series_slot: bool = True, *,
-                 expected_series_id=None) -> Dict[str, Any]:
+                 expected_series_id=None, unassigned: bool = False) -> Dict[str, Any]:
     """Delete the addressed event; only its chosen source can cascade to following projections.
+
+    ``unassigned``: the owner took the event out of this calendar and keeps it in others.
 
     A received Google date kept as its own record is one date of its series: deleting the series (or its dates from
     one on) deletes it too, and deleting the record cancels that date in the series' following copies.
@@ -1409,6 +1541,15 @@ def _stage_delete_event(store, event_id: str, scope: str = SCOPE_THIS, send_upda
         elif occ_key and scope == SCOPE_FOLLOWING:
             _truncate_series(store, target, occ_key)
             victim = store.get_event(target["id"])
+        elif unassigned and external and _same_google_event(store, target):
+            # Only this route to the event is dropped: a DELETE through it would remove the event that stays assigned.
+            store.drop_reminders_for(target["id"])
+            for row_id in [target["id"], *(exc["id"] for exc in store.exceptions_for(target["id"]))]:
+                for write in store.intents_for_event(row_id):
+                    if write["state"] in (INTENT_PENDING, INTENT_CONFLICT, "uncertain"):
+                        store.settle_intent(write["id"], "resolved", {"note": "second route to the same Google event dropped"})
+                store.delete_event(row_id, hard=True)
+            victim = None
         else:
             store.drop_reminders_for(target["id"])
             for exc in store.exceptions_for(target["id"]):
@@ -1493,6 +1634,10 @@ def _baseline_before(before, target):
                     'rrule': '', 'rdates': '', 'exdates': ''}
     return {k: v for k, v in (baseline or {}).items()
             if k not in ('raw_payload','provider','account_id','calendar_name')}
+
+
+def _guest_addresses(row) -> set:
+    return {calendar_address(guest.get('email')) for guest in json.loads((row or {}).get('attendees_json') or '[]')}
 
 
 def _write_etag(store, calendar, event):
@@ -1984,20 +2129,78 @@ def _recover_failed_create(store, birth, explicit_edit=False) -> bool:
     return True
 
 
+DATE_ADDRESS = ('start_utc', 'tz', 'time_kind', 'all_day', 'rrule', 'rdates', 'exdates')   # what names one date of a series
+
+
+def _claim_creation(store, intent, event, payload):
+    """What a Meet creation says as it leaves: ``(event, payload)``. One local transaction, after its token is ready.
+
+    Google is known not to have the event yet, so it is created from the owner's latest draft, and the edits waiting
+    behind it need no request of their own: its answer settles them (``in_creation``). It mails the guests of the last
+    command that asked for a notice, less whoever was dropped since. A guest added quietly after that command would be
+    mailed too, so the last edit stays queued to add them without a notice. A guest taken out, also by a command that
+    failed, is not named at all until a later command gives the guests anew. Afterwards every write is an ordinary one.
+
+    ``desired`` and ``send_updates`` say what was sent last, for reading it back; ``asked`` keeps the owner's own request.
+    Each attempt starts from that request and the edits still waiting, so an edit refused with one attempt lends its
+    notice to no other."""
+    def only(row, kept):
+        return json.dumps([guest for guest in json.loads(row['attendees_json'] or '[]') if calendar_address(guest.get('email')) in kept], ensure_ascii=False)
+    with store.transaction() as tx:
+        current = tx.current_leased_intent(intent)
+        if current is None:
+            raise ProviderError('retry', 'операция больше не принадлежит этой попытке; ничего не отправлено', unsent=True)
+        if tx.delete_requested(event['id']):
+            raise ProviderError('unsupported', 'событие удалено раньше, чем отправлено; в Google ничего не создано', unsent=True)
+        creation = json.loads(current['payload_json'])
+        asked = creation.get('asked') or {'desired': creation['desired'], 'send_updates': bool(creation.get('send_updates'))}
+        draft, folded = asked['desired'], []
+        named, out = _guest_addresses(draft), set()   # everyone named so far, and who of them was taken out
+        told = set(named) if asked['send_updates'] else set()
+        writes = tx.intents_for_event(event['id'])
+        writes = [write for write in writes[[write['id'] for write in writes].index(intent['id']) + 1:]
+                  if write['kind'] == 'update' and write['state'] in (INTENT_PENDING, INTENT_FAILED)]
+        for write in writes:
+            step = json.loads(write['payload_json'])
+            failed, guests = write['state'] == INTENT_FAILED, _guest_addresses(step['desired'])
+            if failed and not step.get('drops_guests'):   # reported as failed: it takes guests back but authorizes nothing
+                continue
+            if failed:
+                out |= named - guests
+            elif 'attendees' in (step.get('changes') or {}):
+                out = named - guests
+            named |= guests
+            told = (told & guests) - out
+            if failed:
+                continue
+            if any(step['desired'][key] != draft[key] for key in DATE_ADDRESS) and tx.date_edited_between(event['id'], intent['id'], write['id']):
+                raise ProviderError('conflict', 'не отправлено: расписание серии изменено после правки её отдельной даты. '
+                                    'Открой её через cal_events по id, сними черновик выбором provider (в Google её нет) и создай серию заново', unsent=True, reason='edited_dates')
+            if step.get('send_updates'):
+                told = guests - out
+            draft = step['desired']
+            folded.append(write)
+        kept = _guest_addresses(draft) - out
+        draft = {**draft, 'attendees_json': only(draft, kept)}
+        if told and kept - told:
+            if folded:   # otherwise the guests left out here are the ones a failed step had already dropped
+                tx.amend_payload(folded.pop()['id'], desired=draft, changes={'attendees': json.loads(draft['attendees_json'])}, send_updates=False)
+            draft = {**draft, 'attendees_json': only(draft, told)}
+        for write in writes:   # a removal is made by the creation that does not name its guest (``left_out``)
+            tx.amend_payload(write['id'], in_creation=write in folded, left_out=bool(json.loads(write['payload_json']).get('drops_guests')))
+        said = {'asked': asked, 'desired': draft, 'send_updates': bool(told), 'submitted': True}
+        tx.amend_payload(intent['id'], **said)
+    return {**event, **draft}, {**payload, **said}
+
+
 def _predecessor(store, intent: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Ordinary event ordering uses durable insertion order, not wall-clock time."""
-    writes = store.intents_for_event(intent['event_id'])
-    index = next((n for n, i in enumerate(writes) if i['id'] == intent['id']), len(writes))
-    older = [i for i in writes[:index] if i['state'] != 'resolved']
+    """Ordinary event ordering uses durable insertion order, not wall-clock time; a retried command keeps its place."""
+    older = store.queued_before(intent, intent['event_id'])
     if older:
         return older[-1]
     event = json.loads(intent.get('payload_json') or '{}').get('desired') or store.get_event(intent['event_id'])
     if event and event.get("master_id"):
-        with store._conn() as c:
-            writes = [dict(i) for i in c.execute("SELECT * FROM intents WHERE event_id=? "
-                      "AND kind IN ('create','update') AND state!='resolved' "
-                      "AND rowid<(SELECT rowid FROM intents WHERE id=?) ORDER BY rowid",
-                      (event['master_id'], intent['id']))]
+        writes = [i for i in store.queued_before(intent, event['master_id']) if i['kind'] in ('create', 'update')]
         if writes:
             return writes[-1]
     return None
@@ -2029,11 +2232,9 @@ def _blocked_by(store, intent: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if births and births[0]['id'] != intent['id'] and births[0]['state'] != INTENT_DONE:
             return births[0]
     pred = _predecessor(store, intent)
-    if pred is None:
-        return None
-    if pred.get("state") == INTENT_PENDING:
+    if pred is not None and pred.get("state") == INTENT_PENDING:
         return pred
-    if pred.get("state") in (INTENT_FAILED, INTENT_CONFLICT):
+    if pred is not None and pred.get("state") in (INTENT_FAILED, INTENT_CONFLICT):
         def _op(i: Dict[str, Any]) -> str:
             try:
                 return str((json.loads(i.get("payload_json") or "{}") or {}).get("op_id") or "")
@@ -2042,12 +2243,23 @@ def _blocked_by(store, intent: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         mine, theirs = _op(intent), _op(pred)
         if mine and theirs and mine == theirs:
             return pred   # the tail of the same owner command: it shares the failure
-        return None       # a new command is a fresh attempt (and the way out of a stuck event)
-    return None
+    # A new command is a fresh attempt (and the way out of a stuck event), except towards a guest taken out before it.
+    return _unmade_guest_removal(store, intent)
+
+
+def _unmade_guest_removal(store, intent, waiting=True):
+    desired = json.loads(intent.get('payload_json') or '{}').get('desired') or store.get_event(intent['event_id']) or {}
+    return store.unmade_guest_removal(intent, desired.get('master_id') or '', waiting=waiting)
 
 
 def _fail_after_predecessor(store, intent: Dict[str, Any], pred: Dict[str, Any]) -> Dict[str, Any]:
-    message = f"предыдущая операция по событию не выполнена ({pred.get('state')}): сначала разберись с ней"
+    removal = _unmade_guest_removal(store, intent, waiting=False)
+    if removal is not None:   # both stay for one comparison: a retry repeats them in order, the provider's version drops both
+        message = f"не отправлено: здесь гость уже убран, а у провайдера это не подтверждено; сначала cal_events(id={removal['event_id']}), затем выбор local/provider"
+        store.update_event(removal['event_id'], {'sync_state': 'conflict'})
+        return (_finish(store, intent, INTENT_CONFLICT, {"error": message, "blocked_by": removal["id"]}, "conflict")
+                or {"status": INTENT_CONFLICT, "message": message})
+    message = _after_failure(pred.get('state'))
     return (_finish(store, intent, INTENT_FAILED, {"error": message, "blocked_by": pred["id"]}, "failed")
             or {"status": INTENT_FAILED, "message": message})
 
@@ -2057,6 +2269,28 @@ def _kept_outcome(store, intent: Dict[str, Any]) -> Dict[str, Any]:
     current = store.get_intent(intent['id']) or {}
     return {'status': current.get('state') or 'uncertain',
             'message': 'операция больше не принадлежит этой попытке; записанный исход не изменён'}
+
+
+def _fail_folded(tx, birth) -> None:
+    """The edits a refused creation was sent with fail with it: none may mail its notice after a later edit revives it."""
+    for write in tx.intents_for_event(birth['event_id']) if birth['kind'] == 'create' else ():
+        if write['state'] == INTENT_PENDING and json.loads(write['payload_json']).get('in_creation'):
+            tx.settle_intent(write['id'], INTENT_FAILED, {'error': _after_failure(INTENT_FAILED), 'blocked_by': birth['id']})
+
+
+def _after_failure(state) -> str:
+    return f"предыдущая операция по событию не выполнена ({state}): сначала разберись с ней"
+
+
+MEET_NOT_SHOWN = ('Google сейчас не показывает это событие (404): его там нет либо пропал доступ к календарю. Отмена не подтверждена. '
+                  'Повтори, когда календарь снова виден; provider уберёт событие только здесь')
+
+
+def meet_may_exist(intents, row) -> bool:
+    """Whether Google had, or may have, this event created here with a Meet. Then its 404 settles nothing: only a
+    cancelled copy or a 410 says that the event is gone."""
+    births = [i for i in intents if i['event_id'] == row['id'] and i['kind'] == 'create' and json.loads(i['payload_json']).get('google_meet')]
+    return bool(births) and bool(row.get('external_id') or any(i['state'] == 'uncertain' or Store.unknown_delivery(i) for i in births))
 
 
 def _finish(store, intent: Dict[str, Any], state: str, result: Dict[str, Any], event_state: str = '') -> Optional[Dict[str, Any]]:
@@ -2071,6 +2305,8 @@ def _finish(store, intent: Dict[str, Any], state: str, result: Dict[str, Any], e
             state, event_state = 'uncertain', 'conflict'
             result = {**result, **unknown, 'previous_result': json.loads(current['result_json'] or '{}')}
         tx.settle_intent(intent['id'], state, result)
+        if state == INTENT_FAILED:
+            _fail_folded(tx, intent)
         held_conflict = state == INTENT_FAILED and result.get('blocked_by') and (
             tx.get_event(intent['event_id']) or {}).get('sync_state') == 'conflict'
         if event_state and not held_conflict:
@@ -2252,11 +2488,27 @@ def run_leased_intent(store, providers, intent: Dict[str, Any]) -> Dict[str, Any
         if store.current_leased_intent(intent) is None:
             return _kept_outcome(store, intent)
         if intent["kind"] == "create":
-            res = adapter.create(cal, event, payload)
+            res = None
+            if payload.get('google_meet'):
+                payload['_claim'] = lambda: _claim_creation(store, intent, event, payload)
+                if payload.get('submitted'):   # an attempt, also one of an earlier intent it continues, may have landed: read its ID first
+                    try:
+                        res = adapter.read_creation(cal, event, payload)
+                    except ProviderError as exc:
+                        if exc.kind not in ('not_found', 'gone'):
+                            raise
+                        # Google also says 404 about a calendar it no longer shows us: this allows sending the same ID again,
+                        # but an unanswered attempt stays unknown until Google accepts that ID or the owner compares.
+                        if store.current_leased_intent(intent) is None:
+                            return _kept_outcome(store, intent)
+            res = res or adapter.create(cal, event, payload)
             # The provider may answer after an owner delete. CAS the new identity
             # and the tombstone in one SQLite transaction, never revive the row.
             if res.get("existed"):
                 store.record_created_event(event['id'], res)
+                if res.get('cancelled') and payload.get('google_meet'):
+                    raise ProviderError('conflict', 'событие с Google Meet уже отменено в Google; оно не восстановлено и не создано заново',
+                                        reason='cancelled')
                 if res.get('cancelled') and (int(intent['attempts']) == 1 or expected):
                     pinned = store.pin_provider_version(intent, res.get('external_id') or '', res.get('etag') or '')
                     if pinned is None:
@@ -2301,7 +2553,8 @@ def run_leased_intent(store, providers, intent: Dict[str, Any]) -> Dict[str, Any
                         return {"status": INTENT_CONFLICT, "message": "создание у провайдера не подтверждено; удаление требует сверки"}
                     # The create wrote an identity derived from the event's UID: ask about exactly that one
                     # instead of guessing from a lost answer (a transient error here is retried like any write).
-                    found = lookup(cal, event)
+                    maybe_there = meet_may_exist(creates, event)
+                    found = lookup(cal, event, **({'explicit': True} if maybe_there else {}))
                     if found is None:
                         store.delete_event(event["id"], hard=True)
                         store.settle_intent(intent["id"], INTENT_DONE, {"note": "provider confirmed the create never landed"})
@@ -2331,9 +2584,12 @@ def run_leased_intent(store, providers, intent: Dict[str, Any]) -> Dict[str, Any
                 return {'status': 'uncertain', 'message': 'Provider result no longer belongs to this attempt; compare before retrying'}
             if current['state'] == 'uncertain' and exc.unsent:
                 return _defer(receipt, intent, exc.message, kind=exc.kind)  # do not requeue a withdrawn attempt
+            if exc.kind == 'not_found' and intent['kind'] == 'delete' and meet_may_exist(receipt.intents_for_event(event['id']), event):
+                exc = ProviderError('conflict', MEET_NOT_SHOWN)
             if exc.kind == "conflict":
                 receipt.update_event(event["id"], {"sync_state": "conflict"})
-                receipt.settle_intent(intent["id"], INTENT_CONFLICT, {"error": exc.message, **receipt.unknown_delivery(current)})
+                receipt.settle_intent(intent["id"], INTENT_CONFLICT, {"error": exc.message, **({"reason": exc.reason} if exc.reason else {}),
+                                                                      **receipt.unknown_delivery(current)})
                 return {"status": INTENT_CONFLICT, "message": exc.message}
             if exc.kind in ("not_found", "gone") and intent["kind"] == "delete":
                 receipt.acknowledge_write(intent, event, {'note': 'already gone'}, expected, delete=True)
@@ -2359,17 +2615,20 @@ def run_leased_intent(store, providers, intent: Dict[str, Any]) -> Dict[str, Any
             # A definite refusal of an address change leaves the locally moved
             # slot unconfirmed. Keep the comparison on that operation so neither
             # waiting nor newly requested writes can mistake it for an ordinary failed edit.
-            move_refused = cal['provider'] in CALDAV_PROVIDERS and moves_occurrence_address(payload)
-            state = INTENT_CONFLICT if move_refused else INTENT_FAILED
+            # The same holds for a guest taken out here whom the provider keeps: the next edit would reach them.
+            guest_kept = payload.get('drops_guests') and not payload.get('left_out') and exc.kind not in ('not_found', 'gone')
+            held = guest_kept or cal['provider'] in CALDAV_PROVIDERS and moves_occurrence_address(payload)
+            state = INTENT_CONFLICT if held else INTENT_FAILED
             outcome = _finish(receipt, intent, state,
                               {"error": exc.message, "kind": exc.kind,
-                               **({'http_status': exc.status} if move_refused and exc.status is not None else {}),
+                               **({'http_status': exc.status} if held and exc.status is not None else {}),
                                **({"unsent": True} if exc.unsent else {}),
                                **({"reason": exc.reason} if getattr(exc, "reason", "") else {})},
-                              'conflict' if move_refused else 'pending_delete' if intent['kind'] == 'delete' else 'failed')
+                              'conflict' if held else 'pending_delete' if intent['kind'] == 'delete' else 'failed')
             if exc.kind == "auth":
                 receipt.set_account_status(intent["account_id"], "auth_failed", exc.message)
-            return outcome or {"status": state, "message": exc.message}
+            return outcome or {"status": state, "message": exc.message + (
+                f"; убранный гость остаётся в событии у провайдера, следующие правки ждут выбора local/provider: cal_events(id={event['id']})" if guest_kept else '')}
     except Exception as exc:  # adapter bug: disclose, do not loop forever
         result = _defer(store, intent, f"{type(exc).__name__}: {exc}", kind='adapter_error', lost=getattr(adapter, '_sent', False) is True)
         result['message'] = f"внутренняя ошибка адаптера: {type(exc).__name__}"
@@ -2402,6 +2661,7 @@ def _defer(store, intent: Dict[str, Any], message: str, kind: str = "network", *
             return {'status': 'uncertain', 'message': message + '; compare before retrying'}
         if final:
             receipt.settle_intent(intent["id"], INTENT_FAILED, {"error": message, "kind": kind, "attempts": attempts})
+            _fail_folded(receipt, intent)
             receipt.update_event(intent["event_id"], {"sync_state": "pending_delete" if intent["kind"] == "delete" else "failed"})
             return {"status": INTENT_FAILED, "message": message if kind == 'adapter_error' else f"{message} (попытки исчерпаны)"}
         delay = RETRY_BACKOFF_SEC[min(max(attempts, 1), len(RETRY_BACKOFF_SEC)) - 1]
@@ -2439,6 +2699,9 @@ def _stage_reassign_event(store, row: Dict[str, Any], calendar_ids: List[str], s
     if row is None or row.get('deleted_at') or received_cancelled(store, row, scope=scope or SCOPE_THIS):
         return {'added': [], 'removed': [], 'failed': 'дата больше не доступна для назначения'}
     series = kept_google_series(store, row) if scope == SCOPE_THIS else None
+    calendar_ids, same_calendar = _one_route_each(store, calendar_ids, [row, *store.group_masters((series or row).get('link_group_id') or '')])
+    if same_calendar:
+        return {'added': [], 'removed': [], 'kept_primary': row['calendar_id'], 'failed': same_calendar}
     if series is not None:
         if not row.get('external_id'):
             return {'added': [], 'removed': [], 'kept_primary': row['calendar_id'],
@@ -2556,7 +2819,7 @@ def _stage_reassign_event(store, row: Dict[str, Any], calendar_ids: List[str], s
         if any(a.get('status') == INTENT_FAILED for a in prerequisite):
             removed.append({'calendar_id': cid, 'event_id': m['id'], 'assignments': prerequisite})
             continue
-        res = _stage_delete_event(store, m["id"], scope=SCOPE_ALL, cascade=False)   # this copy only, never the group
+        res = _stage_delete_event(store, m["id"], scope=SCOPE_ALL, cascade=False, unassigned=True)   # this copy only, never the group
         dependency = next((iid for a in prerequisite for iid in a.get('_intent_ids', [])), None)
         _after(store, res.get('assignments', []), dependency)
         removed.append({"calendar_id": cid, "calendar_name": m.get("calendar_name"), "event_id": m["id"],
