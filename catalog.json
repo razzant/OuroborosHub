@@ -1,7 +1,7 @@
 {
   "description": "Official Ouroboros skills catalog.",
   "name": "OuroborosHub",
-  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/6c9bfaa25d43448c2dc07dbb9601ddb9c7d6cbce",
+  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/460add1930f778f6e92a45808351dcd91ba028da",
   "schema_version": 1,
   "skills": [
     {
@@ -574,8 +574,8 @@
       "files": [
         {
           "path": "SKILL.md",
-          "sha256": "060b372fa21caffda1b6c62bb9f5940718881111d03af0dd2facc886ca56dba8",
-          "size": 87192
+          "sha256": "255f6f92c8e140644469f3a1d31279c2f7b31d1bdcc809130611f5f1f458e8c9",
+          "size": 92507
         },
         {
           "path": "accounts.py",
@@ -584,8 +584,8 @@
         },
         {
           "path": "conflicts.py",
-          "sha256": "0f930fbad7c6bc57f068786e8e7aad21f95821167fe94fd5285faccde803d8ff",
-          "size": 30583
+          "sha256": "9e44698f05104705ce5acf0b329fb6fa9d0dd7992a3d3b14248a9a97665bfebd",
+          "size": 32075
         },
         {
           "path": "credentials.py",
@@ -624,13 +624,13 @@
         },
         {
           "path": "ops.py",
-          "sha256": "eca68cbc057db02c1404f41a4cd3ca456f4930ca330091e45224f983981b0f42",
-          "size": 159213
+          "sha256": "4491fa8f8661a5b8d37cf7b433f9d1ff7ea9694c9cbd24727635295cb6b9e69d",
+          "size": 178526
         },
         {
           "path": "plugin.py",
-          "sha256": "f62d5def69f86703fe9538e7739e8e480237c6175c77652b3172ab3000ea2931",
-          "size": 21813
+          "sha256": "8ece28fa8fa09d6a096edc75c342dd9b5b29ec3cf3bf08409e9a775e9c746199",
+          "size": 23186
         },
         {
           "path": "providers.py",
@@ -639,8 +639,8 @@
         },
         {
           "path": "providers_google.py",
-          "sha256": "d6d012edcf9d8a50fe1d3d0803e4e81536ba4efc4128348027c2144e20d65ce9",
-          "size": 58474
+          "sha256": "1bdc17c6ee0c9fc82f15af9164a19393cd87361fbec8c602a827e22d35cb5317",
+          "size": 63885
         },
         {
           "path": "reminders.py",
@@ -659,8 +659,8 @@
         },
         {
           "path": "store.py",
-          "sha256": "aba226dec4658c06f310921976325744b9d659ab8d7d6cc0eedd562f8f74033d",
-          "size": 109407
+          "sha256": "05a0757b9a991dbc8cd95ec7f38e37b62270119c0a6fba8ce9322416050367b4",
+          "size": 115251
         },
         {
           "path": "tests/conftest.py",
@@ -868,6 +868,11 @@
           "size": 85600
         },
         {
+          "path": "tests/test_google_meet.py",
+          "sha256": "656ccc1ab0b1e5f1e1a1636ad2dee51283e063fcad253a6b6f026c6e6f29df9d",
+          "size": 92561
+        },
+        {
           "path": "tests/test_google_split_card_binding.py",
           "sha256": "8c87fe350fc530a8233263690d35633ddd14b5bdb18de053b2d2064951801ac4",
           "size": 20134
@@ -1009,13 +1014,13 @@
         },
         {
           "path": "tests/test_work_source.py",
-          "sha256": "c0ebb247269043db80dcdf83cb6877c6ed208b386a3e416724b7bd26d3460ee7",
+          "sha256": "0e0a2a59e9b18add45fd4a8273c79b7272fdf720a93038471287a2e3fd55f8a5",
           "size": 108936
         },
         {
           "path": "tools.py",
-          "sha256": "71c4684809369456692c9e0a1e008396be5a2bd5d5fc02c4c38fd087b705dcd7",
-          "size": 68501
+          "sha256": "6a392e6c7ee9c2c679af63f4047cebbd7bb9ef7da7cfb16daa6e5523efeece5c",
+          "size": 87294
         },
         {
           "path": "widget.js",
@@ -1046,7 +1051,7 @@
       "name": "calendar",
       "slug": "calendar",
       "type": "extension",
-      "version": "2.2.1",
+      "version": "2.2.2",
       "when_to_use": "Владелец говорит «что у меня сегодня / завтра / на неделе», «поставь / создай / забей встречу, обед, тренировку на 16», «найди окно на час», «перенеси … на 17», «отмени …», «напомни о …», «покажи мою занятость в рабочем календаре», «обычно я завтракаю в 6:30» (служебное событие-распорядок), «подключи Яндекс / Google», «подготовь меня перед этой встречей»."
     },
     {
