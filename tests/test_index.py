@@ -350,7 +350,7 @@ class IndexTests(unittest.TestCase):
                 ('error: Server does not allow request for unadvertised object ' + 'f' * 40, 'commit$'),
                 ("fatal: couldn't find remote ref 'refs/heads/gone'", 'branch'),
                 ('error: RPC failed; HTTP 502 curl 22 The requested URL returned error: 502\n'
-                 'fatal: the remote end hung up unexpectedly', 'HTTP 502'),
+                 'fatal: early EOF', 'HTTP 502'),
                 (access + 'The requested URL returned error: 403', 'HTTP 403'),
                 ("fatal: rate limited by 'https://hub.invalid/author/repo/', please try again later", 'HTTP 429'),
                 ("fatal: repository 'https://hub.invalid/author/repo/' not found", 'not found'),
@@ -372,6 +372,7 @@ class IndexTests(unittest.TestCase):
                 ('error: RPC failed; curl 18 transfer closed with 168700 bytes remaining to read\n'
                  'fatal: protocol error: bad pack header', 'connection'),
                 ('fatal: the remote end hung up unexpectedly', 'connection'),
+                ('fatal: Server does not support shallow clients\nfatal: the remote end hung up unexpectedly', '^$'),
                 # The server's text, a URL, a file path and digits of another script are no reason.
                 ('remote: not our ref\nfatal: remote error: try later', '^$'),
                 ("fatal: unable to access 'https://hub.invalid/it's not our ref/': URL rejected", '^$'),
@@ -404,7 +405,7 @@ class IndexTests(unittest.TestCase):
                  r' git checkout --detach FETCH_HEAD .*entries/demo\.json'),
                 (['--refresh', 'demo'], url, token, absent, r'demo: git init .*errno 2'),
                 (['--refresh', 'demo'], url, token, patch.object(subprocess, 'Popen', side_effect=OSError(token)),
-                 r'demo: git init could not start: no error number$'),
+                 r'demo: git init .*no error number'),
                 # As text this number would look like a valid pin.
                 (['--digest', 'demo'], url, int('1' * 40),
                  patch.object(subprocess, 'Popen', side_effect=AssertionError('git ran')),

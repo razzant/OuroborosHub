@@ -331,8 +331,8 @@ GIT_REASONS = (
     # Whole phrases here and for TLS below: unquoted host names and CA file paths may contain "certificate" or "ssl".
     (r'SSL certificate problem|setting certificate|certificate subject name|certificate verification failed|'
      r'certificate verify failed|verification failed: certificate', 'certificate problem'),
-    # Last: git also ends with the hang-up line after a cause named above.
-    (r'RPC failed; curl|unexpected disconnect|early EOF|remote end hung up unexpectedly|'
+    # Last: "early EOF" can follow a cause named above. The hang-up line can follow any refusal, so it must stand alone.
+    (r'RPC failed; curl|unexpected disconnect|early EOF|\A\s*fatal: the remote end hung up unexpectedly\s*\Z|'
      r'unable to access : .*(?:connect|timed out|failure|empty reply|transfer closed|HTTP/?2|SSL_|SSL routines|GnuTLS)',
      'connection failed or ended early'),
 )
