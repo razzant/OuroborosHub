@@ -317,18 +317,62 @@ def load_hub(root: Path):
     return hub, entries, official
 
 
-def run_git(args, directory, *, env=None):
+# The only words an error may use for why git failed: its stderr also holds URLs, credentials and server text. Anything
+# else stays unknown. The first match wins, because a generic "fatal:" often follows the line that names the cause.
+GIT_REASONS = (
+    (r'not our ref|unadvertised object', 'the repository does not offer this commit'),
+    (r'find remote ref', 'no such branch or tag; a commit needs its full 40-character SHA'),
+    (r'(?:RPC failed; HTTP|requested URL returned error:) ([0-9]{3})', 'HTTP {}'),
+    (r'rate limited by', 'HTTP 429 (rate limited)'),
+    (r'repository +not found', 'repository not found'),
+    (r'could not read (?:Username|Password)|Authentication failed',
+     'login required or refused; the repository may be private or missing'),
+    (r'resolve host', 'could not resolve host'),
+    # Whole phrases here and for TLS below: unquoted host names and CA file paths may contain "certificate" or "ssl".
+    (r'SSL certificate problem|setting certificate|certificate subject name|certificate verification failed|'
+     r'certificate verify failed|verification failed: certificate', 'certificate problem'),
+    # Last: "early EOF" can follow a cause named above. The hang-up line can follow any refusal, so it must stand alone.
+    (r'RPC failed; curl|unexpected disconnect|early EOF|\A\s*fatal: the remote end hung up unexpectedly\s*\Z|'
+     r'unable to access : .*(?:connect|timed out|failure|empty reply|transfer closed|HTTP/?2|SSL_|SSL routines|GnuTLS)',
+     'connection failed or ended early'),
+)
+
+
+def git_reason(stderr):
+    """Why git failed, in the words of GIT_REASONS, or '' when they do not cover it."""
+    # Quoted text is a URL, path or ref and `remote:` lines are the server's, so neither may pass for git's own words.
+    # An apostrophe inside a word, as in "couldn't", opens or closes no quote.
+    said = re.sub(r"(?m)^remote: .*$|(?<!\w)'.*?'(?!\w)", '', stderr.decode('utf-8', 'replace'))
+    for pattern, reason in GIT_REASONS:
+        if match := re.search(pattern, said, re.IGNORECASE):
+            return reason.format(*match.groups())
+    return ''
+
+
+def run_git(args, directory, *, env=None, hint='run the command by hand'):
+    """Return git's output. An error names the subcommand, never another argument, the environment or stderr."""
+    # `-c name=value` pairs may precede the subcommand.
+    operation = next(args[i] for i in range(0, len(args), 2) if args[i] != '-c')
     # A deadline owns the entire git/transport process group, including transport helpers.
-    with subprocess.Popen(['git', *args], cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          start_new_session=True, env={**(env or os.environ), 'GIT_TERMINAL_PROMPT': '0'}) as process:
+    # LC_ALL=C keeps git from translating the messages GIT_REASONS looks for.
+    try:
+        process = subprocess.Popen(['git', *args], cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   start_new_session=True,
+                                   env={**(env or os.environ), 'GIT_TERMINAL_PROMPT': '0', 'LC_ALL': 'C'})
+    except OSError as exc:
+        reason = 'no error number' if exc.errno is None else f'{os.strerror(exc.errno)} (errno {exc.errno})'
+        raise ValueError(f'git {operation} could not start: {reason}') from None
+    with process:
         try:
-            stdout, _stderr = process.communicate(timeout=120)
-        except subprocess.TimeoutExpired:
+            stdout, stderr = process.communicate(timeout=120)
+        except subprocess.TimeoutExpired as exc:
             os.killpg(process.pid, signal.SIGKILL)
             process.communicate()
-            raise ValueError('git command timed out') from None
+            raise ValueError(f'git {operation} timed out after {exc.timeout} seconds') from None
         if process.returncode:
-            raise ValueError('git command failed; check the repository, commit and access')
+            reason = git_reason(stderr)
+            raise ValueError(f'git {operation} failed (exit {process.returncode})' + (
+                f': {reason}' if reason else f" for a reason not recognized here; to see git's own message, {hint}"))
         return stdout.decode('utf-8').strip()
 
 
@@ -341,16 +385,31 @@ def source_directory(root, entry):
             raise ValueError(f"{entry['name']}: hosted path missing or outside repository")
         yield directory
     else:
+        name, commit = entry['name'], source['commit']
+        # --digest and --refresh read entries before validation, so the commit may be any JSON value.
+        if not isinstance(commit, str):
+            raise ValueError(f'{name}: source.commit must be an exact 40-hex commit')
         with tempfile.TemporaryDirectory(prefix='hub-source-') as scratch:
             checkout = Path(scratch)
-            run_git(['init', '-q'], checkout)
-            run_git(['fetch', '-q', '--depth=1', source['repo'], source['commit']], checkout)
-            if run_git(['rev-parse', 'FETCH_HEAD'], checkout) != source['commit']:
-                raise ValueError('git source resolved to a different commit')
-            run_git(['checkout', '-q', '--detach', 'FETCH_HEAD'], checkout)
-            directory = (checkout / source['path']).resolve()
-            if not directory.is_relative_to(checkout.resolve()) or not directory.is_dir():
-                raise ValueError('git source path missing or outside repository')
+            def git(*args):
+                return run_git(args, checkout, hint=(
+                    'run git init && git fetch --depth=1 <source.repo> <source.commit> && git rev-parse FETCH_HEAD && '
+                    'git checkout --detach FETCH_HEAD in an empty folder with the values from '
+                    f'entries/{name}.json, once you have checked and trust them; '
+                    'if nothing fails there, rerun this check'))
+            try:
+                git('init', '-q')
+                git('fetch', '-q', '--depth=1', source['repo'], commit)
+                if git('rev-parse', 'FETCH_HEAD') != commit:
+                    raise ValueError('git source resolved to a different commit')
+                git('checkout', '-q', '--detach', 'FETCH_HEAD')
+                directory = (checkout / source['path']).resolve()
+                if not directory.is_relative_to(checkout.resolve()) or not directory.is_dir():
+                    raise ValueError('git source path missing or outside repository')
+            except ValueError as exc:
+                pin = f' at {commit[:12]}' if re.fullmatch(r'[0-9a-f]{40}', commit) else ''
+                raise ValueError(f'{name}{pin}: {exc}') from None
+            # Outside the try: what a caller finds wrong with the payload is not a failure to read the source.
             yield directory
 
 

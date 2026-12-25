@@ -18,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 import xml.etree.ElementTree as ET
 
 import pytest
@@ -317,13 +317,123 @@ class IndexTests(unittest.TestCase):
         with builder.source_directory(self.root, entry) as checkout:
             self.assertEqual((checkout / 'SKILL.md').read_text(encoding='utf-8'), 'original')
         self.assertFalse(checkout.exists())
+        with patch.object(builder, 'run_git', side_effect=['', '', commit, '']), \
+                self.assertRaisesRegex(ValueError, '^digest mismatch$'), builder.source_directory(self.root, entry):
+            raise ValueError('digest mismatch')  # what a caller finds wrong keeps its own words
         entry['source']['path'] = 'missing'
-        with self.assertRaisesRegex(ValueError, 'path missing'):
+        with self.assertRaisesRegex(ValueError, f'^demo at {commit[:12]}: .*path missing'):
             with builder.source_directory(self.root, entry):
                 self.fail('missing path accepted')
-        with patch.object(builder, 'run_git', side_effect=['', '', '0' * 40]), self.assertRaisesRegex(ValueError, 'different commit'):
+        with patch.object(builder, 'run_git', side_effect=['', '', '0' * 40]), \
+                self.assertRaisesRegex(ValueError, f'^demo at {commit[:12]}: .*different commit'):
             with builder.source_directory(self.root, entry):
                 self.fail('wrong commit accepted')
+        entry['source']['commit'] = 'f' * 40
+        self.write('entries/demo.json', entry)
+        self.assertRegex(self.refused('--refresh', 'demo'), r'demo at f{12}: git fetch .*commit$')
+
+    def refused(self, *argv):
+        """The error of a CLI run that fails, prints nothing else and leaves the hub's files as they were."""
+        def files():
+            return {path: path.read_bytes() for path in [*self.root.glob('*.json'), *self.root.glob('entries/*')]}
+        before, out, err = files(), io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(builder.main(argv, root=self.root), 1)
+        self.assertEqual((out.getvalue(), files()), ('', before))
+        return err.getvalue()
+
+    def test_git_reason_finds_the_cause_anywhere_in_stderr_and_leaves_the_rest_unknown(self):
+        access = "fatal: unable to access 'https://hub.invalid/author/repo/': "
+        for stderr, reason in (
+                ('fatal: remote error: upload-pack: not our ref ' + 'f' * 40 +
+                 '\nfatal: the remote end hung up unexpectedly', 'commit$'),
+                ('error: Server does not allow request for unadvertised object ' + 'f' * 40, 'commit$'),
+                ("fatal: couldn't find remote ref 'refs/heads/gone'", 'branch'),
+                ('error: RPC failed; HTTP 502 curl 22 The requested URL returned error: 502\n'
+                 'fatal: early EOF', 'HTTP 502'),
+                (access + 'The requested URL returned error: 403', 'HTTP 403'),
+                ("fatal: rate limited by 'https://hub.invalid/author/repo/', please try again later", 'HTTP 429'),
+                ("fatal: repository 'https://hub.invalid/author/repo/' not found", 'not found'),
+                ("fatal: could not read Username for 'https://hub.invalid': terminal prompts disabled", 'login'),
+                (access + 'Could not resolve host: hub.invalid', 'resolve host'),
+                (access + 'SSL certificate problem: self signed certificate', 'certificate'),
+                (access + "SSL: no alternative certificate subject name matches target host name 'hub.invalid'",
+                 'certificate'),
+                (access + 'error setting certificate verify locations:  CAfile: /etc/ssl/ca.crt CApath: none',
+                 'certificate'),
+                (access + 'server certificate verification failed. CAfile: none CRLfile: none', 'certificate'),
+                (access + 'server verification failed: certificate signer not trusted.', 'certificate'),
+                (access + 'OpenSSL/3.0.13: error:0A000086:SSL routines::certificate verify failed', 'certificate'),
+                (access + 'Failed to connect to certificates.example.org port 443 after 75 ms: '
+                          "Couldn't connect to server", 'connection'),
+                (access + 'OpenSSL SSL_read: SSL_ERROR_SYSCALL, errno 104', 'connection'),
+                (access + 'OpenSSL/3.0.13: error:0A00010B:SSL routines::wrong version number', 'connection'),
+                (access + 'GnuTLS recv error (-54): Error in the pull function.', 'connection'),
+                ('error: RPC failed; curl 18 transfer closed with 168700 bytes remaining to read\n'
+                 'fatal: protocol error: bad pack header', 'connection'),
+                ('fatal: the remote end hung up unexpectedly', 'connection'),
+                ('fatal: Server does not support shallow clients\nfatal: the remote end hung up unexpectedly', '^$'),
+                # The server's text, a URL, a file path and digits of another script are no reason.
+                ('remote: not our ref\nfatal: remote error: try later', '^$'),
+                ("fatal: unable to access 'https://hub.invalid/it's not our ref/': URL rejected", '^$'),
+                (access + 'error adding trust anchors from file: /etc/ssl/ca.crt', '^$'),
+                ('error: RPC failed; HTTP \u0665\u0660\u0662 curl 22', '^$'),
+                ('', '^$')):
+            with self.subTest(stderr=stderr):
+                self.assertRegex(builder.git_reason(stderr.encode()), reason)
+
+    def test_git_errors_name_the_step_and_never_repeat_stderr_arguments_or_an_unchecked_pin(self):
+        token = 'synthetic-token'
+        url = f'https://user:{token}@hub.invalid/author/repo'
+        def failing(stderr):
+            """No git runs: `init` works and any other command exits 128 with this stderr."""
+            def popen(args, **_options):
+                process = MagicMock(returncode=0 if 'init' in args else 128)
+                process.__enter__.return_value = process
+                process.communicate.return_value = b'', stderr.encode()
+                return process
+            return patch.object(subprocess, 'Popen', side_effect=popen)
+        unknown = failing(f'remote: {token}\nfatal: remote error: {token} {url}')
+        absent = patch.object(subprocess, 'Popen', side_effect=FileNotFoundError(2, token, url))
+        # --digest and --refresh read an entry before validation, which would refuse these URLs and commits.
+        for argv, repo, commit, git, expected in (
+                ([], 'https://hub.invalid/author/repo', 'f' * 40,
+                 failing(f'error: RPC failed; HTTP 502 {url}\nfatal: expected flush'),
+                 r'demo at f{12}: git fetch .*128.*HTTP 502'),
+                (['--digest', 'demo'], url, token, unknown,
+                 r'demo: git fetch .*128.* git init .* git fetch --depth=1 .* git rev-parse FETCH_HEAD .*'
+                 r' git checkout --detach FETCH_HEAD .*entries/demo\.json'),
+                (['--refresh', 'demo'], url, token, absent, r'demo: git init .*errno 2'),
+                (['--refresh', 'demo'], url, token, patch.object(subprocess, 'Popen', side_effect=OSError(token)),
+                 r'demo: git init .*no error number'),
+                # As text this number would look like a valid pin.
+                (['--digest', 'demo'], url, int('1' * 40),
+                 patch.object(subprocess, 'Popen', side_effect=AssertionError('git ran')),
+                 r'demo: source\.commit must ')):
+            with self.subTest(argv=argv), git:
+                self.entry['source'] = {'kind': 'git', 'repo': repo, 'path': '', 'commit': commit}
+                self.write('entries/demo.json', self.entry)
+                error = self.refused(*argv)
+                self.assertRegex(error, expected)
+                self.assertNotRegex(error, 'synthetic|hub.invalid')
+        with unknown as popen, self.assertRaisesRegex(ValueError, '^git push .*128') as push:
+            sync_mirror.git(self.root, [*sync_mirror.AUTHOR, 'push', url, 'HEAD:refs/heads/main'], token)
+        self.assertNotRegex(str(push.exception), 'synthetic|hub.invalid')
+        self.assertEqual(popen.call_args.kwargs['env']['LC_ALL'], 'C')  # git_reason knows untranslated messages only
+
+    @unittest.skipUnless(os.name == 'posix', 'the deadline kills a POSIX process group')
+    def test_git_deadline_names_the_command_and_ends_its_transport_helpers(self):
+        communicate, output = subprocess.Popen.communicate, []
+        def deadline(process, timeout=None):
+            if timeout is None:
+                return output.extend(communicate(process))  # returns once no helper holds git's pipes
+            process.stdout.readline()  # the helper runs now, however slow this machine is
+            raise subprocess.TimeoutExpired(process.args, timeout)
+        with patch.object(subprocess.Popen, 'communicate', deadline), \
+                self.assertRaisesRegex(ValueError, '^git hang .*120') as error:
+            self.git('-c', 'alias.hang=!(echo ready; sleep 5; echo alive) & wait', 'hang')
+        self.assertNotIn('alias', str(error.exception))
+        self.assertEqual(output[0], b'')  # no helper lived on to say "alive"
 
     def test_refresh_copies_raw_declaration_version_and_digest_without_renewing_endorsements(self):
         self.write('official.json', {'schema_version': 1, 'maintainer': 'razzant',
