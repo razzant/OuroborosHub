@@ -106,11 +106,16 @@ def _read_provider_state(adapter, calendar, row, master, payload):
             raise ops.ProviderError('unsupported', 'The original creation has no recoverable provider address')
         address.update(identity(calendar, row))
     try:
-        return adapter.read_current(calendar, address, payload)
+        current = adapter.read_current(calendar, address, payload)
     except ops.ProviderError as exc:
         if exc.kind not in ('not_found', 'gone'):
             raise
-        return {'event': None, 'etag': '', 'absence_confirmed': True}
+        return {'event': None, 'etag': '', 'absence_confirmed': True, 'gone': exc.kind == 'gone'}
+    if current.get('cancelled') and current['event'] is None and not (row.get('master_id') or row.get('recurrence_id')):
+        # Google may return only the ID and the status of a cancelled event. That settles this ID; one date of a series
+        # is not settled by it, because its slot would return to the series.
+        current['absence_confirmed'] = True
+    return current
 
 
 def _load(ctx, event_id):
@@ -172,6 +177,10 @@ def _load(ctx, event_id):
         return state, None, {**body, 'status': 'unavailable', 'message': exc.message}
     current = {**targets[row['id']], 'targets': targets, 'resources': resources}
     remote = current.get('event')
+    if current.get('cancelled') or current.get('gone'):
+        body['provider_gone'] = True   # Google said so itself; its 404 also fits a calendar it no longer shows us
+    elif remote is None and current.get('absence_confirmed') and ops.meet_may_exist(state['intents'], row):
+        body.update(provider_absence='unconfirmed', message=ops.MEET_NOT_SHOWN)
     body['provider'] = event_public(remote, ctx.tz, compact=False) if remote else None
     if (remote is None or not current.get('etag')) and not (
             current.get('absence_confirmed') or current.get('address_unverified') and current.get('etag')):
@@ -332,6 +341,7 @@ def _clones(state, current, templates, new_op):
     clones = []
     for original in templates:
         payload = {**_payload(original), 'op_id': new_op}
+        payload.setdefault('retries', original['id'])   # chosen before or after another command, it keeps its place among them
         payload.pop('caldav_rekey_input', None)  # the new attempt records its own GET before it writes
         eid = original['event_id']
         if original['id'] in rekey_ids and eid in before:
@@ -358,10 +368,14 @@ def _clones(state, current, templates, new_op):
             expected = observed['etag']
             if state['calendar']['provider'] == 'google':
                 payload['_provider_external_id'] = (observed.get('event') or {}).get('external_id') or ''
+        # A Meet creation whose answer was lost stays unanswered under its new ID until Google accepts or shows that event.
+        unknown = ({'delivery': 'unknown', 'delivery_error': '', **Store.unknown_delivery(original)}
+                   if original['kind'] == 'create' and payload.get('google_meet')
+                   and (original['state'] == 'uncertain' or Store.unknown_delivery(original)) else {})
         ts = now_utc().isoformat(timespec='microseconds')
         clones.append({**original, 'id': ids[original['id']], 'payload_json': json.dumps(payload),
                        'expected_etag': expected, 'state': 'pending', 'attempts': 0,
-                       'lease_until': None, 'lease_owner': '', 'result_json': '{}',
+                       'lease_until': None, 'lease_owner': '', 'result_json': json.dumps(unknown),
                        'created_at': ts, 'updated_at': ts, 'next_attempt_at': ts})
     return clones
 
@@ -458,7 +472,7 @@ def resolve(ctx, event_id, choice, token):
         i['kind'] == 'update' and i['event_id'] == row['id'] and i['state'] == 'conflict'
         and _payload(i).get('restore_kept_slot') and (_payload(i).get('changes') or {}).get('status') in ('confirmed', 'tentative')
         for i in templates)
-    if choice == 'local' and (not templates or ((current['event'] or {}).get('status') == 'cancelled' and not restoring)
+    if choice == 'local' and (not templates or (((current['event'] or {}).get('status') == 'cancelled' or current.get('cancelled')) and not restoring)
                               or any(i['kind'] == 'create' and i['event_id'] == row['id'] and i['state'] != 'uncertain' for i in templates)
                               or current['event'] is None and not any(i['kind'] == 'create' and i['state'] == 'uncertain' for i in templates)):
         return {**body, 'message': 'нет однозначной прежней операции для повтора; можно выбрать provider и задать новое изменение'}
@@ -477,6 +491,7 @@ def resolve(ctx, event_id, choice, token):
                     return {**body, 'status': 'busy', 'message': 'операция этой серии ещё выполняется; дождись её исхода'}
                 for i in templates:
                     local.settle_intent(i['id'], 'resolved', {'resolution': choice, 'superseded_by': new_op,
+                                         **({'absence': 'unconfirmed'} if choice == 'provider' and body.get('provider_absence') else {}),
                                          'previous': json.loads(i.get('result_json') or '{}')})
                 if choice == 'provider':
                     _accept_provider(local, state, current, templates)

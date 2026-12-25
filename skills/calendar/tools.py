@@ -20,6 +20,7 @@ from model import (
     parse_stored, parse_working_hours, tz_name, has_recurrence,
 )
 from providers import Providers
+from providers_google import google_meet_outcome
 from accounts import connect_google, reload_google, reload_yandex, withdraw_account, _public_base
 from store import Store
 
@@ -317,12 +318,21 @@ def cal_events(ctx: Context, start: str = "", end: str = "", calendars: Any = No
                 return json_dumps({'status': 'not_found', 'message': 'вхождение отсутствует в расписании'})
             out['series_id'] = master['id']
             out['occurrence_start'] = out['start']
+        google: Dict[str, Any] = {}
+        if row.get('provider') == PROVIDER_GOOGLE:
+            shown = (exception or master) if occ else row
+            google = {key: value for key, value in _google_links(st, shown, _creation(st, master['id'])).items() if value}
+            if ops.google_calendar_deleted(st, row['calendar_id']):
+                out['calendar_deleted'] = True
         out["assignments"] = [{"calendar_id": m["calendar_id"], "calendar_name": m.get("calendar_name"), "event_id": m["id"],
-                               "sync_state": m.get("sync_state")} for m in st.group_masters(row.get("link_group_id") or "")] if row.get("link_group_id") else []
+                               "sync_state": m.get("sync_state"), **({"calendar_deleted": True} if ops.google_calendar_deleted(st, m["calendar_id"]) else {})} for m in st.group_masters(row.get("link_group_id") or "")] if row.get("link_group_id") else []
         out["intents"] = [{"kind": i["kind"], "state": i["state"], "attempts": i["attempts"], "result": i.get("result_json")} for i in st.intents_for_event(base)[-5:]]
         inspection = conflict_ops.inspect(ctx, str(id) if occ else base)
         if inspection.get('status') != 'not_conflicted':
             out['conflict'] = inspection
+        if inspection.get('provider_gone'):   # read from Google just now
+            google = {'google_meet': GONE} if google.get('google_meet') else {}
+        out.update(google)
         result = {'status': 'ok', 'event': out}
         if len(json_dumps(result)) > 14000 and out.get('conflict'):
             # A shortened comparison must not carry an approval token.
@@ -458,9 +468,180 @@ def _update_times(ctx, row, occurrence, *, start='', end='', duration=None, all_
     return changes, duration
 
 
+LET_GO = {'status': 'unknown', 'message': 'Событие убрано здесь по выбору provider, пока Google его не показывал (404); отмена в Google не подтверждена. '
+                                          'Прежде чем создавать встречу заново, проверь её в Google.'}
+GONE = {'status': 'cancelled', 'message': 'Событие удалено, отменено или удаляется; его ссылка больше не предлагается.'}
+
+
+def _deletion(store, row) -> Tuple[str, str]:
+    """The owner's last command for this event when that is its deletion: ``going``, ``refused`` (the event stays) or
+    ``disputed`` (it may still be there), and why."""
+    last = next((i for i in reversed(store.intents_for_event(row['id'])) if i['state'] != 'resolved'), None) if row else None
+    if last is None or last['kind'] != 'delete':
+        return '', ''
+    why = json.loads(last['result_json'] or '{}').get('error') or 'причина не указана'
+    if last['state'] == 'failed' and not store.unknown_delivery(last):
+        return 'refused', 'удаление отклонено, событие осталось: ' + why
+    if last['state'] in ('failed', 'conflict', 'uncertain'):
+        return 'disputed', 'удаление не подтверждено, событие может оставаться в Google: ' + why + '; сравни версии через cal_events по id'
+    return 'going', ''
+
+
+def _leaving(store, row) -> str:
+    """``deleted`` or ``pending_delete`` for an event that is gone or going, '' for one that stays or may stay."""
+    if row is None or row.get('deleted_at') or row.get('status') == 'cancelled' or ops.google_calendar_deleted(store, row['calendar_id']):
+        return 'deleted'
+    deletion, _ = _deletion(store, row)
+    if deletion in ('refused', 'disputed'):
+        return ''
+    if row.get('sync_state') == 'pending_delete' or deletion:
+        return 'pending_delete'
+    return _leaving(store, store.get_event(row['master_id'])) if row.get('master_id') else ''
+
+
+def _let_go(store, event_id) -> bool:
+    """Whether the owner last closed this event as absent on a 404, which is not Google's word that it is cancelled."""
+    last = store.intents_for_event(event_id)[-1:]
+    return bool(last) and last[0]['state'] == 'resolved' and json.loads(last[0]['result_json'] or '{}').get('absence') == 'unconfirmed'
+
+
+def _in_conflict(store, row) -> bool:
+    return row['sync_state'] == 'conflict' or any(store.needs_reconciliation(i) for i in store.intents_for_event(row['id'])) or any(
+        _deletion(store, store.get_event(owner))[0] == 'disputed' for owner in (row['id'], row.get('master_id')) if owner)
+
+
+def _creation(store, event_id) -> Optional[Dict[str, Any]]:
+    """The creation that answers for an event: a conflict resolution or an edited draft continues it under a new intent."""
+    births = [i for i in store.intents_for_event(event_id) if i['kind'] == 'create']
+    return next((i for i in reversed(births) if i['state'] != 'resolved'), births[-1] if births else None)
+
+
+def _unanswered_meet(store, birth) -> Dict[str, str]:
+    """The Meet of a creation whose Google object this store does not hold, by what is known about its last attempt."""
+    state, result = birth['state'], json.loads(birth['result_json'] or '{}')
+    if result.get('reason') == 'cancelled':
+        return {'status': 'cancelled', 'message': 'Событие с этим Meet уже отменено в Google; заново оно не создано.'}
+    if result.get('reason') == 'edited_dates':
+        return {'status': 'failed', 'message': 'Событие ' + result['error'] + '.'}
+    if result.get('outcome') == 'hold_for_review':
+        return {'status': 'pending', 'message': 'Событие не отправлено: вход в аккаунт не подтверждён, создание ждёт решения (cal_events по id).'}
+    if state in ('conflict', 'uncertain'):
+        return {'status': 'unknown', 'message': 'Не подтверждено, что стало с событием в Google; сравни версии через cal_events по id.'}
+    if store.unknown_delivery(birth) or birth['lease_owner']:   # a leased attempt may be on the wire
+        return {'status': 'unknown', 'message': 'Ответ Google о событии и Meet не получен; отправка повторится по тому же адресу события, итог покажет этот же вызов.'}
+    if state == 'pending':
+        return {'status': 'pending', 'message': 'Событие ещё не отправлено в Google; Meet запрошен вместе с ним.'}
+    if result.get('outcome') == 'withdrawn':
+        return {'status': 'failed', 'message': 'Событие не отправлено: аккаунт отключили раньше; Meet не создан.'}
+    if state == 'failed':
+        return {'status': 'failed', 'message': 'Создать событие в Google не удалось, Meet не создан.'}
+    return {'status': 'unknown', 'message': 'Последний ответ Google о событии ещё не прочитан; ссылка появится после синхронизации.'}
+
+
+def _google_links(store, row, birth) -> Dict[str, Any]:
+    """An event's Google page and Meet as this store last accepted them; reading them asks Google nothing.
+
+    ``birth`` is its creation here, if any. An event that asked for no Meet shows only a ready one added elsewhere. An
+    event that is gone or being deleted offers no link at all, and one in conflict with Google no Meet link: what was
+    accepted last is exactly what is in doubt."""
+    own = birth is not None and bool(json.loads(birth['payload_json']).get('google_meet'))
+    if _leaving(store, row):
+        url, meet = '', LET_GO if row and _let_go(store, row['id']) else GONE
+    else:
+        source = store.native_cache_source(row)
+        native = json.loads(source['raw_payload']) if source else {}
+        meet = google_meet_outcome(native, own) or (_unanswered_meet(store, birth) if own else {})
+        if native and meet.get('status') != 'cancelled' and _in_conflict(store, row):
+            meet = {'status': 'unknown', 'message': 'Событие расходится с Google, прежняя ссылка не подтверждена; сравни версии через cal_events по id.'}
+        url = '' if meet.get('status') == 'cancelled' else str(native.get('htmlLink') or '')
+    return {'event_url': url, 'google_meet': meet if own or meet.get('status') == 'ready' else None}
+
+
+def _created_status(statuses) -> str:
+    """One word for a creation in several calendars; ``assignments`` beside it name each of them."""
+    status = "created" if statuses <= {"done"} else ("pending" if "pending" in statuses else ("conflict" if "conflict" in statuses else "created_partially" if 'done' in statuses else "failed"))
+    if 'uncertain' in statuses:
+        status = 'created_partially' if 'done' in statuses else 'uncertain'
+    return status
+
+
+def _destination_state(store, item) -> Dict[str, Any]:
+    """What one calendar of a stored Meet command holds now; a calendar that never took the event keeps its refusal."""
+    if not item.get('event_id'):
+        return item
+    row = store.get_event(item['event_id'])
+    status, birth, message = _leaving(store, row), _creation(store, item['event_id']), ''
+    if birth and not status and birth['state'] != 'done':
+        result = json.loads(birth['result_json'] or '{}')
+        status = birth['state']
+        message = (result.get('error') or (result.get('previous') or {}).get('error') or result.get('message') or result.get('note') or '')
+        if result.get('outcome') == 'withdrawn':
+            status, message = 'failed', 'не отправлено: аккаунт отключили раньше'
+        elif result.get('outcome') == 'hold_for_review':
+            message = 'не отправлено: вход в аккаунт не подтверждён, ждёт решения'
+        elif status == 'resolved':   # the owner kept the provider's version of it
+            status, message = 'done', ''
+    if status in ('', 'done') and _in_conflict(store, row):
+        status, message = 'conflict', _deletion(store, row)[1] or 'создано, но позднее разошлось с Google; сравни версии через cal_events по id'
+    message = message or _deletion(store, row)[1]
+    return {**item, 'status': status or 'done', **({'message': message} if message else {})}
+
+
+def _meet_receipt(ctx, prior) -> Dict[str, Any]:
+    """The state of a stored Meet creation; its first answer and every repeat are read here, from one snapshot."""
+    with ctx.store.read_snapshot() as store:
+        assignments = [_destination_state(store, item) for item in json.loads(prior['payload_json'])['assignments']]
+        row = store.get_event(prior['event_id'])
+        google = _google_links(store, row, _creation(store, prior['event_id']))
+    status = assignments[0]['status']   # the primary, the event that carries the Meet
+    if status == 'deleted':
+        message = LET_GO['message'] if google['google_meet'] == LET_GO else 'События по этому request_id больше нет: оно удалено или отменено; заново оно не создано.'
+    elif status == 'pending_delete':
+        message = 'Событие по этому request_id удаляется, Google удаление ещё не подтвердил; заново оно не создано.'
+    else:   # a copy the owner removed later says nothing about the creation
+        status = _created_status({item['status'] for item in assignments} - {'deleted', 'pending_delete'})
+        message = _assignment_message("Не создано" if status == 'failed' else "Создано", row, assignments, ctx.tz)
+        kept = [f"{item.get('calendar_name') or item['calendar_id']} (event_id {item['event_id']}" + (', исход не подтверждён)' if item['status'] in ('conflict', 'uncertain') else ')')
+                for item in assignments[1:] if item['status'] in ('done', 'pending', 'conflict', 'uncertain')]
+        if assignments[0]['status'] == 'failed' and kept:
+            message = 'Встреча с Meet не создана: ' + (assignments[0].get('message') or 'отказ Google') + '. Есть только копии без ссылки: ' + \
+                      ', '.join(kept) + '. Удали их через cal_delete или повтори создание правкой основного события.'
+    return {'status': status, 'message': message, 'request_id': prior['id'], 'event_id': prior['event_id'], 'calendar_id': prior['calendar_id'],
+            'event': None if status == 'deleted' else event_public(row, ctx.tz, compact=False), **google, 'assignments': assignments}
+
+
+def _meet_replay(ctx, prior, request) -> str:
+    """Answer a repeated Meet request from its stored creation. Nothing is resolved, staged or sent again."""
+    asked = json.loads(prior['payload_json']).get('request')
+    if prior['kind'] != 'create' or 'assignments' not in json.loads(prior['payload_json']):   # cal_manage takes any request_id
+        return json_dumps({'status': 'request_id_conflict', 'request_id': prior['id'],
+                           'message': 'Этот request_id занят другой операцией, не созданием события; здесь ничего не создано. Сделай новый предпросмотр без request_id.'})
+    receipt = _meet_receipt(ctx, prior)
+    if asked == request:
+        return bounded_result({**receipt, 'replayed': True, 'message': receipt['message'] if receipt['status'] in ('deleted', 'pending_delete') else
+                               'Повтор прежнего запроса, второе событие не создано. ' + receipt['message']})
+    return bounded_result({'status': 'request_id_conflict', 'request_id': prior['id'], 'existing': receipt,
+                           'changed_arguments': ['google_meet'] if request is None else [k for k in asked if asked[k] != request[k]],
+                           'message': 'По этому request_id уже записано событие с другими аргументами: его состояние в existing, второе не создано. '
+                                      'Чтобы изменить его, вызови cal_update с его event_id; новый предпросмотр без request_id нужен, только если просят ещё одно событие.'})
+
+
 def cal_create(ctx: Context, title: str = "", start: str = "", end: str = "", duration_min: int = 60, all_day: bool = False,
                calendars: Any = None, hidden: bool = False, availability: str = "", description: str = "", location: str = "",
-               attendees: Any = None, send_invites: bool = False, reminders: Any = None, rrule: str = "", confirm: bool = False, **kwargs) -> str:
+               attendees: Any = None, send_invites: bool = False, reminders: Any = None, rrule: str = "", confirm: bool = False,
+               google_meet: bool = False, request_id: str = "", **kwargs) -> str:
+    meet, given = _bool(google_meet), str(request_id or "").strip()
+    request_id = given if ops.MEET_KEY.fullmatch(given) else ""   # any other word is never looked up, repeated or accepted
+    # The caller's own words, before any date or calendar is resolved: a later repeat is compared with exactly these.
+    request = json.loads(json_dumps({
+        "title": title, "start": start, "end": end, "duration_min": duration_min, "all_day": all_day, "calendars": calendars, "hidden": hidden,
+        "availability": availability, "description": description, "location": location, "attendees": attendees, "send_invites": send_invites,
+        "reminders": reminders, "rrule": rrule})) if meet else None
+    prior = ctx.store.get_intent(request_id) if request_id else None
+    if prior:
+        return _meet_replay(ctx, prior, request)
+    if given and not meet:
+        return json_dumps({"status": "error", "message": "request_id работает только вместе с google_meet=true; ничего не создано"})
     if not str(title or "").strip():
         return json_dumps({"status": "error", "message": "нужно название события"})
     spec, err = _spec_from_args(ctx, start, end, duration_min, all_day)
@@ -473,10 +654,11 @@ def cal_create(ctx: Context, title: str = "", start: str = "", end: str = "", du
     cal_ids, err = ctx.resolve_calendars(calendars)
     if err:
         return json_dumps({"status": "error", "message": err})
-    names = [ctx.store.get_calendar(c)["name"] for c in cal_ids]
-    if not _bool(confirm):
-        return bounded_result({"status": "needs_confirm", "message": CONFIRM_MESSAGE, "target_calendars": names,
-                               "preview": {"title": str(title)[:300], "start": iso_local(spec["start_utc"], ctx.tz), "end": iso_local(spec["end_utc"], ctx.tz)}})
+    if meet and not cal_ids:
+        return json_dumps({"status": "error", "message": "Выбери календарь Google для события с Meet. Ничего не создано."})
+    refusal = ops.meet_calendar_error(ctx.store, cal_ids[0]) if meet else ""
+    if refusal:
+        return json_dumps({"status": "error", "message": refusal})
     avail = str(availability or "").lower() or (AVAIL_SOFT if _bool(hidden) and "обычно" in str(title).lower() else AVAIL_BUSY)
     if avail not in (AVAIL_BUSY, AVAIL_FREE, AVAIL_SOFT):
         avail = AVAIL_BUSY
@@ -484,7 +666,33 @@ def cal_create(ctx: Context, title: str = "", start: str = "", end: str = "", du
                  "availability": avail, "description": str(description or ""), "location": str(location or ""),
                  "attendees": [{"email": str(a).strip()} if not isinstance(a, dict) else a for a in _list(attendees)],
                  "send_invites": _bool(send_invites), "reminders": None if reminders is None else [_int(x, 0) for x in _list(reminders)], "rrule": str(rrule or "").strip()})
+    places = ops.meet_destinations(ctx.store, cal_ids) if meet else []
+    names = [place["calendar_name"] for place in places] if meet else [ctx.store.get_calendar(c)["name"] for c in cal_ids]
+    unkeyed = meet and _bool(confirm) and not request_id
+    if unkeyed or not _bool(confirm):
+        asks = {"status": "argument_required", "argument": "request_id",
+                "message": ("Ничего не создано: такой request_id предпросмотр не выдавал, он отброшен. " if given else "Ничего не создано: для Google Meet нужен request_id предпросмотра. ")
+                + "Проверь preview и destinations и повтори те же аргументы с request_id из этого ответа."
+                } if unkeyed else {"status": "needs_confirm", "message": CONFIRM_MESSAGE}
+        shown = {"title": str(title)[:300], "start": iso_local(spec["start_utc"], ctx.tz), "end": iso_local(spec["end_utc"], ctx.tz)}
+        if meet:   # request_id is bound to all of this
+            shown.update({"timezone": spec["tz"], "availability": avail, **{k: spec[k][:300] if isinstance(spec[k], str) else spec[k] for k in
+                          ("visibility", "all_day", "description", "location", "attendees", "send_invites", "reminders", "rrule") if spec[k] or spec[k] == [] and k == "reminders"}})
+        return bounded_result({**asks, "target_calendars": names,
+                               **({"google_meet": {"calendar_id": cal_ids[0]}, "destinations": places, "request_id": ops.meet_request_id(places, spec, request_id)} if meet else {}),
+                               "preview": shown})
+    if meet:
+        spec["google_meet"] = {"request_id": request_id, "request": request}
     result = ops.create_event(ctx.store, ctx.providers, spec)
+    if result.get("prior_intent"):   # another process staged this request_id after the check above
+        return _meet_replay(ctx, result["prior_intent"], request)
+    if result.get("refusal"):
+        return json_dumps({"status": "error", "message": result["refusal"]})
+    if result.get("unbound"):   # the preview of this request_id showed something else: show what would be created now
+        shown = json.loads(cal_create(ctx, **request, google_meet=True))
+        if shown["status"] == "needs_confirm":
+            shown["message"] = "Ничего не создано: с этим request_id показывали другое — отличаются время, содержание, гости или календари. Проверь preview и destinations и подтверди их с новым request_id."
+        return bounded_result(shown)
     ev = result["event"]
     if ev is None:
         return bounded_result({"status": "error", "message": "ни один календарь не принял событие", "assignments": result["assignments"]})
@@ -493,13 +701,28 @@ def cal_create(ctx: Context, title: str = "", start: str = "", end: str = "", du
     overlaps = [event_public(o, ctx.tz) for o in ctx.occurrences(s, e, strict=True, failed=overlap_failed) if o.get("id") != ev["id"] and (o.get("availability") or AVAIL_BUSY) == AVAIL_BUSY
                 and o.get("link_group_id", "") != (ev.get("link_group_id") or "x")][:5]
     warning = _plan_reminders(ctx)
-    statuses = {a["status"] for a in result["assignments"]}
-    status = "created" if statuses <= {"done"} else ("pending" if "pending" in statuses else ("conflict" if "conflict" in statuses else "created_partially" if 'done' in statuses else "failed"))
-    if 'uncertain' in statuses:
-        status = 'created_partially' if 'done' in statuses else 'uncertain'
+    status = _created_status({a["status"] for a in result["assignments"]})
+    page = _google_links(ctx.store, ev, None)['event_url'] if ev.get('provider') == PROVIDER_GOOGLE else ''   # from Google's own answer to the write
     return bounded_result({"status": status, "message": _assignment_message("Не создано" if status == 'failed' else "Создано", ev, result["assignments"], ctx.tz),
-                           "event": event_public(ev, ctx.tz, compact=False), "assignments": result["assignments"], "overlaps": overlaps, 'overlaps_complete': not overlap_failed, 'unexpanded_series': overlap_failed,
+                           "event": event_public(ev, ctx.tz, compact=False), "assignments": result["assignments"], **({"event_url": page} if page else {}),
+                           **(_meet_receipt(ctx, ctx.store.get_intent(request_id)) if meet else {}),
+                           "overlaps": overlaps, 'overlaps_complete': not overlap_failed, 'unexpanded_series': overlap_failed,
                            **({"warning": warning} if warning else {})})
+
+
+def _meet_left_behind(store, row, scope) -> str:
+    """«From this date on» becomes a new Google series, and no conference is carried over to it."""
+    if scope != SCOPE_FOLLOWING:
+        return ''
+    row = store.get_event(row.get('master_id') or row['id']) or row   # an edited date is addressed by its own ID too
+    copies = links.followers(store, row)
+    kept = ops._read_only_preflight(store, copies, []) | {copy['id'] for copy in copies if store.delete_requested(copy['id'])}
+    for series in (row, *(copy for copy in copies if copy['id'] not in kept)):   # the copies that follow this series are split with it
+        meet = _google_links(store, series, _creation(store, series['id']))['google_meet'] if series.get('provider') == PROVIDER_GOOGLE else None
+        if meet and meet['status'] not in ('failed', 'cancelled'):
+            where = f" в календаре «{series.get('calendar_name') or series['calendar_id']}»" if series['id'] != row['id'] else ''
+            return f'даты начиная с выбранной станут отдельной серией Google{where} без ссылки Meet; прежняя ссылка действует только для дат до неё, если они есть'
+    return ''
 
 
 def _series_binding(store, row, scope: str = SCOPE_ALL) -> Dict[str, str]:
@@ -621,9 +844,10 @@ def cal_update(ctx: Context, id: str = "", start: str = "", end: str = "", durat
         cal_ids, err = ctx.resolve_calendars(calendars)
         if err:
             return json_dumps({"status": "error", "message": err})
+    parting = _meet_left_behind(ctx.store, row, scope) if changes else ''   # calendars alone split no series
     if not _bool(confirm):
         return bounded_result({"status": "needs_confirm", "message": CONFIRM_MESSAGE, "event": event_public(row, ctx.tz), "changes": changes, "scope": scope,
-                               **_series_binding(ctx.store, addressed_row, scope)})
+                               **_series_binding(ctx.store, addressed_row, scope), **({"warning": parting} if parting else {})})
     binding = '' if expected_series_id is None else str(expected_series_id)
     result = {"status": "ok", "event": None, "assignments": []}
     if changes:
@@ -649,7 +873,7 @@ def cal_update(ctx: Context, id: str = "", start: str = "", end: str = "", durat
         result["assignments"] = list(result["assignments"]) + list(result["reassign"]["added"]) \
             + [{**a, "action": "removed"} for r in result["reassign"]["removed"] for a in r["assignments"]] \
             + list(result["reassign"].get("assignments") or [])
-    warning = _plan_reminders(ctx)
+    warning = "; ".join(filter(None, (parting if result.get("split_master_id") else "", _plan_reminders(ctx))))
     # The date the command addressed (a received date, also once its calendars made it its own event), not the series.
     shown = target_row if cal_ids is not None else row
     ev = result.get("event") or ctx.store.get_event(shown["id"]) or ctx.store.get_event(base)

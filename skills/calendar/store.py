@@ -438,6 +438,12 @@ class Store:
             row = c.execute("SELECT * FROM calendars WHERE id=?", (calendar_id,)).fetchone()
         return dict(row) if row else None
 
+    def deleted_calendars(self) -> Set[str]:
+        """Calendars whose deletion through cal_manage was confirmed; a disconnect only retires the local row."""
+        with self._conn() as c:
+            return {row[0] for row in c.execute("SELECT calendar_id FROM intents WHERE kind='calendar' AND state='done'"
+                                                " AND json_extract(payload_json,'$.request.action')='delete'")}
+
     def calendar_connection(self, calendar_id):
         """The current source account record, independent of visibility, auth errors or sync status."""
         with self._conn() as c:
@@ -1270,7 +1276,12 @@ class Store:
                         fields['attendees_json'] = result['_rsvp_attendees']
                 fields['sync_state'] = 'synced'
                 local.update_event(event['id'], fields)
-                local.settle_intent(intent['id'], INTENT_DONE, {'ok': True, 'etag': etag, **({'native_cache': True} if cached else {})})
+                accepted = {'ok': True, 'etag': etag, **({'native_cache': True} if cached else {})}
+                local.settle_intent(intent['id'], INTENT_DONE, accepted)
+                if current['kind'] == 'create':   # the edits it was sent with are accepted by the same answer
+                    for write in local.intents_for_event(event['id']):
+                        if write['state'] == INTENT_PENDING and json.loads(write['payload_json']).get('in_creation'):
+                            local.settle_intent(write['id'], INTENT_DONE, accepted)
                 waiting = c.execute("SELECT kind FROM intents WHERE event_id=? AND state IN ('pending','conflict') ORDER BY rowid DESC LIMIT 1",
                                     (event['id'],)).fetchone()
                 if waiting:
@@ -1292,12 +1303,13 @@ class Store:
         source = (self.get_event(event['master_id']) or {}) if shared and event.get('master_id') else event
         if not source.get('raw_payload'):
             return None
-        resource = "COALESCE(NULLIF(json_extract(payload_json,'$.resource_id'),''),"
-        resource += "NULLIF(json_extract(payload_json,'$.desired.master_id'),'')," if shared else ''
-        resource += 'event_id)'
+        # Only a shared resource is named inside the payload. Other writes are found by the event index, however long the
+        # calendar's history is ('+' keeps the planner off the index of states).
+        by_resource = ("state='done' AND COALESCE(NULLIF(json_extract(payload_json,'$.resource_id'),''),"
+                       "NULLIF(json_extract(payload_json,'$.desired.master_id'),''),event_id)=?")
         with self._conn() as connection:
-            row = connection.execute("SELECT result_json FROM intents WHERE calendar_id=? AND state='done' AND "
-                                     + resource + "=? ORDER BY rowid DESC LIMIT 1",
+            row = connection.execute("SELECT result_json FROM intents WHERE calendar_id=? AND "
+                                     + (by_resource if shared else "+state='done' AND event_id=?") + " ORDER BY rowid DESC LIMIT 1",
                                      (event['calendar_id'], source['id'])).fetchone()
         if row:
             result = json.loads(row['result_json'])
@@ -1344,6 +1356,54 @@ class Store:
                       " :lease_owner, :result_json, :created_at, :updated_at)", row)
         return row
 
+    def amend_payload(self, intent_id: str, **facts) -> None:
+        """Add facts to a stored command; its state, lease, order and result stay as they are."""
+        with self._write_conn() as c:
+            row = c.execute("SELECT payload_json FROM intents WHERE id=?", (intent_id,)).fetchone()
+            c.execute("UPDATE intents SET payload_json=? WHERE id=?",
+                      (json.dumps({**json.loads(row["payload_json"]), **facts}, ensure_ascii=False), intent_id))
+
+    @staticmethod
+    def _place(alias: str) -> str:
+        """SQL: a command's place in the queue. One the owner chose to retry has a new ID and keeps the first place."""
+        return f"COALESCE((SELECT o.rowid FROM intents o WHERE o.id=json_extract({alias}.payload_json,'$.retries')),{alias}.rowid)"
+
+    def queued_before(self, intent, event_id: str) -> List[Dict[str, Any]]:
+        """Unresolved writes of one event with an earlier place in the queue than this command, in that order."""
+        with self._conn() as c:
+            return [dict(row) for row in c.execute(
+                f"SELECT i.* FROM intents i JOIN intents own ON own.id=? WHERE i.event_id=? AND +i.state!='resolved'"
+                f" AND {self._place('i')}<{self._place('own')} ORDER BY {self._place('i')}", (intent['id'], event_id))]
+
+    def unmade_guest_removal(self, intent, master_id: str = "", *, waiting: bool = True) -> Optional[Dict[str, Any]]:
+        """An earlier write of this event, its series or one of its dates that took a guest out here while the provider
+        still has them, or may have; with ``waiting`` also one not sent yet. A series not created yet has nobody to tell,
+        and a later creation left them out. Deleting a series withdraws what waits for its dates."""
+        with self._conn() as c:
+            row = c.execute(
+                f"SELECT i.* FROM intents i JOIN intents own ON own.id=:id WHERE {self._place('i')}<{self._place('own')}"
+                " AND i.event_id IN (SELECT id FROM events WHERE id IN (:event, :master) OR master_id=:event)"
+                " AND (+i.state IN ('failed','conflict','uncertain') OR :waiting AND +i.state='pending'"
+                "  AND (own.kind!='delete' OR i.event_id IN (:event, :master)))"
+                " AND json_extract(i.payload_json,'$.drops_guests') IS NOT NULL AND NOT COALESCE(json_extract(i.payload_json,'$.left_out'),0)"
+                " AND NOT EXISTS (SELECT 1 FROM intents birth WHERE birth.event_id=:root AND birth.kind='create' AND birth.state!='resolved'"
+                "  AND (birth.state!='done' OR birth.rowid>i.rowid AND i.event_id=:root))"
+                f" ORDER BY {self._place('i')} LIMIT 1",
+                {'id': intent['id'], 'event': intent['event_id'], 'master': master_id, 'root': master_id or intent['event_id'], 'waiting': waiting}).fetchone()
+        return dict(row) if row else None
+
+    def guests_being_removed(self, event) -> set:
+        """Whom unfinished writes of this event, or of its series, took out here; an unconfirmed creation may name them."""
+        own = [i for eid in (event['id'], event.get('master_id')) if eid for i in self.intents_for_event(eid)]
+        writes = [json.loads(i['payload_json']) for i in own if i['state'] not in ('done', 'resolved')]
+        return {guest for write in writes if not write.get('left_out') for guest in write.get('drops_guests') or ()}
+
+    def date_edited_between(self, master_id: str, first_id: str, last_id: str) -> bool:
+        """Whether single dates of a series were edited after one queued command and before another."""
+        with self._conn() as c:
+            return c.execute("SELECT 1 FROM intents WHERE rowid>(SELECT rowid FROM intents WHERE id=?) AND rowid<(SELECT rowid FROM intents WHERE id=?)"
+                             " AND state!='resolved' AND json_extract(payload_json,'$.desired.master_id')=? LIMIT 1", (first_id, last_id, master_id)).fetchone() is not None
+
     def lease_intent(self, intent_id: str, owner: str, seconds: int = 90, *, only_due: bool = False) -> Optional[Dict[str, Any]]:
         """Claim one intent atomically; None when another actor holds a live lease, it is settled, or (with only_due) not yet due."""
         now = now_utc()
@@ -1356,9 +1416,16 @@ class Store:
             sql += " AND (next_attempt_at IS NULL OR next_attempt_at <= ?)"
             args.append(now.isoformat(timespec="microseconds"))
         with self._write_conn() as c:
+            before = c.execute("SELECT * FROM intents WHERE id=?", (intent_id,)).fetchone()
             cur = c.execute(sql, args)
             if cur.rowcount != 1:
                 return None
+            if before['lease_owner'] and before['kind'] == 'create' and json.loads(before['payload_json']).get('google_meet'):
+                # The attempt that held this lease ended without an outcome, so its insert may have landed. A later refusal
+                # or lost connection says nothing about it; the creation stays unknown until Google confirms its own ID.
+                unknown = self.unknown_delivery(before) or {'delivery': 'unknown', 'delivery_error': 'прежняя попытка прервана до ответа Google'}
+                c.execute("UPDATE intents SET result_json=? WHERE id=?",
+                          (json.dumps({**json.loads(before['result_json'] or '{}'), **unknown}, ensure_ascii=False), intent_id))
             row = c.execute("SELECT * FROM intents WHERE id=?", (intent_id,)).fetchone()
         return dict(row) if row else None
 
