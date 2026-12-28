@@ -40,6 +40,8 @@ class InboxLease:
     lease_until: float = 0.0
     # The Host is expected to start a turn for it (claim_inbox), so it keeps to the line while there is no room.
     needs_turn: bool = False
+    # Not its turn yet, only an early step (claim_unrecorded): ``hearing`` or ``record``; "" is its ordinary request.
+    early: str = ""
 
 
 @dataclass(frozen=True)
@@ -778,11 +780,13 @@ def _with_reaction_target(conn: sqlite3.Connection, event: TelegramEvent,
 # Each conversation offers its first waiting event. ``joins``: this connector's own turn still runs there (the Host's
 # version-2 continuation of an event it took), so the event goes to that author and needs no new turn; it goes first.
 # ``at_once``: it does not wait for room (claim_inbox ``line_shut``): it joins, or it is a group's first try, which the
-# Host mostly only records. A private message is a wake of its own, and so is an event refused for want of room.
+# Host mostly only records. A private message is a wake of its own, and so is an event refused for want of room. A Host
+# that hears events before their turns (claim_unrecorded) needs no such try (``:group_tries`` 0).
 _CLAIMABLE_INBOX = """
 SELECT chosen.event_id, chosen.at_once, payload_json, attempts, place_binding_json, sender_proof
 FROM (
-    SELECT head.event_id, head.joins OR (head.in_group AND head.event_id NOT IN (SELECT value FROM json_each(:refused)))
+    SELECT head.event_id, head.joins OR (:group_tries AND head.in_group
+                                         AND head.event_id NOT IN (SELECT value FROM json_each(:refused)))
                AS at_once, head.joins, head.update_id
     FROM (
         SELECT candidate.event_id, candidate.update_id, instr(candidate.conversation_key, ':-')>0 AS in_group,
@@ -809,6 +813,26 @@ FROM (
     ORDER BY head.joins DESC, head.update_id ASC
     LIMIT 1
 ) AS chosen JOIN inbox ON inbox.event_id=chosen.event_id
+"""
+# The oldest waiting event the Host has not recorded, each conversation in its order: one whose predecessor is not
+# recorded waits with it. ``behind`` another open one it is only recorded: nobody may take it before that one. The first
+# of its conversation is also heard.
+_UNRECORDED_INBOX = """
+SELECT candidate.event_id, candidate.payload_json, candidate.attempts, candidate.place_binding_json,
+       candidate.sender_proof, EXISTS (
+           SELECT 1 FROM inbox AS earlier
+           WHERE earlier.conversation_key=candidate.conversation_key AND earlier.update_id<candidate.update_id
+             AND earlier.state IN ('pending','leased')) AS behind
+FROM inbox AS candidate
+WHERE candidate.state='pending' AND candidate.available_at<=:now
+  AND candidate.event_id NOT IN (SELECT value FROM json_each(:recorded) UNION ALL SELECT value FROM json_each(:failed))
+  AND NOT EXISTS (
+      SELECT 1 FROM inbox AS earlier
+      WHERE earlier.conversation_key=candidate.conversation_key AND earlier.update_id<candidate.update_id
+        AND earlier.state IN ('pending','leased')
+        AND earlier.event_id NOT IN (SELECT value FROM json_each(:recorded)))
+ORDER BY candidate.update_id ASC
+LIMIT 1
 """
 # Finds a conversation's earlier open event without reading every waiting row: a claim over hundreds of conversations
 # would otherwise take tens of milliseconds, on Ouroboros's own event loop. Earlier versions ignore it after a rollback.
@@ -1098,15 +1122,16 @@ class CustodyStore:
             conn.commit()
         return row
 
-    def claim_inbox(self, *, lease_sec: float = 90.0, line_shut: bool = False,
-                    refused: Sequence[str] = ()) -> Optional[InboxLease]:
+    def claim_inbox(self, *, lease_sec: float = 90.0, line_shut: bool = False, refused: Sequence[str] = (),
+                    group_tries: bool = True) -> Optional[InboxLease]:
         """Lease the next event for the Host. ``line_shut``: the Host has no room for another turn now, so only an
-        event that needs none is taken. ``refused``: the events it already had no room for."""
+        event that needs none is taken. ``refused``: the events it already had no room for. ``group_tries``: a group's
+        event is tried once beside the line."""
         now = time.time()
         lease_until = now + max(1.0, lease_sec)
         with self._connect() as conn:
             row = self._claim_candidate(conn, _CLAIMABLE_INBOX, {
-                "now": now, "line_shut": line_shut, "refused": _json(list(refused))})
+                "now": now, "line_shut": line_shut, "refused": _json(list(refused)), "group_tries": group_tries})
             if row is None:
                 return None
             updated = conn.execute(
@@ -1132,6 +1157,61 @@ class CustodyStore:
                 lease_until=lease_until,
                 needs_turn=not row["at_once"],
             )
+
+    def claim_unrecorded(self, *, lease_sec: float, recorded: Sequence[str], failed: Sequence[str] = ()
+                         ) -> Optional[InboxLease]:
+        """Lease the oldest waiting event for its early step at the Host (_UNRECORDED_INBOX). ``recorded``: those it has;
+        ``failed``: those whose step just failed. ``keep_waiting`` returns it to its place; what its last ordinary try
+        left on the row stays."""
+        now = time.time()
+        with self._connect() as conn:
+            row = self._claim_candidate(conn, _UNRECORDED_INBOX, {
+                "now": now, "recorded": _json(list(recorded)), "failed": _json(list(failed))})
+            if row is None:
+                return None
+            lease_until = now + max(1.0, lease_sec)
+            updated = conn.execute(
+                "UPDATE inbox SET state='leased', lease_until=?, attempts=attempts+1 "
+                "WHERE event_id=? AND state='pending'", (lease_until, row["event_id"]))
+            conn.commit()
+            if updated.rowcount != 1:
+                return None
+            return InboxLease(
+                event_id=str(row["event_id"]), payload=json.loads(row["payload_json"]),
+                attempts=int(row["attempts"]) + 1, place_binding=_parse_optional_dict(row["place_binding_json"]),
+                sender_proof=row["sender_proof"], lease_until=lease_until, early="record" if row["behind"] else "hearing")
+
+    def keep_waiting(self, lease: InboxLease, *, retry_after_sec: float = 0.0) -> None:
+        """After an early step the event waits on in its place; that step was no attempt at its turn. ``retry_after_sec``:
+        what Telegram asked for before its file, which its own request keeps to as well."""
+        with self.guarded_inbox_write(lease.event_id, lease.attempts) as conn:
+            conn.execute(
+                "UPDATE inbox SET state='pending', lease_until=0, attempts=MAX(0, attempts-1), "
+                "available_at=MAX(available_at, ?) WHERE event_id=? AND state='leased'",
+                (time.time() + retry_after_sec if retry_after_sec > 0 else 0.0, lease.event_id))
+
+    def waiting_behind(self, event_id: str, *, limit: int) -> List[str]:
+        """The next open events of this one's conversation, in their order."""
+        with self._connect() as conn:
+            return [str(row["event_id"]) for row in conn.execute(
+                "SELECT later.event_id FROM inbox AS own JOIN inbox AS later "
+                "ON later.conversation_key=own.conversation_key AND later.update_id>own.update_id "
+                "WHERE own.event_id=? AND later.state IN ('pending','leased') ORDER BY later.update_id LIMIT ?",
+                (event_id, limit))]
+
+    def chat_now(self, conversation_key: str) -> Tuple[int, str, bool]:
+        """What the connector knows of one chat and topic at this moment: how many of its messages it has not settled
+        (reactions apart), when the oldest came, and whether a turn begun by one of its messages has no end yet."""
+        with self._connect() as conn:
+            waiting = conn.execute(
+                "SELECT COUNT(*) AS messages, MIN(received_at) AS since FROM inbox "
+                "WHERE state IN ('pending','leased') AND conversation_key=? "
+                "AND json_extract(payload_json, '$.message.reaction') IS NULL", (conversation_key,)).fetchone()
+            unfinished = conn.execute(
+                "SELECT 1 FROM presence_work AS work JOIN inbox AS taken ON taken.event_id=work.event_id "
+                "WHERE work.state IN ('pending','leased') AND work.role='deferred' AND work.work_ref=taken.submission_ref "
+                "AND taken.conversation_key=? LIMIT 1", (conversation_key,)).fetchone()
+        return int(waiting["messages"]), _timestamp(waiting["since"]), unfinished is not None
 
     def renew_inbox(self, lease: InboxLease, *, previous_until: float, lease_sec: float) -> Optional[float]:
         """Give this claim more time, or return None if it was released or another worker took it."""

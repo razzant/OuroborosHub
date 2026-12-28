@@ -2,7 +2,7 @@
 name: telegram-bot
 description: Durable Telegram transport for generic Ouroboros presences, with exact actor and conversation
   provenance, media staging, and provider receipts.
-version: 0.19.0
+version: 0.20.0
 type: extension
 plugin_api: '2.5'
 runtime: python3
@@ -355,6 +355,12 @@ work that sent it: to the work itself while it runs, later to its room or its re
 announced. Everywhere else, and for a message that has not met its bot yet (it could still end without a report),
 `note` gives the `telegram_receipt` call that reads it.
 
+`in_this_chat` (0.20.0) is there when something else goes on in the chat the message went to: messages that are not
+settled yet, with the time the oldest came, or a turn begun by one of them that has not reported its end. A turn may then
+still write to the same person. Other work of Ouroboros cannot see this connector's queue, and wrote to people whose own
+turn was still to come. The chat's own turn is not told, because later messages reach it, and nothing is said before
+Telegram has confirmed which bot this is.
+
 A text that is blank once rendered, such as a link without a label, is refused with `text_blank` before it is queued.
 An earlier version queued it, sent nothing and kept the row `delivered`; such a row is now shown `failed`.
 
@@ -527,7 +533,8 @@ With version 2:
   existing work worker polls `/presence/work/{continuation_ref}`. A `continuing`
   answer without that real reference is not custody: the event stays queued and
   is retried, and no reference is invented.
-- The conversation's next events reach the Host only after that answer. A burst
+- The conversation's next events are handed over only after that answer (since 0.20.0
+  they may be [recorded ahead](#what-people-write-is-recorded-at-once-0200)). A burst
   received at startup and corrections sent while the author reasons therefore
   join that author as context. They answer `completed`/`silent`: acknowledged,
   with nothing to send. Any reply comes through the author's poll.
@@ -578,11 +585,11 @@ their own wait in one line, by the time they came:
   This is the order of asking, not of answers: a person whose file is still being
   downloaded, or whose request failed, does not hold up the next.
 - What needs no new turn goes beside the line: a message for a turn still running in
-  its conversation, before everything else, and a group's message at its first try,
-  because most are only recorded. If Ouroboros has no room for the turn a group's
-  message asks for, that group waits in the line too.
-- What one person has written meanwhile joins the turn of their first message as soon as
-  that turn takes mail.
+  its conversation, before everything else. On an Ouroboros that cannot
+  [record it ahead](#what-people-write-is-recorded-at-once-0200) so does a group's
+  message at its first try, because most are only recorded. If Ouroboros has no room for
+  the turn a group's message asks for, that group waits in the line too.
+- What one person has written meanwhile joins the turn of their first message.
 
 Up to eight events are handed over at once. Each holds a worker until Ouroboros's first
 answer about its turn, which can take many seconds; on a Host without continuation
@@ -590,10 +597,46 @@ version 2 that is the whole turn, so two at a time, as before. A request that wa
 its turn takes a thread of its own, not one of those that polling, sending and
 Ouroboros itself share.
 
-The line lives in the running connector. After a restart what still waits goes in the
-same order, one after the other. A request cut by the restart is repeated under the same
-event, and the Host joins it to its turn instead of starting a second one. The stored
-data gains one index, which 0.18.0 ignores after a rollback.
+The three seconds are the distance between two events that ask for a turn. One that asks
+for none after all, for example because its sender is no longer on the owner's list, gives
+its step back.
+
+The line lives in the running connector. After a restart the oldest waiting event asks at
+once and the others follow it a step apart; a longer pause that the Host had asked for is
+forgotten. A request cut by the restart is repeated under the same event, and the Host
+joins it to its turn instead of starting a second one. The stored data gains one index
+(0.19.0), which 0.18.0 ignores after a rollback.
+
+If another process holds the connector's database longer than five seconds, the worker it
+stopped reports that in the status, goes on five seconds later and first returns the event
+it had in hand. Up to 0.19.0 the worker ended there, and the bot fell silent until its next
+start.
+
+### What people write is recorded at once (0.20.0)
+
+On an Ouroboros whose `/identity` lists `presence_stop_after: ["record", "hearing"]`, an
+event that has to wait is sent ahead once, with its files:
+
+- The first waiting event of a conversation is heard. If work that reads this conversation
+  takes it, or if it needs no turn, as a group's ordinary talk, it is done. Otherwise it is
+  in its room and keeps its place in the line.
+- An event behind it is only recorded: nobody may take it before the one it follows.
+
+So the owner and Ouroboros's other work usually see within seconds what people wrote,
+however long their turns wait. A group's message needs no try beside the line then: its call
+waits like everybody else's, by the time it came.
+
+When the turn of a private chat begins, its request names what the person has written since,
+up to 20 messages. The turn reads those that are in its room first of all, files included, so
+its answer can cover them. Each is still sent on afterwards and settled by its own answer.
+
+Sending ahead is no attempt and changes nobody's place. An event counts as recorded only when
+Ouroboros says so. If that fails, it is sent ahead again after half a minute, and what stands
+behind it in its conversation waits with it, so the room keeps their order. A pause that
+Telegram asks for before a file holds for the event's own request too. At most four of the
+eight workers send ahead at the same time, because a download can take long. What is recorded
+is remembered only while the connector runs: after a restart it is sent again, and Ouroboros
+keeps one copy.
 
 ## Delivery history
 

@@ -385,7 +385,7 @@ def _make_telegram_send(
             payload = saved
         shown = ("chat_id", "kind", *(("account_id",) if source.expose_account else ()))
         return with_outcome("send", {"request_id": receipt, **{key: payload[key] for key in shown if key in payload}},
-                            store, ctx, queued=inserted)
+                            store, ctx, queued=inserted, account_id=source.account_id, topic_id=payload.get("topic_id"))
 
     return telegram_send
 
