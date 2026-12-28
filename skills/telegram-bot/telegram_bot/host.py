@@ -24,7 +24,7 @@ _TERMINAL_WORK_STATES = {"completed", "failed", "cancelled"}
 _DISPOSITIONS = {"retained", "rejected", "blocked", "retry"}
 # Continuation version 2: an early custody answer once the event's author takes mail.
 _EARLY_CONTINUATION = 2
-# The Host's documented hint for each busy admission resource, when its own is unusable.
+# The Host's documented hint for each busy admission resource, when its own is unusable or absent.
 _BUSY_RETRY_SEC = {"conversation": 1.0, "capacity": 5.0}
 # The Host did not say whether this place allows sending. The outbox counts a hold by its prefix.
 PLACE_POLICY_UNREAD = "Held: It retries by itself."
@@ -106,20 +106,33 @@ class PresenceHostHTTPError(PresenceHostError):
         return disposition
 
     @property
-    def busy_retry_after(self) -> Optional[float]:
-        """Seconds until the same event retries after a busy admission, else ``None``.
+    def busy_with(self) -> str:
+        """What a busy admission waits for, else "": ``conversation`` (this event's own author still holds it) or
+        ``capacity`` (no room for another turn, whoever asks).
 
-        Version 2 answers ``presence_capacity_full`` for a held ``conversation`` or full
-        ``capacity`` at once instead of queueing: nothing was admitted, so it is not
-        custody. The Host's finite ``retry_after`` is a minimum delay; it is never shortened.
+        Version 2 answers ``presence_capacity_full`` for either at once instead of queueing. The Host's own door names
+        no field when it is full, and ``presence_rate_limited`` says that too many turns were asked for this minute:
+        both are no room for another turn.
         """
-        field = self.payload.get("field")
-        if (self.disposition != "retry" or self.payload.get("code") != "presence_capacity_full"
-                or field not in _BUSY_RETRY_SEC):
+        code, field = self.payload.get("code"), self.payload.get("field")
+        if self.disposition != "retry" or code not in ("presence_capacity_full", "presence_rate_limited"):
+            return ""
+        if code == "presence_rate_limited" or field in (None, ""):
+            return "capacity"
+        return field if isinstance(field, str) and field in _BUSY_RETRY_SEC else ""
+
+    @property
+    def busy_retry_after(self) -> Optional[float]:
+        """Seconds until the same event may be handed over again after a busy admission, else ``None``.
+
+        Nothing was admitted, so it is neither custody nor a failure. The Host's finite ``retry_after`` is a minimum
+        delay; it is never shortened.
+        """
+        if not self.busy_with:
             return None
         hint = self.payload.get("retry_after")
         if isinstance(hint, bool) or not isinstance(hint, (int, float)) or not math.isfinite(hint):
-            hint = _BUSY_RETRY_SEC[field]
+            hint = _BUSY_RETRY_SEC[self.busy_with]
         return max(1.0, float(hint))
 
 
@@ -197,7 +210,16 @@ class UrllibPresenceHostTransport:
             body = prepare() if prepare is not None else payload
             return self._request_json(method, url, headers, body, timeout_sec)
 
-        return await asyncio.to_thread(request)
+        if prepare is None:
+            return await asyncio.to_thread(request)
+        # A turn's request waits for its author (many seconds; on an older Host until the turn ends). It takes a thread
+        # of its own that ends with it: the shared pool, which polls, sends and Ouroboros itself use, stays free.
+        own = concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="telegram-presence-turn")
+        try:
+            answer = asyncio.get_running_loop().run_in_executor(own, request)
+        finally:
+            own.shutdown(wait=False)
+        return await answer
 
     async def request_owner_dm(
         self,

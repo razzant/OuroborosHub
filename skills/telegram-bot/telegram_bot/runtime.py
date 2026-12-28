@@ -13,7 +13,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import replace
 from time import monotonic
-from typing import Any, Awaitable, Callable, Coroutine, Dict, FrozenSet, List, Optional, Protocol, Sequence, Tuple, TypeVar
+from typing import Any, Awaitable, Callable, Coroutine, Dict, FrozenSet, List, Optional, Protocol, Sequence, Set, Tuple, TypeVar
 
 from . import forwarding, outbox_files
 from .api import (
@@ -58,6 +58,7 @@ from .discovery import feed_sighting, group_sightings
 from .events import parse_telegram_update, too_large_marks, too_large_note
 from .formatting import prepare_caption, prepare_text
 from .host import (
+    _EARLY_CONTINUATION,
     HOLD_PLACE_NOT_CONNECTED,
     HoldNote,
     PLACE_POLICY_UNREAD,
@@ -133,6 +134,18 @@ _POLL_EVIDENCE_SECONDS = 120.0
 # not total transfer time; renewal does not change the request's timeout or its admission checks.
 _INBOX_LEASE_SECONDS = 1860.0
 _INBOX_RENEW_MARGIN = 180.0
+# A worker holds its event until the Host's first answer about its turn. A Host that answers early (continuation version
+# 2) does so within seconds; on an older one that is the whole turn, waiting in the Host's own gate, so two are enough.
+_OLD_HOST_WORKERS = 2
+# The line for new turns. The Host runs a limited number of turns at once; when it has no room for another, the events
+# that need one go in order of arrival: none until the Host's hint has passed, then the oldest, and one more this much
+# later unless the Host refused again. So a wave asks the Host a few times a minute, however many people wait, and
+# never spends its limit of turn requests on refusals. A turn takes its slot only once its own process has started,
+# some seconds after the request: a shorter step would start processes for a slot that is already promised.
+_LINE_STEP_SEC = 3.0
+# A conversation whose own author is just ending is asked again after 1, 2, 3, 4 and then every 5 seconds: each of
+# these requests counts in the same limit.
+_HELD_CONVERSATION_MAX_SEC = 5.0
 _T = TypeVar("_T")
 # "typing…": renewed this often (Telegram shows it about 5 s), for at most this long after the model asked.
 _TYPING_RENEW_SECONDS = 4.5
@@ -395,7 +408,7 @@ class TelegramTransportRuntime:
         logger: Any,
         submitter: PresenceSubmitter,
         client_factory: Callable[[str], TelegramClient] = TelegramClient,
-        inbox_workers: int = 2,
+        inbox_workers: int = 8,
         source_mode: str = SOURCE_STANDALONE,
         settings_dir: Optional[pathlib.Path] = None,
         owner_feed: Optional[OwnerFeedClient] = None,
@@ -417,6 +430,11 @@ class TelegramTransportRuntime:
         self.relay_transport_factory = relay_transport_factory
         self._capability_source = capability_source
         self.inbox_workers = max(1, min(8, int(inbox_workers)))
+        self._inbox_claim: Optional[asyncio.Lock] = None
+        # The line (_LINE_STEP_SEC) lives in this process: after a restart the oldest event asks the Host again first.
+        self._line_opens_at: Optional[float] = None  # monotonic; None while the Host has room
+        self._refused: Set[str] = set()  # waiting events the Host had no room for
+        self._held: Dict[str, int] = {}  # event -> how often in a row its conversation's author was just ending
         self._stopping = False
         self._stop_event: Optional[asyncio.Event] = None
         self._client: Optional[TelegramClient] = None
@@ -479,9 +497,10 @@ class TelegramTransportRuntime:
         if any(released.values()):
             self._log("info", f"telegram-bot: released stale leases {released}")
         self.store.clear_typing()  # a "typing…" request never outlives the runtime that would show it
+        self._inbox_claim = asyncio.Lock()
         for index in range(self.inbox_workers):
             workers.append(asyncio.create_task(
-                self._inbox_worker(), name=f"telegram-presence-inbox-{index}"
+                self._inbox_worker(index), name=f"telegram-presence-inbox-{index}"
             ))
         workers.append(
             asyncio.create_task(self._work_worker(), name="telegram-presence-work")
@@ -1488,11 +1507,40 @@ class TelegramTransportRuntime:
                                 "to another connection.")
         return binding
 
-    async def _inbox_worker(self) -> None:
+    async def _inbox_worker(self, index: int) -> None:
+        assert self._inbox_claim is not None
         while not self._stopping:
-            worked = await self.process_one_inbox()
-            if not worked:
+            if index >= _OLD_HOST_WORKERS and getattr(self.submitter, "continuation_version", 0) != _EARLY_CONTINUATION:
                 await self._pause(0.5)
+                continue
+            lease = self._claim_inbox()
+            if lease is None:
+                async with self._inbox_claim:  # one idle worker looks for new events; the others cost nothing
+                    while not self._stopping and (lease := self._claim_inbox()) is None:
+                        await self._pause(0.5)
+            if lease is not None:
+                await self._hand_over(lease)
+
+    def _claim_inbox(self) -> Optional[InboxLease]:
+        """The next event for the Host: by arrival, but first those that join a turn still running. While the Host has
+        no room, only what needs no new turn is taken between the line's openings (_LINE_STEP_SEC)."""
+        now, opens_at = monotonic(), self._line_opens_at
+        shut = opens_at is not None and now < opens_at
+        lease = self.store.claim_inbox(lease_sec=_INBOX_LEASE_SECONDS, line_shut=shut, refused=sorted(self._refused))
+        if lease is not None:
+            self._refused.discard(lease.event_id)
+            if lease.needs_turn and opens_at is not None:
+                self._line_opens_at = now + _LINE_STEP_SEC
+        elif not shut:
+            self._line_opens_at = None  # nobody waits in it any more
+        return lease
+
+    def _wait_for_room(self, lease: InboxLease, delay: float) -> None:
+        """The Host had no room for this event's turn: it waits in the line, which opens once the hint has passed. Only
+        the line's own events move that time once it is set; refusals beside it would postpone it for ever."""
+        self._refused.add(lease.event_id)
+        if self._line_opens_at is None or lease.needs_turn:
+            self._line_opens_at = max(self._line_opens_at or 0.0, monotonic() + delay)
 
     def _owner_inbox_ready(self, lease: InboxLease, account_id: str) -> bool:
         """Keep the same event waiting for its own feed, or settle it once another bot is confirmed."""
@@ -1514,10 +1562,12 @@ class TelegramTransportRuntime:
         return True
 
     async def process_one_inbox(self) -> bool:
-        lease = self.store.claim_inbox(lease_sec=_INBOX_LEASE_SECONDS)
-        if lease is None:
-            return False
+        lease = self._claim_inbox()
+        return lease is not None and await self._hand_over(lease)
+
+    async def _hand_over(self, lease: InboxLease) -> bool:
         lease_until = lease.lease_until
+        held = self._held.pop(lease.event_id, 0)
 
         def keep_lease(seconds: float) -> None:
             nonlocal lease_until
@@ -1608,11 +1658,17 @@ class TelegramTransportRuntime:
                 keep_lease(10.0)
                 delay = refusal.busy_retry_after
                 if delay is not None:
-                    # Nothing was admitted: the same event stays first in its
-                    # conversation, with its staged files, and this worker moves on
-                    # to other conversations until the Host's hint has passed.
-                    self.store.defer_inbox(lease.event_id, reason=_error(refusal), retry_after_sec=delay,
+                    # Nothing was admitted: the same event stays first in its conversation, with its staged files, and
+                    # this worker moves on. A held conversation waits by itself; no room for a turn is everybody's wait.
+                    room = refusal.busy_with == "capacity"
+                    if not room:
+                        delay = max(delay, min(held + 1.0, _HELD_CONVERSATION_MAX_SEC))
+                    self.store.defer_inbox(lease.event_id, reason=_error(refusal), retry_after_sec=0.0 if room else delay,
                                            attempts=lease.attempts)
+                    if room:
+                        self._wait_for_room(lease, delay)
+                    else:
+                        self._held[lease.event_id] = held + 1
                     return True
                 if not self._settle_refusal(lease, refusal):
                     raise

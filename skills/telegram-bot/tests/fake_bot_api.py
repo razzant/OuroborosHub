@@ -146,3 +146,4 @@ def use_clock(monkeypatch, clock: Clock) -> None:
     fake = types.SimpleNamespace(time=clock, strftime=real.strftime, gmtime=real.gmtime, sleep=real.sleep)
     monkeypatch.setattr(runtime, "time", fake)
     monkeypatch.setattr(custody, "time", fake)
+    monkeypatch.setattr(runtime, "monotonic", clock)  # the line for new turns passes with the same clock

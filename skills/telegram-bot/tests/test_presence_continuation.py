@@ -10,6 +10,7 @@ unchanged; only Telegram's HTTP side is a recorder that never leaves the process
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import copy
 import itertools
 import json
@@ -24,6 +25,7 @@ import pytest
 from telegram_bot.api import TelegramClient, TelegramRequestNotSent
 from telegram_bot.events import parse_telegram_update
 from telegram_bot.host import PresenceHostClient, PresenceHostError, PresenceHostHTTPError
+from telegram_bot import runtime as runtime_module
 from telegram_bot.runtime import TelegramTransportRuntime
 from test_runtime import Logger
 
@@ -73,6 +75,10 @@ class Host:
         self.identity = dict(V2_IDENTITY if identity is None else identity)
         self.slots, self.conversation_hint, self.capacity_hint = slots, 1, 5
         self.lock = threading.RLock()
+        self.door = None              # turns of one skill the Host's own door lets run; its refusal names no field
+        self.turn_requests = None     # turn requests a minute before ``presence_rate_limited``
+        self.starting = None          # an Event an author's start waits for before its early answer
+        self.waiting = 0
         self.answers, self.authors, self.live = {}, {}, {}
         self.legacy, self.override, self.inline = {}, {}, {}
         self.posts, self.busy, self.polls, self.reports = [], [], [], []
@@ -125,6 +131,8 @@ class Host:
 
     def close(self):
         with self.lock:
+            if self.starting is not None:
+                self.starting.set()
             for item in self.legacy.values():
                 if item.get("gate"):
                     item["gate"].set()
@@ -152,9 +160,14 @@ class Host:
             if body.get("continuation_version") != 2:
                 legacy = self.legacy.setdefault(event_id, {"text": "Legacy answer"})
             else:
-                return self._v2(event_id, event)
+                answer = self._v2(event_id, event)
+                if self.starting is None or answer[1].get("status") != "continuing":
+                    return answer
+                legacy, self.waiting = {"gate": self.starting, "answer": answer}, self.waiting + 1
         if legacy.get("gate") is not None:  # version 0 waits for the terminal
-            assert legacy["gate"].wait(30), "the test never released the legacy turn"
+            assert legacy["gate"].wait(30), "the test never released the turn"
+        if "answer" in legacy:
+            return legacy["answer"]
         with self.lock:
             return self._store(event_id, (200, {
                 "ok": True, "status": "completed", "outcome": "message", "text": legacy["text"],
@@ -168,6 +181,16 @@ class Host:
             return self._store(event_id, self._completed(f"heard-{event_id}"))
         if not WAKES & set(event.get("facts") or []):
             return self._store(event_id, self._completed(f"heard-{event_id}"))
+        if self.turn_requests is not None:
+            self.turn_requests -= 1
+            if self.turn_requests < 0:
+                self.busy.append((event_id, "rate"))
+                return 429, {"ok": False, "error": "rate limit exceeded", "code": "presence_rate_limited",
+                             "disposition": "retry"}
+        if self.door is not None and len(self.live) >= self.door:
+            self.busy.append((event_id, "door"))
+            return 429, {"ok": False, "error": "too many in-flight presence requests",
+                         "code": "presence_capacity_full", "disposition": "retry"}
         if author is not None or len(self.live) >= self.slots:
             field = "conversation" if author is not None else "capacity"
             self.busy.append((event_id, field))
@@ -350,9 +373,17 @@ class Bridge:
             self.store.commit_update(item["update_id"], event)
 
     def due(self, *tables):
+        """Every pause has passed: the rows' own, and the line's for new turns."""
+        if self.runtime._line_opens_at is not None and (not tables or "inbox" in tables):
+            self.runtime._line_opens_at = 0.0
         with sqlite3.connect(self.store.path) as conn:
             for table in tables or ("inbox", "presence_work", "outbox"):
                 conn.execute(f"UPDATE {table} SET available_at=0 WHERE state='pending'")
+
+    def line(self):
+        """Seconds until the line for new turns opens; ``None`` while the Host has room."""
+        opens_at = self.runtime._line_opens_at
+        return None if opens_at is None else opens_at - time.monotonic()
 
     async def inbox(self):
         """Every inbox row that is due now, once each, in the runtime's claim order."""
@@ -505,19 +536,20 @@ def test_a_busy_conversation_keeps_its_event_first_honours_the_hint_and_serves_o
         rows = bridge.inbox_rows()
         assert (rows[source(2)]["state"], rows[source(3)]["state"], rows[source(4)]["state"]) == (
             "pending", "pending", "pending")
-        # Not custody and not a failure: no attempt is counted and the delay is the Host's hint.
+        # Not custody and not a failure: no attempt is counted. A held conversation waits by itself, for the Host's
+        # hint; a chat without room keeps its place, and the line for new turns waits for the hint.
         assert rows[source(2)]["attempts"] == 0 and rows[source(4)]["attempts"] == 0
         assert 0.9 <= rows[source(2)]["available_at"] - before <= 1.5
-        assert 4.9 <= rows[source(4)]["available_at"] - before <= 5.5
+        assert rows[source(4)]["available_at"] <= time.time() and 4.4 <= bridge.line() <= 5
         assert "presence_capacity_full" in rows[source(2)]["last_error"]
         assert bridge.work() == {first: ("deferred", "pending")} and bridge.outbox() == []
-        for _ in range(5):  # repeated refusals never grow into an exponential delay
+        for pause in (2, 3, 4, 5, 5):  # an author that is long in ending is asked less often, never exponentially so
             bridge.due("inbox")
             before = time.time()
             assert await bridge.inbox() == 2
             rows = bridge.inbox_rows()
-            assert 0.9 <= rows[source(2)]["available_at"] - before <= 1.5
-            assert 4.9 <= rows[source(4)]["available_at"] - before <= 5.5
+            assert pause - 0.1 <= rows[source(2)]["available_at"] - before <= pause + 0.5
+            assert 4.4 <= bridge.line() <= 5
             assert rows[source(2)]["attempts"] == rows[source(4)]["attempts"] == 0
         assert host.posted().count(source(3)) == 0
         # Each retry is the same event: identical request bytes, never a new one.
@@ -557,15 +589,21 @@ def test_a_busy_conversation_keeps_its_event_first_honours_the_hint_and_serves_o
     ({"field": "capacity", "retry_after": "5"}, 5.0),
     ({"field": "capacity", "retry_after": True}, 5.0),
     ({"field": "capacity", "retry_after": float("nan")}, 5.0),
-    ({}, None),  # an in-flight refusal without a field keeps the ordinary retry backoff
+    ({}, 5.0),  # the Host's own door is full: it names no field and no hint
+    ({"code": "presence_rate_limited"}, 5.0),
+    ({"code": "presence_rate_limited", "retry_after": 12}, 12.0),
     ({"field": "slot", "retry_after": 1}, None),
+    ({"field": ["capacity"]}, None),
     ({"field": "conversation", "retry_after": 1, "disposition": "blocked"}, None),
-    ({"field": "conversation", "retry_after": 1, "code": "presence_rate_limited"}, None),
+    ({"code": "consciousness_allowance_exhausted", "retry_after": 9000}, None),  # money, not room: its own retry stays
     ({"field": "conversation", "retry_after": 1, "ok": True}, None),
 ])
-def test_only_a_typed_busy_refusal_is_retried_after_its_host_hint(payload, expected):
+def test_only_a_typed_busy_refusal_waits_for_room_or_its_conversation(payload, expected):
     body = {"ok": False, "code": "presence_capacity_full", "disposition": "retry", **payload}
-    assert PresenceHostHTTPError(429, "busy", body).busy_retry_after == expected
+    refusal = PresenceHostHTTPError(429, "busy", body)
+    assert refusal.busy_retry_after == expected
+    assert refusal.busy_with == ("" if expected is None else
+                                 "conversation" if payload.get("field") == "conversation" else "capacity")
 
 
 def test_a_busy_wait_does_not_escalate_a_later_ordinary_retry(tmp_path, host, telegram):
@@ -594,8 +632,9 @@ def test_a_busy_wait_does_not_escalate_a_later_ordinary_retry(tmp_path, host, te
     asyncio.run(run())
 
 
-def test_more_waiting_conversations_than_workers_never_hold_back_a_correction(tmp_path, host, telegram):
-    """Real workers: two inbox workers, one slot, three conversations refused for capacity."""
+def test_more_waiting_conversations_than_workers_never_hold_back_a_correction(tmp_path, host, telegram, monkeypatch):
+    """Real workers, one slot, three conversations refused for capacity."""
+    monkeypatch.setattr(runtime_module, "_LINE_STEP_SEC", 0.05)
 
     async def run():
         host.capacity_hint = 30  # long enough that a worker waiting it out would starve the correction
@@ -603,7 +642,7 @@ def test_more_waiting_conversations_than_workers_never_hold_back_a_correction(tm
             host.inline[source(update_id)] = f"Private answer {chat}."
         telegram.updates = [message(1, "please summarize", mention=True)]
         bridge = Bridge(tmp_path, host, telegram)
-        assert bridge.runtime.inbox_workers == 2
+        assert bridge.runtime.inbox_workers == 8
         task = asyncio.create_task(bridge.runtime.run())
 
         async def until(predicate, what, timeout=20):
@@ -629,10 +668,11 @@ def test_more_waiting_conversations_than_workers_never_hold_back_a_correction(tm
                 assert sorted(host.busy) == [(source(n), "capacity") for n in (2, 3, 4)]
                 assert all(source(n) not in host.answers for n in (2, 3, 4))
                 assert host.authors[ref].terminal is None
-            # Each waits out the Host's hint as its conversation's head, without being retried early.
-            rows = bridge.inbox_rows()
-            assert all(rows[source(n)]["state"] == "pending" and rows[source(n)]["available_at"] > time.time() + 25
-                       for n in (2, 3, 4))
+            # Each keeps its place as its conversation's head; none is handed over before the Host's hint has passed.
+            await until(lambda: all((row["state"], row["attempts"]) == ("pending", 0) for event, row
+                                    in bridge.inbox_rows().items() if event in (source(2), source(3), source(4))),
+                        "the three events back in their places")
+            assert bridge.line() > 25
             host.see(ref)
             host.finish(ref, "Totals for last week: 42.")
             bridge.due("inbox", "presence_work")  # the hint and the poll interval have passed
@@ -649,6 +689,194 @@ def test_more_waiting_conversations_than_workers_never_hold_back_a_correction(tm
         assert {row["state"] for row in rows.values()} == {"submitted"}
         assert all(rows[source(n)]["attempts"] == 1 for n in range(1, 6))
         assert len(host.authors) == 1
+
+    asyncio.run(run())
+
+
+def private(update_id, person, text="hello"):
+    return message(update_id, text, chat=person, user=person)
+
+
+@pytest.mark.parametrize("refusal", ["gate", "door", "rate"])
+def test_people_without_room_wait_in_one_line_and_pass_in_the_order_they_came(tmp_path, host, telegram, refusal):
+    async def run():
+        if refusal == "gate":
+            host.slots = 1
+        else:
+            host.slots, host.door = 9, 1 if refusal == "door" else None
+        bridge = Bridge(tmp_path, host, telegram)
+        bridge.receive(private(1, 501))
+        assert await bridge.inbox() == 1  # its turn takes the only room
+        if refusal == "rate":
+            host.turn_requests = 0
+        bridge.receive(*(private(n, 500 + n) for n in range(2, 8)))
+        assert await bridge.inbox() == 1  # the first is refused, and then nobody asks before the hint has passed
+        kind = {"gate": "capacity", "door": "door", "rate": "rate"}[refusal]
+        assert host.busy == [(source(2), kind)] and 4.4 <= bridge.line() <= 5
+        for _ in range(3):  # each time the oldest asks, once, whoever has come since
+            bridge.due("inbox")
+            assert await bridge.inbox() == 1
+        assert host.busy == [(source(2), kind)] * 4
+        rows = bridge.inbox_rows()
+        assert {rows[source(n)]["attempts"] for n in range(2, 8)} == {0}
+        host.finish(host.ref_of(source(1)))
+        host.turn_requests = None
+        bridge.due("inbox")
+        for n in range(2, 8):  # room again: one after the other, a step apart, never two in the same step
+            assert await bridge.inbox() == 1 and host.posted()[-1] == source(n)
+            assert 0 < bridge.line() <= runtime_module._LINE_STEP_SEC
+            host.finish(host.ref_of(source(n)))
+            bridge.due("inbox")
+        assert await bridge.inbox() == 0 and bridge.line() is None  # nobody waits: no line any more
+        bridge.receive(private(8, 508), private(9, 509))
+        host.slots, host.door = 9, None
+        assert await bridge.inbox() == 2
+        assert len(host.authors) == 9 and {row["attempts"] for row in bridge.inbox_rows().values()} == {1}
+
+    asyncio.run(run())
+
+
+def test_only_what_needs_no_new_turn_passes_beside_the_line_and_never_postpones_it(tmp_path, host, telegram):
+    async def run():
+        bridge = Bridge(tmp_path, host, telegram)
+        bridge.receive(private(1, 501))
+        assert await bridge.inbox() == 1
+        author = host.ref_of(source(1))
+        bridge.receive(private(2, 502))
+        assert await bridge.inbox() == 1
+        opens_at = bridge.runtime._line_opens_at
+        # Beside the line: a message for the author still running, a group's talk, and a group's call, once.
+        bridge.receive(private(3, 503), private(4, 501, "my question"), message(5, "talk"),
+                       message(6, "help", chat=-1002, mention=True), private(7, 502, "me again"))
+        assert await bridge.inbox() == 3
+        assert host.posted()[2:] == [source(4), source(5), source(6)]  # who joins a running turn goes first
+        assert host.delivered(author) == [source(4)] and host.answers[source(5)][1]["outcome"] == "silent"
+        assert host.busy == [(source(2), "capacity"), (source(6), "capacity")]
+        assert bridge.runtime._line_opens_at == opens_at  # the group's refusal did not move the line
+        assert await bridge.inbox() == 0
+        # From here the group's call waits with the others, by the time it came; what one person wrote is one turn.
+        host.finish(author)
+        bridge.due("inbox")
+        assert await bridge.inbox() == 2 and host.delivered(host.ref_of(source(2))) == [source(7)]
+        for n in (2, 3):
+            host.finish(host.ref_of(source(n)))
+            bridge.due("inbox")
+            assert await bridge.inbox() == 1
+        assert [author.event["source_event_id"] for author in host.authors.values()] == [source(n) for n in (1, 2, 3, 6)]
+
+    asyncio.run(run())
+
+
+def test_an_author_that_only_seemed_to_run_gives_its_next_message_no_second_way_past_the_line(tmp_path, host, telegram):
+    """The work row is polled every five seconds: it can still say "pending" when the author has ended."""
+
+    async def run():
+        host.slots = 2
+        bridge = Bridge(tmp_path, host, telegram)
+        bridge.receive(private(1, 501), private(2, 502))
+        assert await bridge.inbox() == 2
+        host.finish(host.ref_of(source(1)))
+        bridge.receive(private(3, 503))
+        assert await bridge.inbox() == 1  # it took the place of the author that ended
+        bridge.receive(private(4, 504), private(5, 501, "one more thing"))
+        assert bridge.work()[host.ref_of(source(1))] == ("deferred", "pending")
+        assert await bridge.inbox() == 1
+        assert host.busy == [(source(5), "capacity")]
+        for _ in range(3):
+            assert await bridge.inbox() == 0  # refused once, it waits like everybody else
+        assert len(host.posts) == 4
+        host.finish(host.ref_of(source(2)))
+        bridge.due("inbox")
+        assert await bridge.inbox() == 1 and host.posted()[-1] == source(4)  # it came earlier
+
+    asyncio.run(run())
+
+
+def test_a_failure_of_one_conversation_leaves_the_line_to_the_next(tmp_path, host, telegram):
+    async def run():
+        bridge = Bridge(tmp_path, host, telegram)
+        bridge.receive(private(1, 501))
+        assert await bridge.inbox() == 1
+        bridge.receive(private(2, 502), private(3, 503))
+        assert await bridge.inbox() == 1
+        host.finish(host.ref_of(source(1)))
+        host.losses.append("/presence/turn")  # the oldest is taken, but its answer is lost
+        bridge.due("inbox")
+        before = time.time()
+        assert await bridge.inbox() == 1
+        row = bridge.inbox_rows()[source(2)]
+        assert row["attempts"] == 1 and 1.9 <= row["available_at"] - before <= 2.6  # its own ordinary backoff
+        host.slots = 2
+        with sqlite3.connect(bridge.store.path) as conn:
+            conn.execute("UPDATE inbox SET available_at=? WHERE event_id=?", (time.time() + 60, source(2)))
+        bridge.runtime._line_opens_at = 0.0
+        assert await bridge.inbox() == 1 and host.posted()[-1] == source(3)
+
+    asyncio.run(run())
+
+
+def test_a_restart_in_the_middle_of_the_line_loses_nobody_and_keeps_the_order(tmp_path, host, telegram, monkeypatch):
+    """Real workers through two restarts, one of them while turns are being started."""
+    monkeypatch.setattr(runtime_module, "_LINE_STEP_SEC", 0.02)
+
+    async def run():
+        host.slots, host.capacity_hint = 3, 1
+        people = range(1, 13)
+        telegram.updates = [private(n, 500 + n) for n in people]
+        for restart in range(3):
+            bridge = Bridge(tmp_path, host, telegram)
+            task = asyncio.create_task(bridge.runtime.run())
+            goal, deadline = (3, 7, 12)[restart], time.monotonic() + 25
+            while len(host.authors) < goal:
+                assert time.monotonic() < deadline and not task.done(), (goal, host.posted())
+                await asyncio.sleep(0.02)
+                if len(host.live) >= host.slots:
+                    with host.lock:
+                        ref = next(iter(host.live.values())).ref
+                    host.finish(ref, f"Answer to {ref}.")
+            bridge.runtime.stop()
+            await asyncio.gather(task, return_exceptions=True)
+        started = [author.event["source_event_id"] for author in host.authors.values()]
+        assert sorted(started) == sorted(source(n) for n in people)  # each once
+        assert max(abs(started.index(source(n)) - (n - 1)) for n in people) <= host.slots  # by arrival, a start apart
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("identity,at_once", [
+    (V2_IDENTITY, 8), ({**V2_IDENTITY, "presence_continuation_versions": [1]}, 2)])
+def test_waiting_turn_requests_leave_the_shared_threads_free_and_an_older_host_gets_two(
+        tmp_path, telegram, identity, at_once):
+    """Ouroboros and this connector share the loop's default threads: with only two of them, eight turns that are
+    being started hold none, so a poll and a send still pass. An older Host answers at a turn's end: two at a time."""
+
+    async def run():
+        asyncio.get_running_loop().set_default_executor(concurrent.futures.ThreadPoolExecutor(2))
+        host = Host(identity, slots=20)
+        host.starting = gate = threading.Event()
+        for n in range(1, 12):
+            host.legacy[source(n)] = {"text": "", "gate": gate}
+        try:
+            bridge = Bridge(tmp_path, host, telegram)
+            telegram.updates = [private(n, 500 + n) for n in range(1, 12)]
+            task = asyncio.create_task(bridge.runtime.run())
+            deadline = time.monotonic() + 15
+            while len(host.posts) < at_once:
+                assert time.monotonic() < deadline and not task.done(), host.posted()
+                await asyncio.sleep(0.02)
+            await asyncio.sleep(1.2)
+            assert len(host.posts) == at_once  # the others wait here, not in requests
+            bridge.store.enqueue_outbox("telegram:meanwhile", {"kind": "message", "account_id": "9", "chat_id": "501",
+                                                               "text": "still here", "parse_mode": ""})
+            while not telegram.accepted:
+                assert time.monotonic() < deadline + 10 and not task.done(), "a send waited for the turns"
+                await asyncio.sleep(0.02)
+            assert not gate.is_set()
+            gate.set()
+            bridge.runtime.stop()
+            await asyncio.gather(task, return_exceptions=True)
+        finally:
+            host.close()
 
     asyncio.run(run())
 

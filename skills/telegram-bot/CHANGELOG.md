@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.19.0
+
+- When many people write at once, their messages reach Ouroboros
+  [in the order they came](SKILL.md#when-many-people-write-at-once-0190). Before, every refusal for want of room doubled
+  that conversation's pause, to more than four minutes, and later people passed it.
+- A full Ouroboros that names no `field`, and `presence_rate_limited`, are now no room like `field: capacity`: a short
+  even pause, and no attempt is used.
+- Up to eight events are handed over at once instead of two; on an older Ouroboros (without continuation version 2) still
+  two. Requests for turns wait on threads of their own, so polling and sending stay free.
+- A message for a turn still running in its conversation goes before anybody's new turn.
+- A conversation whose turn is just ending is asked again less and less often, at most every five seconds.
+- Choosing the next message stays quick with hundreds of waiting conversations. This adds one index; 0.18.0 still works on
+  the same file after a rollback.
+
 ## 0.18.0
 
 - `telegram_send` and `telegram_forward` [answer with what became of their message](SKILL.md#what-a-send-answers-0180)
