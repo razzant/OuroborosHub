@@ -357,6 +357,7 @@ class HostCapabilities:
     telegram_group_feed: int = 0
     telegram_group_poll_claim: int = 0
     undelivered_return: int = 0
+    stop_after: int = 0  # the Host records or hears an event without starting its turn, and takes ``followers``
     checked_at: float = 0.0
     # Set when the check made no request (UNASKED_SKILL_TOKEN). Its status stays "unavailable", so every gate (place
     # holds, reactions, reports) acts as for an unanswered check; only the words differ: Ouroboros was not asked.
@@ -404,6 +405,7 @@ class PresenceHostClient:
     telegram_group_poll_claim = property(lambda self: self.capabilities.telegram_group_poll_claim)
     # A tool's message that did not arrive goes back to the work that sent it.
     presence_undelivered_return = property(lambda self: self.capabilities.undelivered_return)
+    presence_stop_after = property(lambda self: self.capabilities.stop_after)
     # When the last /identity check ended (answered or not): the card words its capabilities as that past check.
     identity_checked_at = property(lambda self: self.capabilities.checked_at)
 
@@ -441,6 +443,9 @@ class PresenceHostClient:
             version = response.get("places_version")
             # The scalar ``presence_continuation_version`` stays 1 for deployed consumers; the list decides.
             versions = response.get("presence_continuation_versions")
+            early = isinstance(versions, list) and any(
+                type(item) is int and item == _EARLY_CONTINUATION for item in versions)
+            steps = response.get("presence_stop_after")
             record = HostCapabilities(
                 status="supported" if delivery_version else "unsupported",
                 delivery_version=delivery_version,
@@ -452,14 +457,14 @@ class PresenceHostClient:
                                      and response["presence_reaction_context"] == 1),
                 explicit_completion=int(type(response.get("presence_explicit_completion")) is int
                                         and response["presence_explicit_completion"] == 1),
-                continuation_version=_EARLY_CONTINUATION if isinstance(versions, list) and any(
-                    type(item) is int and item == _EARLY_CONTINUATION for item in versions) else 0,
+                continuation_version=_EARLY_CONTINUATION if early else 0,
                 telegram_group_feed=int(type(response.get("telegram_group_feed")) is int
                                         and response["telegram_group_feed"] == 1),
                 telegram_group_poll_claim=int(type(response.get("telegram_group_poll_claim")) is int
                                               and response["telegram_group_poll_claim"] == 1),
                 undelivered_return=int(type(response.get("presence_undelivered_return")) is int
                                        and response["presence_undelivered_return"] == 1),
+                stop_after=int(early and isinstance(steps, list) and all(step in steps for step in ("record", "hearing"))),
                 checked_at=time.time())
         except (PresenceHostError, OSError, TimeoutError, asyncio.TimeoutError):
             # No answer: a fresh record, nothing carried from any earlier one; the next caller asks again.
@@ -668,7 +673,12 @@ class PresenceHostClient:
         binding_id: str = "",
         connected_revision: Optional[int] = None,
         admit: Optional[Callable[[], Dict[str, Any]]] = None,
+        stop_after: str = "",
+        followers: Sequence[str] = (),
     ) -> PresenceSubmission:
+        """Hand one event over. ``stop_after`` (``presence_stop_after``): only have it recorded ("record") or also heard
+        ("hearing"); ``status`` is ``recorded`` when its ordinary request is still to come. ``followers``: the next events
+        of a private chat; on such a Host a turn begun by this one takes those it has recorded as its first mail."""
         if not isinstance(event, dict) or set(event) - {"facts"} != _EVENT_KEYS:
             raise PresenceHostError("presence event does not match the frozen contract")
         mode = await self.discover_delivery_support()
@@ -684,6 +694,8 @@ class PresenceHostClient:
             "staged_files": [str(path) for path in staged_files],
             **({"delivery_reporting_version": 1} if mode else {}),
             **({"continuation_version": _EARLY_CONTINUATION} if early else {}),
+            **({"stop_after": stop_after} if stop_after else {}),
+            **({"followers": list(followers)} if followers and capabilities.stop_after else {}),
         }
 
         def prepare() -> Dict[str, Any]:
@@ -712,6 +724,9 @@ class PresenceHostClient:
             exc.binding_id = resolved_binding  # retained references are polled under this binding
             raise
         status = str(response.get("status") or "")
+        if status == "recorded" and stop_after:
+            return PresenceSubmission(status=status, outcome="", text="", turn_ref=str(response.get("turn_ref") or ""),
+                                      work_ref="", binding_id=resolved_binding)
         continuation_ref = ""
         if status == "continuing" and early:
             # Custody, not a reply: this event's own author runs and takes the conversation's

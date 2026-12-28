@@ -7,6 +7,7 @@ the Host are scripted (test_owner_group_feed); data is synthetic.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import sqlite3
 import sys
@@ -18,6 +19,7 @@ import pytest
 
 import test_owner_group_feed as feed
 from telegram_bot.delivery import undelivered_words
+from telegram_bot.events import parse_telegram_update
 
 plugin = feed.plugin
 CustodyStore = feed.CustodyStore
@@ -246,6 +248,61 @@ def test_the_return_is_promised_only_where_it_is_certain_and_every_open_row_is_m
     assert answer == {"ok": True, "state": "held" if met_its_bot else "queued",
                       "note": TOOLS.COMES_BACK if promised else READ_IT, **named()}
     assert scene.marked() == [True]
+
+
+def arrived(store, update_id, *, chat=GROUP, topic=None, reaction=False, bot=BOT):
+    """One update of a chat as this bot keeps it, received a known moment ago."""
+    head = {"chat": {"id": int(chat), "type": "supergroup", "title": "Room"}, "date": 1_700_000_000 + update_id}
+    update = ({"message_reaction": {**head, "message_id": 5, "user": {"id": 3, "is_bot": False, "first_name": "Ann"},
+                                    "old_reaction": [], "new_reaction": [{"type": "emoji", "emoji": "👍"}]}} if reaction else
+              {"message": {**head, "message_id": update_id, "text": "hello", "from": {
+                  "id": 3, "is_bot": False, "first_name": "Ann"},
+                  **({"message_thread_id": topic, "is_topic_message": True} if topic else {})}})
+    event = parse_telegram_update({"update_id": update_id, **update}, bot_account_id=bot, places=True, bot_username="bot")
+    store.commit_update(update_id, event)
+    with sqlite3.connect(store.path) as db:
+        db.execute("UPDATE inbox SET received_at=? WHERE update_id=?", (1_700_000_000 + update_id, update_id))
+    return event
+
+
+def test_other_work_that_writes_to_a_chat_learns_what_is_not_settled_there(scene, monkeypatch):
+    """This bot's queue is seen by nobody else: people whose own turn was still to come were written to twice."""
+    store, asked = scene.bot.store, itertools.count()
+
+    def said(**call):
+        return scene.send(request_id=f"r{next(asked)}", **call).get("in_this_chat")
+
+    def one(at):
+        return f"1 message of this chat, received 2023-11-14T22:13:{at}Z, is not settled yet: a turn may still answer it."
+
+    # Until Telegram has confirmed which bot this is, nothing is said of its chats.
+    first = arrived(store, 4)
+    assert said() is None
+    store.record_confirmed_bot(f"{BOT}:synthetic", BOT)
+    # A reaction, another chat, another topic of this one and another bot's messages are not this.
+    arrived(store, 2, chat=OTHER), arrived(store, 3, topic=7), arrived(store, 9, reaction=True), arrived(store, 8, bot="77")
+    assert said() == one(24)
+    arrived(store, 5)
+    assert said() == ("2 messages of this chat, the oldest received 2023-11-14T22:13:24Z, are not settled yet: "
+                      "a turn may still answer them.")
+    assert said(topic_id="7") == one(23)
+    # The chat's own turn needs no telling: what comes later reaches it, but not the work that grew out of it.
+    begun = {"presence": {"event": {
+        "provider": "telegram", "account_id": BOT, "conversation_id": GROUP, "thread_id": "",
+        "conversation_key": first.conversation_key, "source_event_id": first.source_event_id}}}
+    assert said(ctx=SimpleNamespace(task_id="turn-1", task_metadata={
+        **begun, "focus": {"conversation_key": first.conversation_key}})) is None
+    assert said(ctx=SimpleNamespace(task_id="work-2", task_metadata=begun)).startswith("2 messages of this chat")
+    lease = store.claim_inbox()
+    while lease.event_id != first.source_event_id:
+        lease = store.claim_inbox()
+    store.record_submission(first.source_event_id, binding_id="", turn_ref="turn-1", outcome="deferred", text="",
+                            work_ref="", delivery_reporting_version=1, continuation_ref="turn-1")
+    assert said() == ("A turn that a message of this chat began has not reported its end: it may still write there. "
+                      + one(25))
+    monkeypatch.setattr(CustodyStore, "chat_now", locked)
+    answer = scene.send(request_id="last")
+    assert (answer["ok"], answer["state"], "in_this_chat" in answer) == (True, "queued", False)
 
 
 def test_the_promise_is_the_agreed_sentence():

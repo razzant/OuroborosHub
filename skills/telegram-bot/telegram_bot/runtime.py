@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import json
 import pathlib
@@ -147,6 +148,14 @@ _LINE_STEP_SEC = 3.0
 # A conversation whose own author is just ending is asked again after 1, 2, 3, 4 and then every 5 seconds: each of
 # these requests counts in the same limit.
 _HELD_CONVERSATION_MAX_SEC = 5.0
+# Events sent ahead (see _claim_inbox) take at most this many workers at once, with the files they download: turns and
+# their later messages always find another. One that failed is sent ahead again after half a minute.
+_AHEAD_WORKERS = 4
+_AHEAD_AGAIN_SEC = 30.0
+# The Host's own limit of followers in one request for a turn.
+_MAX_FOLLOWERS = 20
+# A worker whose step failed outside its own handling goes on after this (see _goes_on).
+_WORKER_RETRY_SEC = 5.0
 _T = TypeVar("_T")
 # "typing…": renewed this often (Telegram shows it about 5 s), for at most this long after the model asked.
 _TYPING_RENEW_SECONDS = 4.5
@@ -436,6 +445,9 @@ class TelegramTransportRuntime:
         self._line_opens_at: Optional[float] = None  # monotonic; None while the Host has room
         self._refused: Set[str] = set()  # waiting events the Host had no room for
         self._held: Dict[str, int] = {}  # event -> how often in a row its conversation's author was just ending
+        self._ahead = 0  # early steps in progress
+        self._recorded: Set[str] = set()  # waiting events the Host said it has in its room
+        self._ahead_again: Dict[str, float] = {}  # event -> monotonic time to send it ahead again after a failure
         self._stopping = False
         self._stop_event: Optional[asyncio.Event] = None
         self._client: Optional[TelegramClient] = None
@@ -960,16 +972,13 @@ class TelegramTransportRuntime:
             await self._pause(cap_backoff)
             cap_backoff = min(10.0, cap_backoff * 1.5)
 
-        if self._stopping:
-            return
-        if self.store_exists:
-            self._start_workers(workers)
-
         backoff = 2.0
         while not self._stopping:
             stage = "identity"
             account = self._bot_id
             try:
+                if self.store_exists:
+                    self._start_workers(workers)
                 if self.owner_feed is None:
                     self._clear_owner_identity(
                         state="feed_off",
@@ -1510,33 +1519,68 @@ class TelegramTransportRuntime:
                                 "to another connection.")
         return binding
 
+    async def _goes_on(self, worker: str, exc: Exception) -> None:
+        """A step failed outside its own handling, as when another process holds the database longer than its wait. The
+        worker reports it and goes on: one that ended here would leave everybody without an answer until a restart."""
+        self._last_error = _error(exc)
+        self._log("warning", f"telegram-bot: the {worker} worker goes on after {_error(exc)}")
+        await self._pause(_WORKER_RETRY_SEC)
+
     async def _inbox_worker(self, index: int) -> None:
         assert self._inbox_claim is not None
+        lease: Optional[InboxLease] = None
+        if discover := getattr(self.submitter, "discover_delivery_support", None):
+            await discover()  # what is taken first depends on what this Host can do
         while not self._stopping:
             if index >= _OLD_HOST_WORKERS and getattr(self.submitter, "continuation_version", 0) != _EARLY_CONTINUATION:
                 await self._pause(0.5)
                 continue
-            lease = self._claim_inbox()
-            if lease is None:
-                async with self._inbox_claim:  # one idle worker looks for new events; the others cost nothing
-                    while not self._stopping and (lease := self._claim_inbox()) is None:
-                        await self._pause(0.5)
-            if lease is not None:
-                await self._hand_over(lease)
+            try:
+                if lease is not None:  # its step could not settle it: left leased, it would hold its chat for half an hour
+                    self.store.release_inbox(lease.event_id, reason="worker_failed", retry_after_sec=0,
+                                             attempts=lease.attempts)
+                lease = self._claim_inbox()
+                if lease is None:
+                    async with self._inbox_claim:  # one idle worker looks for new events; the others cost nothing
+                        while not self._stopping and (lease := self._claim_inbox()) is None:
+                            await self._pause(0.5)
+                if lease is not None:
+                    await self._hand_over(lease)
+                    lease = None
+            except Exception as exc:
+                await self._goes_on("inbox", exc)
 
     def _claim_inbox(self) -> Optional[InboxLease]:
         """The next event for the Host: by arrival, but first those that join a turn still running. While the Host has
-        no room, only what needs no new turn is taken between the line's openings (_LINE_STEP_SEC)."""
+        no room, only what needs no new turn is taken between the line's openings (_LINE_STEP_SEC). Then, on a Host that
+        offers it, the oldest waiting event it has not recorded: what people wrote is in its room at once, for the owner
+        and for Ouroboros's other work, however long the turn waits."""
         now, opens_at = monotonic(), self._line_opens_at
         shut = opens_at is not None and now < opens_at
-        lease = self.store.claim_inbox(lease_sec=_INBOX_LEASE_SECONDS, line_shut=shut, refused=sorted(self._refused))
+        early = getattr(self.submitter, "presence_stop_after", 0)
+        lease = self.store.claim_inbox(lease_sec=_INBOX_LEASE_SECONDS, line_shut=shut, refused=sorted(self._refused),
+                                       group_tries=not early)
         if lease is not None:
             self._refused.discard(lease.event_id)
             if lease.needs_turn and opens_at is not None:
-                self._line_opens_at = now + _LINE_STEP_SEC
+                self._line_opens_at = monotonic() + _LINE_STEP_SEC  # from the moment the claim is written
         elif not shut:
             self._line_opens_at = None  # nobody waits in it any more
+        if lease is None and early and self._ahead < _AHEAD_WORKERS:
+            lease = self.store.claim_unrecorded(
+                lease_sec=_INBOX_LEASE_SECONDS, recorded=sorted(self._recorded),
+                failed=[event_id for event_id, again in self._ahead_again.items() if again > now])
         return lease
+
+    def _not_recorded(self, lease: InboxLease, exc: Exception) -> None:
+        """An early step came to nothing. The event keeps its place, those behind it wait with it, and only its own request
+        judges it. A pause Telegram asked for before its file holds for that request too."""
+        wait = getattr(exc, "retry_after", None) or 0.0
+        self._ahead_again[lease.event_id] = monotonic() + max(_AHEAD_AGAIN_SEC, wait)
+        try:
+            self.store.keep_waiting(lease, retry_after_sec=0.0 if isinstance(exc, PresenceHostHTTPError) else wait)
+        except InboxLeaseLost:
+            pass  # a newer claim owns the row
 
     def _wait_for_room(self, lease: InboxLease, delay: float) -> None:
         """The Host had no room for this event's turn: it waits in the line, which opens once the hint has passed. Only
@@ -1570,7 +1614,9 @@ class TelegramTransportRuntime:
 
     async def _hand_over(self, lease: InboxLease) -> bool:
         lease_until = lease.lease_until
-        held = self._held.pop(lease.event_id, 0)
+        self._ahead += bool(lease.early)
+        held = 0 if lease.early else self._held.pop(lease.event_id, 0)
+        waits_on = False  # the row stays open: what is known of its early step stays with it
         # The line's step this claim took (_claim_inbox). An event that asks the Host for no room after all gives it back.
         step, asks_for_room = self._line_opens_at if lease.needs_turn else None, False
 
@@ -1653,6 +1699,10 @@ class TelegramTransportRuntime:
                         return None
                     submit_kwargs.update(binding_id=owner_binding["place_id"],
                                          connected_revision=owner_binding["connected_revision"])
+                if lease.early:
+                    submit_kwargs["stop_after"] = lease.early
+                elif submit_admits and ":-" not in str(event["conversation_key"]):  # not of a group
+                    submit_kwargs["followers"] = self.store.waiting_behind(lease.event_id, limit=_MAX_FOLLOWERS)
                 return await self.submitter.submit(event, staged, **submit_kwargs)
 
             try:
@@ -1661,13 +1711,23 @@ class TelegramTransportRuntime:
                 if result is None:  # the owner feed was held or retired before submission
                     asks_for_room = False
                     return True
+                if lease.early and result.status == "recorded":
+                    self._recorded.add(lease.event_id)
+                    waits_on = True
+                    self.store.keep_waiting(lease)
+                    return True
             except PresenceHostHTTPError as refusal:
                 keep_lease(10.0)
+                if lease.early and refusal.disposition != "retained":
+                    waits_on = True
+                    self._not_recorded(lease, refusal)
+                    return True
                 delay = refusal.busy_retry_after
                 if delay is not None:
                     # Nothing was admitted: the same event stays first in its conversation, with its staged files, and
                     # this worker moves on. A held conversation waits by itself; no room for a turn is everybody's wait.
                     asks_for_room = room = refusal.busy_with == "capacity"
+                    waits_on = True
                     if not room:
                         delay = max(delay, min(held + 1.0, _HELD_CONVERSATION_MAX_SEC))
                     # The line keeps the hint for its own events; one that tried beside it keeps the hint itself.
@@ -1700,14 +1760,23 @@ class TelegramTransportRuntime:
             self._remove_inbox_staging(lease)
             return True
         except InboxLeaseLost:
-            return True  # a newer attempt owns both the row and any staged files
+            waits_on = True
+            return True  # a newer attempt owns the row, any staged files and what is known of its early step
         except asyncio.CancelledError:
-            self.store.release_inbox(
-                lease.event_id, reason="worker_cancelled", retry_after_sec=0, attempts=lease.attempts
-            )
+            if lease.early:
+                with contextlib.suppress(InboxLeaseLost, sqlite3.Error):  # the next start releases it
+                    self.store.keep_waiting(lease)
+            else:
+                self.store.release_inbox(
+                    lease.event_id, reason="worker_cancelled", retry_after_sec=0, attempts=lease.attempts
+                )
             raise
         except (PolicyUnreadable, SenderNotAllowed) as exc:
             # A refusal after a read or the Host gate still belongs only to this claim.
+            if lease.early and isinstance(exc, PolicyUnreadable):
+                waits_on = True
+                self._not_recorded(lease, exc)
+                return True
             try:
                 self._not_admitted(lease, exc)
             except InboxLeaseLost:
@@ -1717,6 +1786,10 @@ class TelegramTransportRuntime:
             # Retry, blocked (repair first) and untyped Host errors, whatever their
             # HTTP status, keep the event first in its conversation with backoff, as does a
             # download that may still pass (Telegram's flood wait is honoured as a minimum).
+            waits_on = True
+            if lease.early:
+                self._not_recorded(lease, exc)
+                return True
             wait = getattr(exc, "retry_after", None) or 0.0
             released = self.store.release_inbox(
                 lease.event_id,
@@ -1729,6 +1802,10 @@ class TelegramTransportRuntime:
                 self._last_error = _error(exc)
             return True
         finally:
+            self._ahead -= bool(lease.early)
+            if not waits_on:
+                self._recorded.discard(lease.event_id)
+                self._ahead_again.pop(lease.event_id, None)
             if step is not None and not asks_for_room and self._line_opens_at == step:
                 self._line_opens_at = monotonic()
 
@@ -2005,7 +2082,11 @@ class TelegramTransportRuntime:
 
     async def _work_worker(self) -> None:
         while not self._stopping:
-            worked = await self.process_one_work()
+            try:
+                worked = await self.process_one_work()
+            except Exception as exc:
+                worked = True
+                await self._goes_on("work", exc)
             if not worked:
                 await self._pause(0.5)
 
@@ -2062,11 +2143,16 @@ class TelegramTransportRuntime:
         reporting = None
         try:
             while not self._stopping:
-                if reporting is None or reporting.done():
-                    if reporting is not None:
-                        await reporting
-                    reporting = asyncio.create_task(self.process_one_delivery_report())
-                worked = await self.process_one_outbox()
+                try:
+                    if reporting is None or reporting.done():
+                        ended, reporting = reporting, None
+                        if ended is not None:
+                            await ended
+                        reporting = asyncio.create_task(self.process_one_delivery_report())
+                    worked = await self.process_one_outbox()
+                except Exception as exc:
+                    worked = True
+                    await self._goes_on("sending", exc)
                 if not worked:
                     await self._pause(0.5)
         finally:

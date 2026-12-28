@@ -47,11 +47,29 @@ COMES_BACK = ("Queued; its outcome is not known yet. If it fails, or nobody can 
               "work runs, later to its room or its result.")
 
 
-def with_outcome(operation: str, facts: dict, store: CustodyStore, ctx: Any, *, queued: bool) -> dict[str, Any]:
+def _in_this_chat(store: CustodyStore, ctx: Any, conversation: str) -> str:
+    """What other work of Ouroboros cannot see when it writes to a chat (``conversation``: its key with this bot): a turn
+    begun there that may still write, and messages not settled yet. Nothing for the chat's own turn: its later messages
+    reach it. Work that grew out of such a turn keeps its event without its ``focus``, and is told like any other."""
+    focus = (getattr(ctx, "task_metadata", None) or {}).get("focus") or {}
+    if focus.get("conversation_key") == conversation:
+        return ""
+    messages, since, unfinished = store.chat_now(conversation)
+    return " ".join(filter(None, (
+        "A turn that a message of this chat began has not reported its end: it may still write there." if unfinished else "",
+        "" if not messages else f"1 message of this chat, received {since}, is not settled yet: a turn may still answer it."
+        if messages == 1 else f"{messages} messages of this chat, the oldest received {since}, are not settled yet: "
+                              "a turn may still answer them.")))
+
+
+def with_outcome(operation: str, facts: dict, store: CustodyStore, ctx: Any, *, queued: bool, account_id: Any = "",
+                 topic_id: Any = "") -> dict[str, Any]:
     """A send's answer (``facts`` name the message): what became of its saved row, looked up five times a second. A row
     still open after the wait is marked, so a bad end goes back to who sent it (CustodyStore.owe_bad_end); COMES_BACK
     says so only when the row does: it met its bot under an Ouroboros that returns such messages
-    (runtime._resolved_reporting). No wait in a live call, where a person listens, or for a request ID used before."""
+    (runtime._resolved_reporting). No wait in a live call, where a person listens, or for a request ID used before.
+    ``in_this_chat`` says what else goes on where the message went (_in_this_chat): with ``account_id``, the bot it
+    left from, once that is known."""
     delivery_id = f"telegram-{operation}:{facts['request_id']}"
     metadata = getattr(ctx, "task_metadata", None) or {}
     until = time.monotonic() + (OUTCOME_WAIT_SECONDS if queued and metadata.get("execution_transport") is None else 0)
@@ -85,10 +103,14 @@ def with_outcome(operation: str, facts: dict, store: CustodyStore, ctx: Any, *, 
                            if key in ("operation", "request_id", "account_id"))
         notes.append(("The message is saved, but its state could not be read now" if row is unread else
                       "Queued is not sent") + f": telegram_receipt({lookup}) reads what Telegram did.")
+    try:
+        there = _in_this_chat(store, ctx, f"telegram:{account_id}:{facts['chat_id']}:{topic_id or 0}") if account_id else ""
+    except (OSError, sqlite3.Error, ValueError):
+        there = ""  # it could not be read now: the send's own answer stands
     return {
         "ok": state not in ("failed", "uncertain"),
         "state": {"pending": "queued", "leased": "queued"}.get(state, state),
-        **({"note": " ".join(notes)} if notes else {}), **facts,
+        **({"note": " ".join(notes)} if notes else {}), **({"in_this_chat": there} if there else {}), **facts,
         **({"confirmed_message_ids": ids} if ids else {}),
         **({"error": row["error"]} if state in ("failed", "uncertain") else
            {"reason": row["error"]} if state == "held" else {}),
@@ -1087,7 +1109,8 @@ def make_forward_tool(
                     return {"ok": False, "code": "request_id_conflict", "request_id": receipt,
                             "error": "This request ID belongs to a different saved request. Nothing was queued; use a "
                                      "new request_id for a new repost."}
-                return with_outcome("forward", _forward_facts(receipt, held), store, ctx, queued=False)
+                return with_outcome("forward", _forward_facts(receipt, held), store, ctx, queued=False,
+                                    account_id=held["account_id"], topic_id=held.get("topic_id"))
             records = store.forward_sources(account, origin_chat, ids)
         except (OSError, sqlite3.Error, ValueError):
             return {"ok": False, "code": "source_records_unavailable",
@@ -1170,8 +1193,10 @@ def make_forward_tool(
             if not isinstance(held, dict) or any(held.get(key) != request.get(key) for key in _FORWARD_IDENTITY):
                 return {"ok": False, "code": "request_id_conflict", "request_id": receipt,
                         "error": "This request ID belongs to a different saved request. Nothing was queued."}
-            return with_outcome("forward", _forward_facts(receipt, held), store, ctx, queued=False)
-        return with_outcome("forward", _forward_facts(receipt, request), store, ctx, queued=True)
+            return with_outcome("forward", _forward_facts(receipt, held), store, ctx, queued=False,
+                                account_id=held["account_id"], topic_id=held.get("topic_id"))
+        return with_outcome("forward", _forward_facts(receipt, request), store, ctx, queued=True,
+                            account_id=request["account_id"], topic_id=topic)
 
     return telegram_forward
 

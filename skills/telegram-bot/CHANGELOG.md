@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.20.0
+
+- What people write while they wait for a turn is
+  [in Ouroboros's room at once](SKILL.md#what-people-write-is-recorded-at-once-0200), where the owner and its other work
+  see it. Before, it stayed in this connector's queue, and other work wrote to people whose own turn was still to come.
+  This needs an Ouroboros whose `/identity` lists `presence_stop_after`.
+- There, a turn that begins in a private chat first reads what the person has written by then, files included. Before, a
+  bare `/start` could be answered with a greeting while the question behind it waited in the queue.
+- There, a group's call waits in the line by the time it came, like everybody else's, and its ordinary talk is settled at
+  once.
+- `telegram_send` and `telegram_forward` [say in `in_this_chat`](SKILL.md#what-a-send-answers-0180) when messages of that
+  chat are not settled yet, or when a turn begun there has not reported its end.
+- A database that another process holds too long no longer ends the workers that receive, answer and send, nor the start of
+  the owner bot's group feed. Before, the bot could fall silent until its next start.
+
 ## 0.19.0
 
 - When Ouroboros has no room for another turn, the people who wait are asked for
