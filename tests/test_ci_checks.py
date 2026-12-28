@@ -106,6 +106,7 @@ class SelectionTests(unittest.TestCase):
             'science_digest': {'science-digest'},
             'github': {'github'},
             'telegram-user-session': {'telegram-user-session'},
+            'email': {'email'}, 'happy_farm': {'happy-farm'},
             'email-presence': {'email-presence'}, 'agentrq-bridge': {'agentrq-bridge'},
             'google-workspace': {'google-workspace'},
             'chrome_browser': {'chrome-browser'}, 'freshdesk': {'freshdesk'},
@@ -119,6 +120,13 @@ class SelectionTests(unittest.TestCase):
             with self.subTest(skill=skill):
                 self.assertEqual(set(ci.selected_suites({f'skills/{skill}/plugin.py'})), expected)
                 self.assertEqual(ci.selected_suites({f'skills/{skill}-unrelated/plugin.py'}), [])
+
+    def test_email_happy_farm_and_word_tools_run_their_full_test_directories(self):
+        self.assertEqual(ci.SUITES['email']['tests'], ['skills/email'])
+        self.assertEqual(ci.SUITES['happy-farm']['tests'], ['skills/happy_farm'])
+        self.assertEqual(ci.SUITES['happy-farm']['cwd'], 'skills/happy_farm')
+        self.assertEqual(ci.SUITES['word-tools']['tests'], ['skills/word_tools/tests'])
+        self.assertEqual(ci.selected_suites({'skills/word_tools/scripts/make_docx.py'}), ['word-tools'])
 
     def test_suite_harness_and_shared_inputs_select_the_jobs_that_depend_on_them(self):
         for name, suite in ci.SUITES.items():
