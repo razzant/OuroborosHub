@@ -105,12 +105,12 @@ The agent-callable tool is exposed as `ext_9_r_weather_fetch` and returns the sa
 }
 ```
 
-The response includes current conditions, a comfort index, forecast rows, hourly chart data, astronomy, advisories and cache status.
-For a temperature Watch, compare `temp_c` (Celsius in both unit modes). Comparing the whole response also picks up changes to `cache_state` and `cached_at_epoch`.
+For a temperature Watch, compare `temp_c` (Celsius in both unit modes). Each city and unit mode has a 30-minute cache. Comparing the whole report can trigger changes when optional readings appear or disappear, or when `cache_state` or `cached_at_epoch` changes.
 
 ## Network and cache policy
 
-The extension requests `https://wttr.in/<city>?format=j1` and refuses cross-host redirects. It caches each city and unit mode separately for 30 minutes.
+The extension requests `https://wttr.in/<city>?format=j1` and refuses cross-host redirects. It caches only complete reports. If a request fails or the current temperature is invalid, it can return the last complete report less than six hours old. Without that fallback it returns `ok: false` and `error` (HTTP 502).
 
-If a refresh fails or lacks a valid current temperature, the widget and tool can show cached data less than six hours old. Without that fallback they return `ok: false` and `error` (HTTP 502).
-Fallbacks and reports missing other numeric readings include `complete: false` and a warning. Watch skips failed and incomplete readings. Missing current metrics are `null`, and the chart omits incomplete points.
+A complete report includes the current temperature, feels-like temperature, condition, wind speed, humidity and UV index. It also needs at least one forecast day, with a date, low, high and rain chance near noon for each displayed day. Pressure, visibility, snow chance and hourly chart points are optional. Missing measurements appear as `null` or `—`, and the chart omits incomplete points.
+
+The tool and widget show partial reports and fallbacks with `complete: false` and a warning. The next request retries immediately. If advisory data is missing, known alerts still appear and otherwise the advisory is `unknown`. Watch skips failed and incomplete readings.

@@ -2,8 +2,8 @@
   "category": [
     "search"
   ],
-  "description": "Web search via DuckDuckGo — free, no API key required. Returns titles, URLs, and snippets.",
-  "digest": "bdccc29d3385ed07d2e1a89060d0d135b3b16b04a336b17759f17aefef6a35c6",
+  "description": "Search the web without an API key. The ddgs library may combine results from several search engines.",
+  "digest": "72b98b679b5634d7653c2c029505f45a0e020903fb52e5c4848c32040d186a70",
   "install_specs": [
     "ddgs"
   ],
@@ -11,7 +11,7 @@
   "name": "duckduckgo",
   "needs": "",
   "owner": "razzant",
-  "pitch": "Free search with DuckDuckGo, no key",
+  "pitch": "Free web search without an API key",
   "schema_version": 2,
   "source": {
     "kind": "hosted",

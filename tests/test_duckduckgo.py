@@ -59,6 +59,7 @@ class DuckDuckGoRouteTests(unittest.IsolatedAsyncioTestCase):
                 response = await self.client.post("/search", content=json.dumps(value),
                                                   headers={"Content-Type": "application/json"})
                 self.assertEqual(response.status_code, 400)
+                self.assertIs(response.json()["ok"], False)
                 self.assertIn("JSON object", response.json()["error"])
         self.assertEqual(self.searched, [])
 
@@ -70,23 +71,23 @@ class DuckDuckGoRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.searched, [])
 
     async def test_non_integer_max_results_is_400_before_search(self):
-        for literal in ("1e400", "-1e400", "Infinity", "-Infinity", "NaN", "true", "false", "3.9", "[]", "{}"):
+        for literal in ("1e400", "-1e400", "Infinity", "-Infinity", "NaN", "true", "false", "3.9", "[]", "{}", '"oops"'):
             with self.subTest(literal=literal):
                 response = await self.client.post("/search", content='{"query": "x", "max_results": %s}' % literal,
                                                   headers={"Content-Type": "application/json"})
                 self.assertEqual(response.status_code, 400)
+                self.assertIs(response.json()["ok"], False)
                 self.assertEqual(response.json()["error"], "max_results must be an integer")
         self.assertEqual(self.searched, [])
 
     async def test_missing_blank_non_string_or_long_query_is_400_before_search(self):
-        for body in ({}, {"query": None}, {"query": "   "}, {"query": 42}, {"query": ["x"]}):
+        for body, error in [({}, "required"), ({"query": "   "}, "required"), ({"query": None}, "string"),
+                            ({"query": 42}, "string"), ({"query": ["x"]}, "string"), ({"query": "x" * 401}, "too long")]:
             with self.subTest(body=body):
                 response = await self.client.post("/search", json=body)
                 self.assertEqual(response.status_code, 400)
-                self.assertEqual(response.json()["error"], "query is required")
-        response = await self.client.post("/search", json={"query": "x" * 401})
-        self.assertEqual(response.status_code, 400)
-        self.assertIn("too long", response.json()["error"])
+                self.assertIs(response.json()["ok"], False)
+                self.assertIn(error, response.json()["error"])
         self.assertEqual(self.searched, [])
 
     async def test_object_body_reaches_search(self):
@@ -107,7 +108,7 @@ class DuckDuckGoRouteTests(unittest.IsolatedAsyncioTestCase):
 class DuckDuckGoToolTests(unittest.TestCase):
     def test_bad_query_and_missing_dependency_report_failure(self):
         with patch.dict(sys.modules, {"ddgs": None}):
-            for query, cause in [(" ", "empty"), (17, "empty"), ("x" * 401, "too long"), ("x", "not installed")]:
+            for query, cause in [(" ", "empty"), (17, "string"), ("x" * 401, "too long"), ("x", "not installed")]:
                 with self.subTest(query=query):
                     payload = json.loads(plugin._tool_search(query=query))
                     self.assertIs(payload["ok"], False)

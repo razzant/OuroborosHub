@@ -1,6 +1,6 @@
 ---
 name: duckduckgo
-description: Web search via DuckDuckGo — free, no API key required. Returns titles, URLs, and snippets.
+description: Search the web without an API key. The ddgs library may combine results from several search engines.
 version: 0.1.6
 type: extension
 runtime: python3
@@ -43,8 +43,9 @@ ui_tab:
 
 # DuckDuckGo Search
 
-A zero-config web search extension using the DuckDuckGo search engine.
-No API keys required — works with any Ouroboros configuration.
+Use this for one-off searches. `ddgs` may combine results from different
+search engines, so the same query can return different links or rankings.
+Prefer a stable source for Watch. An empty search counts as a failure.
 
 ## Capabilities
 
@@ -68,5 +69,4 @@ from the manifest `dependencies` declaration during review/install.
 
 ## Network policy
 
-The `ddgs` library uses its default selection of search engines, which can
-include services beyond DuckDuckGo. The extension does not open result links.
+The query can reach services beyond DuckDuckGo. The extension does not open result links.

@@ -56,7 +56,7 @@ class WeatherTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(provider.stop)
 
     def reply(self, data):
-        self.open.side_effect = lambda *args, **kwargs: io.BytesIO(json.dumps(data).encode())
+        self.open.side_effect = lambda *args, **kwargs: io.BytesIO(json.dumps(data).encode("utf-8"))
 
     async def check_route(self, status, **args):
         result = json.loads(self.tool(**args))
@@ -75,6 +75,9 @@ class WeatherTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(live["temp_display"], display)
                 self.assertIn(display, live["weather_summary"][0]["now"])
                 self.assertEqual(live["temp_c"], 0)
+                self.assertEqual(live["uv_index"], 0)
+                self.assertEqual(live["uv_display"], "0")
+                self.assertEqual(live["alert_level"], "clear")
                 self.assertEqual(live["hourly_chart"]["datasets"][1]["data"], [0])
                 self.assertEqual(live["forecast_rows"][0]["rain_chance"], "0%")
                 self.assertIsNot(live.get("complete"), False)
@@ -107,6 +110,8 @@ class WeatherTests(unittest.IsolatedAsyncioTestCase):
             stale = await self.check_route(200, city="Test")
             self.assertEqual(stale["cache_state"], "stale fallback")
             self.assertIs(stale["complete"], False)
+            self.assertEqual(stale["alert_level"], "unknown")
+            self.assertNotIn("🟢", stale["advisory_markdown"])
             self.assertEqual(stale["temp_c"], -7)
             self.assertEqual(stale["cached_at_epoch"], live["cached_at_epoch"])
             self.assertIn(cause, stale["warning"])
@@ -116,61 +121,135 @@ class WeatherTests(unittest.IsolatedAsyncioTestCase):
         expired = await self.check_route(502, city="Test")
         self.assertIs(expired["ok"], False)
         self.assertIn("timed out", expired["error"])
-        self.assertEqual(json.loads(next(self.state.iterdir()).read_text()), live)
+        self.assertEqual(json.loads(next(self.state.iterdir()).read_text(encoding="utf-8")), live)
 
-    async def test_missing_metrics_keep_useful_data_but_are_incomplete_even_on_cache_hit(self):
+    async def test_incomplete_first_report_allows_immediate_recovery(self):
         data = report(8)
         del data["current_condition"][0]["humidity"]
         self.reply(data)
-        result = json.loads(self.tool(city="Test"))
+        result = await self.check_route(200, city="Test")
         self.assertIsNone(result["humidity_pct"])
         self.assertIsNone(result["comfort_index"])
         self.assertEqual(result["weather_summary"][0]["humidity"], "—")
         self.assertIs(result["complete"], False)
-        cached = await self.check_route(200, city="Test")
-        self.assertIs(cached["complete"], False)
-        self.assertEqual(cached["temp_c"], 8)
-        self.assertTrue(cached["warning"])
+        self.assertTrue(result["warning"])
+        self.assertNotIn("🟢", result["advisory_markdown"])
+        self.assertEqual(list(self.state.iterdir()), [])
+        self.reply(report(9))
+        recovered = json.loads(self.tool(city="Test"))
+        self.assertEqual(recovered["temp_c"], 9)
+        self.assertIsNot(recovered.get("complete"), False)
+
+    async def test_missing_condition_cannot_clear_a_storm_or_replace_the_fallback(self):
+        storm = report(6)
+        storm["current_condition"][0]["weatherDesc"] = [{"value": "Thunderstorm"}]
+        self.reply(storm)
+        live = json.loads(self.tool(city="Paris"))
+        self.assertEqual(live["alert_level"], "watch")
+        self.now += plugin._CACHE_TTL_SEC
+        partial = report(8)
+        del partial["current_condition"][0]["weatherDesc"]
+        self.reply(partial)
+        result = await self.check_route(200, city="Paris")
+        self.assertEqual(result["temp_c"], 8)
+        self.assertIs(result["complete"], False)
+        self.assertEqual(result["alert_level"], "unknown")
+        self.assertNotIn("🟢", result["advisory_markdown"])
+        self.assertNotIn("No severe signal", result["alert_text"])
+        self.open.side_effect = TimeoutError
+        stale = await self.check_route(200, city="Paris")
+        self.assertEqual(stale["cache_state"], "stale fallback")
+        self.assertEqual(stale["cached_at_epoch"], live["cached_at_epoch"])
+        self.assertEqual(stale["temp_c"], 6)
+        self.assertEqual(stale["alert_level"], "watch")
+        self.reply(report(10))
+        recovered = json.loads(self.tool(city="Paris"))
+        self.assertEqual(recovered["temp_c"], 10)
+        self.assertEqual(recovered["alert_level"], "clear")
+        self.assertIsNot(recovered.get("complete"), False)
+
+    async def test_incomplete_advisory_preserves_known_signals(self):
+        for field, value in (("weatherDesc", [{"value": 7}]), ("weatherDesc", [{"value": "Unknown"}]),
+                             ("windspeedKmph", -1), ("humidity", 101), ("uvIndex", "NaN")):
+            with self.subTest(field=field, value=value):
+                data = report(2)
+                current = data["current_condition"][0]
+                current[field] = value
+                self.reply(data)
+                result = await self.check_route(200, city=field)
+                self.assertIs(result["complete"], False)
+                self.assertEqual(result["alert_level"], "unknown")
+                self.assertNotIn("🟢", result["advisory_markdown"])
+                if field == "weatherDesc":
+                    current["windspeedKmph"] = 50
+                else:
+                    current["weatherDesc"] = [{"value": "Thunderstorm"}]
+                result = json.loads(self.tool(city=field))
+                self.assertIs(result["complete"], False)
+                self.assertEqual(result["alert_level"], "watch")
+
+    async def test_secondary_readings_do_not_block_a_temperature_watch(self):
+        data = report(2)
+        del data["current_condition"][0]["pressure"]
+        data["weather"][0]["hourly"][0]["tempC"] = "unknown"
+        tomorrow = report(3)["weather"][0]
+        tomorrow["date"] = "2026-01-03"
+        del tomorrow["hourly"][0]["chanceofsnow"]
+        tomorrow["hourly"].append({"time": "bad"})
+        data["weather"].append(tomorrow)
+        self.reply(data)
+        result = json.loads(self.tool(city="Paris"))
+        self.assertIsNot(result.get("complete"), False)
+        self.assertIsNone(result["pressure_hpa"])
+        self.assertEqual(result["pressure_display"], "—")
+        self.assertEqual(result["hourly_chart"]["labels"], [])
+        self.assertEqual(result["forecast_rows"][1]["snow_chance"], "—")
+        self.assertEqual((await self.check_route(200, city="Paris"))["cache_state"], "fresh cache")
         self.open.assert_called_once()
 
-    async def test_missing_forecast_numbers_do_not_add_false_zeroes(self):
-        data = report(2)
-        data["weather"][0]["hourly"][0]["tempC"] = "unknown"
-        self.reply(data)
-        with patch.object(plugin, "_STATE_DIR", None):
-            result = await self.check_route(200, city="Test")
-            self.assertIs(result["complete"], False)
-            self.assertEqual(result["hourly_chart"]["labels"], [])
-            self.assertEqual(result["forecast_rows"][0]["high"], "3°C")
-            data = report(2)
-            del data["weather"][0]["mintempC"]
-            self.reply(data)
-            result = await self.check_route(200, city="Test")
-            self.assertIs(result["complete"], False)
-            self.assertEqual(result["forecast_rows"][0]["low"], "—")
-            self.assertEqual(result["hourly_chart"]["datasets"][0]["data"], [0])
+    async def test_missing_forecast_essentials_do_not_add_false_zeroes(self):
+        for field, display in (("mintempC", "low"), ("maxtempC", "high"), ("date", "day"), ("chanceofrain", "rain_chance")):
+            with self.subTest(field=field):
+                data = report(2)
+                day = data["weather"][0]
+                source = day["hourly"][0] if field == "chanceofrain" else day
+                del source[field]
+                self.reply(data)
+                result = await self.check_route(200, city="Test")
+                self.assertIs(result["complete"], False)
+                self.assertEqual(result["forecast_rows"][0][display], "—")
+                self.assertEqual(result["hourly_chart"]["datasets"][0]["data"], [] if field == "chanceofrain" else [0])
+        self.assertEqual(list(self.state.iterdir()), [])
 
     async def test_cache_key_distinguishes_old_collisions_and_ignores_unvalidated_files(self):
         legacy = self.state / "cache_a_b_metric.json"
         contents = json.dumps({"city": "A-B", "unit_mode": "°C", "temp_c": 0, "cached_at_epoch": self.now})
-        legacy.write_text(contents)
+        legacy.write_text(contents, encoding="utf-8")
         for city, temp in [("A-B", 4), ("A B", 12)]:
             self.reply(report(temp))
             self.assertEqual(json.loads(self.tool(city=city))["temp_c"], temp)
         self.assertEqual((await self.check_route(200, city="A-B"))["temp_c"], 4)
         self.assertEqual(self.open.call_count, 2)
-        self.assertEqual(legacy.read_text(), contents)
+        self.assertEqual(legacy.read_text(encoding="utf-8"), contents)
 
     async def test_wrong_city_units_or_invalid_cache_fields_cannot_supply_a_reading(self):
         self.reply(report(1))
         live = json.loads(self.tool(city="Test"))
         path = next(self.state.iterdir())
         self.open.side_effect = TimeoutError
-        for wrong in ({"city": "Other"}, {"unit_mode": "°F"}, {"temp_c": False}, {"cached_at_epoch": "bad"}):
+        for wrong in ({"city": "Other"}, {"unit_mode": "°F"}, {"temp_c": False}, {"cached_at_epoch": "bad"},
+                      {"cached_at_epoch": self.now + 1}, {"complete": False}, {"condition": "Unknown"}, {"uv_index": None}):
             with self.subTest(wrong=wrong):
-                path.write_text(json.dumps({**live, **wrong}))
+                path.write_text(json.dumps({**live, **wrong}), encoding="utf-8")
                 self.assertIs((await self.check_route(502, city="Test"))["ok"], False)
 
-    async def test_long_city_fails_without_any_request(self):
+    async def test_invalid_arguments_and_null_unit_default(self):
         self.assertIs((await self.check_route(502, city="x" * 81))["ok"], False)
+        for args in ({"city": None}, {"city": 42}, {"city": "Test", "units": []}):
+            self.assertIs(json.loads(self.tool(**args))["ok"], False)
         self.open.assert_not_called()
+        self.reply(report(5))
+        result = json.loads(self.tool(city="Test", units=None))
+        self.assertEqual(result["unit_mode"], "°C")
+        self.assertEqual((await self.check_route(200, city="Test"))["cache_state"], "fresh cache")
+        self.open.assert_called_once()

@@ -3,7 +3,7 @@
     "city"
   ],
   "description": "Wide polished weather widget — current conditions, compact forecast, astronomy, and resilient wttr.in cache (no API key).",
-  "digest": "21d34cf4efb37e16b7822adf9b2b229bc470f938a61f8f31f3bf6ad0d049f474",
+  "digest": "5c06a1cb85149414315e39af42c0bce801765c620fb8ede0adc67a3fc8f4219a",
   "name": "weather",
   "owner": "razzant",
   "schema_version": 2,

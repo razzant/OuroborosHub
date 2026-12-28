@@ -1,6 +1,6 @@
 """DuckDuckGo search extension — free web search without any API key.
 
-Uses the ``ddgs`` library to query DuckDuckGo and return structured
+Uses the ``ddgs`` library to query search engines and return structured
 results (title, URL, snippet). Exposes:
 - A tool for the agent to call searches programmatically
 - An HTTP route for the widget / external callers
@@ -46,7 +46,9 @@ def _search(query: str, max_results: int = _DEFAULT_RESULTS) -> Dict[str, Any]:
 
     Report incomplete results and return an error if no web links remain.
     """
-    cleaned = query.strip() if isinstance(query, str) else ""
+    if not isinstance(query, str):
+        return {"ok": False, "error": "query must be a string"}
+    cleaned = query.strip()
     if not cleaned:
         return {"ok": False, "error": "query is empty"}
     if len(cleaned) > 400:
@@ -109,8 +111,10 @@ async def _route_search(request: Request) -> JSONResponse:
     if not isinstance(body, dict):
         return JSONResponse({"ok": False, "error": "body must be a JSON object"}, status_code=400)
 
-    raw_query = body.get("query")
-    query = raw_query.strip() if isinstance(raw_query, str) else ""
+    raw_query = body.get("query", "")
+    if not isinstance(raw_query, str):
+        return JSONResponse({"ok": False, "error": "query must be a string"}, status_code=400)
+    query = raw_query.strip()
     if not query:
         return JSONResponse({"ok": False, "error": "query is required"}, status_code=400)
     if len(query) > 400:
@@ -156,8 +160,9 @@ def register(api: Any) -> None:
         "search",
         _tool_search,
         description=(
-            "Search the web using DuckDuckGo (free, no API key needed). "
-            "Returns a list of results with title, URL, and snippet."
+            "Search the web for titles, URLs and snippets without an API key. "
+            "ddgs may combine several search engines, so results can vary between calls. "
+            "Prefer one-off searches over Watch. A search with no usable links fails."
         ),
         schema={
             "type": "object",
