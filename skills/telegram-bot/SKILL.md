@@ -2,7 +2,7 @@
 name: telegram-bot
 description: Durable Telegram transport for generic Ouroboros presences, with exact actor and conversation
   provenance, media staging, and provider receipts.
-version: 0.18.0
+version: 0.19.0
 type: extension
 plugin_api: '2.5'
 runtime: python3
@@ -531,13 +531,13 @@ With version 2:
   received at startup and corrections sent while the author reasons therefore
   join that author as context. They answer `completed`/`silent`: acknowledged,
   with nothing to send. Any reply comes through the author's poll.
-- A busy admission, `presence_capacity_full` with `field: conversation` or
-  `capacity`, admitted nothing. The same event stays first in its conversation,
-  keeps its staged files and retries after the Host's `retry_after`, honoured
-  as a minimum delay (at least one second). The delay does not grow and the attempt
-  is not counted. The worker serves other conversations meanwhile. A
-  `presence_capacity_full` refusal without that field keeps the ordinary
-  retry backoff.
+- A busy admission admitted nothing: the same event stays first in its
+  conversation, keeps its staged files, and the attempt is not counted.
+  `presence_capacity_full` with `field: conversation` holds back that
+  conversation alone. It is asked again after the Host's `retry_after`, honoured
+  as a minimum delay (at least one second); while its author is still ending, after
+  2, 3, 4 and then every 5 seconds. No room for another turn is everybody's wait,
+  in [one line](#when-many-people-write-at-once-0190).
 - Outputs the author releases are sent as its polls report them, and its
   terminal output after them. Each `output_ref` is sent at most once for its
   event, whichever reference names it: the author's continuation, a promoted
@@ -561,6 +561,39 @@ With version 2:
 The transport status shows the negotiated `presence_continuation_version`
 (`2`, or `0` for completed-only requests). For events admitted by the connector,
 the Host decides which wake a turn, who hears them and whether to speak.
+
+## When many people write at once (0.19.0)
+
+Ouroboros runs a limited number of turns in outside chats at once. It has no room
+for another when it answers `presence_capacity_full` with `field: capacity` or with
+no field, or `presence_rate_limited`. From then on the events that need a turn of
+their own wait in one line, by the time they came:
+
+- None is handed over before the Host's `retry_after` has passed (5 seconds when it
+  names none). Then the oldest goes, and the next one three seconds later unless the
+  Host refused again. However many people wait, the line asks some ten times a minute
+  while there is no room, so its refusals do not use up Ouroboros's limit of 60 turn
+  requests a minute.
+- Nobody's pause grows and no attempt is used. Whoever came earlier is asked for first.
+  This is the order of asking, not of answers: a person whose file is still being
+  downloaded, or whose request failed, does not hold up the next.
+- What needs no new turn goes beside the line: a message for a turn still running in
+  its conversation, before everything else, and a group's message at its first try,
+  because most are only recorded. If Ouroboros has no room for the turn a group's
+  message asks for, that group waits in the line too.
+- What one person has written meanwhile joins the turn of their first message as soon as
+  that turn takes mail.
+
+Up to eight events are handed over at once. Each holds a worker until Ouroboros's first
+answer about its turn, which can take many seconds; on a Host without continuation
+version 2 that is the whole turn, so two at a time, as before. A request that waits for
+its turn takes a thread of its own, not one of those that polling, sending and
+Ouroboros itself share.
+
+The line lives in the running connector. After a restart what still waits goes in the
+same order, one after the other. A request cut by the restart is repeated under the same
+event, and the Host joins it to its turn instead of starting a second one. The stored
+data gains one index, which 0.18.0 ignores after a rollback.
 
 ## Delivery history
 

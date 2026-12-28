@@ -38,6 +38,8 @@ class InboxLease:
     # it; ``None`` for a row an earlier version stored (senders.event_sender).
     sender_proof: Optional[str] = None
     lease_until: float = 0.0
+    # The Host is expected to start a turn for it (claim_inbox), so it keeps to the line while there is no room.
+    needs_turn: bool = False
 
 
 @dataclass(frozen=True)
@@ -772,23 +774,46 @@ def _with_reaction_target(conn: sqlite3.Connection, event: TelegramEvent,
 
 # Candidates of the three claims, oldest first. A claim reads its query plainly first and takes the write
 # lock only when it found a row; under that lock the same query decides again (see _claim_candidate).
+#
+# Each conversation offers its first waiting event. ``joins``: this connector's own turn still runs there (the Host's
+# version-2 continuation of an event it took), so the event goes to that author and needs no new turn; it goes first.
+# ``at_once``: it does not wait for room (claim_inbox ``line_shut``): it joins, or it is a group's first try, which the
+# Host mostly only records. A private message is a wake of its own, and so is an event refused for want of room.
 _CLAIMABLE_INBOX = """
-SELECT event_id, payload_json, attempts, place_binding_json, sender_proof
-FROM inbox AS candidate
-WHERE (
-    (candidate.state='pending' AND candidate.available_at<=?)
-    OR (candidate.state='leased' AND candidate.lease_until<=?)
-)
-AND NOT EXISTS (
-    SELECT 1
-    FROM inbox AS earlier
-    WHERE earlier.conversation_key=candidate.conversation_key
-      AND earlier.update_id<candidate.update_id
-      AND earlier.state IN ('pending','leased')
-)
-ORDER BY candidate.update_id ASC
-LIMIT 1
+SELECT chosen.event_id, chosen.at_once, payload_json, attempts, place_binding_json, sender_proof
+FROM (
+    SELECT head.event_id, head.joins OR (head.in_group AND head.event_id NOT IN (SELECT value FROM json_each(:refused)))
+               AS at_once, head.joins, head.update_id
+    FROM (
+        SELECT candidate.event_id, candidate.update_id, instr(candidate.conversation_key, ':-')>0 AS in_group,
+               candidate.conversation_key IN (
+                   SELECT taken.conversation_key
+                   FROM presence_work AS work JOIN inbox AS taken ON taken.event_id=work.event_id
+                   WHERE work.state IN ('pending','leased') AND work.role='deferred'
+                     AND work.work_ref=taken.submission_ref
+               ) AND candidate.event_id NOT IN (SELECT value FROM json_each(:refused)) AS joins
+        FROM inbox AS candidate
+        WHERE (
+            (candidate.state='pending' AND candidate.available_at<=:now)
+            OR (candidate.state='leased' AND candidate.lease_until<=:now)
+        )
+        AND NOT EXISTS (
+            SELECT 1
+            FROM inbox AS earlier
+            WHERE earlier.conversation_key=candidate.conversation_key
+              AND earlier.update_id<candidate.update_id
+              AND earlier.state IN ('pending','leased')
+        )
+    ) AS head
+    WHERE at_once OR NOT :line_shut
+    ORDER BY head.joins DESC, head.update_id ASC
+    LIMIT 1
+) AS chosen JOIN inbox ON inbox.event_id=chosen.event_id
 """
+# Finds a conversation's earlier open event without reading every waiting row: a claim over hundreds of conversations
+# would otherwise take tens of milliseconds, on Ouroboros's own event loop. Earlier versions ignore it after a rollback.
+_OPEN_CONVERSATIONS_INDEX = ("CREATE INDEX IF NOT EXISTS inbox_open_conversations "
+                             "ON inbox(conversation_key, update_id) WHERE state IN ('pending','leased')")
 # Due order: a reference released after its read is due again later
 # than every one already waiting, so older work never takes every turn.
 _CLAIMABLE_WORK = """
@@ -1056,27 +1081,32 @@ class CustodyStore:
         return row["value"][len(binding):] if row is not None and row["value"].startswith(binding) else ""
 
     @staticmethod
-    def _claim_candidate(conn: sqlite3.Connection, query: str, now: float) -> Optional[sqlite3.Row]:
+    def _claim_candidate(conn: sqlite3.Connection, query: str, now: Any) -> Optional[sqlite3.Row]:
         """The row a claim may lease, chosen under the write lock; ``None`` when nothing is claimable.
 
         A plain read answers first, so an idle poll takes no write lock and writes nothing.
         Only when it finds a row does ``BEGIN IMMEDIATE`` start, and the same query decides
         again under it, as every claim always did; the caller's compare-and-set UPDATE stays
-        the authority on the lease.
+        the authority on the lease. ``now``: the time, or the query's named values.
         """
-        if conn.execute(query, (now, now)).fetchone() is None:
+        values = now if isinstance(now, dict) else (now, now)
+        if conn.execute(query, values).fetchone() is None:
             return None
         conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute(query, (now, now)).fetchone()
+        row = conn.execute(query, values).fetchone()
         if row is None:
             conn.commit()
         return row
 
-    def claim_inbox(self, *, lease_sec: float = 90.0) -> Optional[InboxLease]:
+    def claim_inbox(self, *, lease_sec: float = 90.0, line_shut: bool = False,
+                    refused: Sequence[str] = ()) -> Optional[InboxLease]:
+        """Lease the next event for the Host. ``line_shut``: the Host has no room for another turn now, so only an
+        event that needs none is taken. ``refused``: the events it already had no room for."""
         now = time.time()
         lease_until = now + max(1.0, lease_sec)
         with self._connect() as conn:
-            row = self._claim_candidate(conn, _CLAIMABLE_INBOX, now)
+            row = self._claim_candidate(conn, _CLAIMABLE_INBOX, {
+                "now": now, "line_shut": line_shut, "refused": _json(list(refused))})
             if row is None:
                 return None
             updated = conn.execute(
@@ -1100,6 +1130,7 @@ class CustodyStore:
                 place_binding=_parse_optional_dict(row["place_binding_json"]),
                 sender_proof=row["sender_proof"],
                 lease_until=lease_until,
+                needs_turn=not row["at_once"],
             )
 
     def renew_inbox(self, lease: InboxLease, *, previous_until: float, lease_sec: float) -> Optional[float]:
@@ -1188,7 +1219,7 @@ class CustodyStore:
         """Keep a busy-refused event first in its conversation; the attempt is not counted.
 
         The Host admitted nothing, so this is neither custody nor a failure: the same
-        event retries after the Host's hint, while other conversations proceed.
+        event is handed over again after ``retry_after_sec``, while other conversations proceed.
         """
         now = time.time()
         due = now + max(0.0, retry_after_sec)
@@ -2449,6 +2480,7 @@ class CustodyStore:
             )
             conn.execute("BEGIN IMMEDIATE")
             self._ensure_outbox_schema(conn)
+            conn.execute(_OPEN_CONVERSATIONS_INDEX)
             inbox_columns = {r[1] for r in conn.execute("PRAGMA table_info(inbox)")}
             if "host_receipt_json" not in inbox_columns:
                 conn.execute("ALTER TABLE inbox ADD COLUMN host_receipt_json TEXT NOT NULL DEFAULT ''")
