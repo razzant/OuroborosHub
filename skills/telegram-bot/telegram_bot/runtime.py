@@ -2179,9 +2179,11 @@ class TelegramTransportRuntime:
                 await asyncio.gather(reporting, return_exceptions=True)
 
     async def process_one_delivery_report(self) -> bool:
+        if await self._tell_main_whom_ouroboros_stopped_hearing():  # rare, and never kept waiting by reports
+            return True
         pending = self.store.next_delivery_report()
         if pending is None:
-            return await self._tell_main_whom_ouroboros_stopped_hearing()
+            return False
         delivery_id, index, payload = pending
         if payload is None:
             return True  # custody retired an obsolete report without calling the Host
@@ -2215,7 +2217,8 @@ class TelegramTransportRuntime:
         if owed is None:
             return False
         try:
-            await tell(f"not-heard:{owed['account_id']}:{owed['chat_id']}:{int(owed['since'])}", owed["line"])
+            await tell(f"not-heard:{owed['account_id']}:{owed['chat_id']}:{int(owed['since'])}:{owed['decision_id']}",
+                       owed["line"])
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -2494,16 +2497,32 @@ class TelegramTransportRuntime:
 
     def _answers_allowed(self, delivery_id: str, payload: Dict[str, Any], account: str = "", *,
                          revision: Optional[Callable[[], None]] = None) -> bool:
+        """Whether this row may go out now. Last, since the reads before it can wait: nothing but a deletion goes to a
+        person Ouroboros does not hear, nor what was queued before they were heard again (unheard.py): RetiredTarget
+        ends the row."""
+        allowed = self._sender_list_allows(delivery_id, payload, account, revision=revision)
+        deletion = payload.get("kind") == "moderation" and payload.get("action") == "delete_message"
+        if not deletion and self._not_heard(account or canonical_bot_id(payload.get("account_id")),
+                                            normalized_chat(payload.get("chat_id")), delivery_id):
+            raise RetiredTarget(NOT_HEARD)
+        return allowed
+
+    def _not_heard(self, account: str, chat: str, delivery_id: str = "") -> bool:
+        """Whether nothing may go to this chat, or not this row (unheard.withheld). A store that cannot be read now
+        holds the row, as for the other records a check reads."""
+        if self.is_owner_bot or chat.startswith("-"):
+            return False
+        try:
+            return self.store.withheld(account or canonical_bot_id(self._bot_id), chat, delivery_id)
+        except (sqlite3.Error, OSError) as exc:
+            self._last_error = _error(exc)
+            raise PlaceHeld(_ANSWERED_UNREAD) from None
+
+    def _sender_list_allows(self, delivery_id: str, payload: Dict[str, Any], account: str, *,
+                            revision: Optional[Callable[[], None]]) -> bool:
         """Check the turn's sender and any reply/reaction target. At dispatch, read their records first, the revision
         being repeated or edited second, then the current list. Either store read can wait. An independent action
-        still needs its revision checked, but no sender list. Before all that: nothing but a deletion goes to a person
-        Ouroboros does not hear, nor what was queued before they were heard again (unheard.py): RetiredTarget ends the
-        row."""
-        chat, bot = normalized_chat(payload.get("chat_id")), account or canonical_bot_id(payload.get("account_id"))
-        deletion = payload.get("kind") == "moderation" and payload.get("action") == "delete_message"
-        if (not deletion and not chat.startswith("-") and not self.is_owner_bot
-                and self.store.withheld(bot, chat, delivery_id)):
-            raise RetiredTarget(NOT_HEARD)
+        still needs its revision checked, but no sender list. Everyone normally needs no store read at all."""
         source = self._answer_source(delivery_id, payload)
         if source is None:
             if revision:
@@ -2600,13 +2619,13 @@ class TelegramTransportRuntime:
         """Whether a typing request's turn answers a listed sender; anything unproven or unreadable ends it. As for an
         answer (_answers_allowed), the list read after the turn's record decides."""
         try:
-            if not self.is_owner_bot and self.store.withheld(canonical_bot_id(self._bot_id), str(row.get("chat_id") or "")):
-                return False
-            if read_policy(self._settings_dir) is None:
-                return True
-            event = self._retained_event(str(row.get("source_event_id") or ""))
-            allowed = read_policy(self._settings_dir)
-            return allowed is None or (event is not None and event_sender(event) in allowed)
+            if read_policy(self._settings_dir) is not None:
+                event = self._retained_event(str(row.get("source_event_id") or ""))
+                allowed = read_policy(self._settings_dir)
+                if allowed is not None and (event is None or event_sender(event) not in allowed):
+                    return False
+            # Last, as for an answer: whether Ouroboros hears the person of this chat.
+            return not self._not_heard("", str(row.get("chat_id") or ""))
         except (PolicyUnreadable, PlaceHeld, ValueError) as exc:
             self._last_error = _error(exc)
             return False

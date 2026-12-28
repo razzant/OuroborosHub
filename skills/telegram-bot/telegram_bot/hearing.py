@@ -10,7 +10,6 @@ and the call is refused when they name anything but the turn's own chat.
 from __future__ import annotations
 
 import datetime
-import math
 import pathlib
 import shutil
 import sqlite3
@@ -20,6 +19,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from .custody import CustodyStore
 from .senders import SKILL_EVENT_ID, event_sender
 from .tools import SendRefused, _turn_event, own_turn
+from .unheard import line_state
 
 REASON_LIMIT = 160
 # The Host takes one line of at most 400 characters (POST /project-notice).
@@ -39,7 +39,7 @@ STOP_HEARING_SCHEMA = {
         "chat_id": {"type": "string", "description": "This turn's own chat ID. It chooses nobody: any other is refused."},
         "reason": {"type": "string", "description": "Why, in your own words and your human's language: one line of at "
                                                     f"most {REASON_LIMIT} characters. Your human reads it."},
-        "hours": {"type": "number", "description": "For how many hours. Leave it out for no end."},
+        "hours": {"type": "number", "description": "For how many hours, a minute at least. Leave it out for no end."},
     },
     "required": ["account_id", "chat_id", "reason"],
 }
@@ -126,10 +126,6 @@ def _facts(row: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _line_state(row: Dict[str, Any]) -> str:
-    return "written" if row["line_at"] is not None else f"not yet: {row['line_error'] or 'Main has not answered'}"
-
-
 def make_stop_hearing_tool(api: Any, *, staged: Callable[[str], pathlib.Path]):
     def telegram_stop_hearing(ctx: Any = None, *, account_id: str, chat_id: str, reason: str,
                               hours: Optional[float] = None) -> Dict[str, Any]:
@@ -148,8 +144,8 @@ def make_stop_hearing_tool(api: Any, *, staged: Callable[[str], pathlib.Path]):
             return SendRefused("reason", f"Give the reason in one line of at most {REASON_LIMIT} characters; this one has "
                                f"{len(why)}. Nothing changed.").answer()
         if hours is not None and (isinstance(hours, bool) or not isinstance(hours, (int, float))
-                                  or not math.isfinite(hours) or not 0 < hours <= 24 * 3660):
-            return SendRefused("hours", "hours is a positive number, at most ten years; leave it out for no end. "
+                                  or not 1 / 60 <= hours <= 24 * 3660):
+            return SendRefused("hours", "hours is a number, from a minute (0.02) to ten years; leave it out for no end. "
                                "Nothing changed.").answer()
         actor = kept.get("actor") or {}
         name = _one_line(f"{actor.get('first_name') or ''} {actor.get('last_name') or ''}")
@@ -166,26 +162,26 @@ def make_stop_hearing_tool(api: Any, *, staged: Callable[[str], pathlib.Path]):
             except (OSError, sqlite3.Error):
                 return {"ok": False, "state": "unconfirmed", "error": "It could not be confirmed whether you still hear "
                         "this person. Call again: the answer is then applied or already."}
-            if not held or held[0]["source_event_id"] != event_id:
+            if not held:
                 return {"ok": False, "state": "not_applied", "error": "It could not be saved. You still hear this person; "
                         "you may try again."}
-            decision = {**held[0], "already": False, "closed": []}
+            decision = {**held[0], "already": held[0]["source_event_id"] != event_id, "closed": []}
         for closed in decision["closed"]:
             shutil.rmtree(staged(closed), ignore_errors=True)  # files fetched for messages nobody will read
         if decision["already"]:
-            return {"ok": True, "state": "already", **_facts(decision),
+            return {"ok": True, "state": "already", **_facts(decision), "line_in_main": line_state(decision),
                     "note": "You do not hear this person already; nothing changed. To change the term or the reason, hear "
                             "them again first."}
         until_wait = time.monotonic() + LINE_WAIT_SECONDS
         while decision["line_at"] is None and not decision["line_error"] and time.monotonic() < until_wait:
             time.sleep(0.2)
             try:
-                decision = {**decision, **next(iter(store.not_heard(account, chat)), {})}
+                decision = {**decision, **store.decision(decision["decision_id"])}
             except (OSError, sqlite3.Error):
                 break
         return {
             "ok": True, "state": "applied", **_facts(decision),
-            "waiting_messages_closed": len(decision["closed"]), "line_in_main": _line_state(decision),
+            "waiting_messages_closed": len(decision["closed"]), "line_in_main": line_state(decision),
             "note": "What this person writes in this chat from now on is dropped unread and is gone. A message that was "
                     "already on its way to this turn can still appear in it. No message, reaction, edit or typing goes to "
                     "them any more, what you had not sent yet included. They are told nothing.",
@@ -210,20 +206,16 @@ def make_hear_again_tool(api: Any):
         account, chat = str(account_id or "").strip(), str(chat_id or "").strip()
         try:
             store = _store(api)
-            held = store.not_heard(account, chat) if store is not None else []
-            if not held:
-                return {"ok": True, "state": "already", "note": f"Nobody with the chat ID {chat} is unheard by the bot "
-                        f"{account}. telegram_not_heard lists whom you do not hear. Nothing changed."}
-            store.hear_again(account, chat, by="ouroboros")
-            left = store.not_heard(account, chat)
+            ended = store.hear_again(account, chat, by="ouroboros") if store is not None else []
         except (OSError, sqlite3.Error):
             return {"ok": False, "state": "unconfirmed", "error": "It could not be confirmed. Ask telegram_not_heard, and "
                     "try again if they are still there."}
-        if left:
-            return {"ok": False, "state": "not_applied", "error": "This person is still not heard. Try again."}
-        return {"ok": True, "state": "applied", **_facts(held[0]),
-                "note": "Their new messages reach you again. What was not received is gone, and what you had not sent "
-                        "them stays unsent."}
+        if not ended:
+            return {"ok": True, "state": "already", "note": f"Nobody with the chat ID {chat} is unheard by the bot "
+                    f"{account}. telegram_not_heard lists whom you do not hear. Nothing changed."}
+        return {"ok": True, "state": "applied", **_facts(ended[0]),
+                "note": "What they write now is treated like anybody's again. What was not received is gone, and what you "
+                        "had not sent them stays unsent."}
 
     return telegram_hear_again
 
@@ -238,7 +230,7 @@ def make_not_heard_tool(api: Any):
         except (OSError, sqlite3.Error):
             return {"ok": False, "error": "The list could not be read now. Try again."}
         return {
-            "ok": True, "not_heard": [{**_facts(row), "line_in_main": _line_state(row)} for row in now],
+            "ok": True, "not_heard": [{**_facts(row), "line_in_main": line_state(row)} for row in now],
             "heard_again_lately": [{**_facts(row), "again_since": _utc(row["ended_at"] or row["until"]),
                                     "by": {"owner": "your human, in Settings", "ouroboros": "you"}.get(
                                         row["ended_by"], "the end of the term")} for row in back],
@@ -252,15 +244,15 @@ def people_text(rows: Iterable[Dict[str, Any]]) -> str:
     shown: List[str] = []
     for row in rows:
         facts = _facts(row)
-        came = f"{facts['not_received']} updates not received" + (f", the last {facts['last_at']}" if row["dropped"] else "")
-        shown.append(f"{facts['person']}\nReason: {facts['reason']}\nSince {facts['since']}, until {facts['until']} · {came}"
-                     + ("" if row["line_at"] is not None else f"\nMain was not told yet: {row['line_error'] or 'waiting'}"))
+        term = f", until {_utc(row['until'])}" if row["until"] is not None else ""
+        came = f"{row['dropped']} not received, the last {_utc(row['dropped_at'])}" if row["dropped"] else "nothing came since"
+        shown.append(f"{facts['person']}\nReason: {facts['reason']}\nSince {facts['since']}{term} · {came}"
+                     + ("" if row["line_at"] is not None else f"\nThe line in Main is {line_state(row)}"))
     return "\n\n".join(shown) or "Nobody. Ouroboros hears everyone who may write."
 
 
 def find_person(rows: List[Dict[str, Any]], named: str) -> Optional[Dict[str, Any]]:
-    """The person in the list that Settings name by ID or @username; with nobody named, the only one there is."""
+    """The one person in the list that Settings name by ID or @username."""
     named = named.strip().lstrip("@").casefold()
-    if not named:
-        return rows[0] if len(rows) == 1 else None
-    return next((row for row in rows if named in (row["chat_id"], row["username"].casefold())), None)
+    found = {row["chat_id"]: row for row in rows if named and named in (row["chat_id"], row["username"].casefold())}
+    return next(iter(found.values())) if len(found) == 1 else None

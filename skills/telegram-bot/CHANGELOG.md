@@ -3,9 +3,9 @@
 ## 0.21.0
 
 - Ouroboros can [stop hearing a person](SKILL.md#not-hearing-a-person-0210) in their private chat with the separate bot:
-  `telegram_stop_hearing`, only in the turn that this person's message woke, only for them, never for you. What they
-  write from then on is dropped before it is stored. Before, every message of somebody who only insults or spams woke a
-  turn, and only you could change that, for everybody at once.
+  `telegram_stop_hearing`, only in the turn that this person's message woke and only for them, never for an account you
+  confirmed as yours. What they write from then on is dropped before it is stored. Before, every message of somebody who
+  only insults or spams woke a turn, and only you could change that, for everybody at once.
 - You get one line in Main with the reason, and the list with **Hear again** in the connector's settings.
   `telegram_hear_again` and `telegram_not_heard` do the same for Ouroboros in Main and in its own work.
 - New permission `notify_owner`, for that line only. With automatic grants off, the update waits for **Grant access**, as

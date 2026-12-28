@@ -191,8 +191,8 @@ def test_my_humans_own_bot_is_never_this_bots_business(chat):
 
 @pytest.mark.parametrize("reason,hours,code", [
     ("", None, "reason"), (" \n ", None, "reason"), ("x" * 161, None, "reason"), ("x" * 160, None, None),
-    ("fine", 0, "hours"), ("fine", -1, "hours"), ("fine", True, "hours"), ("fine", float("nan"), "hours"),
-    ("fine", "8", "hours"), ("fine", 0.5, None),
+    ("fine", 0.01, "hours"), ("fine", -1, "hours"), ("fine", True, "hours"), ("fine", float("nan"), "hours"),
+    ("fine", 10**400, "hours"), ("fine", "8", "hours"), ("fine", 0.02, None),
 ])
 def test_reason_and_term_are_checked_before_anything_changes(chat, reason, hours, code):
     chat.comes(1)
@@ -215,11 +215,15 @@ def test_nothing_of_that_person_is_kept_but_how_much_came_and_when(chat):
     seen = chat.clock.now
     chat.clock.advance(100)
     chat.comes(7, kind="my_chat_member")
+    # With the owner's list of senders as well, not even the topic of a skipped message is noted.
+    (chat.folder / "settings.json").write_text(json.dumps({"sender_filter_mode": "allowlist", "allowed_sender_ids": ["42"]}))
+    chat.comes(8, topic=78, text="hidden topic")
+    (chat.folder / "settings.json").unlink()
     after = chat.everything()
-    assert chat.store.telegram_offset() == 8
+    assert chat.store.telegram_offset() == 9
     assert {name for name in after if after[name] != before[name]} == {"unheard", "metadata", "telegram_messages"}
     [row] = chat.store.not_heard()
-    assert (row["dropped"], row["dropped_at"]) == (5, seen)
+    assert (row["dropped"], row["dropped_at"]) == (6, seen + 100)
     stored = json.dumps(after, default=str)
     assert "hidden" not in stored and "secret-file" not in stored
     # Of the message that was edited, only its old description went: it no longer says what the message says.
@@ -348,12 +352,47 @@ def test_nothing_goes_to_that_person_and_what_was_queued_stays_unsent_after_a_re
     queue("meanwhile", PERSON)
     chat.clock.advance(1)
     chat.again_tool(MAIN, account_id=BOT, chat_id=str(PERSON))
-    chat.clock.advance(1)
-    queue("after", PERSON)
+    queue("after", PERSON)  # in the same instant, as in one turn of Main
     chat.send_all()
     for name, state in (("waiting", "failed"), ("meanwhile", "failed"), ("after", "delivered")):
         assert chat.store.delivery_receipt(f"telegram-send:{name}")["state"] == state, name
     assert [message["chat_id"] for message in chat.bot.methods("sendMessage")][2:] == [str(PERSON)]
+
+
+def test_a_decision_made_while_a_row_is_being_checked_still_stops_it(chat, monkeypatch):
+    chat.comes(1)
+    chat.store.enqueue_outbox("answer", {"kind": "message", "chat_id": str(PERSON), "text": "late"})
+    checks, listed = [], TelegramTransportRuntime._sender_list_allows
+
+    def slow(self, *args, **kwargs):
+        checks.append(1)
+        if len(checks) == 2:  # the last check before the call; its own reads take long enough for a decision
+            chat.stop(chat.turn())
+        return listed(self, *args, **kwargs)
+
+    monkeypatch.setattr(TelegramTransportRuntime, "_sender_list_allows", slow)
+    chat.send_all()
+    assert chat.bot.methods("sendMessage") == [] and "stopped hearing" in chat.store.delivery_receipt("answer")["error"]
+
+
+@pytest.mark.parametrize("kind", ["message", "reaction"])
+def test_a_store_that_cannot_be_read_holds_what_goes_to_people_who_are_heard(chat, monkeypatch, kind):
+    chat.comes(1)
+    if kind == "message":
+        chat.store.enqueue_outbox("telegram-operation:r", {"kind": "message", "chat_id": str(PERSON), "text": "fine"})
+    else:
+        make_operation_tool(chat.api, lambda: BOT)(MAIN, method="setMessageReaction", chat_id=str(PERSON), message_id=101,
+                                                   request_id="r", reaction=[{"type": "emoji", "emoji": "👍"}])
+    real, failures = CustodyStore.withheld, [sqlite3.OperationalError("database is locked")]
+
+    def locked_once(self, *args):
+        if failures:
+            raise failures.pop()
+        return real(self, *args)
+
+    monkeypatch.setattr(CustodyStore, "withheld", locked_once)
+    chat.send_all()
+    assert chat.store.delivery_receipt("telegram-operation:r")["state"] == "delivered"
 
 
 def test_a_message_of_mine_can_still_be_deleted_there(chat):
@@ -409,12 +448,21 @@ def test_what_was_queued_during_a_term_stays_unsent_when_it_is_over(chat):
     assert [message["text"] for message in chat.bot.methods("sendMessage")] == ["later"]
 
 
-def test_the_same_decision_twice_changes_nothing(chat):
+def test_the_same_decision_twice_changes_nothing(chat, monkeypatch):
     chat.comes(1)
+    chat.comes(2)
     chat.stop(chat.turn(), reason="first")
     before = chat.everything()
-    answer = chat.stop(chat.turn(), reason="second", hours=1)
-    assert (answer["state"], answer["reason"], answer["until"]) == ("already", "first", "heard again")
+
+    def fail(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    for number in (1, 2):
+        answer = chat.stop(chat.turn(number), reason="second", hours=1)
+        assert (answer["state"], answer["reason"], answer["until"]) == ("already", "first", "heard again")
+        assert answer["line_in_main"].startswith("not written yet")
+    monkeypatch.setattr(CustodyStore, "stop_hearing", fail)
+    assert chat.stop(chat.turn(2))["state"] == "already"  # not "you still hear this person"
     assert chat.everything() == before
 
 
@@ -495,23 +543,28 @@ def test_settings_list_who_and_why_and_bring_them_back(chat, monkeypatch):
         response = asyncio.run(route(Request(method, body)))
         return response.status_code, json.loads(response.body)
 
-    assert ask()[1]["people"].startswith("Nobody")
+    assert ask()[1] == {"people": "Nobody. Ouroboros hears everyone who may write.", "person": ""}
     for number, sender in ((1, PERSON), (2, OTHER)):
         chat.comes(number, sender)
         chat.stop(chat.turn(number), chat_id=str(sender), reason=f"reason {sender}")
+        assert ask()[1]["person"] == ("41" if number == 1 else "")  # the only one is named at once
     chat.comes(3)
     people = ask()[1]["people"]
-    assert "“Ann” (@person41, ID 41)" in people and "reason 41" in people and "1 updates not received" in people
-    assert ask("POST", {"person": ""})[1]["error"] == "Name one person from the list"
+    assert "“Ann” (@person41, ID 41)" in people and "reason 41" in people and "· 1 not received, the last " in people
+    assert people.count("nothing came since") == 1 and "until" not in people
+    assert ask("POST", {"person": ""})[1]["error"] == "Name a person from the list"
     assert ask("POST", {"person": "43"})[0] == 400
     assert ask("POST", {"person": 41})[0] == 400
     assert chat.comes(4) is None
     status, answer = ask("POST", {"people": "whatever the form sends back", "person": "@Person41"})
-    assert (status, answer["message"]) == (200, "Ann can write to Ouroboros again.")
+    assert (status, answer["message"]) == (200, "Ouroboros hears Ann again.")
     assert "person41" not in answer["people"] and "person42" in answer["people"]
     assert chat.comes(5) is not None and chat.comes(6, OTHER) is None
-    assert ask("POST", {"person": ""})[1]["ok"]  # the only one there is
-    assert chat.comes(7, OTHER) is not None
+    # A form that still shows Ann never brings back whoever is the only one now.
+    assert [ask("POST", {"person": old})[0] for old in ("41", "@person41", "")] == [400, 400, 400]
+    assert chat.comes(7, OTHER) is None
+    assert ask("POST", {"person": ask()[1]["person"]})[0] == 200
+    assert chat.comes(8, OTHER) is not None
     assert chat.list_tool(MAIN)["heard_again_lately"][0]["by"] == "your human, in Settings"
 
 
@@ -533,7 +586,7 @@ def test_main_gets_one_line_and_gets_it_later_when_it_could_not_take_it(chat):
     chat.host = Main(refused, OSError("away"), None)
     chat.start()
     chat.comes(1)
-    assert chat.stop(chat.turn(), hours=1)["line_in_main"] == "not yet: Main has not answered"
+    assert chat.stop(chat.turn(), hours=1)["line_in_main"] == "not written yet: Main has not answered"
     due = []
     for _ in range(400):
         if asyncio.run(chat.runtime.process_one_delivery_report()):
@@ -543,7 +596,7 @@ def test_main_gets_one_line_and_gets_it_later_when_it_could_not_take_it(chat):
     assert [later - earlier for earlier, later in zip(due, due[1:])] == [60, 120]
     assert len(set(chat.host.lines)) == 1 and len(chat.host.lines) == 3
     key, text = chat.host.lines[0]
-    assert key == "not-heard:9:41:1800000000"
+    assert key == "not-heard:9:41:1800000000:1"
     assert text.startswith("Stopped hearing “Ann” (@person41, ID 41) in the bot's private chat, until 2027-01-15 09:00 UTC. "
                            "Reason: Insults, again and again ")
 
@@ -557,7 +610,29 @@ def test_a_line_main_can_never_take_is_not_tried_for_ever(chat, status, again):
     assert asyncio.run(chat.runtime.process_one_delivery_report())
     chat.clock.advance(10**9)
     assert asyncio.run(chat.runtime.process_one_delivery_report()) is again
-    assert (chat.list_tool(MAIN)["not_heard"][0]["line_in_main"] == "written") is again
+    assert chat.list_tool(MAIN)["not_heard"][0]["line_in_main"].split(":")[0] == ("written" if again else "not written")
+
+
+def test_the_line_does_not_wait_behind_delivery_reports(chat, monkeypatch):
+    chat.host = Main()
+    chat.start()
+    chat.comes(1)
+    chat.stop(chat.turn())
+    monkeypatch.setattr(CustodyStore, "next_delivery_report", lambda self: ("another", 0, None))  # there is always one
+    assert asyncio.run(chat.runtime.process_one_delivery_report()) and len(chat.host.lines) == 1
+    assert asyncio.run(chat.runtime.process_one_delivery_report()) and len(chat.host.lines) == 1
+
+
+def test_two_decisions_of_one_instant_owe_two_lines(chat):
+    chat.host = Main()
+    chat.start()
+    for number in (1, 2):
+        chat.comes(number)
+        chat.stop(chat.turn(number), reason=f"reason {number}")
+        chat.store.hear_again(BOT, str(PERSON), by="ouroboros")
+    while asyncio.run(chat.runtime.process_one_delivery_report()):
+        pass
+    assert len({key for key, _ in chat.host.lines}) == len(chat.host.lines) == 2
 
 
 @pytest.mark.parametrize("by,owed", [("owner", False), ("ouroboros", True)])

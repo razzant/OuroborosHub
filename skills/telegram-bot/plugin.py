@@ -548,7 +548,8 @@ async def _settings_unheard_route(request: Any) -> JSONResponse:
     try:
         rows = await asyncio.to_thread(people)
         if request.method == "GET":
-            return JSONResponse({"people": people_text(rows), "person": ""})
+            # The only one is named at once, so the button always acts on the person the form shows.
+            return JSONResponse({"people": people_text(rows), "person": rows[0]["chat_id"] if len(rows) == 1 else ""})
         try:
             body = await request.json()
         except Exception:
@@ -558,15 +559,14 @@ async def _settings_unheard_route(request: Any) -> JSONResponse:
             return JSONResponse({"ok": False, "error": "Expected a Telegram ID or @username"}, status_code=400)
         found = find_person(rows, named)
         if found is None:
-            return JSONResponse({"ok": False, "people": people_text(rows), "error": (
-                f"{named.strip()} is not in the list" if named.strip() else
-                "The list is empty" if not rows else "Name one person from the list")}, status_code=400)
+            return JSONResponse({"ok": False, "error": f"{named.strip()} names nobody in the list, or more than one: "
+                                 "use the ID" if named.strip() else "Name a person from the list"}, status_code=400)
         await asyncio.to_thread(CustodyStore.shared(path).hear_again, None, found["chat_id"], by="owner")
         rows = await asyncio.to_thread(people)
     except (OSError, sqlite3.Error):
         return JSONResponse({"ok": False, "error": "The list could not be read or changed now; try again"}, status_code=503)
     return JSONResponse({"ok": True, "people": people_text(rows),
-                         "message": f"{found['name'] or found['chat_id']} can write to Ouroboros again."})
+                         "message": f"Ouroboros hears {found['name'] or found['chat_id']} again."})
 
 
 def register(api: Any) -> None:
@@ -900,7 +900,7 @@ def register(api: Any) -> None:
               "help": "Ouroboros decided this itself, for their private chat with the separate bot. What they write "
                       "meanwhile is not kept."},
              {"name": "person", "label": "Whom to hear again (ID or @username)", "type": "text",
-              "help": "Needed only when there are several. The person is told nothing."},
+              "help": "The person is told nothing."},
          ]},
     ]})
     api.register_ui_tab(

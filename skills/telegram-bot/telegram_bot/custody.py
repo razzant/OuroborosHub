@@ -987,7 +987,7 @@ class CustodyStore:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             if private is not None and unheard.dropped(conn, private, time.time()):
-                event, position, groups, forget = None, None, (), private.edited
+                event, position, groups, forget, route = None, None, (), private.edited, None
             if position is not None and not self.owner_bot:
                 _remember_event(conn, position, proof=proof)
             if forget is not None:
@@ -1098,8 +1098,8 @@ class CustodyStore:
             if holding:
                 conn.commit()
                 return {**holding[0], "already": True, "closed": []}
-            unheard.stop(conn, account=account_id, chat=chat_id, source_event_id=source_event_id, name=name,
-                         username=username, reason=reason, line=line, until=until, now=now)
+            decided = unheard.stop(conn, account=account_id, chat=chat_id, source_event_id=source_event_id, name=name,
+                                   username=username, reason=reason, line=line, until=until, now=now)
             waiting = [row[0] for row in conn.execute(
                 "SELECT event_id FROM inbox WHERE state IN ('pending','leased') AND event_id<>? AND conversation_key GLOB ?",
                 (source_event_id, f"telegram:{account_id}:{chat_id}:*"))]
@@ -1107,14 +1107,21 @@ class CustodyStore:
                 conn.execute("UPDATE inbox SET state='failed', lease_until=0, failed_at=?, last_error=? WHERE event_id=?",
                              (now, SENDER_FILTERED, event_id))
                 conn.execute("DELETE FROM download_failures WHERE event_id=?", (event_id,))
-            decision = unheard.current(conn, now, account_id, chat_id)[0]
+            decision = unheard.decision(conn, decided)
             conn.commit()
         return {**decision, "already": False, "closed": waiting}
 
-    def hear_again(self, account_id: Optional[str], chat_id: str, *, by: str) -> int:
-        """Hear this person again; what came meanwhile is gone. How many decisions ended (0: they were heard)."""
+    def hear_again(self, account_id: Optional[str], chat_id: str, *, by: str) -> List[Dict[str, Any]]:
+        """Hear this person again; what came meanwhile is gone. The decisions that ended (none: they were heard)."""
         with self._connect() as conn:
-            return unheard.end(conn, account_id, chat_id, by, time.time())
+            conn.execute("BEGIN IMMEDIATE")
+            ended = unheard.end(conn, account_id, chat_id, by, time.time())
+            conn.commit()
+        return ended
+
+    def decision(self, decision_id: int) -> Dict[str, Any]:
+        with self._connect() as conn:
+            return unheard.decision(conn, decision_id)
 
     def not_heard(self, account_id: Optional[str] = None, chat_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """Whom Ouroboros does not hear now: everybody, or the person of one chat."""
@@ -2505,7 +2512,7 @@ class CustodyStore:
                 # update's; else it is an example (or, unrecorded itself, a note an earlier version left).
                 "last_error_newest": bool(newest_wait and newest_wait["ended"]) and not int(handoff[5] or 0),
             },
-            "not_heard": len(unheard.current(conn, now)),
+            "not_heard": unheard.people(conn, now),
             "held_reasons": [{"reason": str(row[0])[len("Held:"):].strip(), "note": str(row[0]), "count": int(row[1]),
                               **({"kind": str(row[2])} if row[2] else {})}
                              for row in held],
@@ -2551,7 +2558,8 @@ class CustodyStore:
             ).fetchone()[0],
             "inbox_failed": inbox.get("failed", 0) - withheld - retired - filtered,
             "reactions_withheld": withheld,
-            # Updates from senders outside the owner's list, settled without reaching Ouroboros (senders.py).
+            # Updates from senders outside the owner's list, settled without reaching Ouroboros (senders.py), and what
+            # waited from a person Ouroboros stopped hearing (stop_hearing).
             "senders_filtered": filtered,
             # The owner bot's store only: updates left with a bot the bridge no longer reads (OWNER_BOT_CHANGED).
             **({"inbox_retired": retired} if self.owner_bot else {}),

@@ -45,7 +45,7 @@ NOT_HEARD = ("Not sent: Ouroboros stopped hearing this person, and nothing goes 
              "(telegram_hear_again, or the connector's Settings).")
 # What this connector takes from a private chat (api.py allowed_updates): what the person wrote or marked, which counts,
 # and that they opened or blocked the bot, which does not.
-_CONTENT = ("message", "edited_message", "message_reaction")
+_CONTENT = ("message", "edited_message", "message_reaction", "message_reaction_count")
 _KINDS = (*_CONTENT, "my_chat_member")
 _HOLDS = "ended_at IS NULL AND (until IS NULL OR until>:now)"
 _HERE = "account_id=:account AND chat_id=:chat"
@@ -82,6 +82,10 @@ def dropped(conn: sqlite3.Connection, update: PrivateUpdate, now: float) -> bool
         {"account": update.account, "chat": update.chat, "now": now, "one": int(update.counts)}).rowcount > 0
 
 
+def decision(conn: sqlite3.Connection, decision_id: int) -> Dict[str, Any]:
+    return dict(conn.execute("SELECT * FROM unheard WHERE decision_id=?", (decision_id,)).fetchone())
+
+
 def current(conn: sqlite3.Connection, now: float, account: Optional[str] = None,
             chat: Optional[str] = None) -> List[Dict[str, Any]]:
     """The decisions that hold now, newest first: all of them, or one chat's."""
@@ -89,6 +93,10 @@ def current(conn: sqlite3.Connection, now: float, account: Optional[str] = None,
     return [dict(row) for row in conn.execute(
         f"SELECT * FROM unheard WHERE {where} ORDER BY decision_id DESC",
         {"account": account, "chat": chat, "now": now})]
+
+
+def people(conn: sqlite3.Connection, now: float) -> int:
+    return int(conn.execute(f"SELECT COUNT(DISTINCT chat_id) FROM unheard WHERE {_HOLDS}", {"now": now}).fetchone()[0])
 
 
 def ended(conn: sqlite3.Connection, now: float, limit: int) -> List[Dict[str, Any]]:
@@ -101,7 +109,7 @@ def ended(conn: sqlite3.Connection, now: float, limit: int) -> List[Dict[str, An
 def withheld(conn: sqlite3.Connection, account: str, chat: str, delivery_id: str, now: float) -> bool:
     """Whether nothing may go out to this chat now, or not this row of the outbox: what was queued before the person was
     heard again stays unsent."""
-    return conn.execute(f"SELECT 1 FROM unheard WHERE {_HERE} AND (({_HOLDS}) OR IFNULL(ended_at, until)>=("
+    return conn.execute(f"SELECT 1 FROM unheard WHERE {_HERE} AND (({_HOLDS}) OR IFNULL(ended_at, until)>("
                         "SELECT created_at FROM outbox WHERE delivery_id=:row)) LIMIT 1",
                         {"account": account, "chat": chat, "now": now, "row": delivery_id}).fetchone() is not None
 
@@ -114,11 +122,12 @@ def stop(conn: sqlite3.Connection, *, account: str, chat: str, source_event_id: 
         (account, chat, source_event_id, name, username, reason, line, now, until)).lastrowid)
 
 
-def end(conn: sqlite3.Connection, account: Optional[str], chat: str, by: str, now: float) -> int:
-    """Hear this person again: what holds for the chat ends now, with this bot or (``None``) with any. How many did."""
-    here = _HERE if account is not None else "chat_id=:chat"
-    return conn.execute(f"UPDATE unheard SET ended_at=:now, ended_by=:by WHERE {here} AND {_HOLDS}",
-                        {"account": account, "chat": chat, "by": by, "now": now}).rowcount
+def end(conn: sqlite3.Connection, account: Optional[str], chat: str, by: str, now: float) -> List[Dict[str, Any]]:
+    """Hear this person again: what holds for the chat ends now, with this bot or (``None``) with any. What ended."""
+    held = [row for row in current(conn, now) if row["chat_id"] == chat and account in (None, row["account_id"])]
+    for row in held:
+        conn.execute("UPDATE unheard SET ended_at=?, ended_by=? WHERE decision_id=?", (now, by, row["decision_id"]))
+    return held
 
 
 def owed_line(conn: sqlite3.Connection, now: float) -> Optional[Dict[str, Any]]:
@@ -126,6 +135,13 @@ def owed_line(conn: sqlite3.Connection, now: float) -> Optional[Dict[str, Any]]:
     row = conn.execute("SELECT * FROM unheard WHERE line_at IS NULL AND ended_by<>'owner' AND line_due<=? "
                        "ORDER BY line_due, decision_id LIMIT 1", (now,)).fetchone()
     return dict(row) if row is not None else None
+
+
+def line_state(row: Dict[str, Any]) -> str:
+    """What became of a decision's line to Main, for a reader."""
+    if row["line_at"] is not None:
+        return "written"
+    return f"not written{'' if row['line_due'] >= _NEVER else ' yet'}: {row['line_error'] or 'Main has not answered'}"
 
 
 def line_tried(conn: sqlite3.Connection, decision_id: int, error: str, final: bool, now: float) -> None:
