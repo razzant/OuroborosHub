@@ -9,7 +9,8 @@ import json
 import os
 import re
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from functools import wraps
 from pathlib import Path
 
@@ -26,6 +27,9 @@ from .mime import (AmbiguousReplySource, _message_ids, canonical_message_id, che
 from .settings import SENDING_OFF
 from .retained import reply_source
 from .store import EmailStore, RequestIdConflict
+
+
+_SEND_PLACES = ContextVar("email_presence_send_places", default=None)
 
 
 def json_tool(handler):
@@ -157,14 +161,42 @@ class MailService:
         finally:
             host.close_sync()
 
+    def _capture_host(self):
+        active = _SEND_PLACES.get()
+        return nullcontext(active[1]) if active and active[0] is self else self._presence_host()
+
     def capture_binding(self, account, conversation):
-        with self._presence_host() as host:
+        with self._capture_host() as host:
             return host.capture_binding(account["id"], conversation, thread_id=conversation) if host else {"supported": False}
 
     def capture_recipients(self, account, envelope):
         """Each actual envelope address's own Place scope, retained with the queued send (see host_adapter)."""
-        with self._presence_host() as host:
+        with self._capture_host() as host:
             return capture_recipients(host, account["id"], envelope) if host else ("", None)
+
+    def _capture_send_places(self, account, reporting, groups, root, emitted=""):
+        """One tool adapter per new send. Only the bindings travel to the companion."""
+        with self._presence_host() as host:
+            token = _SEND_PLACES.set((self, host))
+            try:
+                binding = self.capture_binding(account, root)
+                written = self.capture_binding(account, emitted) if emitted else {}
+                reason, record = self.capture_recipients(account, [address for group in groups for address in group])
+            finally:
+                _SEND_PLACES.reset(token)
+        hold, modes = "", {}
+        if not binding.get("supported"):
+            reporting["binding_support"] = "unsupported"
+        for key, facts in (("place_binding", binding), ("emitted_place_binding", written)):
+            if facts.get("supported"):
+                reporting[key], modes[key] = facts.get("binding"), MATCH_SCOPE
+                if not facts.get("allowed"):
+                    hold = hold or place_refusal_hold(facts)
+        if record is not None:
+            reporting[RECIPIENT_PLACES], modes[RECIPIENT_PLACES] = record, record["match"]
+        if modes:
+            reporting[PLACE_MATCH] = modes
+        return hold or reason
 
     @staticmethod
     def _sender(account, sender):
@@ -563,7 +595,6 @@ class MailService:
                 return preparation
             if queued is None and (problem := wire_thread_problem(reply_to_message_id, references or [])):
                 raise ValueError(problem + '; nothing was queued')
-            binding = self.capture_binding(account, thread) if queued is None else {}
             reporting = {"version": -1, "account_id": account["id"], "sender": chosen_sender, "origin": tool_origin(ctx)}
             if queued is None and original is not None:
                 reporting['reply_source_syntax'] = 1
@@ -575,33 +606,11 @@ class MailService:
                 reporting["gmail_thread_id"] = original["provider_thread_id"]
             if link:
                 reporting["gmail_connection"] = link  # the access this mail began under, named again as it goes out
-            hold, modes = "", {}
-            if binding.get("supported"):
-                # Each new binding keeps the mode it was bound with; delivery checks it with the same mode.
-                reporting["place_binding"], modes["place_binding"] = binding.get("binding"), MATCH_SCOPE
-                if not binding.get("allowed"):
-                    hold = place_refusal_hold(binding)
-            else:
-                reporting["binding_support"] = "unsupported"
+            hold = ""
             if queued is None:
                 # The Host checked these bare addresses; the queued headers carry their display names.
+                hold = self._capture_send_places(account, reporting, bare, thread, emitted_conversation_id)
                 recipients, visible_cc, visible_bcc = named
-            if queued is None and emitted_conversation_id:
-                emitted_binding = self.capture_binding(account, emitted_conversation_id)
-                if emitted_binding.get('supported'):
-                    reporting['emitted_place_binding'] = emitted_binding.get('binding')
-                    modes['emitted_place_binding'] = MATCH_SCOPE
-                    if not emitted_binding.get('allowed'):
-                        hold = hold or place_refusal_hold(emitted_binding)
-            if queued is None:
-                # To, Cc and Bcc as delivered: a Silent/Paused Place naming any of these addresses (exact_casefold)
-                # holds the send; the recipients are audience, separate from the call's content binding.
-                reason, record = self.capture_recipients(account, [address for group in bare for address in group])
-                if record is not None:
-                    reporting[RECIPIENT_PLACES], modes[RECIPIENT_PLACES] = record, record['match']
-                hold = hold or reason
-                if modes:
-                    reporting[PLACE_MATCH] = modes
             staged = store.stage_outbound_attachments(rid, attachments or [])
             try:
                 inserted = store.enqueue_outbox(request_id=rid, to=recipients, cc=visible_cc, bcc=visible_bcc, subject=subject,
@@ -681,20 +690,7 @@ class MailService:
                 reporting["gmail_thread_id"] = letter["provider_thread_id"]
             if link:
                 reporting["gmail_connection"] = link
-            hold, modes = "", {}
-            binding = self.capture_binding(account, root)
-            if binding.get("supported"):
-                reporting["place_binding"], modes["place_binding"] = binding.get("binding"), MATCH_SCOPE
-                if not binding.get("allowed"):
-                    hold = place_refusal_hold(binding)
-            else:
-                reporting["binding_support"] = "unsupported"
-            reason, record = self.capture_recipients(account, [address for group in groups for address in group])
-            if record is not None:
-                reporting[RECIPIENT_PLACES], modes[RECIPIENT_PLACES] = record, record["match"]
-            hold = hold or reason
-            if modes:
-                reporting[PLACE_MATCH] = modes
+            hold = self._capture_send_places(account, reporting, groups, root)
             try:
                 store.enqueue_outbox(request_id=rid, to=groups[0], cc=groups[1], bcc=groups[2], subject=letter["subject"],
                                      body=letter["body"], html_body=letter.get("body_html") or "",

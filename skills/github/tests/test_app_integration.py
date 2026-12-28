@@ -83,12 +83,16 @@ class IntegrationTests(unittest.TestCase):
         reply = {"id": "R1", "body": "@fixture-app[bot] a reply", "createdAt": "2026-01-02T00:00:00Z",
                  "replyTo": {"id": "C1"}, "author": {"login": HUMAN["login"], "__typename": "User"}}
         def graph(method, path, data):
-            if "repository { databaseId }" in data["query"]:
-                node = {"id": "D1", "number": 1, "repository": {"databaseId": 321}, "author": reply["author"]}
-            elif data["variables"]["id"] == "D1":
-                node = {"comments": {"nodes": [parent], "pageInfo": {"hasNextPage": False}}}
+            discussion = {"id": "D1", "number": 1, "repository": {"databaseId": 321, "visibility": "PUBLIC"}}
+            if "discussion(number:" in data["query"]:
+                node = {**discussion, "author": reply["author"]}
+                if "comments(first:" in data["query"]:
+                    node["comments"] = {"nodes": [parent], "pageInfo": {"hasNextPage": False}}
+                return 200, {"data": {"repository": {**discussion["repository"], "discussion": node}}}, {}
+            if "replies(first:" not in data["query"]:
+                node = {"id": "C1", "discussion": discussion}
             else:
-                node = {"replies": {"nodes": [reply], "pageInfo": {"hasNextPage": False}}}
+                node = {"id": "C1", "discussion": discussion, "replies": {"nodes": [reply], "pageInfo": {"hasNextPage": False}}}
             return 200, {"data": {"node": node}}, {}
         self.server.overrides["POST", "/graphql"] = graph
         spec = {"kind": "discussion_replies", "repo": REPO, "number": 1, "discussion_id": "D1", "node_id": "C1"}
@@ -126,7 +130,7 @@ class IntegrationTests(unittest.TestCase):
             200, {"id": 904, "login": "third-party[bot]", "type": "Bot"}, {})
         self.server.overrides["GET", "/users/third-party"] = (404, {"message": "Not Found"}, {})
         self.target = {"id": "D1", "databaseId": 501, "number": 1, "title": "Discussion", "body": "Source",
-                       "repository": {"databaseId": 321}, "createdAt": "2026-01-01T00:00:00Z",
+                       "repository": {"databaseId": 321, "visibility": "PUBLIC"}, "createdAt": "2026-01-01T00:00:00Z",
                        "author": {"login": HUMAN["login"], "__typename": "User"}}
         self.parent = {"id": "C1", "databaseId": 601, "body": "A question from the colliding human",
                        "createdAt": "2026-01-02T00:00:00Z", "replyTo": None,
@@ -143,13 +147,18 @@ class IntegrationTests(unittest.TestCase):
                          "discussion": {"id": "D1"}, "author": {"login": "fixture-app", "__typename": "Bot"}}
                 self.replies.append(reply)
                 return 200, {"data": {"addDiscussionComment": {"comment": reply}}}, {}
+            if "discussion(number:" in query:
+                node = dict(self.target)
+                if "comments(first:" in query:
+                    node["comments"] = {"nodes": [self.parent], "pageInfo": {"hasNextPage": False}}
+                return 200, {"data": {"repository": {**self.target["repository"], "discussion": node}}}, {}
             if "discussion { id }" in query:
                 node = next(r for r in self.replies if r["id"] == variables["id"])
-            elif "repository { databaseId }" in query:
-                node = self.target
+            elif "replies(first:" not in query:
+                node = {"id": "C1", "discussion": self.target}
             else:
-                field, rows = ("comments", [self.parent]) if variables["id"] == "D1" else ("replies", self.replies)
-                node = {field: {"nodes": rows, "pageInfo": {"hasNextPage": False, "endCursor": None}}}
+                node = {"id": "C1", "discussion": self.target, "replies": {
+                    "nodes": self.replies, "pageInfo": {"hasNextPage": False, "endCursor": None}}}
             return 200, {"data": {"node": node}}, {}
         self.server.overrides["POST", "/graphql"] = graph
         self.collector = Collector(self.store, self.provider, self.config)

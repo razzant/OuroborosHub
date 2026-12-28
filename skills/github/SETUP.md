@@ -214,8 +214,22 @@ gap requires credential repair/restart.
 Every supported content observation is retained with original provider data,
 provenance, exact text, reply route, facts and gaps. The host decides whether to
 wake. Repository names are labels; repository/user IDs determine identity.
-Same-origin repository renames resolve through numeric identity checks; an issue
-or Discussion transferred into another repository fails the pre-send target check.
+Each page and retry checks the selected name against GitHub’s numeric ID and
+visibility. REST keeps numeric pagination links and checks the repository again
+after reading the page and its history, using a conditional GET when possible.
+These checks cannot detect a change reversed between requests. Discussions and
+their comments are read by repository and number. Deferred replies use a global
+comment ID, so the connector checks its parent before requesting text and again
+on the reply page. For partial GraphQL pages it keeps a digest, error count and
+timestamp. A repository mismatch or lost access holds the page and cursor.
+If the old name was reused, correct it in Settings to resume. Private and internal
+repositories require explicit selection, including delivery of queued private
+events. Public changes quote only previously public titles.
+
+If an issue moves to another repository, the connector stops at the redirect.
+When a verified event is waiting for that history or a Discussion that disappeared,
+it keeps its original text and reports the gap after the usual retries.
+A transferred issue or Discussion fails the pre-send target check.
 
 Each Issues/PR, general comment, inline comment and Discussion stream has its own
 persisted work queue. A pull request is one object observed through the Issues feed;

@@ -12,6 +12,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
+# Index stable identifiers and the cursor/query, without copying whole notifications into the index.
+JOB_KEYS = "'$.kind','$.number','$.node_id','$.notification.id'"
+_PATH = "json_extract(spec,'$.path')"
+PAGE_KEY = f"coalesce(json_extract(spec,'$.cursor'),substr({_PATH},nullif(instr({_PATH},'?'),0)+1),'')"
+
+
 def dump(value):
     return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
@@ -84,6 +90,7 @@ class Store:
         CREATE TABLE IF NOT EXISTS notifications(key TEXT PRIMARY KEY,repo_id INTEGER,number INTEGER,value TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS notifications_target ON notifications(repo_id,number);
         """)
+        self.db.execute(f"CREATE INDEX IF NOT EXISTS jobs_page ON jobs(stream,json_extract(spec,{JOB_KEYS}),{PAGE_KEY})")
         if "used" not in {r["name"] for r in self.db.execute("PRAGMA table_info(http_cache)")}:
             self.db.execute("ALTER TABLE http_cache ADD COLUMN used REAL NOT NULL DEFAULT 0")
         self.db.execute("CREATE INDEX IF NOT EXISTS http_cache_used ON http_cache(used)")

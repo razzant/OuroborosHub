@@ -16,7 +16,7 @@ from gh_presence.collector import Collector
 from gh_presence.config import account_id, read_config, validate
 from gh_presence.events import comparison, context_fingerprint, is_echo, make_event, mentions
 from gh_presence.host import Host, REQUIRED_HOST_VERSIONS, REQUIRED_FACTS
-from gh_presence.http import HTTP, Response, TransportError
+from gh_presence.http import HTTP, Response, TransportError, next_link
 from gh_presence.outbox import Outbox, Sender
 from gh_presence.provider import GitHub
 from gh_presence.store import Store, digest, dump, now
@@ -91,8 +91,11 @@ class Loopback:
 
 class FakeProvider:
     credential_name = "writer"
+    rest_reads = GitHub.rest_reads
+
     def __init__(self):
         self.http = type("Endpoint", (), {"base": "https://api.github.com"})()
+        self.local = threading.local()
         self.rows = [issue()]
         self.posts = []
         self.closures = []
@@ -114,8 +117,8 @@ class FakeProvider:
     def repository(self, spec):
         return {**REPO, "private": False, "has_discussions": True, "permissions": {"push": True}}
 
-    def thread_snapshot(self, target):
-        return self.repository(REPO), self.rows[0], copy.deepcopy(self.rows)
+    def thread_snapshot(self, target, *, verified=None):
+        return verified or self.repository(REPO), self.rows[0], copy.deepcopy(self.rows)
 
     def send(self, target, body):
         self.posts.append(body)
@@ -138,13 +141,20 @@ class FakeProvider:
         self.rows[0].update(state="closed", state_reason=reason)
         return self.rows[0]
 
-    def get(self, path):
+    def rest_page(self, spec, saved):
+        response = self.get(spec["path"])
+        return response, next_link(response.headers)
+
+    def get(self, path, *, scope=None):
         if path in self.pages:
             value = self.pages[path]
             if isinstance(value, Exception):
                 raise value
             return value
         return Response(200, self.rows[0], {})
+
+    def discussion_parent(self, route):
+        return self.rows[0]
 
     def discussion_page(self, spec):
         self.graph_calls.append((spec["kind"], spec.get("node_id"), spec.get("cursor")))
@@ -812,13 +822,16 @@ class HTTPTests(Case):
             self.assertEqual(path, "/graphql")
             seen.append(data)
             after = data["variables"].get("after")
-            nodes = [{"id": "C" + str(n)} for n in range(100)] if not after else [{"id": "C100"}]
-            return 200, {"data": {"node": {"replies": {"nodes": nodes, "pageInfo": {"hasNextPage": not bool(after), "endCursor": "cursor100"}}},
+            nodes = [{"id": "C" + str(n), "replyTo": {"id": "old-parent"}} for n in (range(100) if not after else [100])]
+            return 200, {"data": {"node": {"id": "old-parent", "discussion": {
+                "id": "D1", "number": 1, "repository": {"databaseId": 321, "visibility": "PUBLIC"}},
+                "replies": {"nodes": nodes, "pageInfo": {"hasNextPage": not bool(after), "endCursor": "cursor100"}}},
                                   "rateLimit": {"cost": 1, "remaining": 4999, "resetAt": now()}}}, {}
         server = Loopback(dispatch)
         self.addCleanup(server.close)
         provider = GitHub(HTTP(server.url, "synthetic-writer", test_loopback=True), self.store)
-        rows = list(provider.discussion_all({"kind": "discussion_replies", "node_id": "old-parent"}))
+        rows = list(provider.discussion_all({"kind": "discussion_replies", "node_id": "old-parent",
+                                            "discussion_id": "D1", "number": 1, "repo": REPO}))
         self.assertEqual(len(rows), 101)
         self.assertEqual(seen[1]["variables"]["after"], "cursor100")
         self.assertIn("... on DiscussionComment", seen[0]["query"])

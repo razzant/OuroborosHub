@@ -83,6 +83,9 @@ class EmailRuntime:
         self.folder, self.account = folder, account
         self.poll_interval = max(5, min(3600, int(poll_interval)))
         self.account_loader = account_loader
+        track = getattr(host, "track_delivery_support", None)
+        if track:
+            track(store)
 
     def poll(self):
         capture = getattr(self.host, "capture_binding", None)
@@ -295,6 +298,8 @@ class EmailRuntime:
     async def discover_support(self):
         discover = getattr(self.host, "discover_delivery_support", None)
         mode = await discover() if discover else 0
+        if getattr(self.host, "track_delivery_support", None):
+            return  # The adapter publishes every probe, including those inside submit and Place checks.
         self.store.put("delivery_support", {"version": mode,
                        "status": getattr(self.host, "delivery_reporting_status", "unsupported"),
                        "presence_identity": getattr(self.host, "presence_identity", 0),
@@ -492,9 +497,16 @@ class EmailRuntime:
                 return True
             message = self.client.message(item)
             reporting = dict(item.reporting)
-            if reporting.get("version") == -1:
-                support = self.store.get("delivery_support") or {"version": 0, "status": "unavailable"}
-                reporting.update(version=support["version"], status=support["status"])
+            # A previous hold or pre-send failure can leave an unsent tool row in mode 0.
+            # If policy needed /identity above, it either resolved it or already held this row.
+            mode = reporting.get("version")
+            if not _automatic(item) and (mode == -1 or (mode == 0 and reporting.get("status") == "unavailable")):
+                resolve = getattr(self.host, "delivery_support_for_send", None)
+                if resolve:
+                    reporting["version"], reporting["status"] = resolve()
+                else:
+                    support = self.store.get("delivery_support") or {"version": 0, "status": "unavailable"}
+                    reporting.update(version=support["version"], status=support["status"])
             reporting["account_id"] = self.account or reporting.get("account_id") or str(message["From"])
             reporting.setdefault("sender", str(message["From"]))
             # MailClient constructs ordinary messages; match send_message's

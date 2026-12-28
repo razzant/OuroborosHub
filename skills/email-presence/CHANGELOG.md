@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.11.3
+
+- If the Host was starting up when Mail checked for delivery reporting, the
+  next tool send checks again without waiting for incoming mail or a restart.
+  Account status shows the last probe error until the Host answers.
+
 ## 0.11.2
 
 - Mail the companion was handing to Ouroboros when it stopped is taken up again as soon as it

@@ -265,7 +265,7 @@ _KNOWN_FIELDS = {"title", "body", "state", "state_reason", "draft", "locked", "c
                  "merged", "merged_at", "id", "node_id", "databaseId", "author_id"}
 
 
-def state_changes(kind, old, raw):
+def state_changes(kind, old, raw, *, visibility="public"):
     """Plain factual sentences for what changed between two retained snapshots (``message.non_text``)."""
     old_raw = (old or {}).get("raw") or {}
     prev, cur = (old or {}).get("comparison") or {}, comparison(raw)
@@ -277,8 +277,11 @@ def state_changes(kind, old, raw):
         return prev.get(field) != cur.get(field)
     if kind != "review_request":
         if changed("title"):
-            lines.append("Changed the title of " + noun + " from " + json.dumps(old_raw.get("title") or "", ensure_ascii=False)
-                         + " to " + json.dumps(raw.get("title") or "", ensure_ascii=False) + ".")
+            # An older snapshot may predate visibility tracking. Only quote known public titles in public events.
+            previous = ""
+            if visibility == "private" or (old or {}).get("visibility") == "public":
+                previous = " from " + json.dumps(old_raw.get("title") or "", ensure_ascii=False)
+            lines.append("Changed the title of " + noun + previous + " to " + json.dumps(raw.get("title") or "", ensure_ascii=False) + ".")
         if changed("body"):
             lines.append("Edited the text of " + noun + ".")
         if changed("state"):
@@ -662,7 +665,8 @@ def make_event(event_id, revision, old, *, account, repo, thread, kind, raw, act
             noun = "pull request" if kind in ("pr", "pr_details", "review_request") else kind.replace("_", " ")
             by_author = (attribution or {}).get("status") == "attributed" and same_account(event_actor, actor)
             mixed = mixed_words(old, attribution, actor, unsettled) if edited and by_author else None
-            non_text += [{"kind": "state_change", "description": line} for line in state_changes(kind, old, raw)] or [
+            changes = state_changes(kind, old, raw, visibility=repo.get("visibility", "public"))
+            non_text += [{"kind": "state_change", "description": line} for line in changes] or [
                 {"kind": "state_change", "description": "GitHub changed this " + noun + "."}]
             non_text.append({"kind": "change_attribution",
                              "description": attribution_words(attribution, event_actor, actor, edited, mixed)})

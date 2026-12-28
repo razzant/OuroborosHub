@@ -1,0 +1,570 @@
+"""Selected GitHub pages over synthetic HTTP, including a GHES base path."""
+import json
+import tempfile
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from test_transport import CONFIG, REPO, issue
+from gh_presence.collector import Collector, ENRICH_ATTEMPTS
+from gh_presence.host import Host
+from gh_presence.http import HTTP, Response, TransportError
+from gh_presence.outbox import Outbox
+from gh_presence.provider import GitHub
+from gh_presence.store import Store, digest
+
+BASE = "https://fixture.invalid/api/v3"
+NAME = "new/project"
+ROOT = "/repos/" + NAME
+NUMERIC = "/repositories/321"
+QUERY = "?page=2&since=a%2Bb&x=1&x=2"
+OLD = "/repos/example/project"
+PAGE = {"kind": "issues", "repo": REPO, "path": BASE + OLD + "/issues" + QUERY}
+DISC = {"id": "D1", "number": 7, "repository": {"databaseId": 321, "visibility": "PUBLIC"}}
+
+
+def discussion(node, **extra):
+    return Response(200, {"data": {"repository": {**DISC["repository"], "discussion": node}}, **extra}, {})
+
+
+class RetainedScope(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.store = Store(scratch.name)
+        self.addCleanup(self.store.close)
+        self.repo = {**REPO, "full_name": NAME, "private": False}
+        self.config = {**CONFIG, "repositories": [{**REPO, "full_name": NAME}], "api_base_url": BASE,
+                       "private_repository_ids": []}
+        http = HTTP(BASE, "synthetic")
+        self.calls, self.pages, self.metadata = [], {}, []
+        def request(method, path, data=None, headers=None):
+            path = http.url(path).removeprefix(BASE)
+            self.calls.append((path, headers, data))
+            if path == ROOT:
+                if self.metadata:
+                    return self.metadata.pop(0)
+                if headers and headers.get("If-None-Match") == '"same"':
+                    return Response(304, None, {})
+                return Response(200, self.repo, {"etag": '"same"'})
+            result = self.pages.get(path, Response(404, {}, {}))
+            return result.pop(0) if isinstance(result, list) else result
+        http.request = request
+        self.provider = GitHub(http, self.store, config=self.config)
+        self.collector = Collector(self.store, self.provider, self.config)
+
+    def queue(self, spec, stream="repo:321:issues"):
+        with self.store.transaction() as db:
+            self.store.job(db, stream, spec)
+
+    def retry(self):
+        with self.store.transaction() as db:
+            db.execute("UPDATE jobs SET due=0")
+        return self.collector.tick()
+
+    def held(self, code):
+        self.assertFalse(self.collector.tick())
+        job = self.store.one("SELECT * FROM jobs WHERE state='pending' ORDER BY due")
+        self.assertGreater(job["due"], time.time())
+        self.assertEqual(self.store.one("SELECT code FROM gaps WHERE scope=?", ("page:" + str(job["id"]),))["code"], code)
+        self.assertFalse(self.collector.tick())
+
+    def test_reused_name_holds_then_corrected_settings_resume_same_page(self):
+        self.config["repositories"] = [REPO]
+        self.pages[OLD] = Response(200, {**REPO, "id": 999, "private": False}, {})
+        self.pages[PAGE["path"][len(BASE):]] = Response(200, [issue(99)], {})
+        self.queue(PAGE)
+        self.store.set_meta("bootstrap:repo:321", "2026-03-01T00:00:00Z")
+        self.held("repository_identity_mismatch")
+        self.assertEqual([p for p, *_ in self.calls], [OLD])
+        self.assertEqual(json.loads(self.store.one("SELECT spec FROM jobs")["spec"]), PAGE)
+        self.assertFalse(self.store.rows("SELECT * FROM snapshots"))
+        self.config["repositories"] = [{**REPO, "full_name": NAME}]
+        path = ROOT + "/issues" + QUERY
+        self.pages[path] = Response(200, [issue()], {"link": f'<{BASE}/repositories/321/issues?page=3>; rel="next"'})
+        self.assertTrue(self.retry())
+        self.pages[NUMERIC + "/issues?page=3"] = Response(200, [issue()], {})
+        self.assertTrue(self.collector.tick())
+        self.assertEqual([p for p, *_ in self.calls], [OLD, ROOT, path, ROOT, ROOT, NUMERIC + "/issues?page=3", ROOT])
+        for i in (3, 4, 6):
+            self.assertEqual(self.calls[i][1], {"If-None-Match": '"same"'})
+        self.assertEqual(self.store.rows("SELECT state FROM inbox"), [{"state": "baseline"}])
+        self.assertEqual(self.store.one("SELECT json_extract(event,'$.conversation.full_name') name FROM inbox")["name"], NAME)
+
+    def test_private_and_internal_hold_before_unchanged_or_child_read(self):
+        self.repo["visibility"] = "internal"
+        self.queue({"kind": "reviews", "number": 3, "repo": REPO, "path": OLD + "/pulls/3/reviews"})
+        self.held("private_repository_not_selected")
+        self.assertEqual([p for p, *_ in self.calls], [ROOT])
+
+    def test_page_and_history_share_one_final_conditional_check_before_commit(self):
+        self.queue(PAGE)
+        first = ROOT + "/issues" + QUERY
+        self.pages[first] = Response(200, [issue(1), issue(2)], {"etag": '"rows"', "link": f'<{ROOT}/issues?page=3>; rel="next"'})
+        for n in (1, 2):
+            path = ROOT + "/issues/" + str(n)
+            self.pages[path] = Response(200, {**issue(n), "url": BASE + path}, {})
+            self.pages[path + "/comments?per_page=100"] = Response(200, [{"id": 42, "body": "restricted"}], {"etag": '"text"'})
+        self.metadata = [Response(200, self.repo, {"etag": '"before"'}), Response(200, {**self.repo, "id": 999}, {})]
+        self.held("repository_identity_mismatch")
+        self.assertEqual([p for p, *_ in self.calls if p == ROOT], [ROOT, ROOT])
+        self.assertEqual(self.calls[-1][:2], (ROOT, {"If-None-Match": '"before"'}))
+        self.assertNotIn("restricted", str(self.store.rows("SELECT value FROM http_cache")))
+        self.assertEqual(self.store.rows("SELECT state FROM jobs"), [{"state": "pending"}])
+        self.assertFalse(self.store.rows("SELECT * FROM snapshots"))
+        self.assertFalse(self.store.rows("SELECT * FROM inbox"))
+        self.assertIsNone(self.store.meta("thread_kind:321:1"))
+        self.assertIsNone(self.store.meta("scan:repo:321:issues"))
+        # Selected private access does not permit mixing two visibilities in one observation.
+        self.config["private_repository_ids"] = [321]
+        self.metadata = [Response(200, self.repo, {}), Response(200, {**self.repo, "private": True}, {})]
+        self.assertFalse(self.retry())
+        self.assertEqual(self.store.one("SELECT code FROM gaps")["code"], "repository_visibility_changed")
+        self.assertTrue(self.retry())
+        self.assertEqual(len(self.store.rows("SELECT * FROM snapshots")), 2)
+        self.assertIn("restricted", str(self.store.rows("SELECT value FROM http_cache")))
+
+    def test_final_check_respects_the_collection_quota_reserve(self):
+        self.queue(PAGE)
+        reset = time.time() + 180
+        self.pages[ROOT + "/issues" + QUERY] = Response(200, [], {
+            "x-ratelimit-remaining": str(self.config["quota_reserve"]), "x-ratelimit-reset": str(reset)})
+        with self.provider.collection():
+            self.held("provider_quota_reserve")
+        self.assertEqual(self.store.one("SELECT due FROM jobs")["due"], reset)
+        self.assertEqual([p for p, *_ in self.calls], [ROOT, ROOT + "/issues" + QUERY])
+
+    def test_standalone_snapshot_discards_history_when_repository_changes(self):
+        self.config["private_repository_ids"] = [321]
+        route = {"number": 1, "kind": "comment", "thread_kind": "issue", "repo": self.config["repositories"][0]}
+        path = ROOT + "/issues/1"
+        comments = path + "/comments?per_page=100"
+        self.pages[path] = Response(200, {**issue(), "url": BASE + path}, {"etag": '"opening"'})
+        self.pages[comments] = Response(200, [{"id": 2, "body": "restricted"}], {"etag": '"text"'})
+        for change, code in (({"private": True}, "repository_visibility_changed"),
+                             ({"id": 999}, "repository_identity_mismatch")):
+            with self.subTest(change=change):
+                self.calls.clear()
+                self.metadata = [Response(200, self.repo, {"etag": '"before"'}), Response(200, {**self.repo, **change}, {})]
+                with self.assertRaisesRegex(TransportError, code):
+                    self.provider.thread_snapshot(route)
+                self.assertEqual([p for p, *_ in self.calls], [ROOT, path, comments, ROOT])
+                self.assertEqual(self.calls[-1][1], {"If-None-Match": '"before"'})
+                self.assertEqual(len(self.store.rows("SELECT * FROM http_cache")), 1)  # repository only
+
+    def test_public_snapshot_preserves_raw_repository_permissions_and_target(self):
+        self.repo["permissions"] = {"push": True}
+        route = {"number": 1, "kind": "comment", "thread_kind": "issue", "repo": self.config["repositories"][0]}
+        path = ROOT + "/issues/1"
+        target = {**issue(), "url": BASE + path}
+        self.pages[path] = Response(200, target, {})
+        self.pages[path + "/comments?per_page=100"] = Response(200, [], {"link": f'<{BASE}{NUMERIC}/issues/1/comments?page=2>; rel="next"'})
+        self.pages[NUMERIC + "/issues/1/comments?page=2"] = Response(200, [{"id": 2}], {})
+        self.assertEqual(self.provider.thread_snapshot(route), (self.repo, target, [target, {"id": 2}]))
+        self.assertEqual([p for p, *_ in self.calls if p == ROOT], [ROOT, ROOT])
+        route.update(kind="discussion", thread_kind="discussion", discussion_id="D1", number=7, reply_to="C1")
+        target = {**DISC, "body": "opening"}
+        comment, reply = {"id": "C1", "body": "comment"}, {"id": "R1", "body": "reply", "replyTo": {"id": "C1"}}
+        end = {"hasNextPage": False}
+        node = {"id": "C1", "discussion": DISC, "replies": {"nodes": [reply], "pageInfo": end}}
+        self.pages["/graphql"] = [discussion(target), discussion({**DISC, "comments": {"nodes": [comment], "pageInfo": end}}),
+                                  Response(200, {"data": {"node": node}}, {})]
+        self.assertEqual(self.provider.thread_snapshot(route), (self.repo, target, [target, comment, reply]))
+        self.assertEqual([call[2]["variables"] for call in self.calls[-3:]], [
+            {"owner": "new", "name": "project", "number": 7},
+            {"owner": "new", "name": "project", "number": 7, "after": None}, {"id": "C1", "after": None}])
+
+    def test_redirect_and_history_failure_leave_no_thread_or_cursor_facts(self):
+        self.queue(PAGE)
+        self.pages[ROOT + "/issues" + QUERY] = Response(200, [issue(), issue(2)], {})
+        for n in (1, 2):
+            path = ROOT + "/issues/" + str(n)
+            self.pages[path] = Response(200, {**issue(n), "url": BASE + path}, {})
+            self.pages[path + "/comments?per_page=100"] = Response(200, [], {})
+        self.pages[ROOT + "/issues/2"] = Response(302, {}, {"location": BASE + "/repositories/999/issues/2"})
+        self.held("issue_transferred")
+        self.assertFalse(any("999" in p for p, *_ in self.calls))
+        self.assertFalse(self.store.rows("SELECT * FROM meta WHERE key LIKE 'thread_%' OR key LIKE 'scan:%'"))
+        self.assertFalse(self.store.rows("SELECT * FROM inbox"))
+        self.assertEqual(sum(p == ROOT for p, *_ in self.calls), 1)
+
+    def test_discussion_children_require_the_same_parent_and_public_visibility(self):
+        self.queue({"kind": "discussion_replies", "repo": REPO, "number": 7, "node_id": "C1", "discussion_id": "D1"})
+        node = {"id": "C1", "discussion": {**DISC, "id": "D2"},
+                "replies": {"nodes": [], "pageInfo": {"hasNextPage": False}}}
+        self.pages["/graphql"] = Response(200, {"data": {"node": node}}, {})
+        self.held("discussion_moved_or_identity_mismatch")
+        proof = self.calls[-1][2]
+        self.assertEqual(proof["variables"], {"id": "C1"})
+        self.assertIn("DiscussionComment", proof["query"])
+        self.assertNotRegex(proof["query"], "body|title|author|replies")
+        node["discussion"] = {**DISC, "repository": {"databaseId": 321, "visibility": "INTERNAL"}}
+        self.assertFalse(self.retry())
+        self.assertEqual(self.store.one("SELECT code FROM gaps")["code"], "private_repository_not_selected")
+        node["discussion"] = DISC
+        self.assertTrue(self.retry())
+        query = self.calls[-1][2]["query"]
+        self.assertIn("discussion {", query)
+        self.assertIn("databaseId visibility", query)
+        self.assertIn("replies(first:", query)
+
+    def test_moved_between_proof_and_text_null_rows_and_partial_errors_leave_cursor_untouched(self):
+        spec = {"kind": "discussion_replies", "repo": REPO, "number": 7, "node_id": "C1",
+                "discussion_id": "D1", "cursor": "kept"}
+        self.queue(spec)
+        parent = {"id": "C1", "discussion": DISC}
+        proof = Response(200, {"data": {"node": parent}}, {})
+        reply = {"id": "R1", "body": "restricted", "replyTo": {"id": "C1"}}
+        node = {**parent, "replies": {"nodes": [reply], "pageInfo": {"hasNextPage": False}}}
+        moved = {**node, "discussion": {**DISC, "repository": {"databaseId": 999, "visibility": "PUBLIC"}}}
+        self.pages["/graphql"] = [proof, Response(200, {"data": {"node": moved}}, {})]
+        self.held("repository_identity_mismatch")
+        self.assertNotRegex(self.calls[1][2]["query"], "body|title|author|replies")
+        self.assertEqual(self.calls[2][2]["variables"]["after"], "kept")
+        partial = {"data": {"node": moved, "rateLimit": None}, "errors": [{"message": "restricted"}]}
+        self.pages["/graphql"] = [proof, Response(200, partial, {})]
+        self.assertFalse(self.retry())
+        gap = self.store.one("SELECT code,detail FROM gaps")
+        self.assertEqual(gap["code"], "graphql_partial_errors")
+        evidence = self.store.meta(json.loads(gap["detail"])["partial_evidence_key"])
+        self.assertEqual((evidence["digest"], evidence["error_count"]), (digest(partial), 1))
+        self.assertNotIn("restricted", str(self.store.rows("SELECT * FROM meta")))
+        node["replies"]["nodes"] = [None]
+        self.pages["/graphql"] = [proof, Response(200, {"data": {"node": node}}, {})]
+        self.assertFalse(self.retry())
+        self.assertEqual(self.store.one("SELECT code FROM gaps")["code"], "provider_shape_invalid")
+        self.assertEqual(json.loads(self.store.one("SELECT spec FROM jobs")["spec"]), spec)
+        self.assertFalse(self.store.rows("SELECT * FROM inbox"))
+
+    def test_dispatch_waits_for_private_reselection(self):
+        self.repo["private"] = True
+        self.config["private_repository_ids"] = [321]
+        self.queue({**PAGE, "path": ROOT + "/issues"})
+        self.pages[ROOT + "/issues"] = Response(200, [issue()], {})
+        self.assertTrue(self.collector.tick())
+        sent = []
+        host = Host(SimpleNamespace(request=lambda *a: sent.append(a) or Response(200, {}, {})),
+                    self.store, Outbox(self.store, self.config))
+        self.addCleanup(host.close)
+        self.config["private_repository_ids"] = []
+        event = json.loads(self.store.one("SELECT event FROM inbox")["event"])
+        with patch.object(host, "queue_snapshot", return_value={"events": [{"message": event["message"]}]}):
+            self.assertIsNone(host.observe_queue({"ref": "work", "event_id": "older"}))
+        host.dispatch()
+        self.assertEqual(self.store.one("SELECT state FROM inbox")["state"], "blocked")
+        self.assertFalse(sent)
+        self.config["private_repository_ids"] = [321]
+        with self.store.transaction() as db:
+            db.execute("UPDATE inbox SET due=0")
+        host.dispatch()
+        for future in host.inflight:
+            future.result()
+        self.assertEqual(len(sent), 1)
+
+    def test_enrichment_holds_even_past_deadline_and_keeps_original_observation(self):
+        self.store.set_meta("thread_kind:321:1", "issue")
+        row = {"id": 22, "body": "reply", "issue_url": BASE + ROOT + "/issues/1",
+               "user": {"id": 88}, "created_at": "2026-04-02T00:00:00Z"}
+        self.pages[ROOT + "/issues/comments"] = Response(200, [row], {})
+        self.pages[ROOT + "/issues/1"] = Response(503, {}, {})
+        self.queue({"kind": "comments", "repo": REPO, "path": OLD + "/issues/comments"})
+        self.assertTrue(self.collector.tick())
+        waiting = self.store.one("SELECT * FROM inbox")
+        self.assertEqual(waiting["state"], "enriching")
+        key = "enrich:" + waiting["id"]
+        saved = {**self.store.meta(key), "first_at": 0}
+        self.store.set_meta(key, saved)
+        self.pages[ROOT + "/issues/1"] = Response(200, {**issue(), "url": BASE + OLD + "/issues/1"}, {})
+        self.assertFalse(self.retry())
+        self.assertEqual(self.store.one("SELECT * FROM inbox"), waiting)
+        self.assertEqual(self.store.meta(key), saved)
+        self.assertEqual(self.store.one("SELECT code FROM gaps WHERE resolved IS NULL")["code"],
+                         "issue_moved_or_identity_mismatch")
+        # A retry while private can have retained private evidence even after the repo becomes public.
+        saved["kwargs"]["repo"]["visibility"] = "private"
+        self.store.set_meta(key, saved)
+        self.assertFalse(self.retry())
+        self.assertEqual(self.store.one("SELECT code FROM gaps WHERE resolved IS NULL")["code"],
+                         "private_repository_not_selected")
+        self.config["private_repository_ids"] = [321]
+        self.pages[ROOT + "/issues/1"].data["url"] = BASE + ROOT + "/issues/1"
+        self.pages[ROOT + "/issues/1/comments?per_page=100"] = Response(200, [dict(row)], {})
+        self.metadata = [Response(200, self.repo, {}), Response(200, {**self.repo, "id": 999}, {})]
+        self.assertFalse(self.retry())
+        self.assertEqual(self.store.one("SELECT * FROM inbox"), waiting)
+        self.assertEqual(self.store.meta(key), saved)
+        self.assertEqual(self.store.one("SELECT code FROM gaps WHERE resolved IS NULL")["code"],
+                         "repository_identity_mismatch")
+        self.assertTrue(self.retry())
+        self.assertEqual(self.store.rows("SELECT state,id FROM inbox"), [{"state": "ready", "id": waiting["id"]}])
+        self.assertEqual(self.store.event(waiting["id"])["message"]["raw"], row)
+        self.assertEqual(self.store.event(waiting["id"])["conversation"]["visibility"], "private")
+
+    def test_public_revision_never_repeats_a_formerly_private_title(self):
+        self.store.set_meta("host_capabilities", {"presence_change_context": 1})
+        self.config["private_repository_ids"] = [321]
+        self.metadata = [Response(200, {**self.repo, "private": True}, {})] * 2
+        self.pages[ROOT + "/issues" + QUERY] = Response(200, [{**issue(), "title": "restricted"}], {})
+        self.queue(PAGE)
+        self.assertTrue(self.collector.tick())
+        self.assertEqual(json.loads(self.store.one("SELECT value FROM snapshots")["value"])["visibility"], "private")
+        self.config["private_repository_ids"] = []
+        self.pages[ROOT + "/issues?page=3"] = Response(200, [issue()], {})
+        self.queue({**PAGE, "path": ROOT + "/issues?page=3"})
+        self.assertTrue(self.collector.tick())
+        event = json.loads(self.store.one("SELECT event FROM inbox ORDER BY seq DESC LIMIT 1")["event"])
+        self.assertEqual(event["conversation"]["visibility"], "public")
+        self.assertNotIn("restricted", json.dumps(event))
+        self.assertEqual(event["message"]["non_text"][0]["description"], 'Changed the title of the issue to "Question".')
+
+    def test_only_a_checked_capture_settles_after_an_issue_transfer(self):
+        self.store.set_meta("thread_kind:321:1", "issue")
+        path = ROOT + "/issues/1"
+        row = {"id": 22, "body": "retained", "issue_url": BASE + path, "user": {"id": 88}}
+        self.pages[ROOT + "/issues/comments"] = Response(200, [row], {})
+        self.pages[path] = Response(503, {}, {})
+        self.queue({"kind": "comments", "repo": REPO, "path": OLD + "/issues/comments"})
+        self.assertTrue(self.collector.tick())
+        waiting = self.store.one("SELECT * FROM inbox WHERE state='enriching'")
+        key = "enrich:" + waiting["id"]
+        self.pages[path] = Response(301, {}, {"location": BASE + "/repositories/999/issues/5"})
+        self.assertFalse(self.retry())
+        saved = self.store.meta(key)
+        self.assertEqual((saved["attempts"], saved["needs"]), (2, [{"need": "history", "code": "issue_transferred"}]))
+        saved["attempts"] = ENRICH_ATTEMPTS - 1
+        self.store.set_meta(key, saved)
+        # Even at the limit, losing the source repository during the read holds the event and retry count.
+        self.metadata = [Response(200, self.repo, {}), Response(200, {**self.repo, "id": 999}, {})]
+        self.assertFalse(self.retry())
+        self.assertEqual(self.store.meta(key), saved)
+        self.assertEqual(self.store.one("SELECT * FROM inbox"), waiting)
+        self.assertTrue(self.retry())
+        self.assertFalse(any("999" in path for path, *_ in self.calls))
+        self.assertEqual(self.store.one("SELECT state FROM inbox")["state"], "ready")
+        value = self.store.event(waiting["id"])
+        self.assertEqual(value["message"]["raw"], row)
+        self.assertIn({"scope": "history", "code": "issue_transferred"}, value["message"]["coverage_gaps"])
+        self.assertFalse(self.store.rows("SELECT key FROM meta WHERE key LIKE 'enrich:%'"))
+
+    def test_cycle_after_rename_rolls_back_only_the_new_page(self):
+        self.queue(PAGE)
+        self.store.set_meta("bootstrap:repo:321", "2026-03-01T00:00:00Z")
+        self.pages[ROOT + "/issues" + QUERY] = Response(200, [issue()], {"link": '</api/v3/repositories/321/issues?page=3>; rel="next"'})
+        self.assertTrue(self.collector.tick())
+        prior = self.store.rows("SELECT * FROM snapshots")
+        self.pages[NUMERIC + "/issues?page=3"] = Response(200, [issue(2)], {"link": f'<{BASE}{ROOT}/issues{QUERY}>; rel="next"'})
+        self.held("pagination_cycle")
+        self.assertEqual(self.store.rows("SELECT * FROM snapshots"), prior)
+        self.assertIsNone(self.store.meta("thread_root:321:2"))
+        self.assertIsNone(self.store.meta("thread_kind:321:2"))
+        self.assertIsNone(self.store.meta("scan:repo:321"))
+
+    def test_cycle_lookup_does_not_scan_completed_pages(self):
+        def steps(kind, count):
+            # Count SQLite work, independent of machine speed and filesystem delays.
+            with self.store.transaction() as db:
+                db.execute("DELETE FROM jobs")
+                for i in range(count + 1):
+                    page = {"cursor": str(i)} if kind == "discussions" else {"path": OLD + "/issues?page=" + str(i)}
+                    self.store.job(db, "repo:321:" + kind, {"repo": REPO, "kind": kind, **page})
+                db.execute("UPDATE jobs SET state='done' WHERE id < (SELECT MAX(id) FROM jobs)")
+            graph = {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "next"}}
+            self.pages["/graphql"] = Response(200, {"data": {"repository": {**DISC["repository"], "discussions": graph}}}, {})
+            self.pages[ROOT + "/issues?page=" + str(count)] = Response(200, [], {"link": f'<{ROOT}/issues?page=next>; rel="next"'})
+            ticks = []
+            self.store.db.set_progress_handler(lambda: ticks.append(1), 10)
+            try:
+                self.assertTrue(self.collector.tick())
+            finally:
+                self.store.db.set_progress_handler(None, 0)
+            return len(ticks)
+
+        for kind in ("issues", "discussions"):
+            short = steps(kind, 8)
+            self.assertLess(steps(kind, 512), 3 * short)
+
+    def test_renamed_parent_cannot_start_another_backed_off_review_family(self):
+        self.queue(PAGE)
+        self.store.set_meta("bootstrap:repo:321", "2026-03-01T00:00:00Z")
+        self.pages[ROOT + "/issues" + QUERY] = Response(200, [{**issue(), "pull_request": {}}], {})
+        self.queue({"repo": {**REPO, "visibility": "private"}, "number": 1, "kind": "reviews",
+                    "created_at": issue()["created_at"], "path": OLD + "/pulls/1/reviews?page=2"},
+                   "repo:321:issues:children")
+        with self.store.transaction() as db:
+            db.execute("UPDATE jobs SET due=9999999999 WHERE stream LIKE '%:children'")
+        reviews = "SELECT * FROM jobs WHERE json_extract(spec,'$.kind')='reviews'"
+        prior = self.store.rows(reviews)
+        self.assertTrue(self.collector.tick())
+        self.assertEqual(self.store.rows(reviews), prior)
+
+    def test_header_and_nested_history_validate_graph_repository(self):
+        self.queue({"repo": REPO, "kind": "discussions", "cursor": "kept"})
+        page = {"nodes": [], "pageInfo": {"hasNextPage": False}}
+        root = {"databaseId": 999, "visibility": "PUBLIC", "discussions": page}
+        self.pages["/graphql"] = Response(200, {"data": {"repository": root}}, {})
+        self.held("repository_identity_mismatch")
+        self.assertEqual(self.calls[-1][2]["variables"], {"owner": "new", "name": "project", "after": "kept"})
+        root["databaseId"] = 321
+        self.assertTrue(self.retry())
+        route = {"repo": self.config["repositories"][0], "kind": "discussion", "number": 7, "discussion_id": "D1"}
+        with patch.object(self.provider, "graphql", side_effect=[
+                discussion(DISC).data["data"], discussion({**DISC, "repository": {
+                    "databaseId": 999, "visibility": "PUBLIC"}, "comments": page}).data["data"]]) as graph:
+            with self.assertRaisesRegex(TransportError, "repository_identity_mismatch"):
+                self.collector.history(route)
+        self.assertEqual(graph.call_count, 2)
+        self.assertIn("discussion(number:", graph.call_args_list[0].args[0])
+        self.assertIn("comments(first:", graph.call_args_list[-1].args[0])
+
+    def test_valid_numeric_redirect_preserves_query_and_wrong_numeric_link_holds(self):
+        self.queue(PAGE)
+        self.pages[ROOT + "/issues" + QUERY] = Response(301, {}, {"location": "/api/v3/repositories/321/issues"})
+        path = "/repositories/321/issues" + QUERY
+        self.pages[path] = Response(200, [], {"link": f'<{BASE}/repositories/999/issues?page=3>; rel="next"'})
+        self.held("repository_identity_mismatch")
+        self.assertEqual([p for p, *_ in self.calls], [ROOT, ROOT + "/issues" + QUERY, path])
+        self.assertIsNone(self.store.meta("scan:repo:321"))
+
+    def waiting_for_author(self, history_error=None):
+        spec = {"kind": "discussion_comments", "number": 7, "node_id": "D1", "discussion_id": "D1", "repo": REPO}
+        self.queue(spec, "repo:321:discussions:children")
+        row = {"id": "C1", "body": "comment", "author": {"login": "visitor", "__typename": "User"},
+               "createdAt": "2026-04-02T00:00:00Z", "lastEditedAt": None}
+        page = {"nodes": [row], "pageInfo": {"hasNextPage": False}}
+        self.pages["/users/visitor"] = Response(503, {}, {})
+        self.pages["/graphql"] = discussion({**DISC, "comments": page})
+        with patch.object(self.provider, "thread_snapshot", return_value=(self.repo, DISC, [DISC]), side_effect=history_error):
+            self.assertTrue(self.collector.tick())
+        self.calls.clear()
+        with self.store.transaction() as db:
+            db.execute("UPDATE jobs SET due=0 WHERE stream='repo:321:enrich'")
+            db.execute("UPDATE jobs SET due=9999999999 WHERE stream LIKE '%:children' AND state='pending'")
+        return json.loads(self.store.one("SELECT event FROM inbox WHERE state='enriching'")["event"])
+
+    def retry_author(self):
+        with self.store.transaction() as db:
+            db.execute("UPDATE jobs SET due=0 WHERE stream='repo:321:enrich'")
+        return self.collector.tick()
+
+    def test_discussion_author_retry_checks_parent_before_reading_user(self):
+        event = self.waiting_for_author()
+        key = "enrich:" + event["source_event_id"]
+        self.store.set_meta(key, {**self.store.meta(key), "first_at": 0})
+        self.pages["/graphql"] = discussion({**DISC, "number": 8})
+        self.held("discussion_moved_or_identity_mismatch")
+        self.assertEqual([p for p, *_ in self.calls], [ROOT, "/graphql"])
+        self.pages["/graphql"] = Response(503, {}, {})
+        self.assertFalse(self.retry_author())
+        self.pages["/graphql"] = discussion(None)
+        self.assertFalse(self.retry_author())
+        self.assertEqual(self.store.one("SELECT state FROM inbox")["state"], "enriching")
+        self.assertEqual(self.store.event(event["source_event_id"]), event)
+        self.pages["/graphql"] = discussion(DISC)
+        self.pages["/users/visitor"] = Response(200, {"login": "visitor", "id": 33, "type": "User"}, {})
+        self.assertTrue(self.retry_author())
+        self.assertEqual(self.store.event(event["source_event_id"])["actor"]["platform_actor_id"], "33")
+
+    def test_missing_then_unavailable_parent_releases_only_the_verified_capture(self):
+        event = self.waiting_for_author()
+        self.pages["/graphql"] = discussion(None)
+        self.assertFalse(self.retry_author())
+        self.assertEqual(self.store.meta("enrich:" + event["source_event_id"])["attempts"], 2)
+        self.pages["/graphql"] = Response(503, {}, {})
+        for attempt in range(3, ENRICH_ATTEMPTS + 1):
+            self.assertEqual(self.retry_author(), attempt == ENRICH_ATTEMPTS)
+        self.assertNotIn("/users/visitor", [p for p, *_ in self.calls])
+        event["message"]["coverage_gaps"].append({"scope": "actor", "code": "graphql_http_503"})
+        self.assertEqual(self.store.event(event["source_event_id"]), event)
+        self.assertEqual(self.store.one("SELECT state FROM inbox")["state"], "ready")
+        self.assertIsNone(self.store.meta("enrich:" + event["source_event_id"]))
+
+    def test_absent_parent_at_deadline_does_not_resolve_author_from_an_unverified_history(self):
+        event = self.waiting_for_author(TransportError("read_unavailable"))
+        key = "enrich:" + event["source_event_id"]
+        self.store.set_meta(key, {**self.store.meta(key), "first_at": 0})
+        self.pages["/graphql"] = discussion(None, errors=[{"type": "FORBIDDEN", "message": "restricted"}])
+        self.assertFalse(self.retry_author())
+        self.assertEqual(self.store.one("SELECT code FROM gaps WHERE resolved IS NULL")["code"], "graphql_access_denied")
+        self.assertEqual(self.store.event(event["source_event_id"]), event)
+        self.calls.clear()
+        self.pages["/graphql"] = discussion(None)
+        self.assertTrue(self.retry_author())
+        self.assertEqual([p for p, *_ in self.calls], [ROOT, "/graphql"])
+        value = self.store.event(event["source_event_id"])
+        self.assertEqual(value["actor"], event["actor"])
+        self.assertIn({"scope": "actor", "code": "no_longer_visible"}, value["message"]["coverage_gaps"])
+        self.assertIn({"scope": "history", "code": "no_longer_visible"}, value["message"]["coverage_gaps"])
+        self.assertEqual(value["conversation"]["thread_history"]["error"], "no_longer_visible")
+
+    def test_missing_retry_metadata_requires_parent_proof_and_keeps_the_original(self):
+        event = self.waiting_for_author()
+        with self.store.transaction() as db:
+            db.execute("DELETE FROM meta WHERE key=?", ("enrich:" + event["source_event_id"],))
+        self.pages["/graphql"] = discussion({**DISC, "number": 8})
+        self.held("discussion_moved_or_identity_mismatch")
+        self.assertEqual(self.store.event(event["source_event_id"]), event)
+        self.pages["/graphql"] = Response(503, {}, {})
+        self.assertFalse(self.retry_author())
+        self.pages["/graphql"] = discussion(DISC)
+        self.assertTrue(self.retry_author())
+        self.assertNotIn("/users/visitor", [p for p, *_ in self.calls])
+        event["message"]["coverage_gaps"].append({"scope": "enrichment", "code": "enrichment_metadata_missing"})
+        self.assertEqual(self.store.event(event["source_event_id"]), event)
+
+    def test_lost_retry_record_and_missing_parent_preserve_the_checked_capture_with_gaps(self):
+        event = self.waiting_for_author()
+        with self.store.transaction() as db:
+            db.execute("DELETE FROM meta WHERE key=?", ("enrich:" + event["source_event_id"],))
+        self.pages["/graphql"] = discussion(None)
+        self.assertTrue(self.retry_author())
+        self.assertEqual([p for p, *_ in self.calls], [ROOT, "/graphql"])
+        event["message"]["coverage_gaps"] += [{"scope": "enrichment", "code": "no_longer_visible"},
+                                              {"scope": "enrichment", "code": "enrichment_metadata_missing"}]
+        self.assertEqual(self.store.event(event["source_event_id"]), event)
+
+    def test_thread_changes_hold_the_entire_page_on_a_move(self):
+        self.store.set_meta("host_capabilities", {"presence_change_context": 1})
+        self.queue(PAGE)
+        self.pages[ROOT + "/issues" + QUERY] = Response(200, [issue()], {"link": f'<{ROOT}/issues?page=3>; rel="next"'})
+        self.assertTrue(self.collector.tick())
+        prior = self.store.rows("SELECT * FROM inbox")
+        self.pages[ROOT + "/issues?page=3"] = Response(200, [{**issue(), "state": "closed",
+                                                              "updated_at": "2026-04-02T00:00:00Z"}], {})
+        thread = {"__typename": "Issue", "number": 1}
+        root = {"databaseId": 999, "visibility": "PUBLIC", "issueOrPullRequest": thread}
+        self.pages["/graphql"] = Response(200, {"data": {"repository": root}}, {})
+        self.held("repository_identity_mismatch")
+        root.update(databaseId=321, visibility="PRIVATE")
+        self.assertFalse(self.retry())
+        root["visibility"] = "PUBLIC"
+        thread["__typename"] = "PullRequest"
+        self.assertFalse(self.retry())
+        self.assertEqual(self.store.rows("SELECT * FROM inbox"), prior)
+        self.assertEqual(self.store.one("SELECT revision FROM snapshots")["revision"], 1)
+        self.assertIsNone(self.store.meta("scan:repo:321:issues"))
+        thread["__typename"] = "Issue"
+        self.assertTrue(self.retry())
+        self.assertEqual(self.store.one("SELECT revision FROM snapshots")["revision"], 2)
+
+    def test_comment_and_review_edits_require_the_requested_node_in_the_same_thread(self):
+        for kind, thread in (("IssueComment", "issue"), ("IssueComment", "pr"),
+                             ("PullRequestReview", "pr"), ("PullRequestReviewComment", "pr")):
+            with self.subTest(kind=kind, thread=thread):
+                route = {"repo": self.config["repositories"][0], "number": 1, "thread_kind": thread, "kind": "comment"}
+                parent = {"number": 1, "repository": dict(DISC["repository"])}
+                item = {"id": "N1", "__typename": kind, ("issue" if kind == "IssueComment" else "pullRequest"): parent}
+                self.pages["/graphql"] = Response(200, {"data": {"node": item}}, {})
+                self.assertEqual(self.provider.change_record(route, node="N1")["typename"], kind)
+                with self.assertRaisesRegex(TransportError, "issue_moved_or_identity_mismatch"):
+                    self.provider.change_record(route, node="N2")
+                parent["number"] = 2
+                with self.assertRaisesRegex(TransportError, "issue_moved_or_identity_mismatch"):
+                    self.provider.change_record(route, node="N1")
+                parent["number"] = 1
+                parent["repository"]["databaseId"] = 999
+                with self.assertRaisesRegex(TransportError, "repository_identity_mismatch"):
+                    self.collector.first_origin(route, "review", {"node_id": "N1"}, {"platform_actor_id": "11"})
+                parent["repository"].update(databaseId=321, visibility="INTERNAL")
+                with self.assertRaisesRegex(TransportError, "private_repository_not_selected"):
+                    self.provider.change_record(route, node="N1")

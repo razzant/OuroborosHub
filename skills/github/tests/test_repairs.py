@@ -129,7 +129,7 @@ class EfficiencyTests(Case):
         self.assertEqual(self.store.meta("bootstrap:repo:321"), boundary)
 
     def test_baseline_headers_do_not_read_whole_history(self):
-        def forbidden(*args):
+        def forbidden(*args, **kwargs):
             self.fail("old baseline must not fetch every complete thread")
         self.provider.thread_snapshot = forbidden
         collector = Collector(self.store, self.provider, CONFIG)

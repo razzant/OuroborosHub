@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import timezone
 from email.utils import parsedate_to_datetime
+from threading import Lock
 from typing import Any
 from urllib.parse import quote, urlsplit
 
@@ -398,6 +399,9 @@ class _SkillToken:
     def __repr__(self) -> str: return "<SkillToken:redacted>"
 
 
+_IDENTITY_ERRORS = (HostContractError, httpx.HTTPError, OSError, asyncio.TimeoutError, ValueError)
+
+
 class LoopbackPresenceHostAdapter:
     def __init__(self, binding_id: str, *, host_service_url: str, skill_token: str, http_client: httpx.AsyncClient | None = None,
                  place_http_client: httpx.Client | None = None, words=(), account_id="", address="", senders=(), sender="", sync_only=False):
@@ -408,6 +412,9 @@ class LoopbackPresenceHostAdapter:
         self._http = http_client if sync_only else http_client or httpx.AsyncClient(timeout=35, trust_env=False)
         self._owns = http_client is None and not sync_only
         self._terminal: dict[str, dict[str, Any]] = {}
+        self._identity_lock = Lock()
+        self._support_store = None
+        self._identity_error = ""
         self.delivery_reporting_status = "unknown"
         self.delivery_reporting_version = 0
         self.places_version = 0
@@ -420,7 +427,48 @@ class LoopbackPresenceHostAdapter:
         self.words = words
         self.address, self.senders, self.sender = address, tuple(senders), sender
         self.account_id = account_id
+        self._place_lock = Lock()
         self._place_http = place_http_client
+
+    def track_delivery_support(self, store):
+        """The companion owns status. Short-lived tool adapters only check Places."""
+        with self._identity_lock:
+            self._support_store = store
+            if self.delivery_reporting_status != "unknown":
+                self._publish_support()
+
+    def _publish_support(self):
+        if self._support_store is None:
+            return
+        support = {"version": self.delivery_reporting_version, "status": self.delivery_reporting_status,
+                   "presence_identity": self.presence_identity, "presence_continuation_version": self.continuation_version}
+        if self._identity_error:
+            support["last_error"] = self._identity_error
+        if self._support_store.get("delivery_support") != support:
+            self._support_store.put("delivery_support", support)
+
+    def _record_identity(self, payload=None, *, error=None):
+        # Polling and sending use threads while intake awaits the Host. Serialize only
+        # the result and its publication, so a late failure cannot erase a definite answer.
+        with self._identity_lock:
+            if self.delivery_reporting_status in {"supported", "unsupported"}:
+                return
+            if error is not None:
+                self.delivery_reporting_status = "unavailable"
+                self._identity_error = (f"HTTP {error.response.status_code}" if isinstance(error, httpx.HTTPStatusError)
+                                        else type(error).__name__)
+            else:
+                self._identity(payload)
+                self._identity_error = ""
+            self._publish_support()
+
+    @staticmethod
+    def _identity_payload(response):
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise HostContractError("Presence Host response must be an object")
+        return payload
 
     def _identity(self, payload):
         version = payload.get("places_version")
@@ -430,25 +478,42 @@ class LoopbackPresenceHostAdapter:
         self.available = bool(self._token.available and (self.binding_id or self.places_version))
         self.presence_place_binding_version = int(payload.get("presence_place_binding_version") == 1)
         self.delivery_reporting_version = int(payload.get("presence_delivery_version") == 1)
-        self.delivery_reporting_status = "supported" if self.delivery_reporting_version else "unsupported"
         listed = payload.get("presence_continuation_versions")
         self.continuation_version = 2 if isinstance(listed, list) and any(type(v) is int and v == 2 for v in listed) else 0
+        self.delivery_reporting_status = "supported" if self.delivery_reporting_version else "unsupported"
+
+    def _discover_sync(self, *, required=True):
+        if self.delivery_reporting_status in {"supported", "unsupported"}:
+            return
+        try:
+            response = self._place_client().get(f"{self.host_service_url}/identity", headers=self._headers(), timeout=10)
+            payload = self._identity_payload(response)
+        except _IDENTITY_ERRORS as exc:
+            self._record_identity(error=exc)
+            if required:  # A failed Place lookup must still hold the letter.
+                if isinstance(exc, (OSError, asyncio.TimeoutError)):
+                    raise HostContractError("Could not read Host identity") from exc
+                raise
+        else:
+            self._record_identity(payload)
+
+    def delivery_support_for_send(self):
+        self._discover_sync(required=False)
+        with self._identity_lock:
+            # A cached answer also repairs a stale mailbox status without a new HTTP request.
+            self._publish_support()
+            return self.delivery_reporting_version, self.delivery_reporting_status
 
     def place_hold(self, account_id, conversation_id, *, draft=False, thread_id=""):
         """Read current Place state for a queued send or a synchronous draft folder."""
         unread = _DRAFT_POLICY_UNREAD if draft else PLACE_POLICY_UNREAD
         try:
-            if self._place_http is None:
-                self._place_http = httpx.Client(timeout=10, trust_env=False)
-            if self.delivery_reporting_status in {"unknown", "unavailable"}:
-                identity = self._place_http.get(f"{self.host_service_url}/identity", headers=self._headers())
-                identity.raise_for_status()
-                self._identity(identity.json())
+            self._discover_sync()
             if not self.places_version:
                 return ""
-            response = self._place_http.get(f"{self.host_service_url}/presence/place", headers=self._headers(),
-                                            params={"provider": "email", "account_id": account_id,
-                                                    "conversation_id": conversation_id, "thread_id": thread_id})
+            response = self._place_client().get(f"{self.host_service_url}/presence/place", headers=self._headers(),
+                                                params={"provider": "email", "account_id": account_id,
+                                                        "conversation_id": conversation_id, "thread_id": thread_id})
             if response.status_code == 403 and response.json().get("code") == "presence_auth_blocked":
                 return _DRAFT_ACCESS_REFUSED if draft else SKILL_ACCESS_REFUSED
             if response.status_code == 404:
@@ -468,18 +533,17 @@ class LoopbackPresenceHostAdapter:
             return unread
 
     def _place_client(self):
-        if self._place_http is None:
-            self._place_http = httpx.Client(timeout=10, trust_env=False)
-        return self._place_http
+        # Poll and outbox threads can both be first. Share the client, never lock across a request.
+        with self._place_lock:
+            if self._place_http is None:
+                self._place_http = httpx.Client(timeout=10, trust_env=False)
+            return self._place_http
 
     def capture_binding(self, account_id, conversation_id, *, thread_id="", require_place=False, match=None):
         """``operation=bind``. ``match`` (r6) is sent only when given; absent is the Host's ``scope``."""
         if match is not None and match not in _MATCHES:
             raise HostContractError(f"Unknown Place match mode: {match}")
-        if self.delivery_reporting_status in {"unknown", "unavailable"}:
-            identity = self._place_client().get(f"{self.host_service_url}/identity", headers=self._headers())
-            identity.raise_for_status()
-            self._identity(identity.json())
+        self._discover_sync()
         if not self.presence_place_binding_version:
             return {"supported": False}
         response = self._place_client().get(f"{self.host_service_url}/presence/place", headers=self._headers(), params={
@@ -553,12 +617,11 @@ class LoopbackPresenceHostAdapter:
             return self.delivery_reporting_version
         try:
             response = await self._http.get(f"{self.host_service_url}/identity", headers=self._headers(), timeout=10)
-            payload = await self._json(response)
-            self._identity(payload)
-        except (HostContractError, httpx.HTTPError, TimeoutError, asyncio.TimeoutError):
-            self.delivery_reporting_version = 0
-            self.continuation_version = 0
-            self.delivery_reporting_status = "unavailable"
+            payload = self._identity_payload(response)
+        except _IDENTITY_ERRORS as exc:
+            self._record_identity(error=exc)
+        else:
+            self._record_identity(payload)
         return self.delivery_reporting_version
     async def report_delivery(self, payload):
         response = await self._http.post(f"{self.host_service_url}/presence/delivery", headers=self._headers(), json=payload, timeout=10)

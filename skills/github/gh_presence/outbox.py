@@ -6,7 +6,7 @@ import time
 
 from .config import connection_account
 from .events import context_fingerprint
-from .provider import can_close_issue
+from .provider import can_close_issue, repository_label
 from .http import Effect, TransportError
 from .store import digest, dump, now
 
@@ -92,6 +92,16 @@ class Outbox:
 class Sender:
     def __init__(self, store, provider, host, config):
         self.store, self.provider, self.host, self.config = store, provider, host, config
+
+    def selected_route(self, intent):
+        """Resolve the saved repository ID for this read. The intent and its receipts retain the original route."""
+        if not self.config["enabled"]:
+            raise TransportError("collection_disabled")
+        route = intent["route"]
+        selected = next((r for r in self.config["repositories"] if r["id"] == route["repo"]["id"]), None)
+        if not selected or intent["account_id"] != connection_account(self.config):
+            raise TransportError("configuration_identity_changed", retry_at=time.time() + 60)
+        return {**route, "repo": selected}
 
     def hold(self, row, state, code, detail=None, due=0):
         detail = {**json.loads(row["detail"]), **(detail or {}), "code": code, "observed_at": now()}
@@ -186,15 +196,10 @@ class Sender:
             return False
         intent = json.loads(row["intent"])
         try:
-            if not self.config["enabled"]:
-                self.hold(row, "held", "collection_disabled", due=time.time() + 30)
-                return False
-            if intent["account_id"] != connection_account(self.config) or intent["route"]["repo"]["id"] not in {r["id"] for r in self.config["repositories"]}:
-                self.hold(row, "held", "configuration_identity_changed", due=time.time() + 60)
-                return False
+            route = self.selected_route(intent)
             self.host.active(intent)
             self.provider.identity(intent["writer_id"])
-            repo, target, history = self.provider.thread_snapshot(intent["route"])
+            repo, target, history = self.provider.thread_snapshot(route)
             physical_route = {**intent["route"], "repo": {"id": repo["id"], "full_name": repo["full_name"]}}
             if repo.get("archived") or target.get("locked"):
                 self.hold(row, "failed", "target_locked_or_archived")
@@ -212,7 +217,8 @@ class Sender:
             expected = detail.get("approved_fingerprint") or intent["context_fingerprint"]
             if not expected or expected != current:
                 self.hold(row, "needs_reconsideration", "context_changed",
-                          {"current_fingerprint": current, "history": history, "expected_fingerprint": expected})
+                          {"current_fingerprint": current, "history": history, "history_repo": repository_label(repo),
+                           "expected_fingerprint": expected})
                 return False
             part = next((p for p in parts if p["state"] == "queued"), None)
             # Lookup and identity are deliberately repeated before *every* physical part.
@@ -318,7 +324,7 @@ class Sender:
         if intent["operation"] == "close" and detail.get("closure_started"):
             self.report(row, intent, "status", "uncertain", "", {"code": "closure_not_proven", "route": intent["route"]})
         try:
-            repo, _, history = self.provider.thread_snapshot(intent["route"])
+            repo, _, history = self.provider.thread_snapshot(self.selected_route(intent))
             physical_route = {**intent["route"], "repo": {"id": repo["id"], "full_name": repo["full_name"]}}
             ambiguous = False
             for part in self.store.rows("SELECT * FROM parts WHERE delivery_id=? AND state='uncertain'", (row["id"],)):
@@ -359,4 +365,4 @@ class Sender:
                 own = {str(json.loads(p["receipt"])["provider_id"]) for p in parts if p["receipt"]}
                 current = context_fingerprint([r for r in history if str(r.get("databaseId", r.get("id"))) not in own])
                 self.hold(row, "needs_reconsideration", "recovered_part_confirm_next_effect",
-                          {"current_fingerprint": current, "history": history})
+                          {"current_fingerprint": current, "history": history, "history_repo": repository_label(repo)})

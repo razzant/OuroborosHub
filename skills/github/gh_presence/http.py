@@ -117,6 +117,9 @@ class HTTP:
     def url(self, path):
         if path == "/graphql":
             path = self.graphql_url
+        prefix = urllib.parse.urlsplit(self.base).path.rstrip("/")
+        if prefix and path.startswith(prefix + "/"):
+            path = path[len(prefix):]  # origin-relative GHES Link or redirect
         url = path if path.startswith(("https://", "http://")) else self.base + "/" + path.lstrip("/")
         if origin(url) != self.origin or (url != self.graphql_url and not urllib.parse.urlsplit(url).path.startswith(
                 urllib.parse.urlsplit(self.base).path.rstrip("/") + "/")):

@@ -5,11 +5,19 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from test_transport import Case, CONFIG, Host, Outbox, Response, Store, event
+from test_transport import Case, CONFIG, Host, Outbox, REPO, Response, Store, event
 from gh_presence.host import wire_event
 
 
 class HeldContextTests(Case):
+    def assert_scoped_queue(self, queue, *, pending, held):
+        self.assertIs(queue["complete"], True)
+        self.assertEqual(queue["pending_count"], len(queue["events"]))
+        self.assertEqual(queue["omitted_count"], 0)
+        self.assertEqual(queue["out_of_scope"], {"pending": pending, "held": held})
+        self.assertIn("repository access", queue["source"])
+        self.assertIn(f"{pending} pending and {held} held", queue["source"])
+
     def held(self):
         self.send_tool()
         self.provider.rows.append({"id": 1555, "body": "Changed context"})
@@ -27,6 +35,160 @@ class HeldContextTests(Case):
         host.dispatch()
         host.close()
         return seen
+
+    def test_public_turn_and_work_omit_restricted_history_read_after_public_event(self):
+        config = self.outbox.config = self.sender.config = {**CONFIG, "private_repository_ids": [321]}
+        with patch.object(self.provider, "repository", return_value={**REPO, "private": True}):
+            self.held()
+        config["private_repository_ids"] = []
+        self.add_event(event("public"))
+        posts = []
+        host = Host(SimpleNamespace(request=lambda *a: posts.append(a[2]) or Response(200, {"status": "recorded"}, {})),
+                    self.store, self.outbox)
+        self.addCleanup(host.close)
+        ref = {"ref": "work", "event_id": "public"}
+        with patch.object(self.store, "event", side_effect=AssertionError("reread a full source history")):
+            sent, = self.dispatch()
+            snapshot = host.observe_queue(ref)
+        self.assertEqual(sent["staged_files"], [])
+        for queue in (sent["event"]["conversation"]["transport_queue"], snapshot):
+            self.assert_scoped_queue(queue, pending=0, held=1)
+            self.assertEqual((queue["events"], queue["held_intents"]), ([], []))
+        self.assertNotIn("Changed context", json.dumps([sent, posts]))
+        config["private_repository_ids"] = [321]
+        restored, = host.observe_queue(ref)["held_intents"]
+        self.assertEqual(restored["observation"]["history_repo"], {**REPO, "visibility": "private"})
+        self.assertEqual(restored["observation"]["history"][-1]["body"], "Changed context")
+        restored["observation"]["history_repo"]["id"] = 999
+        self.assertEqual(host.queue_gap({"held_intents": [restored]}), "repository_identity_mismatch")
+
+    def test_pending_source_visibility_and_legacy_unlabelled_history(self):
+        self.held()
+        self.add_event(event("public"))
+        private = event("private")
+        private["conversation"]["visibility"] = "private"  # no visibility on this older reply route
+        private["text"] = "private pending text"
+        self.add_event(private)
+        sent, = self.dispatch()
+        queue = sent["event"]["conversation"]["transport_queue"]
+        self.assert_scoped_queue(queue, pending=1, held=0)
+        self.assertEqual(queue["events"], [])
+        self.assertNotIn(private["text"], Path(sent["staged_files"][0]).read_text())
+        self.assertEqual(self.store.one("SELECT state FROM inbox WHERE id='private'")["state"], "blocked")
+        with self.store.transaction() as db:
+            db.execute("UPDATE outbox SET detail=json_remove(detail,'$.history_repo')")
+        self.add_event(event("legacy"))
+        legacy, = self.dispatch()
+        self.assertEqual(legacy["staged_files"], [])
+        self.assert_scoped_queue(legacy["event"]["conversation"]["transport_queue"], pending=0, held=1)
+        self.assertNotIn("Changed context", json.dumps(legacy))
+
+    def test_upgrade_preserves_offered_turn_and_identifies_first_offer_after_access_returns(self):
+        private = event("private")
+        private["conversation"]["visibility"] = "private"
+        private["text"] = "hidden pending text"
+        self.add_event(private)
+        offered, = self.dispatch(response={"disposition": "retry"})
+        self.assert_scoped_queue(offered["event"]["conversation"]["transport_queue"], pending=1, held=0)
+        self.assertNotIn(private["text"], json.dumps(offered))
+        self.assertNotIn("identity", offered["event"])
+        self.assertIsNone(self.store.meta("dispatch:private"))
+        self.store.set_meta("host_capabilities", {"presence_identity": 1})
+        self.store.set_meta("auth:writer", {"state": "valid", "id": 11, "login": "service-writer"})
+        self.outbox.config = {**CONFIG, "private_repository_ids": [321]}
+        with self.store.transaction() as db:
+            db.execute("UPDATE inbox SET due=0")
+        sent = {p["event"]["source_event_id"]: p for p in self.dispatch()}
+        self.assertEqual(sent["event-1"], offered)
+        self.assertEqual(sent["private"]["event"]["identity"]["sends_as"]["id"], "11")
+        self.assertEqual(sent["private"]["event"]["text"], private["text"])
+
+    def test_work_refresh_reports_changes_only_in_withheld_counts(self):
+        posts = []
+        host = Host(SimpleNamespace(request=lambda *a: posts.append(a[2]) or Response(200, {"status": "recorded"}, {})),
+                    self.store, self.outbox)
+        self.addCleanup(host.close)
+        ref = {"ref": "work", "event_id": "event-1"}
+        public = event("later-public")
+        self.add_event(public)
+        with self.store.transaction() as db:
+            db.execute("UPDATE inbox SET state='blocked' WHERE id='later-public'")
+        initial = host.observe_queue(ref)
+        self.assertNotIn("out_of_scope", initial)
+        self.assertEqual([e["source_event_id"] for e in initial["events"]], ["later-public"])
+        private = event("later-private")
+        private["conversation"]["visibility"] = "internal"
+        self.add_event(private)
+        update = host.observe_queue(ref)
+        self.assert_scoped_queue(update, pending=1, held=0)
+        self.assertEqual(update["events"], initial["events"])
+        self.assertEqual(host.observe_queue(ref), update)
+        self.assertEqual(len(posts), 2)
+        self.assertNotIn("later-private", json.dumps(posts))
+
+    def test_frozen_turn_and_unacknowledged_report_wait_for_internal_access(self):
+        config = self.outbox.config = self.sender.config = {**CONFIG, "private_repository_ids": [321]}
+        with patch.object(self.provider, "repository", return_value={**REPO, "private": False, "visibility": "internal"}):
+            self.held()
+        self.add_event(event("public"))
+        first, = self.dispatch(response={"disposition": "retry"})
+        path = Path(first["staged_files"][0])
+        body = path.read_bytes()
+        posts, ref = [], {"ref": "work", "event_id": "public"}
+        host = Host(SimpleNamespace(request=lambda *a: posts.append(a[2]) or Response(503, {}, {})), self.store, self.outbox)
+        self.addCleanup(host.close)
+        host.observe_queue(ref)
+        frozen = self.store.meta("queue_report:work")
+        config["private_repository_ids"] = []
+        with self.store.transaction() as db:
+            db.execute("UPDATE outbox SET state='delivered', detail='{}'")
+            db.execute("UPDATE inbox SET due=0")
+        self.add_event(event("later"))
+        later, = self.dispatch()
+        self.assertEqual(later["event"]["source_event_id"], "later")
+        host.observe_queue(ref)
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(self.store.meta("queue_report:work"), frozen)
+        self.assertEqual(self.store.meta("dispatch:public"), first)
+        config["private_repository_ids"] = [321]
+        self.store.set_meta("host_capabilities", {"presence_identity": 1})
+        self.store.set_meta("auth:writer", {"state": "valid", "id": 11, "login": "service-writer"})
+        with self.store.transaction() as db:
+            db.execute("UPDATE inbox SET due=0")
+        self.assertEqual(self.dispatch(), [first])
+        self.assertEqual(path.read_bytes(), body)
+        host.observe_queue(ref)
+        self.assertEqual(posts, [posts[0], posts[0]])
+
+    def test_renamed_repository_read_and_uncertain_recovery_use_selection_without_resend(self):
+        self.send_tool(operation="close", state_reason="completed")
+        original = self.store.one("SELECT intent FROM outbox")["intent"]
+        renamed = {**REPO, "full_name": "example/renamed"}
+        config = self.sender.config = {**CONFIG, "repositories": [renamed]}
+        self.provider.fail_post = self.provider.store_post_before_failure = True
+        with patch.object(self.provider, "repository", return_value={**renamed, "private": False}), \
+                patch.object(self.provider, "thread_snapshot", wraps=self.provider.thread_snapshot) as read:
+            self.advance()
+            self.assertEqual(read.call_args.args[0]["repo"], renamed)
+            config["repositories"] = []
+            self.sender.reconcile_uncertain()
+            self.assertEqual(read.call_count, 1)
+        self.assertEqual(self.store.one("SELECT state FROM outbox")["state"], "uncertain")
+        config.update(repositories=[renamed], private_repository_ids=[321])
+        self.provider.rows[-1]["issue_url"] = self.provider.http.base + "/repos/example/renamed/issues/1"
+        with self.store.transaction() as db:
+            db.execute("UPDATE outbox SET due=0")
+        with patch.object(self.provider, "repository", return_value={**renamed, "private": True}), \
+                patch.object(self.provider, "thread_snapshot", wraps=self.provider.thread_snapshot) as read:
+            self.sender.reconcile_uncertain()
+            self.assertEqual(read.call_args.args[0]["repo"], renamed)
+        result = self.outbox.inspect("tool:request-1")
+        self.assertEqual(result["state"], "needs_reconsideration")
+        self.assertEqual(result["detail"]["history_repo"], {**renamed, "visibility": "private"})
+        self.assertEqual(result["parts"][0]["receipt"]["physical_route"]["repo"], renamed)
+        self.assertEqual(self.store.one("SELECT intent FROM outbox")["intent"], original)
+        self.advance()
+        self.assertEqual((len(self.provider.posts), self.provider.closures), (1, []))
 
     def test_next_genuine_event_has_prior_held_intent_without_changing_provider_custody(self):
         self.held()
