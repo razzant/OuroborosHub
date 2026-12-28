@@ -1039,8 +1039,8 @@ that change something, like every other write there; the settings always work.
 
 `telegram_stop_hearing` answers `applied`, `already` (nothing changed),
 `not_applied` (it couldn't be saved) or `unconfirmed` (nobody can tell now), and
-whether Main has the line. If you had brought this person back before, it says
-so.
+whether Main has the line. If the last decision about this person had ended with
+your **Hear again**, it says so.
 
 ## Configured room and selected actions
 

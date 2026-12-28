@@ -183,7 +183,7 @@ def make_stop_hearing_tool(api: Any, *, staged: Callable[[str], pathlib.Path]):
                 break
         if decision["ended_at"] is not None:
             return {"ok": True, "state": "applied", **_facts(decision),
-                    "note": "It was applied, and since then this person has been brought back: you hear them again."}
+                    "note": "This decision took effect and has since ended: this person was brought back."}
         return {
             "ok": True, "state": "applied", **_facts(decision),
             **({} if decision["closed"] is None else {"waiting_messages_closed": len(decision["closed"])}),
