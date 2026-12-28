@@ -30,6 +30,8 @@ SUITES = {
                    'dependencies': ['httpx', 'starlette']},
     'duckduckgo': {'skills': ['duckduckgo'], 'tests': ['tests/test_duckduckgo.py'],
                    'dependencies': ['httpx', 'starlette']},
+    'weather': {'skills': ['weather'], 'tests': ['tests/test_weather.py'],
+                'dependencies': ['httpx', 'starlette']},
     # The browser regressions mount the widget through the core's own module bridge in Chromium and WebKit:
     # catalog-check.yml gives this suite the pinned core, its runtime and both browsers.
     # SMART_LISTS_REQUIRE_BROWSERS turns a skip for want of Playwright or Chromium into a failure.

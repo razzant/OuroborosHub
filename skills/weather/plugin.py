@@ -8,13 +8,14 @@ no custom browser JavaScript.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, List, Optional
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -107,27 +108,40 @@ _SEVERE_WORDS = (
 )
 
 
-def _fetch(city: str, units: str = "metric", *, allow_cache: bool = True) -> Dict[str, Any]:
+def _fetch(city: str, units: Optional[str] = "metric", *, allow_cache: bool = True) -> Dict[str, Any]:
     """Resolve rich current conditions and compact forecast for route/tool output."""
-    cleaned = (city or "").strip() or "Moscow"
+    if not isinstance(city, str):
+        return {"ok": False, "error": "city must be a string"}
+    if units is not None and not isinstance(units, str):
+        return {"ok": False, "error": "units must be a string or null"}
+    cleaned = city.strip() or "Moscow"
     unit_mode = _clean_units(units)
     if len(cleaned) > 80:
-        return {"error": "city is too long"}
+        return {"ok": False, "error": "city is too long"}
     cached = _read_cache(cleaned, unit_mode) if allow_cache else None
-    if cached and time.time() - cached.get("cached_at_epoch", 0) < _CACHE_TTL_SEC:
+    if cached and time.time() - cached["cached_at_epoch"] < _CACHE_TTL_SEC:
         cached["cache_state"] = "fresh cache"
         _refresh_markdown_fields(cached)
         return cached
     raw_result = _fetch_raw(cleaned)
-    if "error" in raw_result:
-        if cached and time.time() - cached.get("cached_at_epoch", 0) < _CACHE_MAX_AGE_SEC:
+    if not isinstance(raw_result, dict):
+        raw_result = {"error": "upstream returned an invalid weather report"}
+    current = _first_row(raw_result.get("current_condition"))
+    temp_c = _coerce_int(current.get("temp_C"))
+    if "error" in raw_result or temp_c is None:
+        error = raw_result.get("error") or "upstream returned no valid current temperature"
+        if cached and time.time() - cached["cached_at_epoch"] < _CACHE_MAX_AGE_SEC:
             cached["cache_state"] = "stale fallback"
-            cached["warning"] = f"Live refresh failed; showing cached data. {raw_result['error']}"
+            cached["complete"] = False
+            cached["warning"] = f"Live refresh failed. Showing cached data. {error}"
+            if cached.get("alert_level") == "clear":
+                cached["alert_level"], cached["alert_text"] = "unknown", "Current conditions are unavailable."
             _refresh_markdown_fields(cached)
             return cached
-        return raw_result
-    payload = _shape_payload(raw_result, cleaned, unit_mode)
-    _write_cache(cleaned, unit_mode, payload)
+        return {"ok": False, "error": str(error)}
+    payload = _shape_payload(raw_result, cleaned, unit_mode, temp_c)
+    if payload.get("complete") is not False:
+        _write_cache(cleaned, unit_mode, payload)
     return payload
 
 
@@ -157,25 +171,32 @@ def _fetch_raw(cleaned: str) -> Dict[str, Any]:
         return {"error": "upstream returned non-JSON payload"}
 
 
-def _shape_payload(data: Dict[str, Any], requested_city: str, units: str) -> Dict[str, Any]:
-    current = (data.get("current_condition") or [{}])[0]
-    nearest = (data.get("nearest_area") or [{}])[0]
-    weather_days = data.get("weather") or []
-    today = weather_days[0] if weather_days else {}
-    astronomy = (today.get("astronomy") or [{}])[0]
+def _first_row(rows: Any) -> Dict[str, Any]:
+    return rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else {}
+
+
+def _shape_payload(data: Dict[str, Any], requested_city: str, units: str, temp_c: int) -> Dict[str, Any]:
+    current = _first_row(data["current_condition"])
+    nearest = _first_row(data.get("nearest_area"))
+    weather_days = data.get("weather")
+    if not isinstance(weather_days, list):
+        weather_days = []
+    today = _first_row(weather_days)
+    astronomy = _first_row(today.get("astronomy"))
     code = str(current.get("weatherCode") or "").strip()
-    condition = _first_value(current.get("weatherDesc")) or "Unknown"
-    temp_c = _coerce_int(current.get("temp_C"))
+    condition = _first_value(current.get("weatherDesc"))
+    if condition.lower() == "unknown":
+        condition = ""
     feels_c = _coerce_int(current.get("FeelsLikeC"))
-    wind_kph = _coerce_int(current.get("windspeedKmph"))
-    humidity = _coerce_int(current.get("humidity"))
-    pressure = _coerce_int(current.get("pressure"))
-    visibility = _coerce_int(current.get("visibility"))
-    uv_index = _coerce_int(current.get("uvIndex"))
+    wind_kph = _coerce_int(current.get("windspeedKmph"), 0)
+    humidity = _coerce_int(current.get("humidity"), 0, 100)
+    pressure = _coerce_int(current.get("pressure"), 1)
+    visibility = _coerce_int(current.get("visibility"), 0)
+    uv_index = _coerce_int(current.get("uvIndex"), 0)
     temp_value = _format_temperature(temp_c, units)
     feels_value = _format_temperature(feels_c, units)
-    forecast_rows = _forecast_rows(weather_days, units)
-    hourly_chart = _hourly_chart(today.get("hourly") or [], units)
+    forecast_rows, forecast_complete = _forecast_rows(weather_days, units)
+    hourly_chart = _hourly_chart(today.get("hourly"), units)
     alert_level, alert_text = _alert(condition, wind_kph, humidity, uv_index)
     resolved_to = _join_nonempty(_first_value(nearest.get("areaName")), _first_value(nearest.get("country")))
     coordinates = _join_nonempty(
@@ -194,10 +215,10 @@ def _shape_payload(data: Dict[str, Any], requested_city: str, units: str) -> Dic
         "feels_like_c": feels_c,
         "temp_display": temp_value,
         "feels_like_display": feels_value,
-        "condition": condition,
+        "condition": condition or "Unknown",
         "condition_emoji": _CONDITION_EMOJI.get(code, "🌡️"),
         "humidity_pct": humidity,
-        "humidity_display": f"{humidity}%",
+        "humidity_display": _percent(humidity),
         "wind_kph": wind_kph,
         "wind_display": f"{_format_wind(wind_kph, units)} {wind_dir}".strip(),
         "wind_dir": wind_dir,
@@ -206,7 +227,7 @@ def _shape_payload(data: Dict[str, Any], requested_city: str, units: str) -> Dic
         "visibility_km": visibility,
         "visibility_display": _format_visibility(visibility, units),
         "uv_index": uv_index,
-        "uv_display": str(uv_index) if uv_index else "—",
+        "uv_display": str(uv_index) if uv_index is not None else "—",
         "observation_time": str(current.get("observation_time") or "").strip(),
         "sunrise": str(astronomy.get("sunrise") or "").strip(),
         "sunset": str(astronomy.get("sunset") or "").strip(),
@@ -220,51 +241,68 @@ def _shape_payload(data: Dict[str, Any], requested_city: str, units: str) -> Dic
         "cache_state": "live",
         "cached_at_epoch": time.time(),
     }
+    if not condition or None in (feels_c, wind_kph, humidity, uv_index) or not forecast_complete:
+        payload["complete"] = False
+        payload["warning"] = "Some current conditions or forecast readings are unavailable."
     payload["astro_markdown"] = _astro_markdown(payload)
-    payload["comfort_index"] = _comfort_index(temp_c, humidity, wind_kph)
-    payload["comfort_display"] = f"{payload['comfort_index']}/100"
+    comfort = _comfort_index(temp_c, humidity, wind_kph) if humidity is not None and wind_kph is not None else None
+    payload["comfort_index"] = comfort
+    payload["comfort_display"] = f"{comfort}/100" if comfort is not None else "—"
     _refresh_markdown_fields(payload)
     return payload
 
 
-def _forecast_rows(days: Iterable[Dict[str, Any]], units: str) -> List[Dict[str, str]]:
+def _forecast_rows(days: List[Dict[str, Any]], units: str) -> tuple[List[Dict[str, str]], bool]:
     rows: List[Dict[str, str]] = []
-    for day in list(days)[:5]:
-        hourly = day.get("hourly") or []
-        midday = _pick_midday(hourly)
+    complete = bool(days)
+    for day in days[:5]:
+        if not isinstance(day, dict):
+            day = {}
+        midday = _pick_midday(day.get("hourly"))
         code = str(midday.get("weatherCode") or "").strip()
         desc = _compact_condition(_first_value(midday.get("weatherDesc")) or "—")
-        high = _format_temperature(_coerce_int(day.get("maxtempC")), units)
-        low = _format_temperature(_coerce_int(day.get("mintempC")), units)
-        rain_chance = f"{_coerce_int(midday.get('chanceofrain'))}%"
-        wind = _format_wind(_coerce_int(midday.get('windspeedKmph')), units)
+        date = day["date"].strip() if isinstance(day.get("date"), str) else ""
+        high_c = _coerce_int(day.get("maxtempC"))
+        low_c = _coerce_int(day.get("mintempC"))
+        rain = _coerce_int(midday.get("chanceofrain"), 0, 100)
+        if not date or None in (high_c, low_c, rain):
+            complete = False
+        high = _format_temperature(high_c, units)
+        low = _format_temperature(low_c, units)
+        rain_chance = _percent(rain)
         rows.append(
             {
-                "date": str(day.get("date") or "—"),
-                "day": _short_date(str(day.get("date") or "")),
+                "date": date or "—",
+                "day": _short_date(date),
                 "condition": f"{_CONDITION_EMOJI.get(code, '🌡️')} {desc}",
                 "outlook": f"{_CONDITION_EMOJI.get(code, '🌡️')} {desc} · {rain_chance}",
                 "high": high,
                 "low": low,
                 "range": f"{low}–{high}",
                 "rain_chance": rain_chance,
-                "snow_chance": f"{_coerce_int(midday.get('chanceofsnow'))}%",
-                "wind": wind,
+                "snow_chance": _percent(_coerce_int(midday.get("chanceofsnow"), 0, 100)),
+                "wind": _format_wind(_coerce_int(midday.get("windspeedKmph"), 0), units),
             }
         )
-    return rows
+    return rows, complete
 
 
-def _hourly_chart(hourly: Iterable[Dict[str, Any]], units: str) -> Dict[str, Any]:
-    points = list(hourly)[::2] or list(hourly)
+def _hourly_chart(hourly: Any, units: str) -> Dict[str, Any]:
+    points = hourly[::2] if isinstance(hourly, list) else []
     labels: List[str] = []
     temps: List[float] = []
     rain: List[float] = []
     for item in points[:8]:
-        labels.append(_hour_label(str(item.get("time") or "0")))
+        if not isinstance(item, dict):
+            continue
+        hour = _coerce_int(item.get("time"), 0, 2300)
         temp_c = _coerce_int(item.get("tempC"))
+        chance = _coerce_int(item.get("chanceofrain"), 0, 100)
+        if hour is None or temp_c is None or chance is None:
+            continue
+        labels.append(f"{hour // 100:02d}:00")
         temps.append(_c_to_f(temp_c) if units == "imperial" else temp_c)
-        rain.append(_coerce_int(item.get("chanceofrain")))
+        rain.append(chance)
     return {
         "labels": labels,
         "datasets": [
@@ -274,10 +312,16 @@ def _hourly_chart(hourly: Iterable[Dict[str, Any]], units: str) -> Dict[str, Any
     }
 
 
-def _pick_midday(hourly: List[Dict[str, Any]]) -> Dict[str, Any]:
-    if not hourly:
+def _pick_midday(hourly: Any) -> Dict[str, Any]:
+    if not isinstance(hourly, list):
         return {}
-    return min(hourly, key=lambda item: abs(_coerce_int(item.get("time")) - 1200))
+    closest = {}
+    distance = float("inf")
+    for item in hourly:
+        hour = _coerce_int(item.get("time"), 0, 2300) if isinstance(item, dict) else None
+        if hour is not None and abs(hour - 1200) < distance:
+            closest, distance = item, abs(hour - 1200)
+    return closest
 
 
 def _compact_condition(value: str, *, limit: int = 22) -> str:
@@ -320,8 +364,8 @@ def _hero_markdown(payload: Dict[str, Any]) -> str:
 
 def _advisory_markdown(payload: Dict[str, Any]) -> str:
     warning = payload.get("warning")
-    prefix = "⚠️" if payload.get("alert_level") == "watch" else "🟢"
-    text = str(payload.get("alert_text") or "No active weather watch.")
+    prefix = "🟢" if payload.get("alert_level") == "clear" else "⚠️"
+    text = str(payload.get("alert_text") or "Weather advisory unavailable.")
     pieces = [f"{prefix} {text}"]
     if warning:
         pieces.append(f"  \n{warning}")
@@ -366,16 +410,19 @@ def _astro_markdown(payload: Dict[str, Any]) -> str:
     )
 
 
-def _alert(condition: str, wind_kph: int, humidity: int, uv_index: int) -> tuple[str, str]:
+def _alert(condition: str, wind_kph: Optional[int], humidity: Optional[int],
+           uv_index: Optional[int]) -> tuple[str, str]:
     lowered = condition.lower()
     if any(word in lowered for word in _SEVERE_WORDS):
         return "watch", "Weather watch: conditions may disrupt travel or outdoor plans."
-    if wind_kph >= 45:
+    if wind_kph is not None and wind_kph >= 45:
         return "watch", "Wind watch: secure loose items and expect difficult cycling/walking."
-    if uv_index >= 8:
+    if uv_index is not None and uv_index >= 8:
         return "watch", "UV watch: use shade and sun protection during midday."
-    if humidity >= 90:
+    if humidity is not None and humidity >= 90:
         return "watch", "Moisture watch: high humidity may make the air feel heavier."
+    if not condition or None in (wind_kph, humidity, uv_index):
+        return "unknown", "Too little current data to assess weather risks."
     return "clear", "No severe signal in the current public wttr.in report."
 
 
@@ -387,28 +434,36 @@ def _comfort_index(temp_c: int, humidity: int, wind_kph: int) -> int:
     return max(0, min(100, score))
 
 
-def _format_temperature(temp_c: int, units: str) -> str:
+def _percent(value: Optional[int]) -> str:
+    return f"{value}%" if value is not None else "—"
+
+
+def _format_temperature(temp_c: Optional[int], units: str) -> str:
+    if temp_c is None:
+        return "—"
     if units == "imperial":
         return f"{round(_c_to_f(temp_c))}°F"
     return f"{temp_c}°C"
 
 
-def _format_wind(wind_kph: int, units: str) -> str:
+def _format_wind(wind_kph: Optional[int], units: str) -> str:
+    if wind_kph is None:
+        return "—"
     if units == "imperial":
         return f"{round(wind_kph * 0.621371)} mph"
     return f"{wind_kph} km/h"
 
 
-def _format_visibility(visibility_km: int, units: str) -> str:
-    if visibility_km <= 0:
+def _format_visibility(visibility_km: Optional[int], units: str) -> str:
+    if visibility_km is None:
         return "—"
     if units == "imperial":
         return f"{visibility_km * 0.621371:.1f} mi"
     return f"{visibility_km} km"
 
 
-def _format_pressure(pressure_hpa: int, units: str) -> str:
-    if pressure_hpa <= 0:
+def _format_pressure(pressure_hpa: Optional[int], units: str) -> str:
+    if pressure_hpa is None or pressure_hpa <= 0:
         return "—"
     if units == "imperial":
         return f"{pressure_hpa * 0.02953:.2f} inHg"
@@ -417,15 +472,6 @@ def _format_pressure(pressure_hpa: int, units: str) -> str:
 
 def _c_to_f(temp_c: int) -> float:
     return temp_c * 9 / 5 + 32
-
-
-def _hour_label(raw: str) -> str:
-    try:
-        value = int(raw)
-    except ValueError:
-        value = 0
-    hour = value // 100
-    return f"{hour:02d}:00"
 
 
 def _short_date(raw: str) -> str:
@@ -438,9 +484,8 @@ def _short_date(raw: str) -> str:
 def _first_value(items: Any) -> str:
     if isinstance(items, list) and items:
         first = items[0]
-        if isinstance(first, dict):
-            return str(first.get("value") or "").strip()
-        return str(first or "").strip()
+        value = first.get("value") if isinstance(first, dict) else first
+        return value.strip() if isinstance(value, str) else ""
     return ""
 
 
@@ -448,16 +493,19 @@ def _join_nonempty(*items: str, sep: str = ", ") -> str:
     return sep.join(item for item in (str(x).strip() for x in items) if item)
 
 
-def _coerce_int(value: Any) -> int:
+def _coerce_int(value: Any, minimum: Optional[int] = None, maximum: Optional[int] = None) -> Optional[int]:
+    if isinstance(value, bool):
+        return None
     try:
-        if value is None or value == "":
-            return 0
-        return int(float(value))
-    except (TypeError, ValueError):
-        return 0
+        number = float(value)
+        if (minimum is not None and number < minimum) or (maximum is not None and number > maximum):
+            return None
+        return int(number)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
-def _clean_units(value: str) -> str:
+def _clean_units(value: Optional[str]) -> str:
     normalized = (value or "metric").strip().lower()
     return "imperial" if normalized in {"imperial", "f", "fahrenheit"} else "metric"
 
@@ -465,8 +513,9 @@ def _clean_units(value: str) -> str:
 def _cache_path(city: str, units: str) -> Optional[Path]:
     if _STATE_DIR is None:
         return None
-    safe = "".join(ch if ch.isalnum() else "_" for ch in city.lower()).strip("_")[:50] or "weather"
-    return _STATE_DIR / f"cache_{safe}_{units}.json"
+    # Old cache_*.json files can contain a zero manufactured from a missing temperature.
+    key = hashlib.sha256(city.encode("utf-8")).hexdigest()[:16]
+    return _STATE_DIR / f"cache-v2-{key}-{units}.json"
 
 
 def _read_cache(city: str, units: str) -> Optional[Dict[str, Any]]:
@@ -477,7 +526,18 @@ def _read_cache(city: str, units: str) -> Optional[Dict[str, Any]]:
         data = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return None
-    return data if isinstance(data, dict) else None
+    if not isinstance(data, dict) or data.get("city") != city or data.get("complete") is False:
+        return None
+    if data.get("unit_mode") != ("°F" if units == "imperial" else "°C"):
+        return None
+    if not data.get("condition") or data["condition"] == "Unknown":
+        return None
+    if any(type(data.get(key)) is not int for key in ("temp_c", "feels_like_c", "wind_kph", "humidity_pct", "uv_index")):
+        return None
+    stamp = data.get("cached_at_epoch")
+    if type(stamp) not in (int, float) or not 0 < stamp <= time.time():
+        return None
+    return data
 
 
 def _write_cache(city: str, units: str, payload: Dict[str, Any]) -> None:
@@ -501,9 +561,9 @@ async def _route_forecast(request: Request) -> JSONResponse:
     return JSONResponse(payload, status_code=status)
 
 
-def _tool_fetch(*, city: str = "", units: str = "metric") -> str:
+def _tool_fetch(*, city: str = "", units: Optional[str] = "metric") -> str:
     """Agent-callable tool. Returns a JSON string for the chat surface."""
-    payload = _fetch(city or "Moscow", units)
+    payload = _fetch(city, units)
     return json.dumps(payload, ensure_ascii=False)
 
 
@@ -593,9 +653,9 @@ def register(api: Any) -> None:
         "fetch",
         _tool_fetch,
         description=(
-            "Fetch a rich current weather and compact forecast dashboard for a city via wttr.in. "
-            "Returns JSON with current conditions, comfort index, wind, pressure, UV, astronomy, "
-            "hourly chart data, and a 5-day forecast table."
+            "Get current weather and a forecast for a city via wttr.in. Reports are cached for 30 minutes. "
+            "For a temperature Watch, compare temp_c (always Celsius). Comparing optional readings or "
+            "cache metadata can trigger changes even when the temperature stays the same."
         ),
         schema={
             "type": "object",

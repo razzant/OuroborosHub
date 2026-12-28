@@ -3,7 +3,7 @@
     "city"
   ],
   "description": "Wide polished weather widget — current conditions, compact forecast, astronomy, and resilient wttr.in cache (no API key).",
-  "digest": "7d36905c6d361f3434c5098127b96a1edc0b1e7162d057c25c440b4a3280531e",
+  "digest": "5c06a1cb85149414315e39af42c0bce801765c620fb8ede0adc67a3fc8f4219a",
   "name": "weather",
   "owner": "razzant",
   "schema_version": 2,
@@ -12,7 +12,7 @@
     "path": "skills/weather"
   },
   "type": "extension",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "when_to_use": "User asks about weather, temperature, forecast, current conditions, wind, humidity, sunrise/sunset, or a weather dashboard for a city.",
   "withdrawn": null
 }
