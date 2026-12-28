@@ -1,6 +1,7 @@
 """Ordinary A2A exchanges with invented letters, executed only by the offline runner."""
 import asyncio
 import base64
+from contextlib import contextmanager
 import importlib.util
 import json
 import os
@@ -71,15 +72,16 @@ class OrchardPeer:
 
 
 class RoomReceipts:
-    def __init__(self, delivery, *, defer_once=False):
+    def __init__(self, delivery, *, defer_once=False, base=HOST):
         self.delivery, self.defer_once, self.reports = delivery, defer_once, []
+        self.base = base
 
     def get(self, url, **kwargs):
-        assert url == HOST + "/identity"
+        assert url == self.base + "/identity"
         return httpx.Response(200, json={"late_result_version": 1})
 
     def post(self, url, *, json, **kwargs):
-        assert url == HOST + "/late_result"
+        assert url == self.base + "/late_result"
         assert set(json) == {"call_ref", "report_id", "label", "text"}
         assert json["text"] == ANSWER and json["call_ref"] == "fixture-call"
         self.reports.append(json)
@@ -92,6 +94,20 @@ def watching(tmp_path, peer, host, wall):
     return a2a_watch.LetterWatch(tmp_path, client=client, letters=letters, host_url=HOST,
                                  headers=dict, http=lambda: host, transport=lambda: peer.transport,
                                  clock=lambda: wall[0])
+
+
+@contextmanager
+def direct_host(host):
+    """Exercise the companions' real defaults, replacing only the HTTPX calls."""
+    with patch.object(httpx, "get", wraps=host.get) as get, patch.object(httpx, "post", wraps=host.post) as post, \
+            patch.object(httpx, "create_ssl_context") as tls:
+        yield
+    assert get.called and post.called
+    for call in get.call_args_list + post.call_args_list:
+        assert call.kwargs["trust_env"] is False and call.kwargs["follow_redirects"] is False
+        assert call.kwargs["headers"] == {"X-Skill-Token": "fixture-skill"}
+        if call.args[0].startswith("https://"):
+            assert call.kwargs["verify"] is tls.return_value and tls.call_args.kwargs.get("trust_env", True)
 
 
 def test_terminal_history_keeps_normal_slow_reply(tmp_path):
@@ -132,14 +148,16 @@ def test_no_wait_releases_reader_and_watcher_hands_off(tmp_path):
     assert handle["state"] == "submitted" and handle["late_answer"] is None
     assert peer.calls == ["message/send"]
     assert peer.send_timeout <= client.REQUEST_TIMEOUT_SEC
-    host = RoomReceipts("handed_off", defer_once=True)
+    host = RoomReceipts("handed_off", defer_once=True, base="https://[::1]:8767")
     wall = [100.0]
-    watch = watching(tmp_path, peer, host, wall)
-    assert watch.scan() == {"read": 1, "reported": 0, "settled": 0}
-    wall[0] += 2
-    assert watch.scan() == {"read": 0, "reported": 1, "settled": 1}
-    assert host.reports[0] == host.reports[1]
-    assert watch.scan() == {"read": 0, "reported": 0, "settled": 0}
+    env = {"OUROBOROS_SKILL_STATE_DIR": str(tmp_path), "HOST_SERVICE_URL": host.base, "HOST_SERVICE_TOKEN": "fixture-skill"}
+    with direct_host(host):
+        watch = a2a_watch.build(env, transport=lambda: peer.transport, clock=lambda: wall[0])
+        assert watch.scan() == {"read": 1, "reported": 0, "settled": 0}
+        wall[0] += 2
+        assert watch.scan() == {"read": 0, "reported": 1, "settled": 1}
+        assert host.reports[0] == host.reports[1]
+        assert watch.scan() == {"read": 0, "reported": 0, "settled": 0}
     assert peer.calls == ["message/send", "tasks/get"]
     result = json.loads(client.status(tmp_path, message_id=handle["message_id"]))
     assert result["answer"] == ANSWER and result["late_notice"]["delivery"] == "handed_off"
@@ -473,11 +491,10 @@ async def rpc(http, method, params):
 
 
 def test_sdk_receiver_keeps_bound_answer_after_initial_wait(tmp_path):
-    daemon = load_receiver(tmp_path)
+    daemon = load_receiver(tmp_path, HOST_SERVICE_URL=HOST, HOST_SERVICE_TOKEN="fixture-skill")
     fixture_secret = "orchard-inbound-fixture"
     link = links.save(tmp_path, {"id": "orchard", "label": "Orchard keeper", "accept_secret": fixture_secret})
     host = OrchardHost()
-    daemon._HOST_HTTP = host
     daemon._RECORDS.window = 1.0  # shorten the ordinary first wait; its retained work remains addressable
     daemon.A2A_PROGRESS_POLL_SEC = 0.01
 
@@ -506,7 +523,10 @@ def test_sdk_receiver_keeps_bound_answer_after_initial_wait(tmp_path):
             assert reread["metadata"]["ouroboros"]["answers"] == result["metadata"]["ouroboros"]["answers"]
             assert len(host.events) == 1
 
-    asyncio.run(exchange())
+    with direct_host(host):
+        assert daemon._fetch_identity()["name"] == "Fixture host"
+        assert daemon._fetch_tool_schemas()[0]["name"] == "read_orchard"
+        asyncio.run(exchange())
 
 
 def test_sdk_expired_receipt_without_active_work_is_not_working(tmp_path):

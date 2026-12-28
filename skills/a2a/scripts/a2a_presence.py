@@ -206,7 +206,7 @@ def _seconds(value) -> "float | None":
 
 
 class PresenceTransport:
-    def __init__(self, state_dir, base, headers, *, timeout, poll_interval, http=httpx, facts=None, clock=time.time,
+    def __init__(self, state_dir, base, headers, *, timeout, poll_interval, http, facts=None, clock=time.time,
                  lookup_attempts=3, lookup_pause=1.0):
         self.root = pathlib.Path(state_dir) / "presence"
         self.base, self.headers = base, headers

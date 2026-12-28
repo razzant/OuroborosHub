@@ -8,13 +8,17 @@
   before it is stored. Before, every message of somebody who only insults or spams woke a turn, and only you could change
   that, for everybody at once.
 - You get one line in Main with the reason (from Ouroboros 7.14 on), and the list with **Hear again** in the connector's
-  settings.
-  `telegram_hear_again` and `telegram_not_heard` do the same for Ouroboros in Main and in its own work.
+  settings. `telegram_hear_again` and `telegram_not_heard` do the same for Ouroboros in Main and in its own work.
 - New permission `notify_owner`, for that line only. With automatic grants off, the update waits for **Grant access**, as
   every update does.
 - `in_this_chat` is also said to work that grew out of the chat's own turn. In 0.20.0 such work was taken for the turn
   itself and told nothing.
-- The store gains one table; 0.20.0 still works on the same file after a rollback, and hears everyone.
+- The store gains one table; 0.20.1 still works on the same file after a rollback, and hears everyone.
+
+## 0.20.1
+
+- The connector now uses a dedicated client for local Host Service requests.
+  Connections to the Telegram Bot API keep their usual network settings.
 
 ## 0.20.0
 

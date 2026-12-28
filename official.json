@@ -1,7 +1,7 @@
 {
   "endorsements": [
     {
-      "digest": "ed621659fb3a67412046e9286aedd6505d7e7b391556fe877785328cb4162a67",
+      "digest": "3f7af7f26f7e4828d2e992e3999aa14e605755001592bceb44be0372549dc903",
       "name": "a2a",
       "recommended": false
     },
@@ -116,7 +116,7 @@
       "recommended": true
     },
     {
-      "digest": "353d0f276605fd5c8a534a370f1e612a413a9e33e6344d930853c344646e1a92",
+      "digest": "fb9796dd0308267308e453031ea6c6fa4302a657f0c75427171b38274ec13260",
       "name": "telegram-bot",
       "recommended": false
     },

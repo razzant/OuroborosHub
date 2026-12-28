@@ -16,7 +16,7 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Protocol, Sequence
 
-from .api import _declared_length, _open_multipart
+from .api import _NoUploadRedirect, _declared_length
 
 
 _OUTCOMES = {"message", "silent", "tool_delivered", "deferred"}
@@ -184,9 +184,9 @@ class PresenceHostTransport(Protocol):
 
 
 def _open_host(request: urllib.request.Request, timeout: float) -> Any:
-    """Open one Host request and read only that request's own answer: the opener file sends already use, which never
-    follows a redirect, so neither the request nor this skill's token header reaches another address."""
-    return _open_multipart(request, timeout=timeout)
+    """Send Host JSON and relay file requests directly to the local service, without redirects."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoUploadRedirect())
+    return opener.open(request, timeout=timeout)
 
 
 def _whole(response: Any, data: bytes) -> bool:
@@ -232,7 +232,7 @@ class UrllibPresenceHostTransport:
         port = urllib.parse.urlsplit(url).port
         if not port or url != f"http://127.0.0.1:{port}/presence/place":
             raise PresenceHostError("owner DM check requires the local Host Service origin")
-        # Unlike the ordinary opener, this one has no proxy or redirect handlers.
+        # This exact HTTP endpoint needs only the HTTP and error handlers.
         opener = urllib.request.OpenerDirector()
         opener.add_handler(urllib.request.HTTPHandler())
         opener.add_handler(urllib.request.HTTPDefaultErrorHandler())

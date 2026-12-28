@@ -250,9 +250,8 @@ def build(environ=os.environ, *, http: Callable[[], Any] = None, transport: Call
                            "refusing to send the skill token elsewhere")
     token = _Token(str(environ.get("HOST_SERVICE_TOKEN") or ""))
     if http is None:
-        import httpx
-
-        http = lambda: httpx  # noqa: E731
+        host = _skill_lib("host")
+        http = lambda: host  # noqa: E731
     return LetterWatch(pathlib.Path(environ.get("OUROBOROS_SKILL_STATE_DIR") or "."), client=_skill_lib("client"),
                        letters=_skill_lib("letters"), host_url=host_url,
                        headers=lambda: {"X-Skill-Token": token.use_in_request()}, http=http,

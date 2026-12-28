@@ -1,7 +1,7 @@
 {
   "description": "Official Ouroboros skills catalog.",
   "name": "OuroborosHub",
-  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/fd18a8183f0cdca285ae99b336a7b26189881d04",
+  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/e3485bf68840ab53c030e2fe6b86228967d00a15",
   "schema_version": 1,
   "skills": [
     {
@@ -38,13 +38,18 @@
       "files": [
         {
           "path": "SKILL.md",
-          "sha256": "0fffa7a33723762b42d35378e4eec3877b1460c88145227dca7801024d1d6a29",
+          "sha256": "0cc29f7d22a3606928b257642462f8a37ff18017e8c4d171b974b3a10ca4bdf6",
           "size": 17868
         },
         {
           "path": "lib/client.py",
           "sha256": "f1c6b37a0fe4502b0a1e214b0c7d4784cbb8225b3bb60d4fbf6a203c3732b7ca",
           "size": 41466
+        },
+        {
+          "path": "lib/host.py",
+          "sha256": "5b79d466471135cd10e3a67cf9d3e380fa28241a52af1fdcc2e2e4782cb3a0cb",
+          "size": 617
         },
         {
           "path": "lib/letters.py",
@@ -73,13 +78,13 @@
         },
         {
           "path": "scripts/a2a_daemon.py",
-          "sha256": "c01f60a8dbf7a78f09f25f68c39349b5b78a7ba8f26f395a3f0c9aabf38ef26c",
-          "size": 68732
+          "sha256": "5918be2fb836f3f7daaa627a93361bcdbed066c750e879dded6ea1f30a6dc40a",
+          "size": 68745
         },
         {
           "path": "scripts/a2a_presence.py",
-          "sha256": "73dfb702d6b489bac99f633ea3a2b50b4d2089dd46cf2409def1f61ea41f21c2",
-          "size": 33317
+          "sha256": "f0c29b3cb00c5b01c781625251a0ffd8d04cdd73fc5cf8f846f40e5ad6a3444f",
+          "size": 33311
         },
         {
           "path": "scripts/a2a_records.py",
@@ -88,8 +93,8 @@
         },
         {
           "path": "scripts/a2a_watch.py",
-          "sha256": "eb50e96403024ba0b50770107ad6b44e2bedc567044907971e26371e437db5f9",
-          "size": 14265
+          "sha256": "df66548bb26d023282d4790edc8132ba17cce4eae287fa38d8d47fe3a3a99b25",
+          "size": 14276
         },
         {
           "path": "tests/test_a2a_agent_card.py",
@@ -113,8 +118,8 @@
         },
         {
           "path": "tests/test_a2a_letter_flow.py",
-          "sha256": "70e0e80b89421bb783128cf95b624f3c0f67fd8ce490c45320658b74fa435834",
-          "size": 42359
+          "sha256": "4bcee10b9172b5f9404370f01deb80f404135388e22cafae60e57a144c77c1ec",
+          "size": 43627
         },
         {
           "path": "tests/test_a2a_operation_ownership.py",
@@ -156,7 +161,7 @@
       "name": "a2a",
       "slug": "a2a",
       "type": "extension",
-      "version": "2.0.0",
+      "version": "2.0.1",
       "when_to_use": "User asks to communicate with another A2A-compatible agent, discover an agent card, send an A2A message, check A2A task status, or expose this Ouroboros instance as an A2A peer."
     },
     {
@@ -214,13 +219,13 @@
       "files": [
         {
           "path": "SKILL.md",
-          "sha256": "2f889822d544d1d4e109f2ba506b96efeff1bc9373c4d59dedb717222ba163a1",
+          "sha256": "40779b680d4d2a047e02c4a963d83aa610b1a0c8159febc07f77d2100e7cc6b6",
           "size": 6229
         },
         {
           "path": "listener.py",
-          "sha256": "c983c501ff16406d3d65e0df746e5e3a714c5f53fea63abec62962ac196aaa35",
-          "size": 12723
+          "sha256": "653ae84fc9ac41f3aea444bb22814d36a8b7ab2e063eae7d6b0b8a568b48594a",
+          "size": 12668
         },
         {
           "path": "plugin.py",
@@ -229,13 +234,13 @@
         },
         {
           "path": "presence.py",
-          "sha256": "b8f9a431cf72d597bfe47da195e2785096dc2b095008bc1fe7d0e6c866dc65cd",
-          "size": 24054
+          "sha256": "081dfe43290f209f3385dd15baa2a0c5d12de5eaefac6347eb5f4b21c8113753",
+          "size": 25784
         },
         {
           "path": "tests/test_presence.py",
-          "sha256": "ef934e8ee54b3264ec8d8aa96cc859a7414245d7b33ea4d699056cad215ad76a",
-          "size": 7232
+          "sha256": "7c324ad772caff14d9fb6ce9cc8e5c95294fa379b2164f6a7195e153529c1f10",
+          "size": 11412
         },
         {
           "path": "tests/test_presence_v2.py",
@@ -252,7 +257,7 @@
       "name": "agentrq-bridge",
       "slug": "agentrq-bridge",
       "type": "extension",
-      "version": "0.3.1",
+      "version": "0.3.2",
       "when_to_use": "User wants to interact with an AgentRQ workspace: pull tasks, create tasks for human review, reply to task threads, update task status, or request human permission for sensitive actions."
     },
     {
@@ -307,8 +312,8 @@
       "files": [
         {
           "path": "SKILL.md",
-          "sha256": "85887ecc8f72b3e7a761650632408b96b788b5b8b6efcea93a95d2cff2c43e23",
-          "size": 38680
+          "sha256": "16e1342fcbd573d8bc0e9c8f3e67a92a385cf177c6a9bc359b591d182ed99e25",
+          "size": 38934
         },
         {
           "path": "__init__.py",
@@ -332,8 +337,13 @@
         },
         {
           "path": "host_bridge.py",
-          "sha256": "f9f8fc66304f8091e06ab48617cc53339a5e4de9fc831f69cf7556e4170cdf54",
-          "size": 6526
+          "sha256": "32e5ab3ae2db90cf1517bfb951c68f1bd7d7c8d106064d47c21963077cfb7340",
+          "size": 5312
+        },
+        {
+          "path": "host_service.py",
+          "sha256": "b47120773512e720e9fd0c1237b00fa050cd6fe9bd88bd30788174928d092219",
+          "size": 3371
         },
         {
           "path": "judges.py",
@@ -372,8 +382,8 @@
         },
         {
           "path": "scripts/anime_worker.py",
-          "sha256": "f5a4443730c3881427d3fbe170ad059a0997150694cf04e1d2632747da12f89f",
-          "size": 19753
+          "sha256": "cc097f43ef71d10e98b768455ead153a98c797c214fb3de731d625cc25f72ed0",
+          "size": 18994
         },
         {
           "path": "tests/conftest.py",
@@ -401,13 +411,18 @@
           "size": 18694
         },
         {
+          "path": "tests/test_host_service.py",
+          "sha256": "2799f019024c1f6270751e1f6584e5f117b17320df4ff24011f1e8b207607e29",
+          "size": 6429
+        },
+        {
           "path": "tests/test_job_records.py",
           "sha256": "dffd6336b2e469bb6ee673af26c3b6c2a8aeff4d568ed605d0b47951028fb6b8",
           "size": 7487
         },
         {
           "path": "tests/test_manifest_and_token_ceiling.py",
-          "sha256": "364bafba7a848aab7dbd1f037aafb0960b36a93fbad40d52b32956b4e00e0287",
+          "sha256": "abc80829fccfcf2ac5992014b823bd8203c573eecbbcf59c44910aad60f5d5ff",
           "size": 3465
         },
         {
@@ -437,7 +452,7 @@
       "name": "anime_studio",
       "slug": "anime_studio",
       "type": "extension",
-      "version": "3.3.1",
+      "version": "3.3.2",
       "when_to_use": "User wants to generate a short animated 2D anime cartoon, music video, or animated scene with consistent characters, VLM verification, and narrative continuity."
     },
     {
@@ -2386,7 +2401,7 @@
         },
         {
           "path": "SKILL.md",
-          "sha256": "b3b528694a4dfe0dca322dd31bc36f7e5cf550b0415080eb7f0d0199034649e2",
+          "sha256": "44bf4627a52236c30a926f2ec36ea092dc0b1cda06c2e335c878065aa07e8c61",
           "size": 10185
         },
         {
@@ -2411,8 +2426,8 @@
         },
         {
           "path": "freshdesk_lib/host.py",
-          "sha256": "4e2fb0294c446956b82e7b40c41e84ee2c3106ca2503bff0506bd27874dc78ee",
-          "size": 5817
+          "sha256": "2fcec724029d1a9ff81d60ddcae7568079abe78a44211c38a48e291f9eae6eb2",
+          "size": 6801
         },
         {
           "path": "freshdesk_lib/presence.py",
@@ -2461,8 +2476,8 @@
         },
         {
           "path": "scripts/watcher.py",
-          "sha256": "e053731feb7ff636f20f40bdad42f67bbdcc58f1abee68e17b8eade7df0598ad",
-          "size": 7904
+          "sha256": "c015b45964c4cedb16842f805e3e19fb5e3583ff1f3cc808b3c572a9a992bdcf",
+          "size": 7846
         },
         {
           "path": "tests/fake_freshdesk.py",
@@ -2476,8 +2491,8 @@
         },
         {
           "path": "tests/test_presence.py",
-          "sha256": "72ee8bdf8543e5eff6e8542e36d0160e744ff152b7fba2e500428ebcf415315f",
-          "size": 24085
+          "sha256": "73a11eeabd5dac5ae43533bf6345b22cfe771e1ba8d5f8729af206530ae5779a",
+          "size": 25797
         },
         {
           "path": "tests/test_tools.py",
@@ -2499,7 +2514,7 @@
       "name": "freshdesk",
       "slug": "freshdesk",
       "type": "extension",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "when_to_use": "User wants Ouroboros to work in a Freshdesk helpdesk: read, search or summarize tickets, look up customers or knowledge-base articles, reply to customers, write notes, change ticket fields, or be present in the helpdesk and hear new tickets and replies."
     },
     {
@@ -4406,8 +4421,8 @@
       "files": [
         {
           "path": "CHANGELOG.md",
-          "sha256": "ad5d0e72e8b810b350544873c563b6a7a02fbff405454a3de78939066aa82534",
-          "size": 43412
+          "sha256": "7793f7e5c69c6ef1cdf3f1587bf42ee36ae9902fa9dfe578c5c0375e8063ba64",
+          "size": 43574
         },
         {
           "path": "FORMATTER_PROVENANCE.md",
@@ -4421,12 +4436,12 @@
         },
         {
           "path": "README.md",
-          "sha256": "c7b72f9853ba6247315557b7914d430a91028180a29c36ed381f9ca1a37b77a9",
+          "sha256": "5814d964ad42bfd7f97e3cc4aea90ff3aafac61f26c29bcef7c2162a307e22d6",
           "size": 5441
         },
         {
           "path": "SKILL.md",
-          "sha256": "8c20b540aaa0188db34039b896dfa91984aad994b10080fdeb7baa8eb7834119",
+          "sha256": "e1f8a1b202ae046fd6be6299475462430f00900baab20237a782dfee298e973d",
           "size": 95356
         },
         {
@@ -4476,8 +4491,8 @@
         },
         {
           "path": "telegram_bot/host.py",
-          "sha256": "b6e50c7e9e0b1c7a5dce1b0f9174149771a86644e2fbc2c8ed65758f08e40c1f",
-          "size": 45849
+          "sha256": "746e25c97afe28558db19174bf938fa05e455dd6ee8a8efc39a2f76dc536dc4b",
+          "size": 45812
         },
         {
           "path": "telegram_bot/outbox_files.py",
@@ -4621,8 +4636,8 @@
         },
         {
           "path": "tests/test_owner_feed_contracts.py",
-          "sha256": "177d9d0ecc85b8bb94308d3d44745e0372f04eb28b53c9597c8d2685eeb89072",
-          "size": 40962
+          "sha256": "90b133558c461450f60a33f5ec84cdb318e3fcaf6831e7dcc7ec94748dd80b88",
+          "size": 42129
         },
         {
           "path": "tests/test_owner_group_feed.py",
@@ -4754,7 +4769,7 @@
       "name": "telegram-bot",
       "slug": "telegram-bot",
       "type": "extension",
-      "version": "0.20.0"
+      "version": "0.20.1"
     },
     {
       "connects": [

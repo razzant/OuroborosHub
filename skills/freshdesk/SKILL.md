@@ -1,7 +1,7 @@
 ---
 name: freshdesk
 description: Freshdesk helpdesk tools and place. Read and search tickets and the knowledge base, reply to customers, write notes, update fields by name; connect the place to hear new tickets, customer replies and teammates' notes.
-version: 0.1.0
+version: 0.1.1
 type: extension
 entry: plugin.py
 plugin_api: "2.4"

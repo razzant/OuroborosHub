@@ -1017,7 +1017,7 @@ bot's own message there still works. The person is told nothing.
 itself. What counts is when a message reaches this connector: one that Telegram
 delivers after the term, because Ouroboros was off meanwhile, is heard. The
 decision is kept in this connector's store, so a restart or an update changes
-nothing. Version 0.20.0 and earlier don't know it: after a rollback everyone is
+nothing. Versions before 0.21.0 don't know it: after a rollback everyone is
 heard, and after the next update the decision holds again.
 
 **What you see.** One line in Main names the person and the reason. It needs the

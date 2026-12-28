@@ -5,11 +5,11 @@ In process the token comes from ``api.get_skill_token()`` and the address from `
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
-import urllib.error
 import urllib.parse
-import urllib.request
+from contextlib import closing
 
 PROVIDER = "freshdesk"
 
@@ -32,32 +32,46 @@ def default_base_url() -> str:
 
 
 class HostLink:
+    """Keep only a token supplier. Resolve it when assembling each request."""
+
     def __init__(self, token, base_url: str = "", *, transport=None):
         """``token``: a callable returning the skill token string (refreshed per call; edits invalidate tokens).
         ``transport``: tests only, a callable ``(method, path, headers, body, params) -> (status, payload)``."""
         self._token = token
         self._transport = transport
         self.base_url = (base_url or default_base_url()).rstrip("/")
-        host = urllib.parse.urlsplit(self.base_url).hostname
-        if host not in ("127.0.0.1", "localhost", "::1"):
+        base = urllib.parse.urlsplit(self.base_url)
+        if (base.scheme not in ("http", "https") or base.hostname not in ("127.0.0.1", "localhost", "::1")
+                or base.username is not None or base.path or base.query or base.fragment or base.port == 0):
             raise ValueError("the Host Service is reached on loopback only")
+        self._host = "127.0.0.1" if base.hostname == "localhost" else base.hostname
+        self._connection = http.client.HTTPSConnection if base.scheme == "https" else http.client.HTTPConnection
+        self._port = base.port or self._connection.default_port
 
     def request(self, method: str, path: str, *, body=None, params: dict | None = None, timeout: float = 15.0):
+        if not path.startswith("/") or path.startswith("//"):
+            raise ValueError("expected a Host Service path")
         headers = {"x-skill-token": self._token(), "Accept": "application/json"}
+        if not headers["x-skill-token"]:
+            raise HostUnavailable("host_token_missing")
         if self._transport is not None:
             return self._transport(method, path, headers, body, params)
-        url = self.base_url + path + (("?" + urllib.parse.urlencode(params)) if params else "")
+        target = path + (("?" + urllib.parse.urlencode(params)) if params else "")
         data = json.dumps(body).encode("utf-8") if body is not None else None
         if data is not None:
             headers["Content-Type"] = "application/json"
-        request = urllib.request.Request(url, data=data, method=method, headers=headers)
+        # A direct connection to the numeric address uses no proxy and never follows Location.
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as answer:  # noqa: S310 - loopback only
-                raw, status = answer.read(), answer.status
-        except urllib.error.HTTPError as exc:
-            raw, status = (exc.read() if exc.fp else b""), exc.code
-        except (urllib.error.URLError, OSError) as exc:
-            raise HostUnavailable("host_unreachable") from exc
+            with closing(self._connection(self._host, self._port, timeout=timeout)) as connection:
+                connection.set_debuglevel(0)
+                connection.request(method, target, body=data, headers=headers)
+                with connection.getresponse() as answer:
+                    if 300 <= answer.status < 400:
+                        raise HostUnavailable("host_redirect", answer.status)
+                    raw, status = answer.read(), answer.status
+        except (http.client.HTTPException, OSError, ValueError):
+            # Header validation errors can include the rejected value.
+            raise HostUnavailable("host_unreachable") from None
         try:
             payload = json.loads(raw.decode("utf-8")) if raw else {}
         except (UnicodeDecodeError, ValueError):
