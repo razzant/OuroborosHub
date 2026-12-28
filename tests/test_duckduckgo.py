@@ -65,6 +65,7 @@ class DuckDuckGoRouteTests(unittest.IsolatedAsyncioTestCase):
     async def test_invalid_json_keeps_existing_400(self):
         response = await self.client.post("/search", content="{broken")
         self.assertEqual(response.status_code, 400)
+        self.assertIs(response.json()["ok"], False)
         self.assertEqual(response.json()["error"], "invalid JSON body")
         self.assertEqual(self.searched, [])
 
@@ -104,6 +105,14 @@ class DuckDuckGoRouteTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DuckDuckGoToolTests(unittest.TestCase):
+    def test_bad_query_and_missing_dependency_report_failure(self):
+        with patch.dict(sys.modules, {"ddgs": None}):
+            for query, cause in [(" ", "empty"), (17, "empty"), ("x" * 401, "too long"), ("x", "not installed")]:
+                with self.subTest(query=query):
+                    payload = json.loads(plugin._tool_search(query=query))
+                    self.assertIs(payload["ok"], False)
+                    self.assertIn(cause, payload["error"])
+
     def test_tool_path_reads_a_non_finite_max_results_as_the_default(self):
         seen = []
 
@@ -196,6 +205,7 @@ class DuckDuckGoResultTests(unittest.IsolatedAsyncioTestCase):
         ])
         self.assertEqual(payload["count"], 2)
         self.assertEqual(payload["omitted_count"], 3)
+        self.assertIs(payload["complete"], False)
         self.assertIn("omitted", payload["warning"])
         self.assertNotIn("error", payload)
 
@@ -213,10 +223,12 @@ class DuckDuckGoResultTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(rows=rows):
                 payload = await self.search(rows, 502)
                 message = "No results had an absolute HTTP or HTTPS URL." if rows else "No search results."
-                self.assertEqual(payload, {"query": "x", "results": [], "count": 0, "error": message})
+                self.assertIs(payload["ok"], False)
+                self.assertEqual(payload, {"query": "x", "results": [], "count": 0, "ok": False, "error": message})
 
     async def test_provider_failure_keeps_its_cause(self):
         payload = await self.search(RuntimeError("rate limit"), 502)
+        self.assertIs(payload["ok"], False)
         self.assertIn("RuntimeError: rate limit", payload["error"])
         self.assertNotIn("results", payload)
 

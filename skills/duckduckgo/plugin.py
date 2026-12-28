@@ -46,11 +46,11 @@ def _search(query: str, max_results: int = _DEFAULT_RESULTS) -> Dict[str, Any]:
 
     Report incomplete results and return an error if no web links remain.
     """
-    cleaned = (query or "").strip()
+    cleaned = query.strip() if isinstance(query, str) else ""
     if not cleaned:
-        return {"error": "query is empty"}
+        return {"ok": False, "error": "query is empty"}
     if len(cleaned) > 400:
-        return {"error": "query too long (max 400 chars)"}
+        return {"ok": False, "error": "query too long (max 400 chars)"}
 
     try:
         max_results_int = int(max_results)
@@ -62,13 +62,13 @@ def _search(query: str, max_results: int = _DEFAULT_RESULTS) -> Dict[str, Any]:
     try:
         from ddgs import DDGS
     except ImportError:
-        return {"error": "ddgs library not installed (pip install ddgs)"}
+        return {"ok": False, "error": "ddgs library not installed (pip install ddgs)"}
 
     try:
         with DDGS() as ddgs:
             raw = list(ddgs.text(cleaned, max_results=max_results) or [])
     except Exception as exc:
-        return {"error": f"DuckDuckGo search failed: {type(exc).__name__}: {exc}"}
+        return {"ok": False, "error": f"DuckDuckGo search failed: {type(exc).__name__}: {exc}"}
 
     results: List[Dict[str, str]] = []
     for item in raw:
@@ -83,8 +83,10 @@ def _search(query: str, max_results: int = _DEFAULT_RESULTS) -> Dict[str, Any]:
 
     payload = {"query": cleaned, "results": results, "count": len(results)}
     if not results:
+        payload["ok"] = False
         payload["error"] = "No search results." if not raw else "No results had an absolute HTTP or HTTPS URL."
     elif len(results) < len(raw):
+        payload["complete"] = False
         payload["omitted_count"] = len(raw) - len(results)
         payload["warning"] = "Partial results. Entries without an absolute HTTP or HTTPS URL were omitted."
     return payload
@@ -103,16 +105,16 @@ async def _route_search(request: Request) -> JSONResponse:
     try:
         body = await request.json()
     except Exception:
-        return JSONResponse({"error": "invalid JSON body"}, status_code=400)
+        return JSONResponse({"ok": False, "error": "invalid JSON body"}, status_code=400)
     if not isinstance(body, dict):
-        return JSONResponse({"error": "body must be a JSON object"}, status_code=400)
+        return JSONResponse({"ok": False, "error": "body must be a JSON object"}, status_code=400)
 
     raw_query = body.get("query")
     query = raw_query.strip() if isinstance(raw_query, str) else ""
     if not query:
-        return JSONResponse({"error": "query is required"}, status_code=400)
+        return JSONResponse({"ok": False, "error": "query is required"}, status_code=400)
     if len(query) > 400:
-        return JSONResponse({"error": "query too long (max 400 chars)"}, status_code=400)
+        return JSONResponse({"ok": False, "error": "query too long (max 400 chars)"}, status_code=400)
 
     raw_max_results = body.get("max_results")
     if isinstance(raw_max_results, float) and raw_max_results.is_integer():
@@ -120,12 +122,12 @@ async def _route_search(request: Request) -> JSONResponse:
     if raw_max_results is None or (isinstance(raw_max_results, str) and not raw_max_results.strip()):
         max_results = _DEFAULT_RESULTS
     elif isinstance(raw_max_results, bool) or not isinstance(raw_max_results, (str, int)):
-        return JSONResponse({"error": "max_results must be an integer"}, status_code=400)
+        return JSONResponse({"ok": False, "error": "max_results must be an integer"}, status_code=400)
     else:
         try:
             max_results = int(raw_max_results)
         except ValueError:
-            return JSONResponse({"error": "max_results must be an integer"}, status_code=400)
+            return JSONResponse({"ok": False, "error": "max_results must be an integer"}, status_code=400)
 
     payload = await asyncio.to_thread(_search, query, max_results)
     status = 200 if "error" not in payload else 502

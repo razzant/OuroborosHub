@@ -1,12 +1,14 @@
 ---
 name: weather
 description: Wide polished weather widget — current conditions, compact forecast, astronomy, and resilient wttr.in cache (no API key).
-version: 0.3.2
+version: 0.3.3
 type: extension
 entry: plugin.py
 plugin_api: "2.0"
 permissions: [net, tool, route, widget]
 env_from_settings: []
+tools:
+  - {name: fetch, effect: read}
 when_to_use: User asks about weather, temperature, forecast, current conditions, wind, humidity, sunrise/sunset, or a weather dashboard for a city.
 ui_tab:
   tab_id: widget
@@ -92,16 +94,6 @@ A polished, wide **weather cockpit** widget for Ouroboros.
 - **No custom browser JavaScript**: the widget stays inside the reviewed declarative renderer.
 - **No broad filesystem permission**: cache files live only under `PluginAPI.get_state_dir()`.
 
-## What changed in 0.3.2
-
-The widget now uses the host's two-column card span and avoids oversized markdown typography:
-
-1. A single city field and short **Update** button reduce form height.
-2. The current weather appears as a compact cockpit table (`Now / Feels / Wind / Humidity`) instead of a giant hero paragraph.
-3. Secondary metrics are dense key-value rows.
-4. Forecast remains the primary tab with short `Day / Sky / Temp` columns.
-5. Hourly and astronomy details stay behind tabs.
-
 ## Tool use
 
 The agent-callable tool is exposed as `ext_9_r_weather_fetch` and returns the same rich JSON surface as the widget route:
@@ -113,8 +105,12 @@ The agent-callable tool is exposed as `ext_9_r_weather_fetch` and returns the sa
 }
 ```
 
-The response includes current conditions, comfort index, wind, pressure, visibility, UV, astronomy text, hourly chart data, compact forecast rows, advisory text, and cache status.
+The response includes current conditions, a comfort index, forecast rows, hourly chart data, astronomy, advisories and cache status.
+For a temperature Watch, compare `temp_c` (Celsius in both unit modes). Comparing the whole response also picks up changes to `cache_state` and `cached_at_epoch`.
 
 ## Network and cache policy
 
-The extension contacts only `https://wttr.in/<city>?format=j1` and refuses cross-host redirects. If the live refresh fails, it may show a recent cached response from its private skill state directory so the widget remains useful during short network outages. Cached data is a convenience fallback, not a replacement for live weather.
+The extension requests `https://wttr.in/<city>?format=j1` and refuses cross-host redirects. It caches each city and unit mode separately for 30 minutes.
+
+If a refresh fails or lacks a valid current temperature, the widget and tool can show cached data less than six hours old. Without that fallback they return `ok: false` and `error` (HTTP 502).
+Fallbacks and reports missing other numeric readings include `complete: false` and a warning. Watch skips failed and incomplete readings. Missing current metrics are `null`, and the chart omits incomplete points.

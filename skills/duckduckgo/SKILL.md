@@ -1,13 +1,15 @@
 ---
 name: duckduckgo
 description: Web search via DuckDuckGo — free, no API key required. Returns titles, URLs, and snippets.
-version: 0.1.5
+version: 0.1.6
 type: extension
 runtime: python3
 entry: plugin.py
 plugin_api: "2.0"
 permissions: [net, tool, route, widget]
 env_from_settings: []
+tools:
+  - {name: search, effect: read}
 dependencies:
   - ddgs
 when_to_use: User asks to search the web, find information, look up facts, or research a topic — and no OpenAI key is available for web_search.
@@ -53,9 +55,11 @@ No API keys required — works with any Ouroboros configuration.
 ## Results
 
 Each result includes a title, an absolute HTTP or HTTPS URL and a snippet.
-`count` is the number returned. A partial response includes `warning` and
-`omitted_count` for entries without a usable web address. If no usable
-results remain, the tool returns `error` and the route responds with HTTP 502.
+`count` is the number returned. If only some results have usable web addresses,
+the tool and route keep those links and include `complete: false`, `warning`
+and `omitted_count`. A failed search or a response with no usable links returns
+`ok: false` and `error` (HTTP 502). Invalid requests return HTTP 400.
+Watch skips failed and incomplete readings.
 
 ## Dependencies
 

@@ -1000,6 +1000,18 @@ print(json.dumps(report))
     assert report["skills"] == {name: {"provides": ["place"], "problems": []} for name in CONNECTORS}
 
 
+def test_only_search_and_weather_are_declared_reads_in_the_ten_audited_skills():
+    for skill, tool in (("duckduckgo", "search"), ("weather", "fetch")):
+        directory = ROOT / "skills" / skill
+        assert builder.read_manifest(directory)["tools"] == [{"name": tool, "effect": "read"}]
+        assert tool in exported_names(directory, None)
+
+    for skill in ("anime_studio", "backlog_manager", "check-in", "google-workspace",
+                  "music_gen", "nanobanana", "perplexity", "video_studio"):
+        manifest = builder.read_manifest(ROOT / "skills" / skill)
+        assert not any(row.get("effect") == "read" for row in manifest.get("tools", [])), skill
+
+
 def test_mixed_tools_remain_write_and_email_covers_all_recipients():
     manifests = {name: {row["name"]: row for row in builder.read_manifest(ROOT / "skills" / name)["tools"]} for name in CONNECTORS}
     for connector, name in [("slack-bridge", "slack_api"), ("email-presence", "email_mark_read"),

@@ -100,6 +100,7 @@ class SelectionTests(unittest.TestCase):
             'cache_efficiency_snapshot': {'cache-efficiency', 'widgets'}, 'calendar': {'calendar-skill', 'widgets'},
             'slack-bridge': {'slack-bridge'}, 'telegram-bot': {'telegram-bot', 'widgets'}, 'keenable': {'keenable'},
             'perplexity': {'perplexity'}, 'duckduckgo': {'duckduckgo'}, '2gis': {'2gis'}, 'whoop-health': {'whoop-health'}, 'claudexor_quotas': {'widgets', 'claudexor-quotas'},
+            'weather': {'weather'},
             'context-lens': {'widgets'}, 'memory-atlas': {'memory-atlas', 'widgets'}, 'token-usage': {'widgets'},
             'office_reader': {'office-reader'}, 'science_search': {'science-search'},
             'science_digest': {'science-digest'},
