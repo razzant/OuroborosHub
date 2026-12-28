@@ -812,7 +812,8 @@ var TransportKit = (function () {
     }
 
     function sendersFilteredRow(data) {
-        return row('Skipped by sender filter', K.known(data.senders_filtered)
+        // What waited from a person Ouroboros stopped hearing (the separate bot only) is closed in the same way.
+        return row('Skipped by sender filter' + (K.known(data.not_heard) ? ' or not heard' : ''), K.known(data.senders_filtered)
             ? num(count(data.senders_filtered)) + ' from the stored inbox' : null);
     }
 
@@ -1030,6 +1031,9 @@ var TransportKit = (function () {
         if (bot) facts.push(['Bot', bot + (previous ? ' (' + previous + ')' : '')]);
         if (data.last_event_at) facts.push(['Last update', K.clock(data.last_event_at, now), K.exact(data.last_event_at)]);
         if (data.last_delivery_at) facts.push(['Last delivery', K.clock(data.last_delivery_at, now), K.exact(data.last_delivery_at)]);
+        // Whom Ouroboros itself stopped hearing in a private chat: who, why and the way back are in Settings.
+        if (count(data.not_heard)) facts.push(['Not heard', num(count(data.not_heard))
+            + (count(data.not_heard) === 1 ? ' person' : ' people') + ' · see Settings']);
 
         // Unknown is not zero: without the custody counts the card says so instead of "nothing yet".
         var countsKnown = K.known(data.inbox_submitted) && K.known(data.outbox_delivered);

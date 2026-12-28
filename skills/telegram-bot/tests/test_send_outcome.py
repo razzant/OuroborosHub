@@ -287,11 +287,10 @@ def test_other_work_that_writes_to_a_chat_learns_what_is_not_settled_there(scene
                       "a turn may still answer them.")
     assert said(topic_id="7") == one(23)
     # The chat's own turn needs no telling: what comes later reaches it, but not the work that grew out of it.
-    begun = {"presence": {"event": {
+    begun = {"focus": {"conversation_key": first.conversation_key}, "presence": {"event": {
         "provider": "telegram", "account_id": BOT, "conversation_id": GROUP, "thread_id": "",
         "conversation_key": first.conversation_key, "source_event_id": first.source_event_id}}}
-    assert said(ctx=SimpleNamespace(task_id="turn-1", task_metadata={
-        **begun, "focus": {"conversation_key": first.conversation_key}})) is None
+    assert said(ctx=SimpleNamespace(task_id="turn-1", task_metadata={**begun, "wake_cause": "focus"})) is None
     assert said(ctx=SimpleNamespace(task_id="work-2", task_metadata=begun)).startswith("2 messages of this chat")
     lease = store.claim_inbox()
     while lease.event_id != first.source_event_id:

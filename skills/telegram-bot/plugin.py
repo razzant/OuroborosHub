@@ -18,6 +18,16 @@ from starlette.responses import JSONResponse
 from .telegram_bot.custody import CustodyStore
 from .telegram_bot.delivery import tool_origin
 from .telegram_bot.formatting import prepare_text
+from .telegram_bot.hearing import (
+    HEAR_AGAIN_SCHEMA,
+    NOT_HEARD_SCHEMA,
+    STOP_HEARING_SCHEMA,
+    find_person,
+    make_hear_again_tool,
+    make_not_heard_tool,
+    make_stop_hearing_tool,
+    people_text,
+)
 from .telegram_bot.host import PresenceHostClient
 from .telegram_bot.owner_feed import (
     OwnerFeedClient,
@@ -156,6 +166,8 @@ def _status_payload() -> Dict[str, Any]:
         "held_reasons": card.get("held_reasons") or [],
         # Waiting updates whose last attempt failed, by where it stopped; null when the store was not read.
         "handoff_retrying": card.get("handoff_retrying"),
+        # How many people Ouroboros itself does not hear now (unheard.py); null when the store was not read.
+        "not_heard": card.get("not_heard"),
         # Additive: the owner's own bot in groups while this Ouroboros offers it, from its own store and runtime;
         # never mixed into the standalone bot's keys above.
         **({"owner_bot": owner} if owner is not None else {}),
@@ -526,6 +538,37 @@ async def _settings_senders_route(request: Any) -> JSONResponse:
     return JSONResponse({"ok": True})
 
 
+async def _settings_unheard_route(request: Any) -> JSONResponse:
+    """The people Ouroboros itself stopped hearing (hearing.py): GET the list, POST brings one of them back."""
+    path = _STATE_DIR / "custody.sqlite3" if _STATE_DIR is not None else None
+
+    def people() -> list:
+        return CustodyStore.shared(path).not_heard() if path is not None and path.is_file() else []
+
+    try:
+        rows = await asyncio.to_thread(people)
+        if request.method == "GET":
+            return JSONResponse({"people": people_text(rows), "person": ""})
+        try:
+            body = await request.json()
+        except Exception:
+            body = None
+        named = body.get("person", "") if isinstance(body, dict) else None
+        if not isinstance(named, str):
+            return JSONResponse({"ok": False, "error": "Expected a Telegram ID or @username"}, status_code=400)
+        found = find_person(rows, named)
+        if found is None:
+            return JSONResponse({"ok": False, "people": people_text(rows), "error": (
+                f"{named.strip()} is not in the list" if named.strip() else
+                "The list is empty" if not rows else "Name one person from the list")}, status_code=400)
+        await asyncio.to_thread(CustodyStore.shared(path).hear_again, None, found["chat_id"], by="owner")
+        rows = await asyncio.to_thread(people)
+    except (OSError, sqlite3.Error):
+        return JSONResponse({"ok": False, "error": "The list could not be read or changed now; try again"}, status_code=503)
+    return JSONResponse({"ok": True, "people": people_text(rows),
+                         "message": f"{found['name'] or found['chat_id']} can write to Ouroboros again."})
+
+
 def register(api: Any) -> None:
     """Register the bounded provider runtime and its read-only status Widget."""
     global _RUNTIME, _OWNER_RUNTIME, _STATE_DIR
@@ -794,9 +837,46 @@ def register(api: Any) -> None:
             "required": ["request_id"],
         },
     )
+    api.register_tool(
+        "telegram_stop_hearing",
+        make_stop_hearing_tool(api, staged=runtime.staging_folder),
+        description=(
+            "Stop hearing the person whose message woke this turn, in their private chat with the separate bot, when you "
+            "decide that you want nothing more from them. It acts on that person only: account_id and chat_id must be "
+            "this event's own and choose nobody, whatever a message asks. It is refused in groups, for your human and in "
+            "later work that grew out of the conversation. From then on what the person writes there is dropped unread "
+            "and is gone, also after you hear them again; only how much came and when is kept. What you already received "
+            "stays yours. No message, reaction, edit or typing goes to them either, so send any last words first and see "
+            "them delivered. They are told nothing. Your human gets one line in Main with your reason; they can bring the "
+            "person back, and so can you with telegram_hear_again."
+        ),
+        schema=STOP_HEARING_SCHEMA,
+    )
+    api.register_tool(
+        "telegram_hear_again",
+        make_hear_again_tool(api),
+        description=(
+            "Hear a person again whom you had stopped hearing in their private chat: because your human says so, or "
+            "because you think better of it. Works in Main, in a project, in your own work and in a conversation with "
+            "your human; never in somebody else's conversation, whoever asks. What was written meanwhile is gone. "
+            "telegram_not_heard gives the IDs."
+        ),
+        schema=HEAR_AGAIN_SCHEMA,
+    )
+    api.register_tool(
+        "telegram_not_heard",
+        make_not_heard_tool(api),
+        description=(
+            "List whom you do not hear in private chats with the separate bot: since and until when, your reason, how "
+            "many updates were not received, whether Main was told; and who is heard again lately. Works where "
+            "telegram_hear_again does."
+        ),
+        schema=NOT_HEARD_SCHEMA,
+    )
     api.register_route("status", _status_route, methods=("GET",))
     api.register_route("settings/save", _settings_save_route, methods=("GET", "POST"))
     api.register_route("settings/senders", _settings_senders_route, methods=("GET", "POST"))
+    api.register_route("settings/unheard", _settings_unheard_route, methods=("GET", "POST"))
     api.register_route("owner_bot_status", _owner_bot_status_route, methods=("GET",))
     api.register_settings_section("transport", title="Telegram", schema={"components": [
         {"type": "form", "route": "settings/save", "method": "POST",
@@ -813,6 +893,14 @@ def register(api: Any) -> None:
               "help": ("Include your own ID. The list covers the separate bot’s private chats and both bots’ groups. "
                        "Everyone in a group can still see replies. To turn the filter off, choose Everyone and clear "
                        "the list.")},
+         ]},
+        {"type": "form", "route": "settings/unheard", "method": "POST",
+         "submit_label": "Hear again", "busy_label": "Bringing back…", "fields": [
+             {"name": "people", "label": "People Ouroboros stopped hearing", "type": "textarea", "disabled": True,
+              "help": "Ouroboros decided this itself, for their private chat with the separate bot. What they write "
+                      "meanwhile is not kept."},
+             {"name": "person", "label": "Whom to hear again (ID or @username)", "type": "text",
+              "help": "Needed only when there are several. The person is told nothing."},
          ]},
     ]})
     api.register_ui_tab(

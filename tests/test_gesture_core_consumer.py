@@ -132,7 +132,8 @@ def _install(root):
 
     from ouroboros import extension_loader
     from ouroboros.config import load_settings
-    from ouroboros.skill_loader import SkillReviewState, find_skill, save_enabled, save_review_state, save_skill_grants
+    from ouroboros.skill_loader import (SkillReviewState, find_skill, requested_skill_permissions, save_enabled,
+                                        save_review_state, save_skill_grants)
 
     os.environ["OUROBOROS_RUNTIME_MODE"] = "advanced"
     os.environ["OUROBOROS_HOST_SERVICE_PORT"] = "1"  # never a live Host's port
@@ -147,8 +148,9 @@ def _install(root):
         loaded = find_skill(data, skill, repo_path=str(skills))
         save_enabled(data, skill, True)
         save_review_state(data, skill, SkillReviewState(status="pass", content_hash=loaded.content_hash))
+        permissions = requested_skill_permissions(list(loaded.manifest.permissions or []), [])
         save_skill_grants(data, skill, keys[skill], content_hash=loaded.content_hash, requested_keys=keys[skill],
-                          granted_permissions=["presence"], requested_permissions=["presence"])
+                          granted_permissions=permissions, requested_permissions=permissions)
         _deps_from_this_interpreter(data, find_skill(data, skill, repo_path=str(skills)))
     errors = extension_loader.reload_all(data, load_settings, repo_path=str(skills))
     return data, {skill: str(error) for skill, error in errors.items() if error}

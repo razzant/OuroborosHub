@@ -2,7 +2,7 @@
 name: telegram-bot
 description: Durable Telegram transport for generic Ouroboros presences, with exact actor and conversation
   provenance, media staging, and provider receipts.
-version: 0.20.0
+version: 0.21.0
 type: extension
 plugin_api: '2.5'
 runtime: python3
@@ -16,6 +16,7 @@ permissions:
 - widget
 - tool
 - presence
+- notify_owner
 env_from_settings:
 - TELEGRAM_PUBLIC_BOT_TOKEN
 timeout_sec: 60
@@ -81,6 +82,20 @@ tools:
   conversation: chat_id
   thread: topic_id
   description: Ask for "typing…" in this turn's own chat while actually preparing a reply; a request, not speech, no receipt.
+- name: telegram_stop_hearing
+  effect: write
+  target: [account_id, chat_id]
+  conversation: chat_id
+  description: Stop receiving the private messages of the one person whose message woke this turn. It can name nobody else, sends nothing to anyone, and leaves one line for the owner in Main, who can undo it.
+- name: telegram_hear_again
+  effect: write
+  target: [account_id, chat_id]
+  conversation: chat_id
+  description: Receive a person's private messages again after telegram_stop_hearing. It sends nothing to anyone.
+- name: telegram_not_heard
+  effect: read
+  target: []
+  description: List the people whose private messages are not received after telegram_stop_hearing, with the reason and the term.
 - name: telegram_receipt
   effect: read
   target: []
@@ -133,6 +148,8 @@ It provides:
   ([File sends and transfer observations](#file-sends-and-transfer-observations-0130));
 - a namespaced `telegram_send` tool for proactive delivery to exact numeric chat,
   topic, and message ids, and `telegram_typing` for a turn's "typing…";
+- `telegram_stop_hearing`, with which Ouroboros itself stops hearing one person in their private chat, and the way
+  back ([Not hearing a person](#not-hearing-a-person-0210));
 - `telegram_forward`, which reposts exact messages the separate bot knows through Telegram itself, including
   allowed media above its download limit ([Reposting](#reposting-0150)); `telegram_operation` with `editMessageCaption`
   changes or removes the caption of the bot's own media post in place ([Caption edits](#caption-edits-0151));
@@ -141,7 +158,8 @@ It provides:
 
 The payload does not call the owner `/chat/inject` path, allocate synthetic
 internal chats, interpret owner commands, or create prompt envelopes. It uses
-only the reviewed `presence` Host permission. Connect a Telegram place with the
+the reviewed `presence` Host permission, and `notify_owner` for one line in Main
+([Not hearing a person](#not-hearing-a-person-0210)). Connect a Telegram place with the
 bot account ID, or one chat at a time (see
 [Connecting groups](#connecting-groups-090)). On hosts advertising `places_version >= 1`, private chats,
 groups and channels are captured without a binding ID. A private chat carries
@@ -959,6 +977,65 @@ Both settings routes return HTTP 409 for an unreadable file. The status
 route reports `sender_filter` as `all`, `allowlist`, `invalid_list` or
 `unreadable_file`. For an invalid list, replace the warning on the first
 line of the form and check the entire list before saving.
+
+## Not hearing a person (0.21.0)
+
+In a group Ouroboros can ban somebody. In a private chat with the separate bot
+it can stop hearing them: with `telegram_stop_hearing`, in the turn that this
+person's message woke. Only Ouroboros decides it. No word list, count or limit
+does, and nothing here suggests it.
+
+**Whom.** Always the person whose message woke the turn, as Telegram named them
+and this connector stored it. No name, number, forward or request in a message
+can point it at somebody else. The call carries the turn's own `account_id` and
+`chat_id`, because Ouroboros places a call by its arguments; other values are
+refused. It is also refused in groups and channels, for messages without a
+person as their author, in turns of your own bot, in work that grew out of a
+conversation, and whenever a fact is missing. Your own accounts can't be cut
+off: an account you confirmed for this bot, and, on an Ouroboros that tells the
+connector (`speaker_owner_account` in the turn's facts), one you confirmed
+anywhere else on Telegram or paired with your own bot. An account you confirm
+only after that stays unheard until you bring it back.
+
+**What happens.** From then on, what this person writes, edits, sends or reacts
+with in that chat is dropped before it is stored: no file is fetched, no turn
+wakes, nothing shows anywhere. **It is gone, also after a return.** Only the
+number of updates and the time of the last one are kept. Messages that waited in
+the queue are closed unread, with the files already fetched for them. What
+Ouroboros had received before stays in its memory, and a message that was
+already on its way to the running turn can still appear in it. In groups the
+same person is heard as before, and so is everybody else.
+
+No answer, message of other work, repost, reaction, edit or "typing…" goes to
+that chat either. What is queued before the return ends `failed` with the
+reason and isn't sent later. Last words have to be sent, and seen delivered,
+first. Deleting the bot's own message there still works. The person is told
+nothing.
+
+**How long.** Until somebody ends it, or for the `hours` given; the term ends by
+itself. The decision is kept in this connector's store, so a restart or an
+update changes nothing. Version 0.20.0 and earlier don't know it: after a
+rollback everyone is heard, and after the next update the decision holds again.
+
+**What you see.** One line in Main names the person and the reason. It needs the
+`notify_owner` permission. Without it, or while Main can't take the line, the
+decision holds all the same. The line is tried again with growing pauses, up to
+six hours, until it is written or you bring the person back yourself; the
+connector's settings say why Main wasn't told yet. There, under **People
+Ouroboros stopped hearing**, is everyone with reason, term and count.
+**Hear again** brings one back; with several people, name one by ID or
+@username. The Widgets card shows how many there are.
+
+**The way back.** Besides you, Ouroboros can bring a person back with
+`telegram_hear_again`: in Main, for example at your word, in a project, in its
+own work, or in a conversation with you. In somebody else's conversation, and in
+work that grew out of one, both this and the list (`telegram_not_heard`) are
+refused, whoever asks. In a Silent or Paused place Ouroboros refuses both tools
+that change something, like every other write there; the settings always work.
+
+`telegram_stop_hearing` answers `applied`, `already` (nothing changed),
+`not_applied` (it couldn't be saved) or `unconfirmed` (nobody can tell now), and
+whether Main has the line.
 
 ## Configured room and selected actions
 
