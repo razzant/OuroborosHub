@@ -139,9 +139,10 @@ _INBOX_RENEW_MARGIN = 180.0
 _OLD_HOST_WORKERS = 2
 # The line for new turns. The Host runs a limited number of turns at once; when it has no room for another, the events
 # that need one go in order of arrival: none until the Host's hint has passed, then the oldest, and one more this much
-# later unless the Host refused again. So a wave asks the Host a few times a minute, however many people wait, and
-# never spends its limit of turn requests on refusals. A turn takes its slot only once its own process has started,
-# some seconds after the request: a shorter step would start processes for a slot that is already promised.
+# later unless the Host refused again. So the line asks the Host some ten times a minute, however many people wait; a
+# wave would otherwise spend the Host's limit of 60 turn requests a minute on refusals. A turn takes its slot only once
+# its own process has started, some seconds after the request: a shorter step would start processes for a slot that is
+# already promised.
 _LINE_STEP_SEC = 3.0
 # A conversation whose own author is just ending is asked again after 1, 2, 3, 4 and then every 5 seconds: each of
 # these requests counts in the same limit.
@@ -498,6 +499,8 @@ class TelegramTransportRuntime:
             self._log("info", f"telegram-bot: released stale leases {released}")
         self.store.clear_typing()  # a "typing…" request never outlives the runtime that would show it
         self._inbox_claim = asyncio.Lock()
+        if self._line_opens_at is None:  # what waited through a stop goes in order too, not all of it side by side
+            self._line_opens_at = monotonic()
         for index in range(self.inbox_workers):
             workers.append(asyncio.create_task(
                 self._inbox_worker(index), name=f"telegram-presence-inbox-{index}"
@@ -1568,6 +1571,8 @@ class TelegramTransportRuntime:
     async def _hand_over(self, lease: InboxLease) -> bool:
         lease_until = lease.lease_until
         held = self._held.pop(lease.event_id, 0)
+        # The line's step this claim took (_claim_inbox). An event that asks the Host for no room after all gives it back.
+        step, asks_for_room = self._line_opens_at if lease.needs_turn else None, False
 
         def keep_lease(seconds: float) -> None:
             nonlocal lease_until
@@ -1651,8 +1656,10 @@ class TelegramTransportRuntime:
                 return await self.submitter.submit(event, staged, **submit_kwargs)
 
             try:
+                asks_for_room = True
                 result = await while_claimed(submit_current())
                 if result is None:  # the owner feed was held or retired before submission
+                    asks_for_room = False
                     return True
             except PresenceHostHTTPError as refusal:
                 keep_lease(10.0)
@@ -1660,11 +1667,12 @@ class TelegramTransportRuntime:
                 if delay is not None:
                     # Nothing was admitted: the same event stays first in its conversation, with its staged files, and
                     # this worker moves on. A held conversation waits by itself; no room for a turn is everybody's wait.
-                    room = refusal.busy_with == "capacity"
+                    asks_for_room = room = refusal.busy_with == "capacity"
                     if not room:
                         delay = max(delay, min(held + 1.0, _HELD_CONVERSATION_MAX_SEC))
-                    self.store.defer_inbox(lease.event_id, reason=_error(refusal), retry_after_sec=0.0 if room else delay,
-                                           attempts=lease.attempts)
+                    # The line keeps the hint for its own events; one that tried beside it keeps the hint itself.
+                    self.store.defer_inbox(lease.event_id, reason=_error(refusal), attempts=lease.attempts,
+                                           retry_after_sec=0.0 if room and lease.needs_turn else delay)
                     if room:
                         self._wait_for_room(lease, delay)
                     else:
@@ -1673,6 +1681,7 @@ class TelegramTransportRuntime:
                 if not self._settle_refusal(lease, refusal):
                     raise
             else:
+                asks_for_room = bool(result.continuation_ref)
                 stage = ""  # Ouroboros answered; a failure from here on is this computer's
                 keep_lease(10.0)
                 self.store.record_submission(
@@ -1719,6 +1728,9 @@ class TelegramTransportRuntime:
             if released:
                 self._last_error = _error(exc)
             return True
+        finally:
+            if step is not None and not asks_for_room and self._line_opens_at == step:
+                self._line_opens_at = monotonic()
 
     def _check_inbox_sender(self, lease: InboxLease) -> Optional[FrozenSet[str]]:
         """The current sender policy, or a typed refusal for this event."""

@@ -571,11 +571,12 @@ their own wait in one line, by the time they came:
 
 - None is handed over before the Host's `retry_after` has passed (5 seconds when it
   names none). Then the oldest goes, and the next one three seconds later unless the
-  Host refused again. However many people wait, Ouroboros is asked for a turn some ten
-  to twenty times a minute, so refusals do not use up its own limit of 60 requests.
+  Host refused again. However many people wait, the line asks some ten times a minute
+  while there is no room, so its refusals do not use up Ouroboros's limit of 60 turn
+  requests a minute.
 - Nobody's pause grows and no attempt is used. Whoever came earlier is asked for first.
-  Strictly this is the order of asking: a person whose file is still being downloaded,
-  or whose request failed, does not hold up the next.
+  This is the order of asking, not of answers: a person whose file is still being
+  downloaded, or whose request failed, does not hold up the next.
 - What needs no new turn goes beside the line: a message for a turn still running in
   its conversation, before everything else, and a group's message at its first try,
   because most are only recorded. If Ouroboros has no room for the turn a group's
@@ -585,12 +586,14 @@ their own wait in one line, by the time they came:
 
 Up to eight events are handed over at once. Each holds a worker until Ouroboros's first
 answer about its turn, which can take many seconds; on a Host without continuation
-version 2 that is the whole turn, so two at a time, as before. These requests wait on
-threads of their own: they never hold up polling, sending or Ouroboros itself.
+version 2 that is the whole turn, so two at a time, as before. A request that waits for
+its turn takes a thread of its own, not one of those that polling, sending and
+Ouroboros itself share.
 
-The line lives in the running connector. After a restart the oldest event asks first
-again; nothing is lost or handed over twice. The stored data gains one index, which
-0.18.0 ignores after a rollback.
+The line lives in the running connector. After a restart what still waits goes in the
+same order, one after the other. A request cut by the restart is repeated under the same
+event, and the Host joins it to its turn instead of starting a second one. The stored
+data gains one index, which 0.18.0 ignores after a rollback.
 
 ## Delivery history
 
