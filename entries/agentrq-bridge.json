@@ -6,7 +6,7 @@
     "AgentRQ"
   ],
   "description": "AgentRQ workspace connector for task places, human replies and agent requests, with durable Presence receipts and task delivery.",
-  "digest": "a4d2ea59a3a05ef3097faee1f35446598e23693df3801ecc5124c3f5380be3a0",
+  "digest": "6426f39a056d88609a7d75988eed81bdf3f2abb3558995e15a989564874f5c6f",
   "icon": "ui/icon.svg",
   "name": "agentrq-bridge",
   "owner": "kuznetsoffandrey",
@@ -16,7 +16,7 @@
     "path": "skills/agentrq-bridge"
   },
   "type": "extension",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "when_to_use": "User wants to interact with an AgentRQ workspace: pull tasks, create tasks for human review, reply to task threads, update task status, or request human permission for sensitive actions.",
   "withdrawn": null
 }

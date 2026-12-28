@@ -9,6 +9,7 @@ import socket
 import urllib.error
 import urllib.parse
 import urllib.request
+import urllib.response
 from types import SimpleNamespace
 
 import pytest
@@ -160,6 +161,28 @@ def test_the_host_transport_follows_no_redirect_and_reads_a_cut_answer_as_unknow
     # A cut answer says nothing about what Telegram did: unknown, never "not sent" and never a success.
     assert not isinstance(raised.value, TelegramRequestNotSent) and raised.value.error_code == 0
     assert any(isinstance(handler, _NoUploadRedirect) for handler in handlers)
+
+
+def test_host_json_and_relay_files_skip_proxy_discovery_and_redirects(tmp_path, monkeypatch):
+    calls = []
+
+    def redirect(_handler, request):
+        assert request.get_header("X-skill-token") == "tok"
+        calls.append((request.get_method(), urllib.parse.urlsplit(request.full_url).path, request.timeout))
+        response = urllib.response.addinfourl(io.BytesIO(b""), {"location": "/elsewhere"}, request.full_url, 302)
+        response.msg = "Found"
+        return response
+
+    monkeypatch.setattr(urllib.request, "getproxies", lambda: pytest.fail("unexpected proxy discovery"))
+    monkeypatch.setattr(urllib.request.HTTPHandler, "http_open", redirect)
+    relay = _bound_relay(tmp_path)
+    with pytest.raises(TelegramApiError) as sent:
+        _send(relay)
+    assert not isinstance(sent.value, TelegramRequestNotSent) and sent.value.error_code == 0
+    with pytest.raises(TelegramApiError) as read:
+        asyncio.run(relay.get_bytes(f"{RELAY_API_SERVER}/file/botrelay/sample.txt", 5, 100))
+    assert read.value.error_code == 0
+    assert calls == [("POST", "/telegram/feed/call", 5.0), ("GET", "/telegram/feed/file", 90.0)]
 
 
 class _Telegram:

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.20.1
+
+- The connector now uses a dedicated client for local Host Service requests.
+  Connections to the Telegram Bot API keep their usual network settings.
+
 ## 0.20.0
 
 - What people write while they wait for a turn is

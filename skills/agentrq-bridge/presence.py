@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import pathlib
+import re
 import threading
 import time
 import urllib.error
@@ -25,6 +26,49 @@ PLACE_POLICY_UNREAD = ("Held: Ouroboros did not answer whether this place allows
 # The Host refused this skill itself (no grant, turned off, unreviewed or a stale token): only its owner can change that.
 SKILL_ACCESS_REFUSED = ("Held: Ouroboros refused this skill's request, so nothing was sent; "
                         "check the skill's access in Skills.")
+
+
+class HostToken:
+    """Standalone companion equivalent of SkillToken. Reveal only in the Host request header."""
+
+    __slots__ = ("_value",)
+
+    def __init__(self, value):
+        if not isinstance(value, str) or not value.strip() or not value.isascii() or not value.isprintable():
+            raise ValueError("Invalid Host Service token")
+        self._value = value
+
+    def use_in_request(self):
+        return self._value
+
+    def __repr__(self):
+        return "<HostToken redacted>"
+
+    __str__ = __repr__
+
+    def __format__(self, spec):
+        return str(self)
+
+    def __getstate__(self):
+        raise TypeError("HostToken cannot be serialized")
+
+    __reduce__ = __getstate__
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def _host_url(base, route):
+    """Rebuild the supervisor's HTTP origin with a literal address, even for localhost."""
+    match = re.fullmatch(r"http://(127\.0\.0\.1|localhost|\[::1\]):([0-9]{1,5})/?", base, re.ASCII | re.I)
+    if not match or not 1 <= int(match[2]) <= 65535:
+        raise ValueError("Host Service requires an HTTP loopback origin with a port")
+    if not route.startswith("/") or route.startswith("//"):
+        raise ValueError("Expected a Host Service path")
+    host = "[::1]" if match[1] == "[::1]" else "127.0.0.1"
+    return f"http://{host}:{int(match[2])}{route}"
 
 
 def provider_event(params, mcp_url):
@@ -110,7 +154,9 @@ class PresenceInbox:
 
     def __init__(self, state_dir, host_base, token, reply, *, intake_limit=3):
         self.root = pathlib.Path(state_dir) / "presence"
-        self.base, self.token, self.reply = host_base.rstrip("/"), token, reply
+        self.base, self.reply = host_base, reply
+        self.token = token if isinstance(token, HostToken) else HostToken(token)
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
         self.lock = threading.RLock()
         # Set by a capture and by a finished submission; the intake loop waits on it.
         self.wake = threading.Event()
@@ -165,14 +211,18 @@ class PresenceInbox:
         return path
 
     def _request(self, method, route, payload=None):
-        request = urllib.request.Request(self.base + route, method=method,
+        request = urllib.request.Request(_host_url(self.base, route), method=method,
             data=json.dumps(payload).encode() if payload is not None else None,
-            headers={"X-Skill-Token": self.token, "Content-Type": "application/json"})
+            headers={"Content-Type": "application/json"})
+        request.add_unredirected_header("X-Skill-Token", self.token.use_in_request())
         try:
-            with urllib.request.urlopen(request, timeout=30) as response:
+            with self._opener.open(request, timeout=30) as response:
                 return json.load(response)
         except urllib.error.HTTPError as exc:
-            payload = json.load(exc)
+            with exc:
+                if 300 <= exc.code < 400:
+                    raise
+                payload = json.load(exc)
             if isinstance(payload, dict) and payload.get("disposition"):
                 return payload
             raise

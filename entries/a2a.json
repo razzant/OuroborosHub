@@ -6,7 +6,7 @@
     "A2A"
   ],
   "description": "Agent-to-Agent connector: durable letters to other agents over owner-managed links, a peer place where each link writes as itself, and delivery statuses that say whether a message was taken up.",
-  "digest": "ed621659fb3a67412046e9286aedd6505d7e7b391556fe877785328cb4162a67",
+  "digest": "3f7af7f26f7e4828d2e992e3999aa14e605755001592bceb44be0372549dc903",
   "icon": "ui/icon.svg",
   "install_specs": [
     {
@@ -30,7 +30,7 @@
   },
   "title": "Agent to agent",
   "type": "extension",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "when_to_use": "User asks to communicate with another A2A-compatible agent, discover an agent card, send an A2A message, check A2A task status, or expose this Ouroboros instance as an A2A peer.",
   "withdrawn": null
 }

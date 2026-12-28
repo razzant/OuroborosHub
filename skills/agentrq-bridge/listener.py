@@ -9,8 +9,8 @@ replies, permission verdicts) into Ouroboros via the Host Service
 Environment variables (injected by the host companion supervisor):
     AGENTRQ_MCP_URL   — MCP Streamable HTTP base URL (with ?token=... or separate)
     AGENTRQ_TOKEN      — Bearer token for the MCP endpoint
-    OUROBOROS_HOST_SERVICE_PORT — loopback Host Service port (default 8767)
-    SKILL_TOKEN        — opaque token for Host Service auth
+    HOST_SERVICE_URL   — loopback origin (legacy OUROBOROS_HOST_SERVICE_PORT, default 8767)
+    HOST_SERVICE_TOKEN — opaque Host Service token (legacy SKILL_TOKEN)
 
 Lifecycle: started by ``PluginAPI.register_companion_process`` in
 plugin.py; killed on skill unload/disable/panic via process-group
@@ -27,15 +27,20 @@ import time
 import urllib.error
 import urllib.request
 
+from presence import HostToken, PresenceInbox, provider_event
+
 # ── Config ──────────────────────────────────────────────────────────
 
-# Host companion supervisor injects HOST_SERVICE_URL and HOST_SERVICE_TOKEN
-# (not SKILL_TOKEN / OUROBOROS_HOST_SERVICE_PORT which are legacy names)
+def _host_token():
+    value = os.environ.get("HOST_SERVICE_TOKEN") or os.environ.get("SKILL_TOKEN")
+    return HostToken(value) if value else None
+
+
 HOST_BASE = os.environ.get(
     "HOST_SERVICE_URL",
     f"http://127.0.0.1:{os.environ.get('OUROBOROS_HOST_SERVICE_PORT', '8767')}",
 )
-SKILL_TOKEN = os.environ.get("HOST_SERVICE_TOKEN", "") or os.environ.get("SKILL_TOKEN", "")
+SKILL_TOKEN = _host_token()
 
 MCP_URL = os.environ.get("AGENTRQ_MCP_URL", "").strip().rstrip("/")
 AUTH_TOKEN = os.environ.get("AGENTRQ_TOKEN", "").strip()
@@ -62,7 +67,6 @@ signal.signal(signal.SIGTERM, _sigterm_handler)
 def _presence_inbox():
     global _inbox
     if _inbox is None:
-        from presence import PresenceInbox
         from plugin import AgentRQClient
         client = AgentRQClient(MCP_URL, AUTH_TOKEN)
         _inbox = PresenceInbox(os.environ.get("OUROBOROS_SKILL_STATE_DIR") or ".", HOST_BASE, SKILL_TOKEN,
@@ -141,7 +145,6 @@ def _handle_event(event: dict) -> None:
 
 def _handle_notification_message(params: dict) -> None:
     """Capture full neutral provider facts before any Host submission."""
-    from presence import provider_event
     _presence_inbox().enqueue(provider_event(params, MCP_URL))
 
 

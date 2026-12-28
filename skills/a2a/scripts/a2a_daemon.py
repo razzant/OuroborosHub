@@ -67,7 +67,7 @@ STATE_DIR = pathlib.Path(os.environ.get("OUROBOROS_SKILL_STATE_DIR") or ".")
 _SKILL_ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 # Card version — kept in step with the skill version (SKILL.md / catalog entry).
-A2A_CARD_VERSION = "2.0.0"
+A2A_CARD_VERSION = "2.0.1"
 
 _SUPERSEDED_CANCEL_MESSAGE = (
     "The previous host operation was cancelled, but the task now belongs to another message; "
@@ -102,7 +102,7 @@ def _host_service_hostname(url: str) -> str:
 
 HOST_SERVICE_URL = os.environ.get("HOST_SERVICE_URL", "http://127.0.0.1:8767").rstrip("/")
 # The client of every Host Service call (identity, tool schemas, Presence); tests give each install its own.
-_HOST_HTTP: Any = httpx
+_HOST_HTTP: Any = _skill_lib("host")
 _HOST_FACTS: Dict[str, Any] = {}  # the host's /identity document (feature facts)
 
 

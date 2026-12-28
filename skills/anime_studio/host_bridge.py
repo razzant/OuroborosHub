@@ -22,21 +22,17 @@ logs and continues past.
 """
 from __future__ import annotations
 
-import ipaddress
-import json
 import logging
-import os
 import re
 import threading
 import urllib.error
-import urllib.parse
-import urllib.request
+
+try:
+    from .host_service import HostService
+except ImportError:  # imported directly from the skill directory
+    from host_service import HostService  # type: ignore[no-redef]
 
 log = logging.getLogger("anime_studio.host_bridge")
-
-# Read the same way anime_worker.py does.
-HOST_SERVICE_URL = (os.environ.get("HOST_SERVICE_URL") or "http://127.0.0.1:8767").rstrip("/")
-HOST_SERVICE_TOKEN = os.environ.get("HOST_SERVICE_TOKEN", "")
 
 _TIMEOUT_SEC = 10
 _TEXT_CAP = 800
@@ -55,20 +51,6 @@ _TEMPLATE = (
     "Unverified scenes: {unverified}. Partial reasons: {reasons}. "
     "Please review the job in the Anime Studio tab."
 )
-
-
-def _is_loopback(url: str) -> bool:
-    """Same guard as anime_worker.py: loopback only, no embedded credentials."""
-    parsed = urllib.parse.urlsplit(url)
-    if parsed.username or parsed.password:
-        return False
-    host = (parsed.hostname or "").strip()
-    if host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
 
 
 def _build_text(job_id: str, summary: dict) -> str:
@@ -112,17 +94,10 @@ def request_agent_attention(job_id: str, summary: dict) -> dict:
     and the caller simply logs it — generation never depends on this call.
     """
     try:
-        if not _is_loopback(HOST_SERVICE_URL):
-            return {
-                "ok": False,
-                "status": None,
-                "error": (
-                    "refused: HOST_SERVICE_URL is not loopback or carries "
-                    "embedded credentials"
-                ),
-            }
-        if not HOST_SERVICE_TOKEN:
-            return {"ok": False, "status": None, "error": "refused: empty HOST_SERVICE_TOKEN"}
+        try:
+            host = HostService()
+        except ValueError as exc:
+            return {"ok": False, "status": None, "error": f"refused: {exc}"}
 
         key = str(job_id)
         with _attempted_lock:
@@ -134,23 +109,13 @@ def request_agent_attention(job_id: str, summary: dict) -> dict:
                 }
             _attempted_job_ids.add(key)
 
-        body = json.dumps({
+        body = {
             "text": _build_text(job_id, summary if isinstance(summary, dict) else {}),
             "chat_id": 0,
             "sender_label": "anime_studio",
-        }).encode("utf-8")
-        request = urllib.request.Request(
-            f"{HOST_SERVICE_URL}/chat/inject",
-            data=body,
-            method="POST",
-            headers={
-                "Content-Type": "application/json",
-                "X-Skill-Token": HOST_SERVICE_TOKEN,
-            },
-        )
+        }
         try:
-            with urllib.request.urlopen(request, timeout=_TIMEOUT_SEC) as response:  # noqa: S310 - loopback Host Service
-                return {"ok": True, "status": int(response.status), "error": ""}
+            return {"ok": True, "status": host.post("/chat/inject", body, timeout=_TIMEOUT_SEC), "error": ""}
         except urllib.error.HTTPError as exc:
             if exc.code == 403:
                 return {
