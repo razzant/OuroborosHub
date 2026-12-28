@@ -91,6 +91,7 @@ SUITES = {
                                       'ouroboros.contracts.skill_manifest:parse_skill_manifest_text',
                                       'ouroboros.extension_ui_validation:validate_contributions',
                                       'ouroboros.extension_ui_validation:validate_settings_schema']},
+    'email': {'skills': ['email'], 'tests': ['skills/email']},
     'email-presence': {'skills': ['email-presence'], 'tests': ['skills/email-presence/tests'],
                        'dependencies': ['httpx', 'starlette', 'requests', 'requests-ntlm', 'defusedxml'], 'cwd': 'skills/email-presence',
                        'core_env': 'OUROBOROS_SOURCE_DIR', 'env': {'OUROBOROS_RUN_MAIL_BROWSER': '1'}},
@@ -179,6 +180,8 @@ SUITES = {
                             'tests/test_amberkeep_readers.py', 'tests/test_amberkeep_output.py']},
     # Wiki client regressions and the offline Jira web-link flow against a stateful fake TWG CLI.
     'confluence': {'skills': ['confluence'], 'tests': ['skills/confluence/tests'], 'dependencies': ['httpx']},
+    'happy-farm': {'skills': ['happy_farm'], 'tests': ['skills/happy_farm'], 'cwd': 'skills/happy_farm'},
+    'word-tools': {'skills': ['word_tools'], 'tests': ['skills/word_tools/tests']},
     'table-tools': {'skills': ['table_tools'], 'tests': ['skills/table_tools/tests'],
                     'dependencies': ['openpyxl']},
     # The tests take every system font away, so each page they build is drawn with the bundled one.
