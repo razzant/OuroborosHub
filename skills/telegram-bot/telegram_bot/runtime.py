@@ -1644,7 +1644,12 @@ class TelegramTransportRuntime:
                 await asyncio.gather(request, return_exceptions=True)
                 raise
 
+        run = self._run_task
+
         def admit_at_host() -> Dict[str, Any]:
+            # It runs in a thread that outlives its worker. Once this run stops, the store is closed, or about to be.
+            if run is not None and (self._stopping or self._run_task is not run):
+                raise InboxLeaseLost("the connector has stopped")
             self.store.check_inbox_claim(lease)
             return self._admission(lease)  # after any wait for the database
 

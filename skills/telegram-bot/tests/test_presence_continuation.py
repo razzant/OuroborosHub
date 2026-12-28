@@ -23,6 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from telegram_bot.api import TelegramClient, TelegramRequestNotSent
+from telegram_bot.custody import InboxLeaseLost
 from telegram_bot.events import parse_telegram_update
 from telegram_bot.host import PresenceHostClient, PresenceHostError, PresenceHostHTTPError
 from telegram_bot import runtime as runtime_module
@@ -1031,6 +1032,31 @@ def test_a_worker_whose_database_is_held_too_long_goes_on_and_everybody_is_answe
         await asyncio.gather(task, return_exceptions=True)
         assert sorted(text for _chat, text, _answered in telegram.replies()) == ["Answer 1.", "Answer 2."]
         assert min(failed.values()) > 3
+
+    asyncio.run(run())
+
+
+def test_a_request_whose_thread_starts_after_the_stop_sends_nothing_and_leaves_the_store_closed(
+        tmp_path, host, telegram, monkeypatch):
+    async def run():
+        bridge = Bridge(tmp_path, host, telegram)
+        bridge.receive(private(1, 501))
+        late = []
+
+        async def never_answered(event, staged=(), *, admit, **_kwargs):
+            late.append(admit)
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(bridge.client, "submit", never_answered)
+        task = asyncio.create_task(bridge.runtime.run())
+        while not late:
+            await asyncio.sleep(0.01)
+        bridge.runtime.stop()
+        await asyncio.gather(task, return_exceptions=True)
+        assert bridge.store._conn is None
+        with pytest.raises(InboxLeaseLost):
+            late[0]()
+        assert bridge.store._conn is None and host.posts == []
 
     asyncio.run(run())
 
