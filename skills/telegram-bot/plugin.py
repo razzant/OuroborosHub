@@ -549,7 +549,8 @@ async def _settings_unheard_route(request: Any) -> JSONResponse:
         rows = await asyncio.to_thread(people)
         if request.method == "GET":
             # The only one is named at once, so the button always acts on the person the form shows.
-            return JSONResponse({"people": people_text(rows), "person": rows[0]["chat_id"] if len(rows) == 1 else ""})
+            only = {row["chat_id"] for row in rows}
+            return JSONResponse({"people": people_text(rows), "person": only.pop() if len(only) == 1 else ""})
         try:
             body = await request.json()
         except Exception:
@@ -566,7 +567,7 @@ async def _settings_unheard_route(request: Any) -> JSONResponse:
     except (OSError, sqlite3.Error):
         return JSONResponse({"ok": False, "error": "The list could not be read or changed now; try again"}, status_code=503)
     return JSONResponse({"ok": True, "people": people_text(rows),
-                         "message": f"Ouroboros hears {found['name'] or found['chat_id']} again."})
+                         "message": f"{found['name'] or found['chat_id']} is no longer on the list."})
 
 
 def register(api: Any) -> None:
@@ -847,8 +848,8 @@ def register(api: Any) -> None:
             "later work that grew out of the conversation. From then on what the person writes there is dropped unread "
             "and is gone, also after you hear them again; only how much came and when is kept. What you already received "
             "stays yours. No message, reaction, edit or typing goes to them either, so send any last words first and see "
-            "them delivered. They are told nothing. Your human gets one line in Main with your reason; they can bring the "
-            "person back, and so can you with telegram_hear_again."
+            "them delivered. They are told nothing. Your human gets one line in Main with your reason (the answer says "
+            "whether it is written); they can bring the person back, and so can you with telegram_hear_again."
         ),
         schema=STOP_HEARING_SCHEMA,
     )

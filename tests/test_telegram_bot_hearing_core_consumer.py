@@ -63,7 +63,7 @@ def test_work_that_grew_out_of_the_turn_and_my_human_are_refused(facts):
 
 def test_main_has_the_line_or_the_answer_says_that_it_has_not(facts):
     if not facts["takes_lines"]:  # an older core has no such line; the decision holds all the same
-        assert facts["stop"]["line_in_main"].startswith("not yet: ") and facts["main"] == []
+        assert facts["stop"]["line_in_main"].startswith("not written yet: ") and facts["main"] == []
         return
     assert facts["stop"]["line_in_main"] == "written"
     line, *others = facts["main"]

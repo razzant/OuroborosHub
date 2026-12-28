@@ -996,7 +996,7 @@ conversation, and whenever a fact is missing. Your own accounts can't be cut
 off: an account you confirmed for this bot, and, on an Ouroboros that tells the
 connector (`speaker_owner_account` in the turn's facts), one you confirmed
 anywhere else on Telegram or paired with your own bot. An account you confirm
-only after that stays unheard until you bring it back.
+only after the turn began stays unheard until you bring it back.
 
 **What happens.** From then on, what this person writes, edits, sends or reacts
 with in that chat is dropped before it is stored: no file is fetched, no turn
@@ -1023,8 +1023,9 @@ heard, and after the next update the decision holds again.
 **What you see.** One line in Main names the person and the reason. It needs the
 `notify_owner` permission. Without it, or while Main can't take the line, the
 decision holds all the same. The line is tried again with growing pauses, up to
-six hours, until it is written or you bring the person back yourself; the
-connector's settings say why Main wasn't told yet. There, under **People
+six hours, until it is written or you bring the person back yourself. An
+Ouroboros too old for such lines never writes it. The connector's settings say
+what became of the line. There, under **People
 Ouroboros stopped hearing**, is everyone with reason, term and count. Name a
 person by ID or @username (the only one is named already) and press **Hear
 again**. The Widgets card shows how many there are.
@@ -1038,7 +1039,8 @@ that change something, like every other write there; the settings always work.
 
 `telegram_stop_hearing` answers `applied`, `already` (nothing changed),
 `not_applied` (it couldn't be saved) or `unconfirmed` (nobody can tell now), and
-whether Main has the line.
+whether Main has the line. If you had brought this person back before, it says
+so.
 
 ## Configured room and selected actions
 

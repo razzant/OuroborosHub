@@ -1090,7 +1090,8 @@ class CustodyStore:
         """Stop hearing the person of this private chat (unheard.py) and, in the same commit, close what waits here of
         it, in every topic: ``closed`` names those events. A worker that holds one loses its claim, so it can neither
         put the event back nor stage a file for it. The event that woke the deciding turn is not among them. A
-        decision that holds already is answered as it is, ``already``."""
+        decision that holds already is answered as it is, ``already``. ``owner_returned``: when the owner had brought
+        this person back after the last one."""
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             now = time.time()
@@ -1098,6 +1099,7 @@ class CustodyStore:
             if holding:
                 conn.commit()
                 return {**holding[0], "already": True, "closed": []}
+            returned = unheard.owner_returned(conn, account_id, chat_id)
             decided = unheard.stop(conn, account=account_id, chat=chat_id, source_event_id=source_event_id, name=name,
                                    username=username, reason=reason, line=line, until=until, now=now)
             waiting = [row[0] for row in conn.execute(
@@ -1109,7 +1111,7 @@ class CustodyStore:
                 conn.execute("DELETE FROM download_failures WHERE event_id=?", (event_id,))
             decision = unheard.decision(conn, decided)
             conn.commit()
-        return {**decision, "already": False, "closed": waiting}
+        return {**decision, "already": False, "closed": waiting, "owner_returned": returned}
 
     def hear_again(self, account_id: Optional[str], chat_id: str, *, by: str) -> List[Dict[str, Any]]:
         """Hear this person again; what came meanwhile is gone. The decisions that ended (none: they were heard)."""

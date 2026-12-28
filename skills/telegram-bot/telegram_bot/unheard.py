@@ -114,6 +114,13 @@ def withheld(conn: sqlite3.Connection, account: str, chat: str, delivery_id: str
                         {"account": account, "chat": chat, "now": now, "row": delivery_id}).fetchone() is not None
 
 
+def owner_returned(conn: sqlite3.Connection, account: str, chat: str) -> Optional[float]:
+    """When the owner brought this person back, if that is how their last decision ended."""
+    row = conn.execute(f"SELECT ended_by, ended_at FROM unheard WHERE {_HERE} ORDER BY decision_id DESC LIMIT 1",
+                       {"account": account, "chat": chat}).fetchone()
+    return row["ended_at"] if row is not None and row["ended_by"] == "owner" else None
+
+
 def stop(conn: sqlite3.Connection, *, account: str, chat: str, source_event_id: str, name: str, username: str,
          reason: str, line: str, until: Optional[float], now: float) -> int:
     return int(conn.execute(

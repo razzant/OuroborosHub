@@ -217,6 +217,7 @@ OWNER_DM = "_owner_dm"
 OWNER_DM_WAITS = "Held: This waits for the same bot and your confirmed direct chat."
 # The record of the Telegram message a row answers could not be read now (SQLite): held and read again.
 _ANSWERED_UNREAD = "Held: the Telegram message this answers cannot be read now; it is read again shortly."
+_HEARING_UNREAD = "Held: whether Ouroboros still hears this person cannot be read now; it is read again shortly."
 
 
 class PlaceHeld(RuntimeError):
@@ -2497,41 +2498,28 @@ class TelegramTransportRuntime:
 
     def _answers_allowed(self, delivery_id: str, payload: Dict[str, Any], account: str = "", *,
                          revision: Optional[Callable[[], None]] = None) -> bool:
-        """Whether this row may go out now. Last, since the reads before it can wait: nothing but a deletion goes to a
-        person Ouroboros does not hear, nor what was queued before they were heard again (unheard.py): RetiredTarget
-        ends the row."""
-        allowed = self._sender_list_allows(delivery_id, payload, account, revision=revision)
+        """Check the turn's sender and any reply/reaction target. At dispatch, read their records first; second the
+        revision being repeated or edited, and whether Ouroboros hears the person this goes to; then the current list.
+        Every store read can wait. An independent action needs the second step, but no sender list. To a person who is
+        not heard, and of what was queued before they were heard again (unheard.py), only a deletion goes out:
+        RetiredTarget ends any other row."""
         deletion = payload.get("kind") == "moderation" and payload.get("action") == "delete_message"
-        if not deletion and self._not_heard(account or canonical_bot_id(payload.get("account_id")),
-                                            normalized_chat(payload.get("chat_id")), delivery_id):
-            raise RetiredTarget(NOT_HEARD)
-        return allowed
 
-    def _not_heard(self, account: str, chat: str, delivery_id: str = "") -> bool:
-        """Whether nothing may go to this chat, or not this row (unheard.withheld). A store that cannot be read now
-        holds the row, as for the other records a check reads."""
-        if self.is_owner_bot or chat.startswith("-"):
-            return False
-        try:
-            return self.store.withheld(account or canonical_bot_id(self._bot_id), chat, delivery_id)
-        except (sqlite3.Error, OSError) as exc:
-            self._last_error = _error(exc)
-            raise PlaceHeld(_ANSWERED_UNREAD) from None
-
-    def _sender_list_allows(self, delivery_id: str, payload: Dict[str, Any], account: str, *,
-                            revision: Optional[Callable[[], None]]) -> bool:
-        """Check the turn's sender and any reply/reaction target. At dispatch, read their records first, the revision
-        being repeated or edited second, then the current list. Either store read can wait. An independent action
-        still needs its revision checked, but no sender list. Everyone normally needs no store read at all."""
-        source = self._answer_source(delivery_id, payload)
-        if source is None:
+        def still_wanted() -> None:
             if revision:
                 revision()
+            if not deletion and self._not_heard(account or canonical_bot_id(payload.get("account_id")),
+                                                normalized_chat(payload.get("chat_id")), delivery_id):
+                raise RetiredTarget(NOT_HEARD)
+
+        source = self._answer_source(delivery_id, payload)
+        if source is None:
+            still_wanted()
             return True
         source_id, legacy = source
         allowed, unreadable = self._senders_now()
-        if allowed is None and unreadable is None and revision:
-            revision()
+        if allowed is None and unreadable is None:
+            still_wanted()
             # A list saved during that read can require the origin lookup after all.
             allowed, unreadable = self._senders_now()
         if allowed is None and unreadable is None:
@@ -2546,8 +2534,7 @@ class TelegramTransportRuntime:
                 people = () if independent else self._answer_people(payload, event, account)
         except ValueError:
             people = None  # a record that cannot be read proves no one
-        if revision:
-            revision()
+        still_wanted()
         if people == ():
             return True
         allowed, unreadable = self._senders_now()
@@ -2556,6 +2543,16 @@ class TelegramTransportRuntime:
         if unreadable is not None:
             raise PlaceHeld(unreadable_hold(unreadable))
         return people is not None and all(person in allowed for person in people)
+
+    def _not_heard(self, account: str, chat: str, delivery_id: str = "") -> bool:
+        """Whether nothing may go to this chat, or not this row (unheard.withheld)."""
+        if self.is_owner_bot or chat.startswith("-"):
+            return False
+        try:
+            return self.store.withheld(account or canonical_bot_id(self._bot_id), chat, delivery_id)
+        except (sqlite3.Error, OSError) as exc:
+            self._last_error = _error(exc)
+            raise PlaceHeld(_HEARING_UNREAD) from None
 
     def _senders_now(self) -> Tuple[Any, Optional[PolicyUnreadable]]:
         """The owner's list as saved now (``None`` for everyone), else the reason it cannot be read."""
@@ -2616,16 +2613,16 @@ class TelegramTransportRuntime:
         return people + (author[0],) if author[0] else None
 
     def _typing_allowed(self, row: Dict[str, Any]) -> bool:
-        """Whether a typing request's turn answers a listed sender; anything unproven or unreadable ends it. As for an
-        answer (_answers_allowed), the list read after the turn's record decides."""
+        """Whether a typing request's turn answers a listed sender, in a chat whose person is heard; anything unproven or
+        unreadable ends it. As for an answer (_answers_allowed), the list read after the store decides."""
         try:
+            event = None
             if read_policy(self._settings_dir) is not None:
                 event = self._retained_event(str(row.get("source_event_id") or ""))
-                allowed = read_policy(self._settings_dir)
-                if allowed is not None and (event is None or event_sender(event) not in allowed):
-                    return False
-            # Last, as for an answer: whether Ouroboros hears the person of this chat.
-            return not self._not_heard("", str(row.get("chat_id") or ""))
+            if self._not_heard("", str(row.get("chat_id") or "")):
+                return False
+            allowed = read_policy(self._settings_dir)
+            return allowed is None or (event is not None and event_sender(event) in allowed)
         except (PolicyUnreadable, PlaceHeld, ValueError) as exc:
             self._last_error = _error(exc)
             return False

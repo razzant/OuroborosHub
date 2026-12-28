@@ -145,17 +145,17 @@ def make_stop_hearing_tool(api: Any, *, staged: Callable[[str], pathlib.Path]):
                                f"{len(why)}. Nothing changed.").answer()
         if hours is not None and (isinstance(hours, bool) or not isinstance(hours, (int, float))
                                   or not 1 / 60 <= hours <= 24 * 3660):
-            return SendRefused("hours", "hours is a number, from a minute (0.02) to ten years; leave it out for no end. "
+            return SendRefused("hours", "hours is a number, from one minute (1/60) to ten years; leave it out for no end. "
                                "Nothing changed.").answer()
         actor = kept.get("actor") or {}
         name = _one_line(f"{actor.get('first_name') or ''} {actor.get('last_name') or ''}")
         username = _one_line(actor.get("username"))
-        until = time.time() + hours * 3600 if hours is not None else None
-        event_id = str(kept["source_event_id"])
+        asked = time.time()
+        until = asked + hours * 3600 if hours is not None else None
         try:
             decision = store.stop_hearing(
-                account_id=account, chat_id=chat, source_event_id=event_id, name=name, username=username, reason=why,
-                line=main_line(name, username, chat, why, until), until=until)
+                account_id=account, chat_id=chat, source_event_id=str(kept["source_event_id"]), name=name,
+                username=username, reason=why, line=main_line(name, username, chat, why, until), until=until)
         except (OSError, sqlite3.Error):
             try:
                 held = store.not_heard(account, chat)
@@ -165,23 +165,31 @@ def make_stop_hearing_tool(api: Any, *, staged: Callable[[str], pathlib.Path]):
             if not held:
                 return {"ok": False, "state": "not_applied", "error": "It could not be saved. You still hear this person; "
                         "you may try again."}
-            decision = {**held[0], "already": held[0]["source_event_id"] != event_id, "closed": []}
-        for closed in decision["closed"]:
+            # Saved by this very call although it failed, or before it. What it closed is not known then.
+            decision = {**held[0], "already": held[0]["since"] < asked, "closed": None}
+        for closed in decision["closed"] or ():
             shutil.rmtree(staged(closed), ignore_errors=True)  # files fetched for messages nobody will read
         if decision["already"]:
             return {"ok": True, "state": "already", **_facts(decision), "line_in_main": line_state(decision),
                     "note": "You do not hear this person already; nothing changed. To change the term or the reason, hear "
                             "them again first."}
         until_wait = time.monotonic() + LINE_WAIT_SECONDS
-        while decision["line_at"] is None and not decision["line_error"] and time.monotonic() < until_wait:
+        while (decision["line_at"] is None and not decision["line_error"] and decision["ended_at"] is None
+               and time.monotonic() < until_wait):
             time.sleep(0.2)
             try:
                 decision = {**decision, **store.decision(decision["decision_id"])}
             except (OSError, sqlite3.Error):
                 break
+        if decision["ended_at"] is not None:
+            return {"ok": True, "state": "applied", **_facts(decision),
+                    "note": "It was applied, and since then this person has been brought back: you hear them again."}
         return {
             "ok": True, "state": "applied", **_facts(decision),
-            "waiting_messages_closed": len(decision["closed"]), "line_in_main": line_state(decision),
+            **({} if decision["closed"] is None else {"waiting_messages_closed": len(decision["closed"])}),
+            "line_in_main": line_state(decision),
+            **({"your_human": f"They had brought this person back on {_utc(decision['owner_returned'])}, after you had "
+                              "stopped hearing them."} if decision.get("owner_returned") else {}),
             "note": "What this person writes in this chat from now on is dropped unread and is gone. A message that was "
                     "already on its way to this turn can still appear in it. No message, reaction, edit or typing goes to "
                     "them any more, what you had not sent yet included. They are told nothing.",

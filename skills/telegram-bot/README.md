@@ -27,9 +27,9 @@ before rolling back to a version earlier than 0.16.0: those versions do not enfo
 ## When Ouroboros stops hearing somebody
 
 Ouroboros itself can stop hearing a person in their private chat with the separate bot, but not an account you confirmed
-as yours. One line in Main tells you who and why. In the connector's settings, **People Ouroboros stopped hearing** lists
-them, and **Hear again** brings one back; what they wrote meanwhile is gone. See
-[Not hearing a person](SKILL.md#not-hearing-a-person-0210).
+as yours for this bot. One line in Main tells you who and why (on an older Ouroboros only the settings do). In the
+connector's settings, **People Ouroboros stopped hearing** lists them, and **Hear again** brings one back; what they wrote
+meanwhile is gone. See [Not hearing a person](SKILL.md#not-hearing-a-person-0210).
 
 ## Using the connector
 

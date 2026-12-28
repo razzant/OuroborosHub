@@ -359,20 +359,33 @@ def test_nothing_goes_to_that_person_and_what_was_queued_stays_unsent_after_a_re
     assert [message["chat_id"] for message in chat.bot.methods("sendMessage")][2:] == [str(PERSON)]
 
 
-def test_a_decision_made_while_a_row_is_being_checked_still_stops_it(chat, monkeypatch):
+@pytest.mark.parametrize("read,meanwhile,error", [
+    ("_retained_event", None, None), ("_retained_event", "decision", "stopped hearing this person"),
+    ("_not_heard", None, None), ("_not_heard", "list", "outside the allowed senders"),
+])
+def test_what_is_decided_while_a_row_is_being_checked_still_stops_it(chat, monkeypatch, read, meanwhile, error):
+    def allow(*people):
+        (chat.folder / "settings.json").write_text(json.dumps({
+            "sender_filter_mode": "allowlist", "allowed_sender_ids": [str(person) for person in people]}))
+
+    allow(PERSON, OTHER)
     chat.comes(1)
-    chat.store.enqueue_outbox("answer", {"kind": "message", "chat_id": str(PERSON), "text": "late"})
-    checks, listed = [], TelegramTransportRuntime._sender_list_allows
+    ctx, reads, real = chat.turn(), [], getattr(TelegramTransportRuntime, read)
+    _load_plugin()._make_telegram_send(chat.api, standalone_account=lambda: BOT)(
+        ctx, chat_id=str(PERSON), kind="message", text="late", request_id="r")
 
-    def slow(self, *args, **kwargs):
-        checks.append(1)
-        if len(checks) == 2:  # the last check before the call; its own reads take long enough for a decision
-            chat.stop(chat.turn())
-        return listed(self, *args, **kwargs)
+    def slow(self, *args):
+        reads.append(1)
+        found = real(self, *args)
+        if len(reads) == 3:  # the read of the last check, inside the call, takes that long
+            chat.stop(ctx) if meanwhile == "decision" else allow(OTHER) if meanwhile == "list" else None
+        return found
 
-    monkeypatch.setattr(TelegramTransportRuntime, "_sender_list_allows", slow)
+    monkeypatch.setattr(TelegramTransportRuntime, read, slow)
     chat.send_all()
-    assert chat.bot.methods("sendMessage") == [] and "stopped hearing" in chat.store.delivery_receipt("answer")["error"]
+    assert len(reads) == 3  # nothing looks again after it
+    assert len(chat.bot.methods("sendMessage")) == (meanwhile is None)
+    assert (error or "") in chat.store.delivery_receipt("telegram-send:r").get("error", "")
 
 
 @pytest.mark.parametrize("kind", ["message", "reaction"])
@@ -462,6 +475,7 @@ def test_the_same_decision_twice_changes_nothing(chat, monkeypatch):
         assert (answer["state"], answer["reason"], answer["until"]) == ("already", "first", "heard again")
         assert answer["line_in_main"].startswith("not written yet")
     monkeypatch.setattr(CustodyStore, "stop_hearing", fail)
+    chat.clock.advance(1)
     assert chat.stop(chat.turn(2))["state"] == "already"  # not "you still hear this person"
     assert chat.everything() == before
 
@@ -484,7 +498,19 @@ def test_it_says_so_when_the_decision_could_not_be_saved_or_confirmed(chat, monk
     monkeypatch.undo()
     monkeypatch.setattr(hearing, "LINE_WAIT_SECONDS", 0)
     monkeypatch.setattr(CustodyStore, "stop_hearing", saved_but_silent)
-    assert chat.stop(ctx)["state"] == "applied"
+    answer = chat.stop(ctx)
+    assert answer["state"] == "applied" and "waiting_messages_closed" not in answer  # how many is not known
+    chat.clock.advance(1)
+    monkeypatch.setattr(CustodyStore, "stop_hearing", fail)
+    assert chat.stop(ctx)["state"] == "already"  # this call changed nothing
+
+
+def test_the_answer_says_so_when_the_person_is_back_before_it_is_given(chat, monkeypatch):
+    chat.comes(1)
+    monkeypatch.setattr(hearing, "LINE_WAIT_SECONDS", 5)
+    monkeypatch.setattr(hearing.time, "sleep", lambda _: chat.store.hear_again(BOT, str(PERSON), by="owner"))
+    answer = chat.stop(chat.turn())
+    assert answer["state"] == "applied" and "brought back" in answer["note"] and "line_in_main" not in answer
 
 
 @pytest.mark.parametrize("where,allowed", [
@@ -515,6 +541,15 @@ def test_a_person_is_brought_back_with_my_human_and_not_from_anybody_elses_conve
         assert chat.comes(4) is None
         # The same words whether or not anybody is on the list.
         assert chat.again_tool(ctx, account_id=BOT, chat_id="777") == answer
+
+
+@pytest.mark.parametrize("by", ["owner", "ouroboros"])
+def test_it_is_told_when_my_human_had_brought_that_person_back(chat, by):
+    for number in (1, 2):
+        chat.comes(number)
+        answer = chat.stop(chat.turn(number))
+        assert (answer["state"], "your_human" in answer) == ("applied", number == 2 and by == "owner")
+        chat.store.hear_again(BOT, str(PERSON), by=by)
 
 
 def test_nobody_is_brought_back_by_a_wrong_number(chat):
@@ -557,7 +592,7 @@ def test_settings_list_who_and_why_and_bring_them_back(chat, monkeypatch):
     assert ask("POST", {"person": 41})[0] == 400
     assert chat.comes(4) is None
     status, answer = ask("POST", {"people": "whatever the form sends back", "person": "@Person41"})
-    assert (status, answer["message"]) == (200, "Ouroboros hears Ann again.")
+    assert (status, answer["message"]) == (200, "Ann is no longer on the list.")
     assert "person41" not in answer["people"] and "person42" in answer["people"]
     assert chat.comes(5) is not None and chat.comes(6, OTHER) is None
     # A form that still shows Ann never brings back whoever is the only one now.
