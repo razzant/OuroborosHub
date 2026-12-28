@@ -178,6 +178,12 @@ class Connector:
         with sqlite3.connect(self.runtime.store.path) as conn:
             return [row[0] for row in conn.execute("SELECT event_id FROM inbox ORDER BY update_id")]
 
+    def quiet(self):
+        """Whether no refused event is just being tried again; from then on none is."""
+        with sqlite3.connect(self.runtime.store.path) as conn:
+            return conn.execute("UPDATE inbox SET available_at=9e9 "
+                                "WHERE NOT EXISTS (SELECT 1 FROM inbox WHERE state='leased')").rowcount > 0
+
 
 def test_groups_reach_connect_through_the_poll_loop_and_membership_updates_stay_out_of_the_inbox(tmp_path):
     async def run():
@@ -204,6 +210,7 @@ def test_groups_reach_connect_through_the_poll_loop_and_membership_updates_stay_
             await until(lambda: len(connector.host.turns) >= 6)
             api.open.clear()  # Telegram holds the next getUpdates: nothing else moves
             await until(lambda: api.waiting == 1)
+            await until(connector.quiet)
             requests, turns = len(api.requests), list(connector.host.turns)
             status = await connector.status()
             again = await connector.status()

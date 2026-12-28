@@ -1558,8 +1558,10 @@ class TelegramTransportRuntime:
         now, opens_at = monotonic(), self._line_opens_at
         shut = opens_at is not None and now < opens_at
         early = getattr(self.submitter, "presence_stop_after", 0)
+        # A group's try beside the line is for a Host known to offer no early step, not for one that has yet to answer.
+        unheard = getattr(getattr(self.submitter, "capabilities", None), "status", "") in ("unknown", "unavailable")
         lease = self.store.claim_inbox(lease_sec=_INBOX_LEASE_SECONDS, line_shut=shut, refused=sorted(self._refused),
-                                       group_tries=not early)
+                                       group_tries=not early and not unheard)
         if lease is not None:
             self._refused.discard(lease.event_id)
             if lease.needs_turn and opens_at is not None:
@@ -1570,6 +1572,8 @@ class TelegramTransportRuntime:
             lease = self.store.claim_unrecorded(
                 lease_sec=_INBOX_LEASE_SECONDS, recorded=sorted(self._recorded),
                 failed=[event_id for event_id, again in self._ahead_again.items() if again > now])
+        if lease is not None:
+            self._ahead_again.pop(lease.event_id, None)  # set anew if this step fails
         return lease
 
     def _not_recorded(self, lease: InboxLease, exc: Exception) -> None:
@@ -1724,7 +1728,6 @@ class TelegramTransportRuntime:
             except PresenceHostHTTPError as refusal:
                 keep_lease(10.0)
                 if lease.early and refusal.disposition != "retained":
-                    waits_on = True
                     self._not_recorded(lease, refusal)
                     return True
                 delay = refusal.busy_retry_after
@@ -1778,10 +1781,6 @@ class TelegramTransportRuntime:
             raise
         except (PolicyUnreadable, SenderNotAllowed) as exc:
             # A refusal after a read or the Host gate still belongs only to this claim.
-            if lease.early and isinstance(exc, PolicyUnreadable):
-                waits_on = True
-                self._not_recorded(lease, exc)
-                return True
             try:
                 self._not_admitted(lease, exc)
             except InboxLeaseLost:
@@ -1791,10 +1790,10 @@ class TelegramTransportRuntime:
             # Retry, blocked (repair first) and untyped Host errors, whatever their
             # HTTP status, keep the event first in its conversation with backoff, as does a
             # download that may still pass (Telegram's flood wait is honoured as a minimum).
-            waits_on = True
             if lease.early:
                 self._not_recorded(lease, exc)
                 return True
+            waits_on = True
             wait = getattr(exc, "retry_after", None) or 0.0
             released = self.store.release_inbox(
                 lease.event_id,
@@ -1808,9 +1807,8 @@ class TelegramTransportRuntime:
             return True
         finally:
             self._ahead -= bool(lease.early)
-            if not waits_on:
+            if not waits_on and lease.event_id not in self._ahead_again:
                 self._recorded.discard(lease.event_id)
-                self._ahead_again.pop(lease.event_id, None)
             if step is not None and not asks_for_room and self._line_opens_at == step:
                 self._line_opens_at = monotonic()
 
@@ -1865,6 +1863,9 @@ class TelegramTransportRuntime:
         """A list that cannot be read keeps the row first in its conversation, visibly, with its files, until it can. A
         sender outside it ends the row quietly (SENDER_FILTERED, not a failure) with the files fetched for it alone."""
         if isinstance(exc, PolicyUnreadable):
+            if lease.early:
+                self._not_recorded(lease, exc)
+                return
             # It waits at the handoff, whatever step found the list unreadable: never shown as Telegram's download.
             if self.store.release_inbox(lease.event_id, reason=_error(exc), retry_after_sec=_retry_delay(lease.attempts),
                                         stage="submit", attempts=lease.attempts):
