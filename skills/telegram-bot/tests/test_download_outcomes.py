@@ -9,7 +9,6 @@ import json
 import sqlite3
 import threading
 from contextlib import contextmanager
-from time import monotonic
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -202,8 +201,8 @@ def test_a_flood_wait_met_ahead_of_the_turn_holds_for_the_turns_own_request(tmp_
     api.files["zip"] = b"PK" + bytes(10)
     api.refuse("zip", "Too Many Requests: retry after 40", 429, times=1, retry_after=40)
     _commit(runtime, 7, document=_document("zip", 12))
-    before, runtime._line_opens_at = clock.now, monotonic() + 60  # no room for a turn: it is sent ahead
-    assert asyncio.run(runtime.process_one_inbox())
+    before, runtime._line_opens_at = clock.now, clock.now + 60  # no room for a turn: it is sent ahead
+    assert asyncio.run(runtime.process_one_inbox()) and runtime._ahead_again
     runtime._line_opens_at = None
     assert _due(tmp_path, 7) >= before + 40 and not asyncio.run(runtime.process_one_inbox())
     assert submitter.calls == [] and len(api.methods("getFile")) == 1
