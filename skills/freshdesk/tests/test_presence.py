@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import socket
 import sys
 import time
+from io import BytesIO
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -14,7 +17,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from fake_freshdesk import KEY, FakeFreshdesk  # noqa: E402
-from freshdesk_lib.host import HostUnavailable  # noqa: E402
+from freshdesk_lib.host import HostLink, HostUnavailable  # noqa: E402
 from freshdesk_lib.presence import Presence  # noqa: E402
 from freshdesk_lib.sends import Sends  # noqa: E402
 from freshdesk_lib.service import Service, write_settings  # noqa: E402
@@ -384,9 +387,44 @@ def test_an_output_held_at_its_own_check_goes_out_once_the_place_is_active(wired
     assert store.gaps() == []  # its hold is over
 
 
-def test_an_invalid_binding_is_a_verdict_and_an_outage_is_not():
-    from freshdesk_lib.host import HostLink
+@pytest.mark.parametrize("base, address", [
+    ("http://localhost:8767", ("127.0.0.1", 8767)),
+    ("http://127.0.0.1:8888", ("127.0.0.1", 8888)),
+    ("http://[::1]", ("::1", 80)),
+])
+def test_host_link_connects_directly_and_never_follows_redirects(monkeypatch, base, address):
+    monkeypatch.setenv("http_proxy", "http://proxy.invalid:8080")
+    monkeypatch.setenv("no_proxy", "")
+    connect = Mock()
+    monkeypatch.setattr(socket, "create_connection", connect)
+    wire = connect.return_value
+    wire.makefile.side_effect = [
+        BytesIO(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}'),
+        BytesIO(b'HTTP/1.1 307 Redirect\r\nLocation: http://example.invalid/\r\n\r\n'),
+    ]
+    token = Mock(side_effect=["fixture-one", "fixture-two"])
+    host = HostLink(token, base)
+    token.assert_not_called()
+    assert host.identity() == {}
+    with pytest.raises(HostUnavailable, match="host_redirect"):
+        host.delivery({"state": "sent"})
+    assert [call.args[0] for call in connect.call_args_list] == [address, address]
+    sent = b"".join(call.args[0] for call in wire.sendall.call_args_list)
+    assert b"GET /identity HTTP/1.1" in sent and b"POST /presence/delivery HTTP/1.1" in sent
+    for value in ("fixture-one", "fixture-two"):
+        assert sent.count(f"x-skill-token: {value}\r\n".encode()) == 1
+        assert value not in str(host) and value not in repr(host)
 
+
+@pytest.mark.parametrize("base", ["http://example.invalid", "ftp://127.0.0.1", "http://user@localhost"])
+def test_host_link_checks_origin_before_reading_token(base):
+    token = Mock()
+    with pytest.raises(ValueError):
+        HostLink(token, base)
+    token.assert_not_called()
+
+
+def test_an_invalid_binding_is_a_verdict_and_an_outage_is_not():
     def answering(status, body):
         return HostLink(lambda: "fixture-skill-token", transport=lambda *_: (status, body))
 

@@ -1,7 +1,7 @@
 ---
 name: a2a
 description: Agent-to-Agent protocol bridge for Ouroboros. Provides a local A2A-compatible server plus client tools that send durable letters to other A2A agents over owner-managed links and read their answers later.
-version: 2.0.0
+version: 2.0.1
 type: extension
 entry: plugin.py
 plugin_api: "2.0"

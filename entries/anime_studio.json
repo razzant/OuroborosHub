@@ -3,7 +3,7 @@
     "media"
   ],
   "description": "AI-powered 2D anime generator with VLM-verified assets, video analysis via Gemini, sequential keyframes, scene continuity chain, multi-model image/video generation, LLM-powered error recovery, and parallel asset+music pipeline",
-  "digest": "11507676d1037cf505f6598fe102548f49b4b1a11b332b7b802cf35c24d4dddc",
+  "digest": "b252e6a5a060481f873b8464fcb500c6788f87c2ab774259880d82140deb1af4",
   "install_specs": [
     "Pillow"
   ],
@@ -15,7 +15,7 @@
     "path": "skills/anime_studio"
   },
   "type": "extension",
-  "version": "3.3.1",
+  "version": "3.3.2",
   "when_to_use": "User wants to generate a short animated 2D anime cartoon, music video, or animated scene with consistent characters, VLM verification, and narrative continuity.",
   "withdrawn": null
 }

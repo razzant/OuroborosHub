@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import asyncio
 import importlib
-import ipaddress
 import json
 import logging
 import os
@@ -28,8 +27,6 @@ import socket
 import sys
 import threading
 import time
-import urllib.parse
-import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -37,8 +34,6 @@ log = logging.getLogger("anime_studio.worker")
 
 STATE_DIR = Path(os.environ.get("OUROBOROS_SKILL_STATE_DIR") or ".").resolve()
 JOBS_DIR = STATE_DIR / "jobs"
-HOST_SERVICE_URL = (os.environ.get("HOST_SERVICE_URL") or "http://127.0.0.1:8767").rstrip("/")
-HOST_SERVICE_TOKEN = os.environ.get("HOST_SERVICE_TOKEN", "")
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
 POLL_INTERVAL_SEC = 2.0
 LEASE_TTL_SEC = 900
@@ -49,19 +44,6 @@ _shutdown = threading.Event()
 # job.progress.verification_stats["ws_relay_failures"] by _on_progress.
 _ws_relay_failures = 0
 _ws_relay_lock = threading.Lock()
-
-
-def _is_loopback(url: str) -> bool:
-    parsed = urllib.parse.urlsplit(url)
-    if parsed.username or parsed.password:
-        return False
-    host = (parsed.hostname or "").strip()
-    if host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
 
 
 # Import the skill package modules. pipeline.py uses package-relative imports
@@ -76,6 +58,7 @@ if str(_SKILL_DIR.parent) not in sys.path:
 _models = importlib.import_module(f"{_PKG}.models")
 _api_client = importlib.import_module(f"{_PKG}.api_client")
 _pipeline_mod = importlib.import_module(f"{_PKG}.pipeline")
+_host_service = importlib.import_module(f"{_PKG}.host_service")
 
 Job = _models.Job
 JobStatus = _models.JobStatus
@@ -83,8 +66,7 @@ JobPhase = _models.JobPhase
 unsupported_stored_state = _models.unsupported_stored_state
 OpenRouterClient = _api_client.OpenRouterClient
 Pipeline = _pipeline_mod.Pipeline
-
-_HOST_BRIDGE_OK = bool(HOST_SERVICE_TOKEN) and _is_loopback(HOST_SERVICE_URL)
+HostService = _host_service.HostService
 
 
 def _status_value(status) -> str:
@@ -93,18 +75,12 @@ def _status_value(status) -> str:
 
 def _post_ws(message_type: str, data: dict) -> None:
     """Best-effort WS relay to browser clients via the loopback Host Service."""
-    if not _HOST_BRIDGE_OK:
-        return
-    body = json.dumps({"message_type": message_type, "data": data}).encode("utf-8")
-    request = urllib.request.Request(
-        f"{HOST_SERVICE_URL}/ui/ws-message",
-        data=body,
-        method="POST",
-        headers={"Content-Type": "application/json", "x-skill-token": HOST_SERVICE_TOKEN},
-    )
     try:
-        with urllib.request.urlopen(request, timeout=5):  # noqa: S310 - loopback Host Service
-            return
+        host = HostService()
+    except ValueError:
+        return  # no usable token or loopback address: there is nowhere to relay
+    try:
+        host.post("/ui/ws-message", {"message_type": message_type, "data": data}, timeout=5)
     except Exception as exc:  # noqa: BLE001 - relay is best-effort, but never silent
         global _ws_relay_failures
         with _ws_relay_lock:

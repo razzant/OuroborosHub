@@ -1,7 +1,7 @@
 ---
 name: anime_studio
 description: AI-powered 2D anime generator with VLM-verified assets, video analysis via Gemini, sequential keyframes, scene continuity chain, multi-model image/video generation, LLM-powered error recovery, and parallel asset+music pipeline
-version: 3.3.1
+version: 3.3.2
 type: extension
 entry: plugin.py
 plugin_api: "2.0"
@@ -117,7 +117,7 @@ ui_tab:
             condition_key: has_warnings
 ---
 
-# Anime Studio v3.3.1
+# Anime Studio v3.3.2
 
 A professional-grade 2D anime cartoon generator with **VLM-verified assets**,
 **video analysis via Gemini 3.1 Pro**, **sequential keyframes for continuity**,
@@ -687,3 +687,9 @@ requeues it and never rewrites it.
 - `handle_jobs` lists only directory-shaped job records, so a legacy flat
   `jobs/<id>.json` stays reachable through `status` but is absent from the
   listing.
+
+### v3.3.2: one client for the Host Service
+
+Live progress (`scripts/anime_worker.py`) and the PARTIAL/ERROR attention notice
+(`host_bridge.py`) now share a local client in `host_service.py`. Connections to
+OpenRouter keep their usual network settings.

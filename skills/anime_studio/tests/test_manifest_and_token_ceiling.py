@@ -13,7 +13,7 @@ import anime_studio.plugin as plugin
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
 
-RELEASE = "3.3.1"
+RELEASE = "3.3.2"
 
 
 def _frontmatter() -> str:

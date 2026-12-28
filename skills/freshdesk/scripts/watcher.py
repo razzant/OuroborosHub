@@ -88,8 +88,7 @@ def note(store: Store, state: str, **extra) -> None:
 
 
 def run(state_dir: str, stop: threading.Event) -> None:
-    token = os.environ.get("HOST_SERVICE_TOKEN", "")
-    host = HostLink(lambda: token, os.environ.get("HOST_SERVICE_URL", ""))
+    host = HostLink(lambda: os.environ.get("HOST_SERVICE_TOKEN", ""))
     service = Service(state_dir, lambda: os.environ.get(KEY_SETTING, ""), host=host)
     sends = Sends(service)
     store = Store(state_dir)
