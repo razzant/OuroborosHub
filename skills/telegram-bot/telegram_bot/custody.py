@@ -16,7 +16,7 @@ from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Sequence, Any, Dict, Iterator, List, Optional, Tuple
 
-from . import discovery, forwarding, outbox_files
+from . import discovery, forwarding, outbox_files, unheard
 from .delivery import delivery_report, stored_answers
 from .events import ALBUM_POSITION_KEY, TelegramEvent
 from .formatting import prepare_text
@@ -968,6 +968,7 @@ class CustodyStore:
         proof: Optional[str] = None,
         forget: Optional[Tuple[Any, ...]] = None,
         route: Optional[Tuple[str, str, int, str]] = None,
+        private: Optional[unheard.PrivateUpdate] = None,
     ) -> bool:
         """Atomically deduplicate an event, note its groups and advance the provider offset or owner-feed offset.
 
@@ -978,11 +979,15 @@ class CustodyStore:
         row after a rollback hands that event to its Host as it always did. ``forget`` is ``(account, chat, message[,
         edit_date[, channel]])`` of an edit that was not let in (_forget_message). ``route`` is ``(account, chat,
         message, topic)`` of a skipped forum post or edit, checked against the feed place on the owner's bot. Only
-        that route is kept (_REMEMBER_ROUTE), so moderation and reactions use the right place."""
+        that route is kept (_REMEMBER_ROUTE), so moderation and reactions use the right place. ``private`` names the
+        private chat of the update: while Ouroboros does not hear that person (unheard.py), only the count, the time
+        and the offset are written, and what is retained of a message the update edits is forgotten as by ``forget``."""
         now = time.time()
         inserted = False
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if private is not None and unheard.dropped(conn, private, time.time()):
+                event, position, groups, forget, route = None, None, (), private.edited, None
             if position is not None and not self.owner_bot:
                 _remember_event(conn, position, proof=proof)
             if forget is not None:
@@ -1079,6 +1084,69 @@ class CustodyStore:
             "username": str(parsed.get("username") or "").strip(),
             "label": str(parsed.get("label") or "").strip(),
         }
+
+    def stop_hearing(self, *, account_id: str, chat_id: str, source_event_id: str, name: str, username: str,
+                     reason: str, line: str, until: Optional[float]) -> Dict[str, Any]:
+        """Stop hearing the person of this private chat (unheard.py) and, in the same commit, close what waits here of
+        it, in every topic: ``closed`` names those events. A worker that holds one loses its claim, so it can neither
+        put the event back nor stage a file for it. The event that woke the deciding turn is not among them. A
+        decision that holds already is answered as it is, ``already``. ``owner_returned``: when the owner had brought
+        this person back after the last one."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            holding = unheard.current(conn, now, account_id, chat_id)
+            if holding:
+                conn.commit()
+                return {**holding[0], "already": True, "closed": []}
+            returned = unheard.owner_returned(conn, account_id, chat_id)
+            decided = unheard.stop(conn, account=account_id, chat=chat_id, source_event_id=source_event_id, name=name,
+                                   username=username, reason=reason, line=line, until=until, now=now)
+            waiting = [row[0] for row in conn.execute(
+                "SELECT event_id FROM inbox WHERE state IN ('pending','leased') AND event_id<>? AND conversation_key GLOB ?",
+                (source_event_id, f"telegram:{account_id}:{chat_id}:*"))]
+            for event_id in waiting:
+                conn.execute("UPDATE inbox SET state='failed', lease_until=0, failed_at=?, last_error=? WHERE event_id=?",
+                             (now, SENDER_FILTERED, event_id))
+                conn.execute("DELETE FROM download_failures WHERE event_id=?", (event_id,))
+            decision = unheard.decision(conn, decided)
+            conn.commit()
+        return {**decision, "already": False, "closed": waiting, "owner_returned": returned}
+
+    def hear_again(self, account_id: Optional[str], chat_id: str, *, by: str) -> List[Dict[str, Any]]:
+        """Hear this person again; what came meanwhile is gone. The decisions that ended (none: they were heard)."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            ended = unheard.end(conn, account_id, chat_id, by, time.time())
+            conn.commit()
+        return ended
+
+    def decision(self, decision_id: int) -> Dict[str, Any]:
+        with self._connect() as conn:
+            return unheard.decision(conn, decision_id)
+
+    def not_heard(self, account_id: Optional[str] = None, chat_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Whom Ouroboros does not hear now: everybody, or the person of one chat."""
+        with self._connect() as conn:
+            return unheard.current(conn, time.time(), account_id, chat_id)
+
+    def heard_again(self, limit: int) -> List[Dict[str, Any]]:
+        """Whom Ouroboros hears again, the latest decisions first."""
+        with self._connect() as conn:
+            return unheard.ended(conn, time.time(), limit)
+
+    def owed_line(self) -> Optional[Dict[str, Any]]:
+        with self._connect() as conn:
+            return unheard.owed_line(conn, time.time())
+
+    def line_tried(self, decision_id: int, error: str = "", *, final: bool = False) -> None:
+        with self._connect() as conn:
+            unheard.line_tried(conn, decision_id, error, final, time.time())
+
+    def withheld(self, account_id: str, chat_id: str, delivery_id: str = "") -> bool:
+        """Whether nothing may go out to this chat now, or not this row, queued before its person was heard again."""
+        with self._connect() as conn:
+            return unheard.withheld(conn, account_id, chat_id, delivery_id, time.time())
 
     def telegram_offset(self) -> int:
         with self._connect() as conn:
@@ -2446,6 +2514,7 @@ class CustodyStore:
                 # update's; else it is an example (or, unrecorded itself, a note an earlier version left).
                 "last_error_newest": bool(newest_wait and newest_wait["ended"]) and not int(handoff[5] or 0),
             },
+            "not_heard": unheard.people(conn, now),
             "held_reasons": [{"reason": str(row[0])[len("Held:"):].strip(), "note": str(row[0]), "count": int(row[1]),
                               **({"kind": str(row[2])} if row[2] else {})}
                              for row in held],
@@ -2491,7 +2560,8 @@ class CustodyStore:
             ).fetchone()[0],
             "inbox_failed": inbox.get("failed", 0) - withheld - retired - filtered,
             "reactions_withheld": withheld,
-            # Updates from senders outside the owner's list, settled without reaching Ouroboros (senders.py).
+            # Updates from senders outside the owner's list, settled without reaching Ouroboros (senders.py), and what
+            # waited from a person Ouroboros stopped hearing (stop_hearing).
             "senders_filtered": filtered,
             # The owner bot's store only: updates left with a bot the bridge no longer reads (OWNER_BOT_CHANGED).
             **({"inbox_retired": retired} if self.owner_bot else {}),
@@ -2557,6 +2627,8 @@ class CustodyStore:
                 + _DOWNLOAD_FAILURES_TABLE
                 + ";"
                 + _TYPING_TABLE
+                + ";"
+                + unheard.TABLE
             )
             conn.execute("BEGIN IMMEDIATE")
             self._ensure_outbox_schema(conn)

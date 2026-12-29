@@ -665,6 +665,16 @@ class PresenceHostClient:
         if response.get("ok") is not True or response.get("recorded") is not True:
             raise PresenceHostError("Presence delivery report was not acknowledged")
 
+    async def tell_main(self, delivery_key: str, text: str) -> None:
+        """Leave one signed line in Main (the ``notify_owner`` permission). The same key and text write it once, so an
+        answer that was lost may be asked for again."""
+        response = await self.transport.request_json(
+            "POST", f"{self.host_base}/project-notice", headers=self._headers(),
+            payload={"project_id": None, "delivery_key": delivery_key, "text": text}, timeout_sec=10.0,
+        )
+        if response.get("ok") is not True or not response.get("notice_ref"):
+            raise PresenceHostError("Main did not confirm the line")
+
     async def submit(
         self,
         event: Dict[str, Any],

@@ -1,4 +1,4 @@
-# Telegram Bot 0.20.1
+# Telegram Bot 0.21.0
 
 A public Telegram bot connector for private-chat, group and channel places,
 separate from the built-in owner-control Telegram bridge. It keeps incoming
@@ -23,6 +23,13 @@ feed. Place rules still govern replies, and group replies are visible to the
 group. See [Sender filter](SKILL.md#sender-filter-0160) for what is admitted
 and how queued replies are handled. Read [Earlier upgrades](SKILL.md#earlier-upgrades)
 before rolling back to a version earlier than 0.16.0: those versions do not enforce a saved list.
+
+## When Ouroboros stops hearing somebody
+
+Ouroboros itself can stop hearing a person in their private chat with the separate bot, but not an account you confirmed
+as yours for this bot. One line in Main tells you who and why (on an older Ouroboros only the settings do). In the
+connector's settings, **People Ouroboros stopped hearing** lists them, and **Hear again** brings one back; what they wrote
+meanwhile is gone. See [Not hearing a person](SKILL.md#not-hearing-a-person-0210).
 
 ## Using the connector
 

@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.21.0
+
+- Ouroboros can [stop hearing a person](SKILL.md#not-hearing-a-person-0210) in their private chat with the separate bot:
+  `telegram_stop_hearing`, only in the turn that this person's message woke and only for them, never for an account you
+  confirmed as yours for this bot (a newer Ouroboros also tells it of the others). What they write from then on is dropped
+  before it is stored. Before, every message of somebody who only insults or spams woke a turn, and only you could change
+  that, for everybody at once.
+- You get one line in Main with the reason (from Ouroboros 7.14 on), and the list with **Hear again** in the connector's
+  settings. `telegram_hear_again` and `telegram_not_heard` do the same for Ouroboros in Main and in its own work.
+- New permission `notify_owner`, for that line only. With automatic grants off, the update waits for **Grant access**, as
+  every update does.
+- `in_this_chat` is also said to work that grew out of the chat's own turn. In 0.20.0 such work was taken for the turn
+  itself and told nothing.
+- The store gains one table; 0.20.1 still works on the same file after a rollback, and hears everyone.
+
 ## 0.20.1
 
 - The connector now uses a dedicated client for local Host Service requests.

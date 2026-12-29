@@ -113,6 +113,7 @@ SUITES = {
                                                            'tests/test_voice_attachment_core_consumer.py',
                                                            'tests/test_telegram_bot_media_core_consumer.py',
                                                            'tests/test_telegram_bot_typing_core_consumer.py',
+                                                           'tests/test_telegram_bot_hearing_core_consumer.py',
                                                            # The card mounts through that core's real module bridge.
                                                            'tests/test_telegram_bot_widget_browser.py'],
                      'dependencies': ['httpx', 'starlette', 'websockets', 'telethon>=1.45,<2', 'PySocks>=1.7.1',

@@ -558,7 +558,7 @@ def test_standalone_tool_reply_without_an_account_keeps_its_conversations_bot(tm
     event = parse_telegram_update(update, bot_account_id="2002", places=True)
     store.commit_update(10, event)
     ctx = SimpleNamespace(task_id="turn-1", task_metadata={
-        "presence": {"event": event.to_dict()}, "focus": {"conversation_key": event.conversation_key}})
+        "presence": {"event": event.to_dict()}, "focus": {"conversation_key": event.conversation_key}, "wake_cause": "focus"})
     send = plugin._make_telegram_send(api, standalone_account=lambda: "2002", standalone_configured=lambda: True)
     receipt = send(ctx, chat_id="-100500", topic_id="9", reply_to_message_id="15", text="Hi Bob", request_id="reply")
     assert receipt == {"ok": True, "state": "queued", "request_id": "reply", "chat_id": "-100500", "kind": "message",
@@ -2429,7 +2429,8 @@ from ouroboros import extension_loader, place_guard, place_projection, place_rep
 from ouroboros.config import load_settings
 from ouroboros.extension_surface_names import extension_surface_name
 from ouroboros.extension_ui_validation import validate_contributions
-from ouroboros.skill_loader import SkillReviewState, find_skill, save_enabled, save_review_state, save_skill_grants
+from ouroboros.skill_loader import (SkillReviewState, find_skill, requested_skill_permissions, save_enabled,
+                                    save_review_state, save_skill_grants)
 
 safety.check_safety = lambda *_a, **_kw: (True, "")
 loaded = find_skill(data, "telegram-bot", repo_path=str(skills))
@@ -2441,14 +2442,15 @@ assert len(clean) == 1 and clean[0]["id"] == "place" and not warnings, (clean, w
 
 save_enabled(data, "telegram-bot", True)
 save_review_state(data, "telegram-bot", SkillReviewState(status="pass", content_hash=loaded.content_hash))
+permissions = requested_skill_permissions(list(loaded.manifest.permissions or []), [])
 save_skill_grants(
     data,
     "telegram-bot",
     ["TELEGRAM_PUBLIC_BOT_TOKEN"],
     content_hash=loaded.content_hash,
     requested_keys=["TELEGRAM_PUBLIC_BOT_TOKEN"],
-    granted_permissions=["presence"],
-    requested_permissions=["presence"],
+    granted_permissions=permissions,
+    requested_permissions=permissions,
 )
 errors = {k: str(v) for k, v in extension_loader.reload_all(data, load_settings, repo_path=str(skills)).items() if v}
 assert not errors, errors

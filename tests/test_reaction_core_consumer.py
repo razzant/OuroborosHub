@@ -932,7 +932,8 @@ def _load_skill(root, token):
 
     from ouroboros import extension_loader
     from ouroboros.config import load_settings
-    from ouroboros.skill_loader import SkillReviewState, find_skill, save_enabled, save_review_state, save_skill_grants
+    from ouroboros.skill_loader import (SkillReviewState, find_skill, requested_skill_permissions, save_enabled,
+                                        save_review_state, save_skill_grants)
 
     os.environ["OUROBOROS_RUNTIME_MODE"] = "advanced"
     os.environ["OUROBOROS_HOST_SERVICE_PORT"] = "1"  # never the live Host's port, whatever the fakes miss
@@ -944,9 +945,10 @@ def _load_skill(root, token):
         loaded = find_skill(data, "telegram-bot", repo_path=str(skills))
         save_enabled(data, "telegram-bot", True)
         save_review_state(data, "telegram-bot", SkillReviewState(status="pass", content_hash=loaded.content_hash))
+        permissions = requested_skill_permissions(list(loaded.manifest.permissions or []), [])
         save_skill_grants(data, "telegram-bot", ["TELEGRAM_PUBLIC_BOT_TOKEN"], content_hash=loaded.content_hash,
-                          requested_keys=["TELEGRAM_PUBLIC_BOT_TOKEN"], granted_permissions=["presence"],
-                          requested_permissions=["presence"])
+                          requested_keys=["TELEGRAM_PUBLIC_BOT_TOKEN"], granted_permissions=permissions,
+                          requested_permissions=permissions)
     errors = extension_loader.reload_all(data, load_settings, repo_path=str(skills))
     assert errors.get("telegram-bot") is None, errors
     return next(module for module in list(sys.modules.values()) if hasattr(module, "_make_telegram_send"))

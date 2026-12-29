@@ -49,10 +49,9 @@ COMES_BACK = ("Queued; its outcome is not known yet. If it fails, or nobody can 
 
 def _in_this_chat(store: CustodyStore, ctx: Any, conversation: str) -> str:
     """What other work of Ouroboros cannot see when it writes to a chat (``conversation``: its key with this bot): a turn
-    begun there that may still write, and messages not settled yet. Nothing for the chat's own turn: its later messages
-    reach it. Work that grew out of such a turn keeps its event without its ``focus``, and is told like any other."""
-    focus = (getattr(ctx, "task_metadata", None) or {}).get("focus") or {}
-    if focus.get("conversation_key") == conversation:
+    begun there that may still write, and messages not settled yet. Nothing for the chat's own turn (own_turn): its
+    later messages reach it. Work that grew out of such a turn is told like any other."""
+    if own_turn(ctx).get("conversation_key") == conversation:
         return ""
     messages, since, unfinished = store.chat_now(conversation)
     return " ".join(filter(None, (
@@ -165,6 +164,14 @@ def _turn_event(ctx: Any) -> dict[str, Any]:
     metadata = getattr(ctx, "task_metadata", None) or {}
     event = (metadata.get("presence") or {}).get("event") or {} if isinstance(metadata, dict) else {}
     return event if isinstance(event, dict) and event.get("provider") == "telegram" else {}
+
+
+def own_turn(ctx: Any) -> dict[str, Any]:
+    """The Host's facts of the conversation (``focus``) when this call comes from the very turn a message woke, else
+    ``{}``. Work that grew out of such a turn keeps its ``focus`` and even its event, but never its ``wake_cause``."""
+    metadata = getattr(ctx, "task_metadata", None) or {}
+    focus = metadata.get("focus") if isinstance(metadata, dict) else None
+    return focus if isinstance(focus, dict) and metadata.get("wake_cause") == "focus" else {}
 
 
 def _turn_account_id(ctx: Any) -> str:

@@ -105,6 +105,7 @@ from .senders import (
     read_settings,
     unreadable_hold,
 )
+from .unheard import NOT_HEARD, private_update
 from .video_dimensions import video_display_size
 
 
@@ -216,6 +217,7 @@ OWNER_DM = "_owner_dm"
 OWNER_DM_WAITS = "Held: This waits for the same bot and your confirmed direct chat."
 # The record of the Telegram message a row answers could not be read now (SQLite): held and read again.
 _ANSWERED_UNREAD = "Held: the Telegram message this answers cannot be read now; it is read again shortly."
+_HEARING_UNREAD = "Held: whether Ouroboros still hears this person cannot be read now; it is read again shortly."
 
 
 class PlaceHeld(RuntimeError):
@@ -839,6 +841,7 @@ class TelegramTransportRuntime:
         allowed = policy_of(settings)
         sender = raw_sender(update)
         order = sighting_order if (self.is_owner_bot and sighting_order is not None) else update_id
+        private = None if self.is_owner_bot else private_update(update, account)
         if allowed is not None and sender not in allowed:
             # No message content or sender is captured. Keep chat discovery and advance the offset, invalidate
             # stale descriptions on edits and retain forum routing keys for moderation and reactions (tools.py).
@@ -849,6 +852,7 @@ class TelegramTransportRuntime:
                 advance_offset=advance_offset, feed_cursor=feed_cursor, sighting_order=sighting_order,
                 forget=(account, *edited, channel) if edited is not None else None,
                 route=_ignored_topic_route(update, account, feed_place, owner_bot=self.is_owner_bot),
+                private=private,
             )
             return
         parse = dict(
@@ -895,6 +899,7 @@ class TelegramTransportRuntime:
             allowed=allowed,
             # The person proven from the update as sent, whatever the setting is now: the parsed actor proves nothing.
             proof=sender,
+            private=private,
         )
 
     async def _discover_feed_capability(self) -> Tuple[str, int, bool]:
@@ -1820,7 +1825,11 @@ class TelegramTransportRuntime:
         return allowed
 
     def _admission(self, lease: InboxLease) -> Dict[str, Any]:
-        """The event as Ouroboros receives it under the owner's current sender policy (senders.host_event)."""
+        """The event as Ouroboros receives it under the owner's current sender policy (senders.host_event). A person
+        Ouroboros does not hear (unheard.py) is refused too: the message that woke the deciding turn is not handed
+        over a second time after a restart."""
+        if self.store.not_heard(str(lease.payload.get("account_id") or ""), str(lease.payload.get("conversation_id") or "")):
+            raise SenderNotAllowed(SENDER_FILTERED)
         allowed = self._check_inbox_sender(lease)
         person = self._reacted_author_is_person(lease.payload, allowed)
         if person is not None:
@@ -1876,11 +1885,15 @@ class TelegramTransportRuntime:
                                      attempts=lease.attempts)
         self._remove_inbox_staging(lease)
 
+    def staging_folder(self, event_id: str) -> pathlib.Path:
+        """Where the files fetched for this event, and nothing else, wait for the Host."""
+        return self.state_dir / "staging" / _safe_component(event_id)
+
     def _staged_paths(self, lease: InboxLease) -> List[pathlib.Path]:
         """The files this event's attachments are staged as, by an earlier attempt too (named as _stage_attachments
         names them)."""
         message = lease.payload.get("message") if isinstance(lease.payload.get("message"), dict) else {}
-        folder = self.state_dir / "staging" / _safe_component(lease.event_id)
+        folder = self.staging_folder(lease.event_id)
         return [folder / f"{index}-{_safe_filename(str(attachment.get('file_name') or f'attachment-{index}'))}"
                 for index, attachment in enumerate(message.get("attachments") or [])
                 if isinstance(attachment, dict) and attachment.get("file_id")]
@@ -1972,7 +1985,7 @@ class TelegramTransportRuntime:
                 )
             client = self._bound_owner_client(client, binding)
         limit = client.download_limit
-        event_dir = self.state_dir / "staging" / _safe_component(lease.event_id)
+        event_dir = self.staging_folder(lease.event_id)
         staged, settled, waiting = [], False, None
 
         def admitted() -> None:
@@ -2167,6 +2180,8 @@ class TelegramTransportRuntime:
                 await asyncio.gather(reporting, return_exceptions=True)
 
     async def process_one_delivery_report(self) -> bool:
+        if await self._tell_main_whom_ouroboros_stopped_hearing():  # rare, and never kept waiting by reports
+            return True
         pending = self.store.next_delivery_report()
         if pending is None:
             return False
@@ -2192,6 +2207,25 @@ class TelegramTransportRuntime:
             self.store.finish_delivery_report(delivery_id, index, error=_error(exc))
         else:
             self.store.finish_delivery_report(delivery_id, index)
+        return True
+
+    async def _tell_main_whom_ouroboros_stopped_hearing(self) -> bool:
+        """The line a decision owes Main (unheard.py): written once, tried again later when Main does not take it. That
+        goes for a missing permission (403) too: the key makes a repeat harmless, and one granted later must still bring
+        the line. Only a text or key that Main refuses as such (400, 409) is never tried again."""
+        tell = getattr(self.submitter, "tell_main", None)
+        owed = self.store.owed_line() if tell is not None and not self.is_owner_bot else None
+        if owed is None:
+            return False
+        try:
+            await tell(f"not-heard:{owed['account_id']}:{owed['chat_id']}:{int(owed['since'])}:{owed['decision_id']}",
+                       owed["line"])
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.store.line_tried(owed["decision_id"], _error(exc), final=getattr(exc, "status_code", 0) in (400, 409))
+        else:
+            self.store.line_tried(owed["decision_id"])
         return True
 
     async def process_one_outbox(self) -> bool:
@@ -2464,18 +2498,28 @@ class TelegramTransportRuntime:
 
     def _answers_allowed(self, delivery_id: str, payload: Dict[str, Any], account: str = "", *,
                          revision: Optional[Callable[[], None]] = None) -> bool:
-        """Check the turn's sender and any reply/reaction target. At dispatch, read their records first, the revision
-        being repeated or edited second, then the current list. Either store read can wait. An independent action
-        still needs its revision checked, but no sender list. Everyone normally needs no store read at all."""
-        source = self._answer_source(delivery_id, payload)
-        if source is None:
+        """Check the turn's sender and any reply/reaction target. At dispatch, read their records first; second the
+        revision being repeated or edited, and whether Ouroboros hears the person this goes to; then the current list.
+        Every store read can wait. An independent action needs the second step, but no sender list. To a person who is
+        not heard, and of what was queued before they were heard again (unheard.py), only a deletion goes out:
+        RetiredTarget ends any other row."""
+        deletion = payload.get("kind") == "moderation" and payload.get("action") == "delete_message"
+
+        def still_wanted() -> None:
             if revision:
                 revision()
+            if not deletion and self._not_heard(account or canonical_bot_id(payload.get("account_id")),
+                                                normalized_chat(payload.get("chat_id")), delivery_id):
+                raise RetiredTarget(NOT_HEARD)
+
+        source = self._answer_source(delivery_id, payload)
+        if source is None:
+            still_wanted()
             return True
         source_id, legacy = source
         allowed, unreadable = self._senders_now()
-        if allowed is None and unreadable is None and revision:
-            revision()
+        if allowed is None and unreadable is None:
+            still_wanted()
             # A list saved during that read can require the origin lookup after all.
             allowed, unreadable = self._senders_now()
         if allowed is None and unreadable is None:
@@ -2490,8 +2534,7 @@ class TelegramTransportRuntime:
                 people = () if independent else self._answer_people(payload, event, account)
         except ValueError:
             people = None  # a record that cannot be read proves no one
-        if revision:
-            revision()
+        still_wanted()
         if people == ():
             return True
         allowed, unreadable = self._senders_now()
@@ -2500,6 +2543,16 @@ class TelegramTransportRuntime:
         if unreadable is not None:
             raise PlaceHeld(unreadable_hold(unreadable))
         return people is not None and all(person in allowed for person in people)
+
+    def _not_heard(self, account: str, chat: str, delivery_id: str = "") -> bool:
+        """Whether nothing may go to this chat, or not this row (unheard.withheld)."""
+        if self.is_owner_bot or chat.startswith("-"):
+            return False
+        try:
+            return self.store.withheld(account or canonical_bot_id(self._bot_id), chat, delivery_id)
+        except (sqlite3.Error, OSError) as exc:
+            self._last_error = _error(exc)
+            raise PlaceHeld(_HEARING_UNREAD) from None
 
     def _senders_now(self) -> Tuple[Any, Optional[PolicyUnreadable]]:
         """The owner's list as saved now (``None`` for everyone), else the reason it cannot be read."""
@@ -2560,12 +2613,14 @@ class TelegramTransportRuntime:
         return people + (author[0],) if author[0] else None
 
     def _typing_allowed(self, row: Dict[str, Any]) -> bool:
-        """Whether a typing request's turn answers a listed sender; anything unproven or unreadable ends it. As for an
-        answer (_answers_allowed), the list read after the turn's record decides."""
+        """Whether a typing request's turn answers a listed sender, in a chat whose person is heard; anything unproven or
+        unreadable ends it. As for an answer (_answers_allowed), the list read after the store decides."""
         try:
-            if read_policy(self._settings_dir) is None:
-                return True
-            event = self._retained_event(str(row.get("source_event_id") or ""))
+            event = None
+            if read_policy(self._settings_dir) is not None:
+                event = self._retained_event(str(row.get("source_event_id") or ""))
+            if self._not_heard("", str(row.get("chat_id") or "")):
+                return False
             allowed = read_policy(self._settings_dir)
             return allowed is None or (event is not None and event_sender(event) in allowed)
         except (PolicyUnreadable, PlaceHeld, ValueError) as exc:
