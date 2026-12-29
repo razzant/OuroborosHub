@@ -39,7 +39,7 @@ def look(why, **bot):
     return f"{why}: telegram_receipt({lookup}) reads what Telegram did."
 
 
-QUEUED = "Queued is not sent yet; it goes out by itself when it can"
+QUEUED = "Telegram has not confirmed it yet; it goes out by itself when it can"
 READ_IT = look(QUEUED)
 UNREAD = look("The message is saved, but its state could not be read now")
 

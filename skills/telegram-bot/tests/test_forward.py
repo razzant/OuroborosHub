@@ -301,7 +301,7 @@ def test_a_received_message_is_forwarded_once_after_its_recorded_description_is_
 
     first = tool(**retry)
     assert first["state"] == "queued" and first["note"] == (
-        "Queued is not sent yet; it goes out by itself when it can: "
+        "Telegram has not confirmed it yet; it goes out by itself when it can: "
         f"telegram_receipt(operation='forward', request_id='r1', account_id='{BOT}') reads what Telegram did.")
     drain(value)
     assert wire.sent("forwardMessage") == [{"chat_id": DM, "from_chat_id": "-200", "message_id": 7}]

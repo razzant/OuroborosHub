@@ -101,7 +101,7 @@ def with_outcome(operation: str, facts: dict, store: CustodyStore, ctx: Any, *, 
         lookup = ", ".join(f"{key}={value!r}" for key, value in {"operation": operation, **facts}.items()
                            if key in ("operation", "request_id", "account_id"))
         notes.append(("The message is saved, but its state could not be read now" if row is unread else
-                      "Queued is not sent yet; it goes out by itself when it can")
+                      "Telegram has not confirmed it yet; it goes out by itself when it can")
                      + f": telegram_receipt({lookup}) reads what Telegram did.")
     try:
         there = _in_this_chat(store, ctx, f"telegram:{account_id}:{facts['chat_id']}:{topic_id or 0}") if account_id else ""
