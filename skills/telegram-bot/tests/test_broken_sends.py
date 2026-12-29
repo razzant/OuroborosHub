@@ -6,9 +6,8 @@ request at the server, and what comes unwrapped may have been one.
 """
 from __future__ import annotations
 
-import asyncio
+import contextlib
 import json
-import pathlib
 import queue
 import random
 import select
@@ -42,8 +41,7 @@ class Server:
     """
 
     def __init__(self, certificate=None):
-        self.plan, self.seen, self.whole = queue.Queue(), queue.Queue(), []
-        self.tls = None
+        self.plan, self.seen, self.tls = queue.Queue(), queue.Queue(), None
         if certificate:
             self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             self.tls.load_cert_chain(*certificate)
@@ -60,25 +58,19 @@ class Server:
                 connection, _ = self.listener.accept()
             except OSError:
                 return  # the test is over
-            data = b""
-            try:
+            data = bytearray()
+            with contextlib.suppress(OSError):  # the client was gone first
                 connection.settimeout(10)
-                data = self._end(connection, self.plan.get(timeout=10))
-            except OSError:
-                pass  # the client was gone first
-            finally:
-                method = self._method(data)
-                self.whole += [method] if method else []
-                self.seen.put(method)
+                self._end(connection, self.plan.get(timeout=10), data)
+            self.seen.put(self._method(data))
 
-    def _end(self, connection, ending):
+    def _end(self, connection, ending, data):
         if ending == "hello":
             connection.recv(1)
-            self._reset(connection)
-            return b""
+            return self._reset(connection)
         if self.tls:
             connection = self.tls.wrap_socket(connection, server_side=True)
-        data, until = b"", time.monotonic() + (random.random() * 0.003 if ending == "any" else 10)
+        until = time.monotonic() + (random.random() * 0.003 if ending == "any" else 10)
         while not self._method(data) and (ending != "half" or not data):
             waiting = self.tls and connection.pending()
             if not waiting and not select.select([connection], [], [], max(0.0, until - time.monotonic()))[0]:
@@ -94,7 +86,6 @@ class Server:
             connection.close()
         else:
             self._reset(connection)
-        return data
 
     @staticmethod
     def _reset(connection):
@@ -103,10 +94,12 @@ class Server:
 
     @staticmethod
     def _method(data):
-        head, _, body = data.partition(b"\r\n\r\n")
-        lines = head.decode("latin-1").split("\r\n")
-        length = next((int(line.split(":")[1]) for line in lines if line.lower().startswith("content-length:")), None)
-        return lines[0].split()[1].rsplit("/", 1)[1] if length is not None and len(body) >= length else ""
+        head = data.find(b"\r\n\r\n")
+        if head < 0:
+            return ""
+        lines = data[:head].decode("latin-1").split("\r\n")
+        length = next(int(line.split(":")[1]) for line in lines if line.lower().startswith("content-length:"))
+        return lines[0].split()[1].rsplit("/", 1)[1] if len(data) - head - 4 >= length else ""
 
     @staticmethod
     def _result(method):
@@ -192,16 +185,21 @@ def test_a_progress_that_fails_after_the_last_write_does_not_make_a_whole_reques
 
 
 def _runtime(tmp_path, monkeypatch, server, method, endings):
-    """The connector against ``server``: its requests for ``method`` end as ``endings`` says, all others are answered."""
-    opened = api._open_post
+    """The connector against ``server``, and the whole requests it had: those for ``method`` end as ``endings`` says, all
+    others are answered."""
+    opened, whole = api._open_post, []
 
     def open_post(request, *, timeout):
         server.plan.put(endings.pop(0) if endings and request.full_url.endswith(f"/{method}") else "answer")
-        return opened(request, timeout=timeout)
+        try:
+            return opened(request, timeout=timeout)
+        finally:
+            whole.append(server.seen.get(timeout=10))
 
     monkeypatch.setattr(api, "_open_post", open_post)
-    return TelegramTransportRuntime(state_dir=tmp_path, token_provider=lambda: "9:x", logger=Logger(), submitter=Host(),
-                                    client_factory=lambda token: TelegramClient(token, api_server=server.url))
+    return TelegramTransportRuntime(
+        state_dir=tmp_path, token_provider=lambda: "9:x", logger=Logger(), submitter=Host(),
+        client_factory=lambda token: TelegramClient(token, api_server=server.url)), whole
 
 
 SENDS = [("message", "sendMessage", "https", "hello"), ("document", "sendDocument", "http", "half")]
@@ -211,11 +209,11 @@ SENDS = [("message", "sendMessage", "https", "hello"), ("document", "sendDocumen
 def test_a_send_that_broke_off_is_made_again_and_arrives_once(tmp_path, monkeypatch, serve, big, kind, method, scheme, ending):
     server = serve(scheme)
     delivery = _queue(_tools(tmp_path), tmp_path, kind, "once", **({"file_path": str(big)} if kind == "document" else {}))
-    runtime = _runtime(tmp_path, monkeypatch, server, method, [ending] * 2)
+    runtime, whole = _runtime(tmp_path, monkeypatch, server, method, [ending] * 2)
     _drain(runtime)
     receipt = runtime.store.delivery_receipt(delivery)
     assert (receipt["state"], receipt["attempts"]) == ("delivered", 3), receipt
-    assert server.whole.count(method) == 1
+    assert whole.count(method) == 1
 
 
 @pytest.mark.parametrize("kind,method,scheme,ending", SENDS)
@@ -223,11 +221,11 @@ def test_a_send_that_breaks_off_every_time_ends_failed_not_unknown(tmp_path, mon
                                                                    ending):
     server = serve(scheme)
     delivery = _queue(_tools(tmp_path), tmp_path, kind, "once", **({"file_path": str(big)} if kind == "document" else {}))
-    runtime = _runtime(tmp_path, monkeypatch, server, method, [ending] * 9)
+    runtime, whole = _runtime(tmp_path, monkeypatch, server, method, [ending] * 9)
     _drain(runtime)
     receipt = runtime.store.delivery_receipt(delivery)
     assert (receipt["state"], receipt["attempts"]) == ("failed", 5) and "URLError (" in receipt["error"], receipt
-    assert _reports(runtime.store, delivery) == [("status", "failed")] and method not in server.whole
+    assert _reports(runtime.store, delivery) == [("status", "failed")] and method not in whole
 
 
 @pytest.mark.parametrize("ending", ["whole", "closed"])
@@ -235,10 +233,10 @@ def test_a_send_that_breaks_off_every_time_ends_failed_not_unknown(tmp_path, mon
 def test_a_send_whose_answer_was_lost_is_never_made_again(tmp_path, monkeypatch, serve, kind, method, scheme, _, ending):
     server = serve(scheme)
     delivery = _queue(_tools(tmp_path), tmp_path, kind, "once")
-    runtime = _runtime(tmp_path, monkeypatch, server, method, [ending])  # from then on Telegram would answer
+    runtime, whole = _runtime(tmp_path, monkeypatch, server, method, [ending])  # from then on Telegram would answer
     for _restart in range(3):
         _drain(runtime)
         runtime.store.release_own_leases()  # as a start does
     receipt = runtime.store.delivery_receipt(delivery)
     assert (receipt["state"], receipt["attempts"]) == ("uncertain", 1), receipt
-    assert server.whole.count(method) == 1
+    assert whole.count(method) == 1

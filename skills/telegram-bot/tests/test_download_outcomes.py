@@ -14,7 +14,8 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from telegram_bot.api import TelegramApiError, TelegramClient, TelegramFileTooLarge, UrllibTelegramTransport
+from telegram_bot.api import (TelegramApiError, TelegramClient, TelegramFileTooLarge, TelegramRequestNotSent,
+                              UrllibTelegramTransport)
 from telegram_bot.custody import OWNER_BOT_CHANGED, CustodyStore
 from telegram_bot.events import parse_telegram_update
 from telegram_bot.host import PresenceHostError, PresenceHostHTTPError
@@ -163,19 +164,23 @@ def test_no_answer_while_telegram_is_unreachable_never_counts_against_the_file(t
     assert submitter.sizes[0] == [102] and _own_failures(tmp_path) == []  # settled: its failure row is gone
 
 
-def test_no_answer_while_polls_succeed_counts_and_ends_failed_after_the_bound(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure,said", [
+    (TimeoutError("read timed out"), "TimeoutError"),
+    (TelegramRequestNotSent("request", "URLError (ConnectionResetError)"), "URLError (ConnectionResetError)"),
+])
+def test_no_answer_while_polls_succeed_counts_and_ends_failed_after_the_bound(tmp_path, monkeypatch, failure, said):
     clock, api, runtime, submitter = _setup(tmp_path, monkeypatch)
     _commit(runtime, 7, document=_document("slow", 19_000_000))
     _commit(runtime, 8, text="next")
     asyncio.run(runtime._ready_client())
-    api.answers["getFile"] = [TimeoutError("read timed out")] * 100  # a ~20 MB file on a link that keeps stalling
+    api.answers["getFile"] = [failure] * 100  # a ~20 MB file on a link that keeps stalling
     start = clock.now
     while not submitter.calls:
         runtime._provider_ok_at = clock.now  # getUpdates keeps answering meanwhile
         _step(runtime, clock, tmp_path)
         assert clock.now - start < 3600
     record = submitter.calls[0][0]["message"]["attachments"][0]
-    assert record["status"] == "failed" and "no answer (TimeoutError)" in record["note"]
+    assert record["status"] == "failed" and f"no answer ({said})" in record["note"]
     assert clock.now - start >= 1800
     _step(runtime, clock, tmp_path)
     assert submitter.calls[1][0]["text"] == "next"

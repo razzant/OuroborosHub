@@ -79,11 +79,11 @@ A send answers with what became of its message when that is known within ten sec
 compatible Ouroboros a message that fails later goes back to the work that sent it. See
 [What a send answers](SKILL.md#what-a-send-answers-0180).
 A send whose connection broke off before the request was complete is tried
-again, five times at most. One whose outcome is unknown, such as a lost answer
-or a restart during the call, ends `uncertain` and is never made again. A file
-is copied when queued and goes out as those bytes, streamed in pieces with the
-receipt showing the last saved lower bound of local bytes written, not proof of
-delivery. See
+again, up to five attempts in all. One whose outcome is unknown, such as a lost
+answer or a restart during the call, ends `uncertain` and is never made again. A
+file is copied when queued and goes out as those bytes, streamed in pieces with
+the receipt showing the last saved lower bound of local bytes written, not proof
+of delivery. See
 [Sending once](SKILL.md#sending-once-0121) and
 [File sends and transfer observations](SKILL.md#file-sends-and-transfer-observations-0130).
 

@@ -864,9 +864,9 @@ def _open_post(request: urllib.request.Request, *, timeout: float) -> Any:
 def _open_json(request: urllib.request.Request, timeout_sec: float, *, strict: bool = False) -> Dict[str, Any]:
     """Telegram's JSON answer to ``request``, which follows no redirect.
 
-    ``strict`` (file and conditional text sends) only reads Telegram's own whole answer: ``ok`` true to a success
-    status, or its error to an error status, ``ok`` false with a ``description`` and an integer ``error_code`` equal
-    to that status.
+    ``strict`` (files, conditional texts, reposts, caption edits) only reads Telegram's own whole answer: ``ok`` true
+    to a success status, or its error to an error status, ``ok`` false with a ``description`` and an integer
+    ``error_code`` equal to that status.
     Anything else, such as a gateway's HTML error page, a cut body or an answer contradicting its status, says
     nothing about what Telegram did, so it is an error without a code: never a refusal that permits another request.
     """
@@ -885,7 +885,7 @@ def _open_json(request: urllib.request.Request, timeout_sec: float, *, strict: b
             if strict:
                 raise TelegramApiError("request", f"HTTP {exc.code} without a Bot API answer") from exc
             payload = {"ok": False, "error_code": exc.code, "description": HTTP_ERROR_PAGE}
-        if strict and not _bot_api_refusal(payload, exc.code):
+        if (strict or exc.code < 400) and not _bot_api_refusal(payload, exc.code):  # a redirect is no answer either
             raise TelegramApiError("request", f"HTTP {exc.code} without a Bot API answer") from exc
         return payload
     except urllib.error.URLError as exc:

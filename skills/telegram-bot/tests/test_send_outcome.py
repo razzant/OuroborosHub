@@ -39,7 +39,8 @@ def look(why, **bot):
     return f"{why}: telegram_receipt({lookup}) reads what Telegram did."
 
 
-READ_IT = look("Queued is not sent")
+QUEUED = "Queued is not sent yet; it goes out by itself when it can"
+READ_IT = look(QUEUED)
 UNREAD = look("The message is saved, but its state could not be read now")
 
 
@@ -466,7 +467,7 @@ def test_the_owners_bot_promises_from_its_own_row_and_a_look_at_it_names_that_bo
     assert scene.send(scene.owner.process_one_outbox, account_id=OWNER_BOT) == {**held, "note": TOOLS.COMES_BACK}
     assert scene.marked(scene.owner.store) == [True] and scene.marked() == []  # the separate bot had no part in it
     assert scene.send(account_id=OWNER_BOT) == {
-        **held, "note": f"{NOTHING_NEW} {look('Queued is not sent', account_id=OWNER_BOT)}"}
+        **held, "note": f"{NOTHING_NEW} {look(QUEUED, account_id=OWNER_BOT)}"}
     scene.host.owner_places[(OWNER_BOT, GROUP)]["state"] = "active"
     scene.host.call_handler = lambda _body: feed.PresenceHostHTTPError(
         403, "refused", {"ok": False, "error_code": 403, "description": "Forbidden: bot was kicked"})

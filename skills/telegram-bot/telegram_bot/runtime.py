@@ -2076,7 +2076,7 @@ class TelegramTransportRuntime:
         """
         now = time.time()
         code = exc.error_code
-        if isinstance(exc, (RelayRefusalError, TelegramRequestNotSent)):
+        if isinstance(exc, RelayRefusalError):
             counted = False
         elif code in (401, 429) or (code == 404 and exc.endpoint == "getFile"):
             counted = False
@@ -3224,7 +3224,7 @@ class _ProviderCalls:
     ``open`` names the call stored as started whose accepted message is not stored yet. While it is set, any failure,
     a lost answer, an answer that names no message or a store's failure after Telegram's answer included, leaves the
     call's outcome unknown: the row ends uncertain and that call is never made again. Telegram's answer that it did
-    nothing (or a request proved never to have left) removes the marker, so a retry may make the call. An earlier
+    nothing (or a request it provably never had whole) removes the marker, so a retry may make the call. An earlier
     version's unrecorded attempt never gets here (TelegramTransportRuntime._settled_by_record). Edits and moderation
     make their calls unrecorded, as before.
 
