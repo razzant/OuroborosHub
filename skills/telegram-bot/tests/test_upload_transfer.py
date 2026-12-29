@@ -218,7 +218,11 @@ def test_an_interrupted_attempt_cannot_finish_the_body_or_send_it_again(tmp_path
 
         monkeypatch.setattr(api, "_multipart_parts", blocked_second_read)
 
+    open_post = api._open_post
+
     def open_request(request, *, timeout):
+        if isinstance(request.data, bytes):  # a JSON call before the upload, such as getMe
+            return open_post(request, timeout=timeout)
         posts.append(request.full_url)
         index, written = -1, 0
         try:
