@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from telegram_bot.api import TelegramApiError, TelegramClient, TelegramRequestNotSent, _NoUploadRedirect
+from telegram_bot.api import TelegramApiError, TelegramClient, TelegramRequestNotSent, _NoRedirect
 from telegram_bot.custody import OWNER_BOT_CHANGED, CustodyStore
 from telegram_bot.events import parse_telegram_update
 from telegram_bot.host import PresenceHostClient, PresenceHostError, UrllibPresenceHostTransport
@@ -160,7 +160,7 @@ def test_the_host_transport_follows_no_redirect_and_reads_a_cut_answer_as_unknow
         _send(_bound_relay(tmp_path))
     # A cut answer says nothing about what Telegram did: unknown, never "not sent" and never a success.
     assert not isinstance(raised.value, TelegramRequestNotSent) and raised.value.error_code == 0
-    assert any(isinstance(handler, _NoUploadRedirect) for handler in handlers)
+    assert any(isinstance(handler, _NoRedirect) for handler in handlers)
 
 
 def test_host_json_and_relay_files_skip_proxy_discovery_and_redirects(tmp_path, monkeypatch):

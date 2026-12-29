@@ -162,7 +162,7 @@ _T = TypeVar("_T")
 _TYPING_RENEW_SECONDS = 4.5
 _TYPING_CAP_SECONDS = 120.0
 # Telegram's answers that it did not perform a send call: the request was wrong or not allowed (400, 403), the token
-# names no bot (401, 404), or a flood wait (429). With a request proved never to have left (api.TelegramRequestNotSent),
+# names no bot (401, 404), or a flood wait (429). With a request it never had whole (api.TelegramRequestNotSent),
 # only these let the same call be made again; any other outcome of a send call ends its row uncertain.
 _NOT_PERFORMED = frozenset({400, 401, 403, 404, 429})
 # The relay's 403 refusals, made before any provider call (wire v2). A hold waits for something that can change (a
@@ -3213,7 +3213,7 @@ def _owner_dm_post(before_send: Optional[Callable[[], Awaitable[None]]], check: 
 
 
 def _not_performed(exc: BaseException) -> bool:
-    """Telegram's own answer that the call did nothing, or a request proved never to have left this machine."""
+    """Telegram's own answer that the call did nothing, or a request it provably never had whole."""
     return isinstance(exc, TelegramRequestNotSent) or (
         isinstance(exc, TelegramApiError) and exc.error_code in _NOT_PERFORMED)
 

@@ -2,7 +2,7 @@
 name: telegram-bot
 description: Durable Telegram transport for generic Ouroboros presences, with exact actor and conversation
   provenance, media staging, and provider receipts.
-version: 0.21.0
+version: 0.21.1
 type: extension
 plugin_api: '2.5'
 runtime: python3
@@ -324,8 +324,12 @@ or after Telegram answered that it did nothing. A call therefore ends in one of 
 | --- | --- | --- |
 | Telegram accepted the message: its answer names the message's `message_id` (an album's, one per item) | its part is `delivered` and reported | the next chunk; after the last, the row is `delivered` |
 | Telegram refused it: the request is wrong (400, after the one plain retry of HTML) or the bot may not (403) | ends `failed` at once (0.18.0) | nothing is tried again; earlier chunks stay delivered, and the conversation's next row proceeds |
-| Telegram answered that it did nothing now (401, 404, 429), a proxy's page answered a text with 400 or 403 in its place, or the request provably never left: the server name did not resolve, the connection was refused, or the upload could not be built from its file | stays queued | the bounded retry may make the call again; after five attempts the row ends `failed` |
-| Anything else: a lost, cut or unreadable answer, an ok that names no message, a timeout or reset while the request was written or its answer awaited, a 5xx or another code, a crash, restart, cancel or expired lease while the call was open, or Telegram's yes that could not be stored | ends `uncertain` | this call is never made again, by a retry, a restart or an upgrade, and the row's later chunks are not sent; the conversation's next row proceeds |
+| Telegram answered that it did nothing now (401, 404, 429), a proxy's page answered a text with 400 or 403 in its place, or Telegram provably never had the whole request: the upload could not be built from its file, or the connection failed or broke off before the request's last byte left (0.21.1) | stays queued | the bounded retry may make the call again; after five attempts the row ends `failed` |
+| Anything else: a lost, cut or unreadable answer, an ok that names no message, a timeout or reset while its answer was awaited, a 5xx or another code, a crash, restart, cancel or expired lease while the call was open, or Telegram's yes that could not be stored | ends `uncertain` | this call is never made again, by a retry, a restart or an upgrade, and the row's later chunks are not sent; the conversation's next row proceeds |
+
+Telegram acts only on a whole request, so a send that broke off while it was being written can't arrive twice. Before
+0.21.1 only a failed name lookup and a refused connection counted as that: a connection that was reset or timed out
+while the message was being sent ended the row `uncertain`, and nobody got the message.
 
 A claim reads the row's own record first. A row whose every part Telegram confirmed finishes `delivered` from its
 stored receipts, as they were reported, and a row with a call left open ends `uncertain`, both without a token,
@@ -408,7 +412,8 @@ Framing and each file's open size fix the request's `Content-Length` before any 
 body is written in fixed-size pieces. The socket timeout applies to each body write and to inactivity
 while reading the reply, not to the whole upload or reply. Streaming preserves the file bytes and
 multipart framing for a given set of fields. If a file ends before its declared size, the request
-stops mid-body. That alone says nothing about what Telegram did.
+stops mid-body, and the send is tried again like any other that broke off
+([Sending once](#sending-once-0121)).
 
 While a file request runs, its row keeps this process's newest observation, shown as `transfer` in
 `telegram_receipt` and written only while this attempt holds the row: `attempt`, `request` (1, or 2

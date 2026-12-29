@@ -230,8 +230,7 @@ def process_at_http_worker(value, monkeypatch, method, *, during_wait, result):
 
         with monkeypatch.context() as patch:
             patch.setattr(bot_api.UrllibTelegramTransport, "_post_json", staticmethod(post))
-            patch.setattr(bot_api, "_open_multipart", open_request)  # strict JSON requests
-            patch.setattr(bot_api.urllib.request, "urlopen", open_request)
+            patch.setattr(bot_api, "_open_post", open_request)
             patch.setattr(value, "_client", TelegramClient("fake-token", api_server="https://telegram.invalid"))
             task = asyncio.create_task(value.process_one_outbox())
             try:

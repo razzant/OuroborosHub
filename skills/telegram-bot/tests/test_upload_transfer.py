@@ -231,7 +231,7 @@ def test_an_interrupted_attempt_cannot_finish_the_body_or_send_it_again(tmp_path
             reached.append((index, written, int(request.get_header("Content-length"))))
             raise
 
-    monkeypatch.setattr(api, "_open_multipart", open_request)
+    monkeypatch.setattr(api, "_open_post", open_request)
 
     async def scenario():
         task = asyncio.create_task(runtime.process_one_outbox())

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.21.1
+
+- With the separate bot, a message whose sending broke off is [tried again](SKILL.md#sending-once-0121), five times at
+  most, and then ends `failed`. Telegram acts only on a whole request, so it can't arrive twice. Before, a connection that
+  was reset or timed out while the message was being sent ended it `uncertain` at once, with "It may already have reached
+  the person", and nobody got it. The same holds for edits, reactions and reposts.
+- A connection that ends while Telegram's answer is awaited still leaves the message `uncertain`, and it is never sent
+  again.
+- No request to Telegram's Bot API follows a redirect any more; uploads never did.
+
 ## 0.21.0
 
 - Ouroboros can [stop hearing a person](SKILL.md#not-hearing-a-person-0210) in their private chat with the separate bot:
