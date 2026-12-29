@@ -162,7 +162,7 @@ _T = TypeVar("_T")
 _TYPING_RENEW_SECONDS = 4.5
 _TYPING_CAP_SECONDS = 120.0
 # Telegram's answers that it did not perform a send call: the request was wrong or not allowed (400, 403), the token
-# names no bot (401, 404), or a flood wait (429). With a request proved never to have left (api.TelegramRequestNotSent),
+# names no bot (401, 404), or a flood wait (429). With a request it never had whole (api.TelegramRequestNotSent),
 # only these let the same call be made again; any other outcome of a send call ends its row uncertain.
 _NOT_PERFORMED = frozenset({400, 401, 403, 404, 429})
 # The relay's 403 refusals, made before any provider call (wire v2). A hold waits for something that can change (a
@@ -2076,7 +2076,7 @@ class TelegramTransportRuntime:
         """
         now = time.time()
         code = exc.error_code
-        if isinstance(exc, (RelayRefusalError, TelegramRequestNotSent)):
+        if isinstance(exc, RelayRefusalError):
             counted = False
         elif code in (401, 429) or (code == 404 and exc.endpoint == "getFile"):
             counted = False
@@ -3213,7 +3213,7 @@ def _owner_dm_post(before_send: Optional[Callable[[], Awaitable[None]]], check: 
 
 
 def _not_performed(exc: BaseException) -> bool:
-    """Telegram's own answer that the call did nothing, or a request proved never to have left this machine."""
+    """Telegram's own answer that the call did nothing, or a request it provably never had whole."""
     return isinstance(exc, TelegramRequestNotSent) or (
         isinstance(exc, TelegramApiError) and exc.error_code in _NOT_PERFORMED)
 
@@ -3224,7 +3224,7 @@ class _ProviderCalls:
     ``open`` names the call stored as started whose accepted message is not stored yet. While it is set, any failure,
     a lost answer, an answer that names no message or a store's failure after Telegram's answer included, leaves the
     call's outcome unknown: the row ends uncertain and that call is never made again. Telegram's answer that it did
-    nothing (or a request proved never to have left) removes the marker, so a retry may make the call. An earlier
+    nothing (or a request it provably never had whole) removes the marker, so a retry may make the call. An earlier
     version's unrecorded attempt never gets here (TelegramTransportRuntime._settled_by_record). Edits and moderation
     make their calls unrecorded, as before.
 

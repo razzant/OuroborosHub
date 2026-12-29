@@ -12,7 +12,6 @@ import os
 import pathlib
 import re
 import secrets
-import socket
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -43,9 +42,6 @@ HTTP_ERROR_PAGE = "HTTP error"
 # No whole answer arrived: no network, a timeout, a refused or reset connection, or an HTTP exchange that broke off.
 # A body cut short raises http.client.IncompleteRead, which is no OSError.
 _NO_ANSWER = (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException)
-# The reasons urllib can give only before any connection exists, so before any byte of the request left: the server's
-# name did not resolve, or it refused the connection. Every other reason may come while the request is written.
-_NO_CONNECTION = (socket.gaierror, ConnectionRefusedError)
 # A file is written to the connection in pieces of this size. The request's socket timeout bounds each piece, so a
 # slow upload that keeps moving is never cut by a deadline for the whole body (one write of it all made it one).
 _UPLOAD_CHUNK = 64 * 1024
@@ -88,12 +84,11 @@ class TelegramFileUnavailable(TelegramApiError):
 
 
 class TelegramRequestNotSent(TelegramApiError):
-    """No byte of the request left this machine, so Telegram cannot have acted on it.
+    """Telegram never had the whole request, so it cannot have acted on it.
 
-    Only two stages prove it: the upload could not be built (its file was unreadable or over the limit), or there was
-    no connection at all (the name did not resolve, or the connection was refused). Any failure once a connection
-    exists, while the request is written or its answer awaited, is a plain ``TelegramApiError``: Telegram may have
-    acted.
+    Two stages prove it: the upload could not be built (its file was unreadable or over the limit), or the connection
+    failed or broke before the request's last byte left (_open_json). Any failure after that, while the answer is
+    awaited or read, is a plain ``TelegramApiError``: Telegram may have acted.
     """
 
 
@@ -171,7 +166,7 @@ class UploadProgress(Protocol):
     nonfinal body write returns, with the file bytes so far (not form fields or framing). ``sent`` once the write
     of the closing boundary returns: the whole request is with the network.
     ``ended`` with ``"ok"``, ``"refused"`` and Telegram's ``error_code``, or ``"none"`` when no Bot API answer was
-    read. ``begin`` and ``wrote`` may raise to stop the request where it stands; ``ended`` must not raise.
+    read. ``begin`` and ``wrote`` may raise to stop the request where it stands; ``sent`` and ``ended`` must not raise.
     """
 
     def begin(self, file_bytes_total: int) -> None: ...
@@ -856,31 +851,30 @@ class TelegramClient:
         return response.get("result")
 
 
-class _NoUploadRedirect(urllib.request.HTTPRedirectHandler):
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None  # a later request (even a GET) cannot supply the POST's answer
+        return None  # a later request (even a GET) can supply neither the POST's answer nor its failure
 
 
-def _open_multipart(request: urllib.request.Request, *, timeout: float) -> Any:
+def _open_post(request: urllib.request.Request, *, timeout: float) -> Any:
     # Replace only redirect handling; keep urllib's default HTTPS verification and proxy discovery.
-    return urllib.request.build_opener(_NoUploadRedirect()).open(request, timeout=timeout)
+    return urllib.request.build_opener(_NoRedirect()).open(request, timeout=timeout)
 
 
 def _open_json(request: urllib.request.Request, timeout_sec: float, *, strict: bool = False) -> Dict[str, Any]:
-    """Telegram's JSON answer to ``request``.
+    """Telegram's JSON answer to ``request``, which follows no redirect.
 
-    ``strict`` (file and conditional text sends) only reads the original POST's answer: ``ok`` true to a success
-    status, or Telegram's own error to an error status, ``ok`` false with a ``description`` and an integer
+    ``strict`` (files, conditional texts, reposts, caption edits) only reads Telegram's own whole answer: ``ok`` true
+    to a success status, or its error to an error status, ``ok`` false with a ``description`` and an integer
     ``error_code`` equal to that status.
     Anything else, such as a gateway's HTML error page, a cut body or an answer contradicting its status, says
     nothing about what Telegram did, so it is an error without a code: never a refusal that permits another request.
     """
-    open_request = _open_multipart if strict else urllib.request.urlopen
     # Telegram's JsonUpdates batches updates with a 4 MiB budget (telegram-bot-api Client.cpp).
     max_bytes = (4 if _method_of(request.full_url) == "getUpdates" else 2) * 1024 * 1024
     malformed = ""
     try:
-        with open_request(request, timeout=timeout_sec) as response:
+        with _open_post(request, timeout=timeout_sec) as response:
             data = _read_answer(response, max_bytes, require_whole=strict)
     except urllib.error.HTTPError as exc:
         try:
@@ -891,15 +885,14 @@ def _open_json(request: urllib.request.Request, timeout_sec: float, *, strict: b
             if strict:
                 raise TelegramApiError("request", f"HTTP {exc.code} without a Bot API answer") from exc
             payload = {"ok": False, "error_code": exc.code, "description": HTTP_ERROR_PAGE}
-        if strict and not _bot_api_refusal(payload, exc.code):
+        if (strict or exc.code < 400) and not _bot_api_refusal(payload, exc.code):  # a redirect is no answer either
             raise TelegramApiError("request", f"HTTP {exc.code} without a Bot API answer") from exc
         return payload
     except urllib.error.URLError as exc:
-        if isinstance(exc.reason, _NO_CONNECTION):
-            raise TelegramRequestNotSent("request", f"URLError ({type(exc.reason).__name__})") from exc
-        # urllib also wraps a failure while it writes the request in URLError, and a write can break after the bytes
-        # have left this machine: that says nothing about the effect.
-        raise TelegramApiError("request", f"URLError ({type(exc.reason).__name__})") from exc
+        # urllib wraps what fails while it connects or writes the request, and nothing later: a failure while it waits
+        # for the answer comes as it is, below. A write fails only when the system did not take all of its bytes, so
+        # the request's end never left, and Telegram acts only on a whole request (tests/test_broken_sends.py).
+        raise TelegramRequestNotSent("request", f"URLError ({type(exc.reason).__name__})") from exc
     except (http.client.InvalidURL, UnicodeEncodeError) as exc:
         # Only the URL can make this request line invalid: its fixed server and method are valid, so the token
         # cannot be written in it. Nothing was sent; the message keeps the type name only.
@@ -1012,7 +1005,7 @@ def _multipart_stream(parts: Sequence[Any], progress: Optional[UploadProgress]) 
 
     The code after a ``yield`` runs when http.client asks for the next item, once the write of this one returned. So
     a file piece is counted only after its write, and ``sent`` comes only after the closing boundary's write. A file
-    that ends before its size stops the request mid-body, which says nothing about what Telegram did.
+    that ends before its size stops the request mid-body, so Telegram never has it whole.
     """
     written, last = 0, len(parts) - 1
     if progress is not None:
@@ -1038,7 +1031,8 @@ def _multipart_stream(parts: Sequence[Any], progress: Optional[UploadProgress]) 
             if progress is not None:
                 progress.wrote(written)
     if progress is not None:
-        progress.sent()
+        with contextlib.suppress(OSError):  # urllib would take it for a broken write, and this request is whole
+            progress.sent()
 
 
 def _split_text(text: str, limit: int) -> List[str]:

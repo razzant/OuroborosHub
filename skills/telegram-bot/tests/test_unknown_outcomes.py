@@ -84,15 +84,23 @@ def _parts(request):
     return fields, files
 
 
+NEVER_WHOLE = {
+    "no_dns": socket.gaierror(8, "nodename nor servname provided, or not known"),
+    "refused": ConnectionRefusedError(61, "Connection refused"),
+    "write_broke": BrokenPipeError(32, "Broken pipe"),
+    "write_timeout": TimeoutError("The write operation timed out"),
+}
+
+
 class Wire:
     """Telegram's HTTP side at the opener: records what reached it and answers as scripted.
 
-    Outcomes per method, used up in order (default ``ok``): ``no_dns`` and ``refused`` fail before any connection
-    (Telegram received nothing); ``write_broke`` and ``write_timeout`` fail while urllib writes the request, and
-    ``lost`` or ``reset`` while it waits for the answer, all after the request reached Telegram; an int is Telegram's
-    HTTP error with its JSON description; ``block`` waits for ``gate`` after the request arrived; an exception
-    instance is raised after it arrived; a dict is Telegram's ok answer with that dict's ``result``. ``attempted``
-    names every method asked for, including those that never connected.
+    Outcomes per method, used up in order (default ``ok``): ``no_dns`` and ``refused`` fail before any connection,
+    ``write_broke`` and ``write_timeout`` while urllib writes the request (NEVER_WHOLE: Telegram has no whole request
+    to act on, test_broken_sends.py); ``lost`` and ``reset`` fail while it waits for the answer, after the request
+    reached Telegram; an int is Telegram's HTTP error with its JSON description; ``block`` waits for ``gate`` after the
+    request arrived; an exception instance is raised after it arrived; a dict is Telegram's ok answer with that dict's
+    ``result``. ``attempted`` names every method asked for, including those that never reached Telegram.
     """
 
     def __init__(self):
@@ -114,20 +122,14 @@ class Wire:
         self.attempted.append(method)
         queued = self.script.get(method)
         outcome = queued.pop(0) if queued else "ok"
-        if outcome == "no_dns":
-            raise urllib.error.URLError(socket.gaierror(8, "nodename nor servname provided, or not known"))
-        if outcome == "refused":
-            raise urllib.error.URLError(ConnectionRefusedError(61, "Connection refused"))
+        if isinstance(outcome, str) and outcome in NEVER_WHOLE:
+            raise urllib.error.URLError(NEVER_WHOLE[outcome])
         fields, files = _parts(request)
         self.requests.append((method, fields, files))
         if isinstance(outcome, tuple) and outcome[0] == "block":  # wait for the gate, then answer as outcome[1]
             self.entered.set()
             self.gate.wait(10)
             outcome = outcome[1]
-        if outcome == "write_broke":
-            raise urllib.error.URLError(BrokenPipeError(32, "Broken pipe"))
-        if outcome == "write_timeout":
-            raise urllib.error.URLError(TimeoutError("The write operation timed out"))
         if outcome == "lost":
             raise TimeoutError("The read operation timed out")
         if outcome == "reset":
@@ -278,7 +280,7 @@ def _reports(store, delivery_id):
 # -- Unknown outcomes ---------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("kind", list(METHOD))
-@pytest.mark.parametrize("outcome", ["lost", "reset", "write_broke", "write_timeout", 500, 502])
+@pytest.mark.parametrize("outcome", ["lost", "reset", 500, 502])
 def test_a_send_whose_outcome_is_unknown_ends_uncertain_and_is_never_made_again(tmp_path, wire, kind, outcome):
     tools = _tools(tmp_path)
     delivery = _queue(tools, tmp_path, kind, "once")
@@ -297,8 +299,8 @@ def test_a_send_whose_outcome_is_unknown_ends_uncertain_and_is_never_made_again(
 
 
 @pytest.mark.parametrize("kind", list(METHOD))
-@pytest.mark.parametrize("outcome", ["no_dns", "refused"])
-def test_a_request_that_never_left_is_retried_and_sent_once(tmp_path, wire, kind, outcome):
+@pytest.mark.parametrize("outcome", list(NEVER_WHOLE))
+def test_a_request_telegram_never_had_whole_is_retried_and_sent_once(tmp_path, wire, kind, outcome):
     tools = _tools(tmp_path)
     delivery = _queue(tools, tmp_path, kind, "once")
     wire.answer(METHOD[kind], outcome)
@@ -776,33 +778,29 @@ def test_edits_and_moderation_keep_their_earlier_handling(tmp_path, wire):
 
 # -- Classification and records (0.12.1 names) -----------------------------------------------------------------------
 
-@pytest.mark.parametrize("reason,proved", [
-    (socket.gaierror(8, "nodename nor servname provided"), True),
-    (ConnectionRefusedError(61, "Connection refused"), True),
-    (BrokenPipeError(32, "Broken pipe"), False),
-    (ConnectionResetError(54, "Connection reset by peer"), False),
-    (TimeoutError("timed out"), False),
-    (OSError(errno.ENETUNREACH, "Network is unreachable"), False),
-    (ssl.SSLError("bad record mac"), False),
-    ("unknown url type: xyz", False),
-])
-def test_urllib_failures_prove_nothing_was_sent_only_before_a_connection(monkeypatch, reason, proved):
+@pytest.mark.parametrize("reason", [
+    *NEVER_WHOLE.values(),
+    ConnectionResetError(54, "Connection reset by peer"),
+    OSError(errno.ENETUNREACH, "Network is unreachable"),
+    ssl.SSLError("bad record mac"),
+    "unknown url type: xyz",
+], ids=repr)
+def test_what_urllib_wraps_proves_that_the_request_was_never_whole(monkeypatch, reason):
     from telegram_bot import api
 
     def refuse(request, timeout=None):
         raise urllib.error.URLError(reason)
 
-    monkeypatch.setattr(urllib.request, "urlopen", refuse)
-    with pytest.raises(api.TelegramApiError) as raised:
+    monkeypatch.setattr(api, "_open_post", refuse)
+    with pytest.raises(api.TelegramRequestNotSent) as raised:
         api._open_json(urllib.request.Request("http://telegram.invalid/bottoken/sendMessage", data=b"{}"), 1.0)
-    assert isinstance(raised.value, api.TelegramRequestNotSent) is proved
-    assert raised.value.error_code == 0
+    assert raised.value.error_code == 0 and type(reason).__name__ in str(raised.value)
 
 
 def test_an_answer_lost_after_the_request_was_written_is_not_proof(monkeypatch):
     from telegram_bot import api
     for failure in (TimeoutError("read timed out"), ConnectionResetError(54, "reset")):
-        monkeypatch.setattr(urllib.request, "urlopen", lambda request, timeout=None: (_ for _ in ()).throw(failure))
+        monkeypatch.setattr(api, "_open_post", lambda request, timeout=None: (_ for _ in ()).throw(failure))
         with pytest.raises(api.TelegramApiError) as raised:
             api._open_json(urllib.request.Request("http://telegram.invalid/bottoken/sendMessage", data=b"{}"), 1.0)
         assert not isinstance(raised.value, api.TelegramRequestNotSent)

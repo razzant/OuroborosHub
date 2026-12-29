@@ -36,7 +36,7 @@ def _client_with_answer(monkeypatch, endpoint, body):
         assert request.full_url == f"https://example.invalid/bottoken/{endpoint}"
         return io.BytesIO(body)
 
-    monkeypatch.setattr("urllib.request.urlopen", open_response)
+    monkeypatch.setattr("telegram_bot.api._open_post", open_response)
     return TelegramClient("token", api_server="https://example.invalid")
 
 

@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import io
+import itertools
 import json
 import sqlite3
 import threading
@@ -16,7 +17,8 @@ import pytest
 from telegram_bot import api, runtime as runtime_module
 from telegram_bot.custody import CustodyStore
 
-from test_unknown_outcomes import CHAT, Host, Wire, _drain, _due, _plugin, _queue, _restart, _runtime, _source, _tools, wire
+from test_unknown_outcomes import (CHAT, METHOD, Host, Wire, _drain, _due, _plugin, _queue, _restart, _runtime, _source,
+                                   _tools, wire)
 
 
 PIECE = api._UPLOAD_CHUNK
@@ -112,9 +114,10 @@ def test_registered_receipt_shows_completed_local_writes_while_provider_has_not_
     assert after["provider_receipt"]["message"]["message_id"]
 
 
-@pytest.mark.parametrize("status", [200, 301, 302, 303, 307, 308])
-def test_a_conflicting_success_or_redirect_has_no_direct_bot_api_answer(tmp_path, monkeypatch, status):
-    delivery = _queue(_tools(tmp_path), tmp_path, "document", "file", caption="**bold**")
+@pytest.mark.parametrize("kind,status", [("document", 200), *itertools.product(["document", "message"],
+                                                                                [301, 302, 303, 307, 308])])
+def test_a_conflicting_success_or_redirect_has_no_direct_bot_api_answer(tmp_path, monkeypatch, kind, status):
+    delivery = _queue(_tools(tmp_path), tmp_path, kind, "file", **({"caption": "**bold**"} if kind == "document" else {}))
     preflight, requests = Wire(), []
 
     def http_open(_handler, request):
@@ -125,12 +128,13 @@ def test_a_conflicting_success_or_redirect_has_no_direct_bot_api_answer(tmp_path
             code, body = 200, preflight(request).read()
         else:
             requests.append((request.get_method(), endpoint))
-            assert (request.get_method(), endpoint) == ("POST", "sendDocument")
-            assert sum(map(len, request.data)) == int(request.get_header("Content-length"))
+            assert (request.get_method(), endpoint) == ("POST", METHOD[kind])
+            data = request.data if isinstance(request.data, bytes) else b"".join(request.data)
+            assert len(data) == int(request.get_header("Content-length"))
             code, body = status, BAD_CAPTION
-            if status != 200:
+            if status != 200:  # with words that would let the call be made again, were they Telegram's answer
                 headers["location"] = "/next"
-                body = json.dumps({"ok": False, "error_code": status, "description": "Redirect"}).encode()
+                body = json.dumps({"ok": False, "error_code": 429, "description": "Too Many Requests"}).encode()
         headers["Content-Length"] = str(len(body))
         response = urllib.response.addinfourl(io.BytesIO(body), headers, request.full_url, code)
         response.msg = "Fixture response"
@@ -142,11 +146,12 @@ def test_a_conflicting_success_or_redirect_has_no_direct_bot_api_answer(tmp_path
     _drain(_runtime(tmp_path))
     later = _restart(tmp_path)
     _drain(later)
-    assert requests == [("POST", "sendDocument")]
+    assert requests == [("POST", METHOD[kind])]
     receipt = later.store.delivery_receipt(delivery)
     assert receipt["state"] == "uncertain" and receipt["provider_receipt"] == {}
-    transfer = receipt["transfer"]
-    assert transfer["answer"] == "none" and transfer["request"] == 1 and "error_code" not in transfer
+    if kind == "document":
+        transfer = receipt["transfer"]
+        assert transfer["answer"] == "none" and transfer["request"] == 1 and "error_code" not in transfer
 
 
 @pytest.mark.parametrize("body,declared", [
@@ -218,7 +223,11 @@ def test_an_interrupted_attempt_cannot_finish_the_body_or_send_it_again(tmp_path
 
         monkeypatch.setattr(api, "_multipart_parts", blocked_second_read)
 
+    open_post = api._open_post
+
     def open_request(request, *, timeout):
+        if isinstance(request.data, bytes):  # a JSON call before the upload, such as getMe
+            return open_post(request, timeout=timeout)
         posts.append(request.full_url)
         index, written = -1, 0
         try:
@@ -231,7 +240,7 @@ def test_an_interrupted_attempt_cannot_finish_the_body_or_send_it_again(tmp_path
             reached.append((index, written, int(request.get_header("Content-length"))))
             raise
 
-    monkeypatch.setattr(api, "_open_multipart", open_request)
+    monkeypatch.setattr(api, "_open_post", open_request)
 
     async def scenario():
         task = asyncio.create_task(runtime.process_one_outbox())

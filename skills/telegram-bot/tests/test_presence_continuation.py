@@ -28,6 +28,7 @@ from telegram_bot.events import parse_telegram_update
 from telegram_bot.host import PresenceHostClient, PresenceHostError, PresenceHostHTTPError
 from telegram_bot import runtime as runtime_module
 from telegram_bot.runtime import TelegramTransportRuntime
+from fake_bot_api import Clock, use_clock
 from test_runtime import Logger
 
 TOKEN = "skill-token"
@@ -1148,8 +1149,10 @@ def test_a_failure_of_one_conversation_leaves_the_line_to_the_next(tmp_path, hos
     asyncio.run(run())
 
 
-def test_who_asks_for_no_room_after_all_costs_the_people_behind_no_time(tmp_path, host, telegram, clock):
+def test_who_asks_for_no_room_after_all_costs_the_people_behind_no_time(tmp_path, host, telegram, monkeypatch):
     """A chat held by a turn this connector knows nothing of, and people the owner's list no longer admits."""
+    clock = Clock()
+    use_clock(monkeypatch, clock)  # the held chat's own pause stands still too, however slow this computer is
 
     async def run():
         bridge = Bridge(tmp_path, host, telegram)

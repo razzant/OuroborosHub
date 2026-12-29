@@ -230,8 +230,7 @@ def process_at_http_worker(value, monkeypatch, method, *, during_wait, result):
 
         with monkeypatch.context() as patch:
             patch.setattr(bot_api.UrllibTelegramTransport, "_post_json", staticmethod(post))
-            patch.setattr(bot_api, "_open_multipart", open_request)  # strict JSON requests
-            patch.setattr(bot_api.urllib.request, "urlopen", open_request)
+            patch.setattr(bot_api, "_open_post", open_request)
             patch.setattr(value, "_client", TelegramClient("fake-token", api_server="https://telegram.invalid"))
             task = asyncio.create_task(value.process_one_outbox())
             try:
@@ -302,8 +301,8 @@ def test_a_received_message_is_forwarded_once_after_its_recorded_description_is_
 
     first = tool(**retry)
     assert first["state"] == "queued" and first["note"] == (
-        f"Queued is not sent: telegram_receipt(operation='forward', request_id='r1', account_id='{BOT}') reads what "
-        "Telegram did.")
+        "Telegram has not confirmed it yet; it goes out by itself when it can: "
+        f"telegram_receipt(operation='forward', request_id='r1', account_id='{BOT}') reads what Telegram did.")
     drain(value)
     assert wire.sent("forwardMessage") == [{"chat_id": DM, "from_chat_id": "-200", "message_id": 7}]
 

@@ -16,7 +16,7 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Protocol, Sequence
 
-from .api import _NoUploadRedirect, _declared_length
+from .api import _NoRedirect, _declared_length
 
 
 _OUTCOMES = {"message", "silent", "tool_delivered", "deferred"}
@@ -185,7 +185,7 @@ class PresenceHostTransport(Protocol):
 
 def _open_host(request: urllib.request.Request, timeout: float) -> Any:
     """Send Host JSON and relay file requests directly to the local service, without redirects."""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoUploadRedirect())
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     return opener.open(request, timeout=timeout)
 
 

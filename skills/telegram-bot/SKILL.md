@@ -2,7 +2,7 @@
 name: telegram-bot
 description: Durable Telegram transport for generic Ouroboros presences, with exact actor and conversation
   provenance, media staging, and provider receipts.
-version: 0.21.0
+version: 0.21.1
 type: extension
 plugin_api: '2.5'
 runtime: python3
@@ -318,14 +318,16 @@ private messages have no automatic permission for that transfer.
 
 Each text chunk, file or album of a send is one Telegram call. Just before the call the outbox stores in the row
 that this call has started, and it removes that record only in the commit that keeps Telegram's accepted message,
-or after Telegram answered that it did nothing. A call therefore ends in one of four ways:
+or once it is known that Telegram did nothing. A call therefore ends in one of four ways:
 
 | Outcome | Row | Next |
 | --- | --- | --- |
 | Telegram accepted the message: its answer names the message's `message_id` (an album's, one per item) | its part is `delivered` and reported | the next chunk; after the last, the row is `delivered` |
 | Telegram refused it: the request is wrong (400, after the one plain retry of HTML) or the bot may not (403) | ends `failed` at once (0.18.0) | nothing is tried again; earlier chunks stay delivered, and the conversation's next row proceeds |
-| Telegram answered that it did nothing now (401, 404, 429), a proxy's page answered a text with 400 or 403 in its place, or the request provably never left: the server name did not resolve, the connection was refused, or the upload could not be built from its file | stays queued | the bounded retry may make the call again; after five attempts the row ends `failed` |
-| Anything else: a lost, cut or unreadable answer, an ok that names no message, a timeout or reset while the request was written or its answer awaited, a 5xx or another code, a crash, restart, cancel or expired lease while the call was open, or Telegram's yes that could not be stored | ends `uncertain` | this call is never made again, by a retry, a restart or an upgrade, and the row's later chunks are not sent; the conversation's next row proceeds |
+| Telegram answered that it did nothing now (401, 404, 429), a proxy's page answered a text with 400 or 403 in its place, or Telegram provably never had the whole request: the upload could not be built from its file, or, with the separate bot, the connection failed or broke off before the request's last byte left (0.21.1) | stays queued | the bounded retry may make the call again; after five attempts the row ends `failed` |
+| Anything else: a lost, cut or unreadable answer, an ok that names no message, a timeout or reset while its answer was awaited, a 5xx or another code, a crash, restart, cancel or expired lease while the call was open, or Telegram's yes that could not be stored | ends `uncertain` | this call is never made again, by a retry, a restart or an upgrade, and the row's later chunks are not sent; the conversation's next row proceeds |
+
+Telegram acts only on a whole request, so a send that broke off while it was being written can't arrive twice.
 
 A claim reads the row's own record first. A row whose every part Telegram confirmed finishes `delivered` from its
 stored receipts, as they were reported, and a row with a call left open ends `uncertain`, both without a token,
@@ -363,7 +365,7 @@ In a live call they do not wait.
 | `delivered` | Telegram accepted it. `confirmed_message_ids` names the new messages. |
 | `failed`, `ok: false` | It did not arrive, for the reason in `error`, and is not tried again. A corrected message needs a new `request_id`. |
 | `uncertain`, `ok: false` | Nobody can tell: it may already have reached the person. Nothing is sent again. |
-| `queued`, or `held` with the `reason` | Still open: a file is uploading, an earlier message of that chat and topic is not finished, the place is Silent or Paused, or the bot is not ready. |
+| `queued`, or `held` with the `reason` | Still open, and it goes out by itself when it can: a file is uploading, the connection broke off and it is tried again, an earlier message of that chat and topic is not finished, the place is Silent or Paused, or the bot is not ready. |
 | `saved` | The message is saved, but whether it is still open or has ended could not be read just then. |
 
 `note` stands right after `state`. Of a long text it says how many parts Telegram confirmed, if only some;
@@ -408,7 +410,8 @@ Framing and each file's open size fix the request's `Content-Length` before any 
 body is written in fixed-size pieces. The socket timeout applies to each body write and to inactivity
 while reading the reply, not to the whole upload or reply. Streaming preserves the file bytes and
 multipart framing for a given set of fields. If a file ends before its declared size, the request
-stops mid-body. That alone says nothing about what Telegram did.
+stops mid-body, and the send is tried again like any other that broke off
+([Sending once](#sending-once-0121)).
 
 While a file request runs, its row keeps this process's newest observation, shown as `transfer` in
 `telegram_receipt` and written only while this attempt holds the row: `attempt`, `request` (1, or 2
@@ -434,9 +437,9 @@ A file send accepts only a whole Bot API answer: `ok` true to a success status, 
 error — `ok` false, its `description` and an integer `error_code` equal to the status — to an error
 status. A gateway's HTML error page, a body cut below its declared length, or a success status
 without an `ok` answer is no answer from Telegram: it ends the row `uncertain`, never a refusal that
-would permit another call. Multipart POSTs do not follow redirects; an HTTP 3xx response leaves
-delivery uncertain and does not trigger another upload. Text sends, edits, reactions and moderation
-keep their earlier handling.
+would permit another call. No call follows a redirect (0.21.1; uploads never did): an HTTP 3xx
+response leaves a send uncertain, and it is not made again. Otherwise text sends, edits, reactions
+and moderation keep their earlier handling.
 
 ## Connecting groups (0.9.0)
 
