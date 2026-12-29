@@ -458,6 +458,7 @@ class WorkflowTests(unittest.TestCase):
                                      'tests/test_gesture_core_consumer.py', 'tests/test_voice_attachment_core_consumer.py',
                                      'tests/test_telegram_bot_media_core_consumer.py',
                                      'tests/test_telegram_bot_typing_core_consumer.py',
+                                     'tests/test_telegram_bot_hearing_core_consumer.py',
                                      'tests/test_freshdesk_core_consumer.py'})
         self.assertEqual([suite for suite, spec in ci_checks.SUITES.items() if consumers & set(spec['tests'])],
                          [suite for suite in ci_checks.SUITES if suite in consumer_suites])
