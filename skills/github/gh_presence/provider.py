@@ -130,6 +130,8 @@ class GitHub:
             resource = "graphql" if path == "/graphql" else "core"
             remaining = self.store.meta("quota_resource:" + self.credential_name + ":" + resource, {})
             reserve = self.config.get("quota_reserve", 100)
+            if resource == "core" and hasattr(self.local, "page_cache"):
+                reserve += 1  # The final repository check is required even when history is incomplete.
             if remaining.get("reset", 0) > time.time() and remaining.get("remaining", reserve + 1) <= reserve:
                 raise TransportError("provider_quota_reserve", retry_at=remaining["reset"])
         auth = getattr(self.http, "auth", None)
@@ -189,18 +191,19 @@ class GitHub:
     @contextlib.contextmanager
     def rest_reads(self, repo):
         """One final conditional check for a page and all its context, before admitting even cached rows."""
-        self.local.page_cache = []
+        entries = self.local.page_cache = []
+        self.local.openings = {}
         try:
             yield
-            current = repository_label(self.repository(repo))
-            if current["id"] != repo["id"] or current["full_name"] != repo["full_name"]:
-                raise TransportError("repository_identity_mismatch")
-            if current["visibility"] != repo["visibility"]:
-                raise TransportError("repository_visibility_changed")
-            if self.local.page_cache:
-                self.cache_pages(self.local.page_cache)
         finally:
-            del self.local.page_cache
+            del self.local.page_cache, self.local.openings
+        current = repository_label(self.repository(repo))
+        if current["id"] != repo["id"] or current["full_name"] != repo["full_name"]:
+            raise TransportError("repository_identity_mismatch")
+        if current["visibility"] != repo["visibility"]:
+            raise TransportError("repository_visibility_changed")
+        if entries:
+            self.cache_pages(entries)
 
     def cache_pages(self, entries):
         with self.store.transaction() as db:
@@ -225,6 +228,11 @@ class GitHub:
         # conditional on the provider's current response, never a local TTL.
         identity = getattr(self.http, "cache_identity", self.credential_name)
         key = digest([identity, path, scope[0]["id"], scope[0].get("visibility")] if scope else [identity, path])
+        # Routing a comment and reading its history share one opening within this page.
+        opening = scope and re.fullmatch(r"/issues/([0-9]+)", scope[1])
+        openings = getattr(self.local, "openings", None) if opening else None
+        if openings is not None and key in openings:
+            return openings[key]
         row = self.store.one("SELECT value FROM http_cache WHERE key=?", (key,))
         import json
         saved = json.loads(row["value"]) if row else None
@@ -256,6 +264,13 @@ class GitHub:
         if response.status != 200 or response.data is None:
             code = "no_longer_visible" if response.status in (404, 410) else "provider_http_" + str(response.status)
             raise TransportError(code, response, retry_at(response))
+        if opening:
+            item = response.data
+            if (not isinstance(item, dict) or type(item.get("number")) is not int or item["number"] != int(opening[1])
+                    or item.get("url") != self.http.base + "/repos/" + scope[0]["full_name"] + scope[1]):
+                raise TransportError("issue_moved_or_identity_mismatch")
+            if openings is not None:
+                openings[key] = response
         if response.headers.get("etag") or response.headers.get("last-modified"):
             entry = (key, None if unchanged else dump({"data": response.data, "headers": response.headers}), time.time())
             pending = getattr(self.local, "page_cache", None) if scope else None
@@ -491,8 +506,6 @@ class GitHub:
         issue = "/issues/" + str(route["number"])
         pull = "/pulls/" + str(route["number"])
         item = self.get(base + issue, scope=(repo, issue)).data
-        if not isinstance(item, dict) or item.get("number") != route["number"] or item.get("url") != self.http.base + base + issue:
-            raise TransportError("issue_moved_or_identity_mismatch")
         is_pr = "pull_request" in item
         if is_pr != (route["thread_kind"] == "pr"):
             raise TransportError("thread_kind_mismatch")
@@ -531,14 +544,21 @@ class GitHub:
             # A partial result can contradict the binding, never supply a change or an actor.
             partial = exc
             data = exc.response.data.get("data")
-            if not isinstance(data, dict) or not isinstance(data.get("node" if node else "repository"), dict):
+            if not isinstance(data, dict):
                 raise
             errors = exc.response.data["errors"]
-            if not node and route.get("thread_kind") == "pr" and all(
-                    isinstance(e, dict) and e.get("type") == "FORBIDDEN" and e.get("path") == ["repository", "issueOrPullRequest"]
+            denied = (["node"], ["node", "issue"]) if node else (["repository", "issueOrPullRequest"],)
+            if route.get("thread_kind") == "pr" and all(
+                    isinstance(e, dict) and e.get("type") == "FORBIDDEN" and e.get("path") in denied
                     for e in errors):
                 partial = DeniedPullRecord(exc.code, exc.response, exc.retry_at)
+                if node and "node" in data and data["node"] is None:
+                    raise partial from exc
             elif not all(_optional_denial(error, node, route.get("thread_kind")) for error in errors):
+                raise
+            if not isinstance(data.get("node" if node else "repository"), dict):
+                raise
+            if node and isinstance(partial, DeniedPullRecord) and data["node"].get("__typename") != "IssueComment":
                 raise
         if node:
             item = data.get("node")
@@ -553,6 +573,8 @@ class GitHub:
                 kind = item.get("__typename")
                 if kind == "IssueComment":
                     parent = item.get("issue")
+                    if item.get("id") == node and "issue" in item and parent is None and isinstance(partial, DeniedPullRecord):
+                        raise partial
                 elif kind in ("PullRequestReview", "PullRequestReviewComment") and route["thread_kind"] == "pr":
                     parent = item.get("pullRequest")
                 else:

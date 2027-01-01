@@ -5,7 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from test_transport import Case, Collector, CONFIG, Host, Outbox, REPO, Response, Store, event
+from test_transport import Case, Collector, CONFIG, Host, Outbox, REPO, Response, Store, context_fingerprint, event
 from gh_presence.host import wire_event
 
 
@@ -15,8 +15,6 @@ class HeldContextTests(Case):
         self.assertEqual(queue["pending_count"], len(queue["events"]))
         self.assertEqual(queue["omitted_count"], 0)
         self.assertEqual(queue["out_of_scope"], {"pending": pending, "held": held})
-        self.assertIn("repository access", queue["source"])
-        self.assertIn(f"{pending} pending and {held} held", queue["source"])
 
     def held(self):
         self.send_tool()
@@ -120,7 +118,8 @@ class HeldContextTests(Case):
         # Legacy routes may carry just the name and ID; the source still records visibility.
         with self.store.transaction() as db:
             db.execute("UPDATE inbox SET event=json_set(event,'$.conversation.visibility','private',"
-                       "'$.conversation.full_name','example/old','$.message.reply_route.repo.full_name','example/old')")
+                       "'$.conversation.full_name','example/old','$.message.reply_route.repo.full_name','example/old',"
+                       "'$.message.context_fingerprint',?)", (context_fingerprint(self.provider.rows),))
         config = self.sender.config = self.outbox.config = {**CONFIG, "private_repository_ids": [321]}
         close = {"operation": "close", "state_reason": "completed"}
         with patch("gh_presence.outbox.PART_CHARS", 10):
@@ -132,7 +131,8 @@ class HeldContextTests(Case):
         repo = self.provider.repository(REPO)
         previous = self.store.event("event-1")["message"]["context_fingerprint"]
         with patch.object(self.provider, "repository", return_value=repo):
-            for parts, visibility in enumerate(("public", "private", "internal")):
+            # Even "private" could mean internal in a legacy capture.
+            for parts, visibility in enumerate(("private", "public", "internal")):
                 repo.update(visibility=visibility, private=visibility == "private")
                 self.advance()
                 held = self.outbox.inspect("tool:request-1")
@@ -145,6 +145,26 @@ class HeldContextTests(Case):
                 self.send_tool(**close, reconsider_fingerprint=previous)
                 self.assertTrue(self.advance())
         self.assertEqual((len(self.provider.posts), self.provider.closures), (2, ["completed"]))
+
+    def test_old_automatic_draft_stays_held_while_a_new_tool_decision_can_use_its_source(self):
+        with self.store.transaction() as db:
+            db.execute("UPDATE inbox SET event=json_set(event,'$.message.reply_route.repo.visibility','public',"
+                       "'$.message.context_fingerprint',?)",
+                       (context_fingerprint(self.provider.rows),))
+        host = Host(None, self.store, self.outbox)
+        self.addCleanup(host.close)
+        host.accept("event-1", {"status": "completed", "output_ref": "draft", "outcome": "message",
+                                "text": "old automatic text", "delivery_reporting_version": 1})
+        self.assertFalse(self.advance())
+        self.assertEqual(self.outbox.inspect("output:draft")["state"], "needs_reconsideration")
+        self.send_tool()
+        self.assertFalse(self.advance())
+        self.assertFalse(self.provider.posts)
+        fresh = self.send_tool()
+        self.send_tool(reconsider_fingerprint=fresh["detail"]["current_fingerprint"])
+        self.assertTrue(self.advance())
+        self.assertEqual([p.split("\n")[0] for p in self.provider.posts], ["An explanation"])
+        self.assertEqual(self.outbox.inspect("output:draft")["state"], "needs_reconsideration")
 
     def test_public_turn_and_work_omit_restricted_history_read_after_public_event(self):
         config = self.outbox.config = self.sender.config = {**CONFIG, "private_repository_ids": [321]}
@@ -230,6 +250,9 @@ class HeldContextTests(Case):
         self.addCleanup(host.close)
         self.outbox.config = {**CONFIG, "private_repository_ids": [321]}
         frozen = host.queue_snapshot("event-1")
+        with self.assertRaisesRegex(ValueError, "reconsideration_observation_mismatch"):
+            self.send_tool(reconsider_fingerprint="wrong")
+        self.assertEqual(self.store.one("SELECT state FROM outbox")["state"], "needs_reconsideration")
         self.outbox.config = CONFIG
         self.assertIn("Changed context", json.dumps(frozen))
         self.assertNotIn("Changed context", json.dumps(self.send_tool(reconsider_fingerprint="legacy")))
@@ -344,6 +367,7 @@ class HeldContextTests(Case):
         self.add_event(private)
         update = host.observe_queue(ref)
         self.assert_scoped_queue(update, pending=1, held=0)
+        self.assertNotEqual(update["source"], initial["source"])
         self.assertEqual(update["events"], initial["events"])
         self.assertEqual(host.observe_queue(ref), update)
         self.assertEqual(len(posts), 2)

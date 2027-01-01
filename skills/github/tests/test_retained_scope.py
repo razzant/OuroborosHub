@@ -164,7 +164,7 @@ class RetainedScope(unittest.TestCase):
         self.assertEqual(self.store.rows("SELECT state FROM jobs"), [{"state": "pending"}])
         self.assertFalse(self.store.rows("SELECT * FROM snapshots"))
         self.assertFalse(self.store.rows("SELECT * FROM inbox"))
-        self.assertIsNone(self.store.meta("thread_kind:321:1"))
+        self.assertIsNone(self.store.meta("thread_root:321:1"))
         self.assertIsNone(self.store.meta("scan:repo:321:issues"))
         # Selected private access does not permit mixing two visibilities in one observation.
         self.config["private_repository_ids"] = [321]
@@ -195,6 +195,57 @@ class RetainedScope(unittest.TestCase):
             self.held("provider_quota_reserve")
         self.assertEqual(self.store.one("SELECT due FROM jobs")["due"], reset)
         self.assertEqual([p for p, *_ in self.calls], [ROOT, ROOT + "/issues" + QUERY])
+
+    def test_optional_history_leaves_the_last_request_for_the_page_check(self):
+        self.queue(PAGE)
+        path = ROOT + "/issues/1"
+        quota = {"x-ratelimit-remaining": str(self.config["quota_reserve"] + 1),
+                 "x-ratelimit-reset": str(time.time() + 180)}
+        self.pages[ROOT + "/issues" + QUERY] = Response(200, [issue()], {})
+        self.pages[path] = Response(200, {**issue(), "url": BASE + path}, quota)
+        self.pages[path + "/comments?per_page=100"] = Response(200, [], {
+            **quota, "x-ratelimit-remaining": str(self.config["quota_reserve"])})
+        with self.provider.collection():
+            self.assertTrue(self.collector.tick())
+        self.assertEqual([p for p, *_ in self.calls], [ROOT, ROOT + "/issues" + QUERY, path, ROOT])
+        event = json.loads(self.store.one("SELECT event FROM inbox WHERE state='ready'")["event"])
+        self.assertEqual(event["conversation"]["thread_history"]["error"], "provider_quota_reserve")
+        self.assertIn("watermark", self.store.meta("scan:repo:321:issues"))
+
+    def test_an_old_opening_cannot_name_another_projects_thread_or_its_author(self):
+        for number, kind in ((1, "pr"), (2, "issue")):
+            self.store.set_meta(f"thread_kind:321:{number}", "issue")
+            self.store.set_meta(f"thread_root:321:{number}", {"id": 999, "kind": "issue", "actor_id": "11"})
+            path = ROOT + "/issues/" + str(number)
+            item = {**issue(number), "url": BASE + path, "user": {"id": 33}}
+            if kind == "pr":
+                item["pull_request"] = {}
+            self.pages[path] = Response(200, item, {})
+            self.pages[path + "/comments?per_page=100"] = Response(200, [], {})
+            feed = ROOT + "/issues/comments?page=" + str(number)
+            self.pages[feed] = Response(200, [{"id": 500 + number, "body": "reply", "issue_url": BASE + path}], {})
+            self.queue({"kind": "comments", "repo": REPO, "path": feed})
+            self.assertTrue(self.collector.tick())
+            event = json.loads(self.store.one("SELECT event FROM inbox ORDER BY seq DESC LIMIT 1")["event"])
+            self.assertEqual(event["thread_id"], f"{kind}.{number}")
+            self.assertNotIn("my_thread", event["facts"])
+            self.assertEqual(sum(p == path for p, *_ in self.calls), 1)
+
+    def test_old_review_job_uses_the_verified_pull_creation_time(self):
+        self.store.set_meta("bootstrap:repo:321", "2026-03-01T00:00:00Z")
+        for number, expected in ((1, "ready"), (2, "baseline")):
+            path = ROOT + "/issues/" + str(number)
+            stamp = "2026-04-01T00:00:00Z" if number == 1 else issue()["created_at"]
+            self.pages[path] = Response(200, {**issue(number), "url": BASE + path, "created_at": stamp, "pull_request": {}}, {})
+            child = f"/pulls/{number}/requested_reviewers"
+            self.pages[ROOT + child] = Response(200, {"users": [WRITER], "teams": []}, {})
+            self.queue({"kind": "requests", "repo": REPO, "number": number, "path": OLD + child,
+                        "created_at": issue()["created_at"] if number == 1 else "2026-04-01T00:00:00Z"})
+            self.assertTrue(self.collector.tick())
+            row = self.store.one("SELECT state,event FROM inbox ORDER BY seq DESC LIMIT 1")
+            self.assertEqual(row["state"], expected)
+            self.assertEqual(json.loads(row["event"])["message"]["raw"]["created_at"], stamp)
+            self.assertEqual(sum(p == path for p, *_ in self.calls), 1)
 
     def test_standalone_snapshot_discards_history_when_repository_changes(self):
         self.config["private_repository_ids"] = [321]
@@ -320,12 +371,17 @@ class RetainedScope(unittest.TestCase):
             future.result()
         self.assertEqual(len(sent), 1)
 
+    def unavailable_comments(self):
+        path = ROOT + "/issues/1"
+        self.pages[path] = Response(200, {**issue(), "user": {"id": 88}, "url": BASE + path}, {})
+        self.pages[path + "/comments?per_page=100"] = Response(503, {}, {})
+        return path
+
     def test_enrichment_holds_even_past_deadline_and_keeps_original_observation(self):
-        self.store.set_meta("thread_kind:321:1", "issue")
+        self.unavailable_comments()
         row = {"id": 22, "body": "reply", "issue_url": BASE + ROOT + "/issues/1",
                "user": {"id": 88}, "created_at": "2026-04-02T00:00:00Z"}
         self.pages[ROOT + "/issues/comments"] = Response(200, [row], {})
-        self.pages[ROOT + "/issues/1"] = Response(503, {}, {})
         self.queue({"kind": "comments", "repo": REPO, "path": OLD + "/issues/comments"})
         self.assertTrue(self.collector.tick())
         waiting = self.store.one("SELECT * FROM inbox")
@@ -453,6 +509,43 @@ class RetainedScope(unittest.TestCase):
         self.assertIn({"scope": "revision", "code": "edit_record_unavailable", "error": "pull_record_access_denied"},
                       event["message"]["coverage_gaps"])
 
+    def test_a_denied_legacy_pull_history_counts_only_after_the_repository_check(self):
+        denial, _ = self.mixed_issues()
+        denial["path"] += ["issueOrPullRequest", "pullTimeline"]
+        self.assertTrue(self.collector.tick())
+        old = self.old_job()
+        with self.store.transaction() as db:
+            db.execute("UPDATE jobs SET state='removed' WHERE stream LIKE '%:children'")
+        self.metadata = [Response(200, self.repo, {}), Response(200, {**self.repo, "id": 999}, {})]
+        self.assertFalse(self.retry())
+        self.assertNotIn("misses", json.loads(self.store.one("SELECT spec FROM jobs WHERE state='pending'")["spec"]))
+        self.assert_unverified(old)
+
+    def test_a_verified_general_pr_comment_survives_denial_of_its_optional_edit_record(self):
+        path = ROOT + "/issues/1"
+        self.pages[path] = Response(200, {**issue(), "url": BASE + path, "pull_request": {}}, {})
+        self.pages[path + "/comments?per_page=100"] = Response(200, [], {})
+        self.pages[ROOT + "/pulls/1/comments?per_page=100"] = Response(403, {}, {})
+        feed = ROOT + "/issues/comments"
+        row = {"id": 20, "node_id": "IC20", "body": "edited", "issue_url": BASE + path,
+               "user": {"id": 33}, "created_at": issue()["created_at"], "updated_at": "2026-04-02T00:00:00Z"}
+        self.pages[feed] = Response(200, [row], {})
+        self.queue({"kind": "comments", "repo": REPO, "path": feed})
+        parent = {"number": 1, "repository": {**DISC["repository"], "databaseId": 999}}
+        data = {"node": {"id": "IC20", "__typename": "IssueComment", "issue": parent}}
+        error = {"type": "FORBIDDEN", "path": ["node"]}
+        self.pages["/graphql"] = Response(200, {"data": data, "errors": [error]}, {})
+        self.assertFalse(self.collector.tick())
+        parent["repository"]["databaseId"] = 321
+        data["node"]["id"] = "IC21"
+        self.assertFalse(self.retry())
+        self.assertFalse(self.store.rows("SELECT * FROM inbox"))
+        data["node"] = None
+        self.assertTrue(self.retry())
+        event = json.loads(self.store.one("SELECT event FROM inbox WHERE state='ready'")["event"])
+        self.assertEqual(event["text"], "edited")
+        self.assertIn("pull_record_access_denied", str(event["message"]["coverage_gaps"]))
+
     def old_job(self):
         with self.store.transaction() as db:
             db.execute("UPDATE jobs SET spec=json_remove(spec,'$.checked_thread') WHERE stream='repo:321:enrich'")
@@ -536,11 +629,9 @@ class RetainedScope(unittest.TestCase):
         self.assertNotIn("old-name", self.store.one("SELECT event FROM inbox WHERE state='ready'")["event"])
 
     def test_unchecked_comment_requires_its_own_id_even_after_retry_metadata_is_lost(self):
-        path = ROOT + "/issues/1"
+        path = self.unavailable_comments()
         row = {"id": 101, "body": "original", "issue_url": BASE + OLD + "/issues/1", "user": {"id": 88}}
-        self.store.set_meta("thread_kind:321:1", "issue")
         self.pages[ROOT + "/issues/comments"] = Response(200, [row], {})
-        self.pages[path] = Response(503, {}, {})
         self.queue({"kind": "comments", "repo": REPO, "path": OLD + "/issues/comments"})
         self.assertTrue(self.collector.tick())
         waiting = self.store.one("SELECT * FROM inbox")
@@ -567,12 +658,10 @@ class RetainedScope(unittest.TestCase):
 
     def missing_comment(self):
         self.store.set_meta("bootstrap:repo:321", "2026-03-01T00:00:00Z")
-        self.store.set_meta("thread_kind:321:1", "issue")
-        path = ROOT + "/issues/1"
+        path = self.unavailable_comments()
         raw = {"id": 31, "body": "original", "issue_url": BASE + path, "created_at": "2026-04-01T00:00:00Z"}
         later = {**raw, "id": 32, "body": "later", "created_at": "2026-01-01T00:00:00Z", "updated_at": raw["created_at"]}
         self.pages[ROOT + "/issues/comments"] = Response(200, [raw, later], {})
-        self.pages[path] = Response(503, {}, {})
         self.queue({"kind": "comments", "repo": REPO, "path": OLD + "/issues/comments"})
         self.assertTrue(self.collector.tick())
         return self.old_job(), path, later
@@ -664,6 +753,7 @@ class RetainedScope(unittest.TestCase):
         fresh, = self.store.rows("SELECT event FROM inbox WHERE state='ready'")
         self.assertNotIn("hidden title", fresh["event"])
         self.assertIn("new title", fresh["event"])
+        self.assertIn("new_issue", json.loads(fresh["event"])["facts"])
         self.assertIsNone(json.loads(fresh["event"])["message"]["previous_source_event_id"])
         self.assert_unverified(old, ENRICH_RECORD_ATTEMPTS - 1)
 
@@ -683,11 +773,9 @@ class RetainedScope(unittest.TestCase):
         self.assert_unverified(old, ENRICH_RECORD_ATTEMPTS - 1)
 
     def test_only_a_checked_capture_settles_after_an_issue_transfer(self):
-        self.store.set_meta("thread_kind:321:1", "issue")
-        path = ROOT + "/issues/1"
+        path = self.unavailable_comments()
         row = {"id": 22, "body": "retained", "issue_url": BASE + path, "user": {"id": 88}}
         self.pages[ROOT + "/issues/comments"] = Response(200, [row], {})
-        self.pages[path] = Response(503, {}, {})
         self.queue({"kind": "comments", "repo": REPO, "path": OLD + "/issues/comments"})
         self.assertTrue(self.collector.tick())
         waiting = self.store.one("SELECT * FROM inbox WHERE state='enriching'")
@@ -713,7 +801,7 @@ class RetainedScope(unittest.TestCase):
 
     def test_only_a_checked_comment_can_settle_without_a_transferred_edit_record(self):
         self.store.set_meta("host_capabilities", {"presence_change_context": 1})
-        self.store.set_meta("thread_kind:321:1", "issue")
+        self.pages[ROOT + "/issues/1"] = Response(200, {**issue(), "url": BASE + ROOT + "/issues/1"}, {})
         row = {"id": 22, "node_id": "IC22", "user": {"id": 88}, "issue_url": BASE + ROOT + "/issues/1",
                "created_at": "2026-04-02T00:00:00Z", "updated_at": "2026-04-03T00:00:00Z"}
         moved = {"id": "IC22", "__typename": "IssueComment",
@@ -783,7 +871,7 @@ class RetainedScope(unittest.TestCase):
         self.store.set_meta("bootstrap:repo:321", "2026-03-01T00:00:00Z")
         self.pages[ROOT + "/issues" + QUERY] = Response(200, [{**issue(), "pull_request": {}}], {})
         self.queue({"repo": {**REPO, "visibility": "private"}, "number": 1, "kind": "reviews",
-                    "created_at": issue()["created_at"], "path": OLD + "/pulls/1/reviews?page=2"},
+                    "created_at": "2020-01-01T00:00:00Z", "path": OLD + "/pulls/1/reviews?page=2"},
                    "repo:321:issues:children")
         with self.store.transaction() as db:
             db.execute("UPDATE jobs SET due=9999999999 WHERE stream LIKE '%:children'")

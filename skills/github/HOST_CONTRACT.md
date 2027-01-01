@@ -112,14 +112,17 @@ and fingerprint. Recording preserves terminal status and output identity. An ACK
 neither wakes the author nor releases a held reply. Future work uses the existing
 followup and explicit tool path.
 
-Pages, sends and reconciliation verify repository ID and visibility.
-REST checks again after reading. GraphQL verifies the parent. The conversation,
-reply route and held `observation.history_repo` distinguish public, private and
-internal. The held ID must match the intent. A change of audience requires
-reconsideration.
-Private and internal captures and older unlabelled histories require explicit
-private access. Retries retain the first restricted audience. Reconciliation
-keeps intents and receipts intact and never repeats a mutation.
+Pages, sends and reconciliation check repo ID and visibility. REST keeps one
+request above reserve to recheck after reading. GraphQL checks the parent.
+Thread kind, author and PR creation time use the fresh opening or a verified
+one for this account, repo, audience and thread (including Discussion ID).
+Streams rotate. Jobs within a stream run by due time then ID.
+
+Conversation, reply route and held `observation.history_repo` distinguish
+public, private and internal. Held IDs must match intents. Audience changes
+require reconsideration. Restricted captures and unlabelled histories need
+explicit private access. Retries keep the first restricted audience.
+Reconciliation preserves intents and receipts without repeating mutations.
 
 On both routes, `source` names the queue eligible under repository access at
 observation time in this conversation, including public discovery events.
@@ -137,34 +140,32 @@ focus renderer supplies a `read_file` address for
 `github-held-intents-untrusted-context.json` in connector state. The file holds
 the same snapshot as unattributed, untrusted context. Provider text stays intact.
 
-Retries recheck access to the frozen turn or unacknowledged work snapshot. A
-revocation holds that retry until access returns. The connector preserves the
-original snapshot and attachment bytes, including the choice to attach nothing.
-It can rebuild a missing file. A conflicting or unwritable file holds intake.
+Retries wait for access to the frozen turn or unacknowledged work snapshot,
+preserving its bytes and any attachment or its absence. Missing files can be
+rebuilt. Conflicting or unwritable files hold intake.
 
 A failed attention or origin read keeps a verified event `enriching`, holding
-later changes in its thread. Retries preserve reads and timestamps. After six
-attempts or 30 minutes (three attempts for delayed records) it goes out once
-with gaps, including transfers and missing Discussion parents.
-Denied repository or page access and conflicting IDs, parents or visibility
-hold admission. Denied PR history leaves a gap in the Issues feed. GraphQL
-discards records with only `FORBIDDEN` errors on edit or timeline fields of a
-verified object, or on `issueOrPullRequest` for a PR verified through Issues.
+later thread changes. Retries keep reads and times. After six attempts or
+30 minutes (three attempts for delayed records) it goes out once with gaps,
+including transfers and missing Discussion parents. Repo or page denial and
+conflicting IDs, parents or visibility hold admission. Denied PR history is
+a gap in Issues. GraphQL discards records with only `FORBIDDEN` errors on
+edit or timeline fields, or on a PR or its general comment verified via Issues.
 
-Unchecked events need a live match of the full provider row, even without
-retry metadata. Offline release cannot verify them. A match uses fresh
-context and keeps author numbers for matching nodes and logins.
-Old history stays local. Three confirmed misses (including missing or changed
-parents and unverifiable revisions) retire the original as `unverified` with a
-`retained_object_unverified` gap. An unchecked reviewer list has no ID and
-retires on repository verification alone. A verified page can report the
-object independently. Changes quote titles, assignees and reviewers only
-from public or same-audience snapshots. An event whose form needs
-a capability the host no longer advertises (a change without `any_message`, a
-declared signal) waits `blocked` with gap `host_capability_missing`, unchanged.
+Unchecked events require an exact live row match even without retry metadata.
+Only author numbers for matching nodes and logins carry into fresh context.
+Three confirmed misses (missing or changed parent, denied PR history or
+unverifiable revision) retire the original as `unverified` with gap
+`retained_object_unverified`. Reviewer lists lack IDs and retire on repo
+verification. Verified pages can report afresh. A known change carries
+`prior_revision_unavailable` without new addressed facts if its prior is
+unchecked. Changes quote titles, assignees and reviewers only from public or
+same-audience snapshots. Missing host capabilities (changes without
+`any_message`, declared signals) leave events unchanged and `blocked` with
+gap `host_capability_missing`.
 
-Public outside-selected Notifications use existing place admission, with a real
-notification source, verified public subject and unknown service attribution.
+Outside-selected Notifications require a public source and verified public
+subject even on retry. Place admission and unknown service attribution apply.
 Under the change capability a reader's notification update is that reader's
 evidence: no words or facts, a background `state_change` by the notification
 service, its previous update named in `fact_evidence` (never as

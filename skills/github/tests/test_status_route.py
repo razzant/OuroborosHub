@@ -65,14 +65,25 @@ class StatusRouteTests(unittest.TestCase):
     def source(self, visibility="public"):
         store = Store(self.state)
         self.addCleanup(store.close)
-        value = event()
-        value["conversation"]["visibility"] = visibility  # older routes have only the name and ID
+        value = event(repo={**REPO, "visibility": visibility})  # some routes have only the name and ID
         with store.transaction() as db:
             db.execute("INSERT INTO inbox(id,event,created) VALUES(?,?,?)", ("event-1", dump(value), now()))
         self.address = {key: value[key] for key in ("account_id", "conversation_id")}
         self.request = {**self.address, "source_event_id": "event-1", "thread_id": "issue.1",
                         "request_id": "reply", "body": "private explanation"}
         return store
+
+    def test_reconsideration_cannot_create_a_new_request(self):
+        store = self.source()
+        write_config(self.state, CONFIG)
+        for tool, args in (("message", self.request), ("close", {**self.request, "state_reason": "completed"})):
+            self.assertEqual(self.call(tool, **args, reconsider_fingerprint="stale"),
+                             {"ok": False, "code": "reconsideration_observation_mismatch"})
+            self.assertFalse(store.rows("SELECT id FROM outbox"))
+            self.assertFalse(store.rows("SELECT delivery_id FROM parts"))
+        self.assertEqual(self.call("message", **self.request)["state"], "queued")
+        self.assertEqual(self.call("message", **self.request)["state"], "queued")
+        self.assertEqual(len(store.rows("SELECT delivery_id FROM parts")), 1)
 
     def test_exact_lookup_and_close_replay_after_access_revocation_keep_only_confirmation(self):
         store = self.source("internal")

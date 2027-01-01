@@ -10,14 +10,19 @@ from .provider import DISCUSSION, RATE
 from .store import dump
 
 
+def public_repository(repo):
+    # GitHub Enterprise can set private=false for an internal repository.
+    return isinstance(repo, dict) and repo.get("private") is False and repo.get("visibility", "public") == "public"
+
+
 def public_subject(provider, notification):
     supplied = notification.get("repository") or {}
     # Do not fetch an unselected private subject even with a broad token.
-    if supplied.get("private") is not False:
+    if not public_repository(supplied):
         raise TransportError("notification_public_visibility_unproven")
     selected = {"id": supplied["id"], "full_name": supplied["full_name"]}
     repo = provider.repository(selected)
-    if repo.get("private") is not False:
+    if not public_repository(repo):
         raise TransportError("notification_public_visibility_unproven")
     label = {"id": repo["id"], "full_name": repo["full_name"], "visibility": "public"}
     subject = notification.get("subject") or {}
@@ -49,7 +54,9 @@ def public_subject(provider, notification):
                  "kind": "discussion", "discussion_id": target["id"], "reply_to": None}
     else:
         raise TransportError("notification_subject_type_unsupported")
-    _, target, history = provider.thread_snapshot(route)
+    current, target, history = provider.thread_snapshot(route)
+    if not public_repository(current):
+        raise TransportError("notification_public_visibility_unproven")
     for row in history:
         row["_actor_id"] = provider.actor(row).get("platform_actor_id", "")
     return label, target, route, history

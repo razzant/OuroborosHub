@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
 
 from .config import connection_account
-from .discovery import discovery_event, outside_item_event, public_subject
+from .discovery import discovery_event, outside_item_event, public_repository, public_subject
 from .events import (_who, attribute, before, comparison, created, foreign_words, instant, is_echo, login_of,
                      make_event, matching_capture, mention_identities, mentions, merged_since, node_id, provider_time, same_account,
                      unknown_actor, word_editors, word_origin, words)
@@ -52,7 +52,7 @@ def record_failure(exc, kind, checked_capture):
     # The original comment was independently verified. Discard the transferred node's edit record.
     if checked_capture and kind == "issue_comment" and isinstance(exc, MovedIssueComment):
         return "issue_transferred", "issue_transferred"
-    if checked_capture and kind == "pr" and isinstance(exc, DeniedPullRecord):
+    if checked_capture and kind in ("pr", "issue_comment") and isinstance(exc, DeniedPullRecord):
         return "pull_record_access_denied", None
     require_scope(exc)
     code = getattr(exc, "code", "change_record_shape_unavailable")
@@ -325,12 +325,27 @@ class Collector:
             require_scope(exc)
             return [], getattr(exc, "code", "history_shape_unavailable"), transient(exc), now()
 
-    def remember_root(self, facts, repo, number, kind, raw):
-        """The thread opening's numeric author, kept so a reply proves my_thread even when its history read fails."""
-        value = {"id": raw.get("id"), "kind": kind, "created_at": created(raw), "actor_id": numeric_author(raw)}
-        key = "thread_root:" + str(repo["id"]) + ":" + str(number)
-        if value["actor_id"] and self.store.meta(key) != value:
-            facts[key] = value
+    def root_scope(self, repo, number, discussion_id):
+        return [self.account, repo["id"], number, repo.get("visibility"), discussion_id]
+
+    def thread_root(self, facts, repo, number, *, parent=None, discussion_id=None, required=False):
+        """Keep kind, time and numeric author together. Legacy roots and bare thread_kind lack a checked scope."""
+        key = f"thread_root:{repo['id']}:{number}"
+        scope = self.root_scope(repo, number, discussion_id)
+        if parent is None:
+            root = facts.get(key) or self.store.meta(key, {})
+            if root.get("scope") == scope and root.get("id"):
+                return root
+            if not required:
+                return None
+            suffix = "/issues/" + str(number)
+            parent = self.provider.get("/repos/" + repo["full_name"] + suffix, scope=(repo, suffix)).data
+        if discussion_id and parent["id"] != discussion_id:
+            return None
+        kind = "discussion" if discussion_id else "pr" if "pull_request" in parent else "issue"
+        facts[key] = {"scope": scope, "id": parent["id"], "kind": kind, "created_at": created(parent),
+                      "actor_id": numeric_author(parent)}
+        return facts[key]
 
     def change_attribution(self, route, kind, old, raw, observed_at=None, author=None, *, checked_capture=False):
         """(attribution, transient code): GitHub's own record of who made an observed revision.
@@ -894,7 +909,7 @@ class Collector:
             # A pull request is one semantic object, observed through the Issues feed. A details page an older
             # version queued is retired without a second event for the same change.
             return [], []
-        observations, children, history_cache, parent_cache = [], [], {}, {}
+        observations, children, history_cache = [], [], {}
         # Look up only this page's predecessors, even with a backlog in another repository.
         waiting = self.store.one("SELECT 1 FROM inbox WHERE state='enriching' LIMIT 1")
 
@@ -923,8 +938,7 @@ class Collector:
                 thread_kind = "pr" if "pull_request" in raw else "issue"
                 number = raw["number"]
                 object_kind = thread_kind
-                facts["thread_kind:" + str(repo["id"]) + ":" + str(number)] = thread_kind
-                self.remember_root(facts, repo, number, thread_kind, raw)
+                self.thread_root(facts, repo, number, parent=raw)
                 if thread_kind == "pr":
                     for child_kind, suffix in (("reviews", "reviews?per_page=100"), ("requests", "requested_reviewers")):
                         children.append({"kind": child_kind, "repo": repo, "number": number,
@@ -936,28 +950,19 @@ class Collector:
                 if not match:
                     raise TransportError("comment_thread_missing")
                 number = int(match[1])
-                key = "thread_kind:" + str(repo["id"]) + ":" + str(number)
-                thread_kind = facts.get(key) or self.store.meta(key)
-                if not thread_kind:
-                    if number not in parent_cache:
-                        suffix = "/issues/" + str(number)
-                        parent_cache[number] = self.provider.get(base + suffix, scope=(repo, suffix)).data
-                    thread_kind = "pr" if "pull_request" in parent_cache[number] else "issue"
-                    facts[key] = thread_kind
-                    self.remember_root(facts, repo, number, thread_kind, parent_cache[number])
+                thread_kind = "pr" if kind == "inline" else self.thread_root(facts, repo, number, required=True)["kind"]
                 object_kind = "issue_comment" if kind == "comments" else "inline_comment"
             elif kind in ("reviews", "requests"):
                 number, thread_kind = spec["number"], "pr"
                 object_kind = {"reviews": "review", "requests": "review_request"}[kind]
                 if kind == "requests":
                     raw["id"] = number
-                    raw["created_at"] = spec.get("created_at", "")
             else:
                 thread_kind = "discussion"
                 number = raw["number"] if kind == "discussions" else spec["number"]
                 object_kind = "discussion" if kind == "discussions" else "discussion_comment"
                 if kind == "discussions":
-                    self.remember_root(facts, repo, number, "discussion", raw)
+                    self.thread_root(facts, repo, number, parent=raw, discussion_id=raw["id"])
             thread = thread_kind + "." + str(number)
             route = {"repo": repo, "thread_kind": thread_kind, "number": number, "kind": "comment"}
             if self.config["api_base_url"] != "https://api.github.com":
@@ -987,7 +992,13 @@ class Collector:
                     self.unchecked[key] = eid
                     old = None
             fresh = existing is not None and old is None
+            lost_prior = False
             if fresh:
+                # In both races (overtaken or already retired), only the kind of observation survives.
+                # Revision numbers alone also count retired first observations.
+                lost_prior = bool(self.store.one(
+                    "SELECT 1 FROM inbox WHERE id=? AND json_extract(event,'$.message.action')!='observed'",
+                    ("ghobs:" + digest(key) + ":" + str(existing["revision"]),)))
                 existing = None
             if existing and existing["fingerprint"] == digest(cmp):
                 if not (object_kind == "pr" and merged_since(old, raw)):
@@ -1002,18 +1013,22 @@ class Collector:
             except TransportError as exc:  # meanwhile what is known: a known Bot stays a bot
                 require_scope(exc)
                 actor, author_failure = dict(getattr(exc, "actor", None) or unknown_actor()), exc.code
-            echo = not existing and is_echo(self.store, route, raw, actor)
+            echo = not existing and not lost_prior and is_echo(self.store, route, raw, actor)
             text = words(raw)
             snapshot = {"comparison": cmp, "text": text, "raw": raw}
             if "title" in raw or kind == "requests":
                 snapshot["visibility"] = visibility
             bootstrap = self.store.meta("bootstrap:repo:" + str(repo["id"]), "")
+            if kind == "requests":
+                # A saved child's timestamp can belong to a different repository.
+                opening = self.thread_root(facts, repo, number, required=bootstrap and not existing and not fresh)
+                raw["created_at"] = opening["created_at"] if opening and opening["kind"] == "pr" else ""
             # An old object may be edited while its first scan is in progress.
             # Preserve that observation as live, without inventing its prior text
             # or attributing the edit to the original author.
-            older = not fresh and bool(bootstrap) and (not created(raw) or before(created(raw), bootstrap))
+            older = not fresh and bool(bootstrap) and (before(created(raw), bootstrap) if created(raw) else kind != "requests")
             updated = raw.get("updated_at") or raw.get("updatedAt")
-            first_observed_update = not existing and older and bool(updated) and not before(updated, bootstrap)
+            first_observed_update = lost_prior or (not existing and older and bool(updated) and not before(updated, bootstrap))
             baseline = older and not first_observed_update
             fetched = not (baseline and not existing) and not echo
             if not fetched:
@@ -1025,9 +1040,14 @@ class Collector:
                 history, gap, failed, read_at = history_cache[thread]
             if echo:
                 baseline = "echo"
-            root_key = "thread_root:" + str(repo["id"]) + ":" + str(number)
-            root = (facts.get(root_key) or self.store.meta(root_key)
-                    if object_kind in NEW_WORDS_COMMENTS else None)
+            root = None
+            if object_kind in NEW_WORDS_COMMENTS or kind == "requests":
+                parent = history[0] if history and history[0].get("number") == number else None
+                root = self.thread_root(facts, repo, number, parent=parent, discussion_id=route.get("discussion_id"))
+                if root and root["kind"] != thread_kind:
+                    root = None
+                if kind == "requests" and root:
+                    raw["created_at"] = root["created_at"]
             needs, attribution = [], None
             # Nobody was asked to review a pull request first seen without requests: retain the snapshot only.
             quiet = (context["change"] and object_kind == "review_request" and not existing
@@ -1074,7 +1094,8 @@ class Collector:
             if marks:
                 snapshot["foreign_words"] = marks
             if object_kind in ("issue", "pr", "discussion") and (
-                    (old or {}).get("title_read") or (attribution or {}).get("title_origin") or (not existing and not older)):
+                    (old or {}).get("title_read") or (attribution or {}).get("title_origin") or
+                    (not existing and not older and not lost_prior)):
                 # Its title's origin is read (new words: at first sight; an older object: with its first revision):
                 # from here on every observed title change is judged as it happens.
                 snapshot["title_read"] = True
@@ -1122,17 +1143,17 @@ class Collector:
         misses = spec.get("misses", 0) + 1
         page = "page:" + str(job["id"])
         detail = {"event_id": eid, "reason": reason, "misses": misses}
-        if message["kind"] != "review_request" and misses < ENRICH_RECORD_ATTEMPTS:
+        if message["kind"] not in ("review_request", "notification") and misses < ENRICH_RECORD_ATTEMPTS:
             with self.store.transaction() as db:
                 db.execute("UPDATE jobs SET spec=json_set(spec,'$.misses',?),due=? WHERE id=?",
                            (misses, time.time() + 60, job["id"]))
             self.store.gap(page, "retained_object_unverified", detail)
             return False
-        key = self.content_key(spec["repo"], message["kind"], message["raw"])
         with self.store.transaction() as db:
             db.execute("UPDATE inbox SET state='unverified' WHERE id=? AND state='enriching'", (eid,))
             db.execute("UPDATE meta SET key=? WHERE key=?", ("unverified:" + eid, "enrich:" + eid))
-            archive_snapshot(db, key, eid)
+            if not message.get("discovery_only"):
+                archive_snapshot(db, self.content_key(spec["repo"], message["kind"], message["raw"]), eid)
             db.execute("UPDATE jobs SET state='done' WHERE id=?", (job["id"],))
             db.execute("UPDATE gaps SET resolved=? WHERE scope=?", (now(), page))
             db.execute("INSERT INTO gaps VALUES(?,?,?,?,NULL)",
@@ -1155,6 +1176,12 @@ class Collector:
         message = event["message"]
         captured = message.get("observed_at")
         kwargs = dict(saved["kwargs"]) if saved else {}
+        if message.get("discovery_only"):
+            # A saved copy may bypass public_subject. Its original audience cannot change on a retry.
+            copies = [message.get("notification")] + ([kwargs.get("notification")] if saved else [])
+            if not all(isinstance(item, dict) and public_repository(item.get("repository")) for item in copies):
+                self.unverified(job, spec, message, "notification_public_visibility_unproven")
+                return False
         if saved and saved["factory"] == "discovery":
             return self.enrich_discovery(job, event_id, saved, kwargs, captured, release)
         old = (saved or {}).get("old")
@@ -1167,6 +1194,10 @@ class Collector:
         repo_id = source.get("id")
         same_repo = event["conversation"].get("repository_id") == repo_id and all(label.get("id") == repo_id for label in labels)
         checked = spec.get("checked_thread") == thread_scope(route)
+        if not saved and any(item.get("source") == "retained_thread_opening"
+                             for item in message.get("fact_evidence", {}).get("my_thread", ())):
+            # The job proves the page, but the lost retry record held the cached opening's scope.
+            checked = False
         conflict = any(code in SCOPE_ERRORS and not (checked and code == "issue_transferred")
                        for gap in message["coverage_gaps"] for code in (gap.get("code"), gap.get("error")))
         checked = checked and not conflict
@@ -1206,6 +1237,8 @@ class Collector:
                 with nullcontext() if discussion else self.provider.rest_reads(repo):
                     rows, gap, retryable, read_at = self.history(route, earlier or (), verified=repo, retained=True)
                 if not checked:
+                    if verified and gap == "pull_history_access_denied":
+                        return self.unverified(job, spec, message, gap)
                     if not rows and gap not in MISSING_PARENT and gap != "reply_target_unavailable":
                         raise TransportError(gap or "retained_object_unverified")
                     match = matching_capture(message, rows)
@@ -1271,6 +1304,13 @@ class Collector:
                 failed["attribution"] = failure
         if not message.get("discovery_only"):
             kwargs["repo"] = kwargs["route"]["repo"] = {**repo, "visibility": audience}
+            # A checked page can still have retained a legacy lookup. Never let it override a reread.
+            if root := kwargs.get("root_author"):
+                bound = self.root_scope(kwargs["repo"], route["number"], route.get("discussion_id"))
+                parent = (kwargs.get("history") or [None])[0]
+                if (root.get("scope") != bound or root["kind"] != route["thread_kind"] or
+                        parent and (root["id"] != parent.get("id") or root["actor_id"] != numeric_author(parent))):
+                    kwargs.pop("root_author")
         attempts, deadline = (saved["attempts"] + 1, saved["first_at"] + ENRICH_SECONDS) if saved else (0, 0)
         # A record GitHub has not returned yet gets a few rereads; a failed read the full bounded retry.
         limit = ENRICH_RECORD_ATTEMPTS if all(code == "change_record_missing" for code in failed.values()) else ENRICH_ATTEMPTS
@@ -1443,12 +1483,13 @@ class Collector:
     def tick(self):
         # Rotate streams, then take one page: fast feeds, two notification
         # identities and old-parent audits make progress independently.
-        streams = self.store.rows("SELECT stream,MIN(id) first FROM jobs WHERE state='pending' AND due<=? GROUP BY stream ORDER BY stream", (time.time(),))
+        streams = self.store.rows("SELECT DISTINCT stream FROM jobs WHERE state='pending' AND due<=? ORDER BY stream", (time.time(),))
         if not streams:
             return False
         previous = self.store.meta("collection_last_stream", "")
         selected_stream = next((r["stream"] for r in streams if r["stream"] > previous), streams[0]["stream"])
-        job = self.store.one("SELECT * FROM jobs WHERE stream=? AND state='pending' AND due<=? ORDER BY id LIMIT 1", (selected_stream, time.time()))
+        job = self.store.one("SELECT * FROM jobs WHERE stream=? AND state='pending' AND due<=? ORDER BY due,id LIMIT 1",
+                             (selected_stream, time.time()))
         self.store.set_meta("collection_last_stream", selected_stream)
         if not job:
             return False
@@ -1575,7 +1616,7 @@ class Collector:
                                          "selected": repo_id in allowed}))
                     if repo_id not in allowed:
                         scope_id = "notification:" + str(spec["recipient"]) + ":" + str(item["id"])
-                        if (item.get("repository") or {}).get("private") is not False:
+                        if not public_repository(item.get("repository") or {}):
                             self.store.gap(scope_id, "notification_public_visibility_unproven",
                                            {"repo_id": repo_id, "recipient": spec["recipient"]})
                         elif not prior or prior.get("updated_at") != item.get("updated_at"):
@@ -1613,7 +1654,7 @@ class Collector:
                         self.defer(db, eid, "content", kwargs, pending, "repo:" + str(spec["repo"]["id"]) + ":enrich",
                                    {"kind": "enrich", "repo": spec["repo"]})
                 child_stream = stream if ":children" in stream else stream + ":children"
-                fields = "'$.path','$.cursor','$.repo.full_name','$.repo.visibility'"
+                fields = "'$.path','$.cursor','$.repo.full_name','$.repo.visibility','$.created_at'"
                 family = (f"stream=?1 AND json_extract(spec,{JOB_KEYS})=json_extract(?2,{JOB_KEYS}) "
                           f"AND json_remove(spec,{fields})=json_remove(?2,{fields})")
                 for child in children:

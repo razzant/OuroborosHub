@@ -9,6 +9,7 @@ import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -46,10 +47,10 @@ def route(kind="comment", number=1):
     return result
 
 
-def event(eid="event-1", target=None, history=None):
+def event(eid="event-1", target=None, history=None, *, repo=None):
     target = target or route()
     history = history or [issue()]
-    return make_event(eid, 1, None, account=account_id(11), repo=REPO,
+    return make_event(eid, 1, None, account=account_id(11), repo=repo or target["repo"],
                       thread=target["thread_kind"] + ".1", kind="issue_comment",
                       raw={"id": 555, "body": "Hello @service-writer", "user": HUMAN,
                            "created_at": "2026-01-02T00:00:00Z"},
@@ -123,7 +124,7 @@ class FakeProvider:
     def send(self, target, body):
         self.posts.append(body)
         row = {"id": 700 + len(self.posts), "user": WRITER, "body": body,
-               "created_at": now(), "issue_url": self.http.base + "/repos/example/project/issues/1"}
+               "created_at": now(), "issue_url": self.http.base + "/repos/" + target["repo"]["full_name"] + "/issues/1"}
         if self.fail_post:
             if self.store_post_before_failure:
                 self.rows.append(row)
@@ -304,6 +305,80 @@ class IdentityTests(Case):
 
 
 class SenderTests(Case):
+    def test_legacy_public_label_cannot_release_a_reply_after_name_reuse(self):
+        # 0.2.0 used private=false for public and internal, even when both labels were present.
+        old = {**REPO, "visibility": "public"}
+        value = event("legacy", {**route(), "repo": old})
+        value["message"]["context_fingerprint"] = context_fingerprint(self.provider.rows)
+        self.add_event(value)
+        args = {key: value[key] for key in ("account_id", "conversation_id", "thread_id", "source_event_id")}
+        args.update(body="firstlast", request_id="legacy")
+        with patch("gh_presence.outbox.PART_CHARS", 5):
+            self.outbox.tool(**args)
+        with self.store.transaction() as db:
+            db.execute("UPDATE parts SET state='delivered',receipt=? WHERE part=0", (dump({"provider_id": 700}),))
+        original = self.store.one("SELECT intent FROM outbox")["intent"]
+        renamed = {**REPO, "full_name": "example/renamed"}
+        self.sender.config = self.outbox.config = {**CONFIG, "repositories": [{**REPO, "id": 999}, renamed]}
+        self.provider.repository = lambda _: {**renamed, "private": False, "visibility": "public"}
+        self.assertFalse(self.advance())
+        self.assertFalse(self.provider.posts)
+        held = self.outbox.tool(**args)
+        self.assertEqual(held["state"], "needs_reconsideration")
+        self.assertEqual(held["detail"]["history_repo"], {**renamed, "visibility": "public"})
+        self.outbox.tool(**args, reconsider_fingerprint=held["detail"]["current_fingerprint"])
+        self.assertTrue(self.advance())
+        self.assertEqual([p.split("\n")[0] for p in self.provider.posts], ["last"])
+        self.assertEqual(self.store.one("SELECT intent FROM outbox")["intent"], original)
+        self.assertEqual(self.outbox.inspect("tool:legacy")["state"], "delivered")
+
+    def test_final_comment_receipt_survives_interruption_before_reporting(self):
+        with patch("gh_presence.outbox.PART_CHARS", 10):
+            self.send_tool()
+        self.assertTrue(self.advance())
+        self.assertEqual(self.outbox.inspect("tool:request-1")["state"], "queued")
+        with patch.object(self.sender, "report", side_effect=RuntimeError("interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                self.advance()
+        self.assertEqual(self.outbox.inspect("tool:request-1")["state"], "delivered")
+        self.store.recover()
+        self.sender.repair_reports()
+        self.assertEqual(self.store.one("SELECT COUNT(*) n FROM reports")["n"], 2)
+        self.assertFalse(self.advance())
+        self.assertEqual(len(self.provider.posts), 2)
+
+    def test_already_confirmed_comment_needs_no_new_access_or_decision(self):
+        self.send_tool()
+        self.advance()
+        with self.store.transaction() as db:
+            db.execute("UPDATE outbox SET state='queued'")  # older release stopped after readback
+        self.sender.config = {**CONFIG, "repositories": []}
+        self.advance()
+        self.assertEqual(self.outbox.inspect("tool:request-1")["state"], "delivered")
+        with self.store.transaction() as db:
+            db.execute("UPDATE outbox SET state='needs_reconsideration'")  # old sender observed a later change
+        self.store.recover()
+        self.assertEqual(self.outbox.inspect("tool:request-1")["state"], "delivered")
+        self.assertEqual(len(self.provider.posts), 1)
+
+    def test_recovered_comment_receipt_and_completion_survive_lost_report(self):
+        self.provider.fail_post = self.provider.store_post_before_failure = True
+        self.send_tool()
+        self.advance()
+        self.sender.repair_reports()
+        def interrupt_delivery(row, intent, part, state, text, message):
+            if state == "delivered":
+                raise RuntimeError("interrupted")
+        with patch.object(self.sender, "report", side_effect=interrupt_delivery):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                self.sender.reconcile_uncertain()
+        self.assertEqual(self.outbox.inspect("tool:request-1")["state"], "delivered")
+        self.store.recover()
+        self.sender.repair_reports()
+        reports = self.store.rows("SELECT json_extract(value,'$.state') state FROM reports ORDER BY id")
+        self.assertEqual([r["state"] for r in reports], ["uncertain", "delivered"])
+        self.assertEqual(len(self.provider.posts), 1)
+
     def test_successful_post_with_failed_readback_never_reposts_or_closes(self):
         for status in (429, 403, 404):
             with self.subTest(status=status):

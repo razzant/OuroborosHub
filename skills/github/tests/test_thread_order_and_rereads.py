@@ -3,7 +3,7 @@ import json
 import unittest
 from types import SimpleNamespace
 
-from test_attention_repair import (AttentionCase, OTHER, comment, gql, issue, pull)
+from test_attention_repair import (AttentionCase, OutsideCase, OTHER, comment, gql, issue, pull)
 from test_transport import CONFIG, HUMAN, REPO, WRITER
 from gh_presence.collector import ENRICH_RECORD_ATTEMPTS, Collector
 from gh_presence.events import thread_history
@@ -133,6 +133,47 @@ class AuthorRereadTests(RereadCase):
 
 
 class HistoryRereadTests(RereadCase):
+    def test_a_fresh_opening_overrides_a_cached_author_even_on_an_old_retry(self):
+        self.page("issues", [issue(user=WRITER)])
+        self.provider.rows = [issue(user=OTHER, id=120, node_id="I_120")]
+        self.provider.pages["/users/visitor"] = unavailable()
+        waiting = self.page("comments", [comment(620, {"login": "visitor"}, "New reply")])
+        self.assertNotIn("my_thread", waiting["facts"])
+        key = "enrich:" + waiting["source_event_id"]
+        saved = self.store.meta(key)
+        saved["kwargs"]["root_author"] = {"id": 101, "kind": "issue", "actor_id": "11"}
+        self.store.set_meta(key, saved)
+        self.provider.pages["/users/visitor"] = Response(200, OTHER, {})
+        self.assertTrue(self.run_enrichment())
+        self.assertNotIn("my_thread", self.latest()["facts"])
+
+    def test_a_different_discussion_with_the_same_number_cannot_prove_my_thread(self):
+        self.head(gql(WRITER))
+        row = self.reply("DC_650", gql(OTHER))
+        self.provider.snapshot_errors = [unavailable()]
+        self.provider.graph_pages[("discussion_comments", "D_8", None)] = {"nodes": [row], "pageInfo": {"hasNextPage": False}}
+        with self.store.transaction() as db:
+            self.store.job(db, "comments", {"kind": "discussion_comments", "repo": REPO, "number": 7,
+                                            "node_id": "D_8", "discussion_id": "D_8"})
+        self.assertTrue(self.tick_only("comments"))
+        self.assertNotIn("my_thread", self.latest()["facts"])
+        self.assertEqual(self.latest()["_state"], "enriching")
+
+    def test_lost_opening_proof_needs_a_live_match_before_release(self):
+        self.page("issues", [issue(user=WRITER)])
+        self.provider.pages["/users/visitor"] = unavailable()
+        self.provider.snapshot_errors = [unavailable()]
+        row = comment(630, {"login": "visitor"}, "New reply")
+        waiting = self.page("comments", [row])
+        self.assertIn("my_thread", waiting["facts"])
+        with self.store.transaction() as db:
+            db.execute("DELETE FROM meta WHERE key=?", ("enrich:" + waiting["source_event_id"],))
+        self.assertEqual(self.collector.release_waiting(), [])
+        self.provider.rows = [issue(user=OTHER, id=120, node_id="I_120"), row]
+        self.provider.pages["/users/visitor"] = Response(200, OTHER, {})
+        self.assertTrue(self.run_enrichment())
+        self.assertNotIn("my_thread", self.latest()["facts"])
+
     def test_a_watched_history_author_lookup_is_retried_and_an_unrelated_one_is_not(self):
         head = self.head(gql(OTHER))  # the opening does not prove my thread
         earlier = self.reply("DC_610", {"login": "service-writer", "__typename": "User"}, created="2026-02-01T12:00:00Z")
@@ -283,6 +324,44 @@ class ChangeRereadTests(AttentionCase):
         self.provider.rows = [raw]
         return self.page(kind, [raw])
 
+    def test_a_reobserved_legacy_edit_is_still_a_change(self):
+        self.capable()
+        for number, retire_first in ((1, False), (2, True)):
+            opened = issue(number=number, id=number, node_id=f"I_{number}", body="Hello @service-writer")
+            self.observed(opened)
+            self.provider.records[("thread", number)] = unavailable()
+            closed = {**opened, "state": "closed", "updated_at": "2026-02-02T00:00:00Z"}
+            waiting = self.observed(closed)
+            self.assertEqual(waiting["_state"], "enriching")
+            with self.store.transaction() as db:
+                db.execute("UPDATE jobs SET spec=json_remove(spec,'$.checked_thread') WHERE stream='repo:321:enrich'")
+                if retire_first:
+                    db.execute("DELETE FROM meta WHERE key=?", ("enrich:" + waiting["source_event_id"],))
+            if retire_first:
+                for _ in range(ENRICH_RECORD_ATTEMPTS):
+                    self.run_enrichment()
+            current = self.observed(closed)
+            self.assertEqual((current["_state"], current["facts"], current["text"]), ("ready", [], ""))
+            self.assertEqual(current["message"]["revision"], 3)
+            self.assertIn({"scope": "revision", "code": "prior_revision_unavailable"}, current["message"]["coverage_gaps"])
+            self.assertNotIn("mentions", current["message"])
+            if not retire_first:
+                for _ in range(ENRICH_RECORD_ATTEMPTS):
+                    self.run_enrichment()
+            self.assertEqual(self.observed(closed), current)
+
+    def test_an_overdue_retry_runs_before_more_recent_holds_in_its_stream(self):
+        self.provider.rows = [issue(user=OTHER)]
+        self.provider.snapshot_errors = [unavailable()]
+        late = self.page("comments", [comment(600 + i, OTHER, "A reply") for i in range(62)])
+        with self.store.transaction() as db:
+            db.execute("UPDATE jobs SET due=1 WHERE state='pending'")
+            db.execute("UPDATE jobs SET due=2,spec=json_set(spec,'$.repo.visibility','private') "
+                       "WHERE json_extract(spec,'$.event_id')!=?", (late["source_event_id"],))
+        self.assertTrue(self.collector.tick())
+        self.assertEqual(self.latest()["_state"], "ready")
+        self.assertEqual(self.store.one("SELECT count(*) n FROM jobs WHERE state='pending'")["n"], 61)
+
     def test_a_transient_change_actor_lookup_is_retried(self):
         self.capable()
         self.observed(issue())
@@ -355,6 +434,37 @@ class ChangeRereadTests(AttentionCase):
         # New words go out at once; the later change keeps its place behind the change still being read.
         self.assertEqual(sent, [opened["source_event_id"], new_words["source_event_id"]])
         self.assertEqual(self.store.one("SELECT state FROM inbox WHERE id=?", (later_change["source_event_id"],))["state"], "ready")
+
+
+class NotificationScopeTests(OutsideCase):
+    def test_an_internal_notification_stays_local_even_if_the_project_is_public_now(self):
+        item = self.notification(title="internal title")
+        item["repository"]["visibility"] = "internal"
+        self.reader.pages["/notifications"] = Response(200, [item], {})
+        with self.store.transaction() as db:
+            self.store.job(db, "notifications:22", {"kind": "notifications", "recipient": 22, "path": "/notifications"})
+        self.assertTrue(self.collector.tick())
+        self.assertFalse(self.store.rows("SELECT id FROM jobs WHERE state='pending'"))
+        with self.store.transaction() as db:
+            self.store.job(db, "notifications:22:children", {"kind": "notification_discovery", "recipient": 22,
+                                                            "notification": item})
+        self.assertFalse(self.collector.tick())
+        self.assertFalse(self.events())
+        self.assertEqual(self.discover(recipient=11)["facts"], ["any_message"])
+
+    def test_an_internal_origin_cannot_reach_a_public_retry_from_a_waiting_copy(self):
+        self.capable()
+        self.provider.records[("thread", 2)] = unavailable()
+        waiting = self.discover()
+        key = "enrich:" + waiting["source_event_id"]
+        saved = self.store.meta(key)
+        saved["kwargs"]["notification"]["repository"]["visibility"] = "internal"
+        saved["kwargs"]["notification"]["subject"]["title"] = "internal title"
+        self.store.set_meta(key, saved)
+        self.provider.records[("thread", 2)] = {}
+        self.enrich()
+        self.assertEqual(self.latest()["_state"], "unverified")
+        self.assertEqual(self.collector.release_waiting(), [])
 
 
 if __name__ == "__main__":

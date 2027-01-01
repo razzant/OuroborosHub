@@ -5,7 +5,7 @@ import json
 import time
 
 from .config import connection_account
-from .events import context_fingerprint
+from .events import audience_fingerprint, context_fingerprint
 from .host import SOURCE_SCOPE, RepositorySelection
 from .provider import can_close_issue, repository_label
 from .http import Effect, TransportError
@@ -20,7 +20,7 @@ def _observation(repo, history, current):
     """Bind reconsideration to the audience, even when the words haven't changed."""
     label = repository_label(repo)
     return {"history": history, "history_repo": label,
-            "current_fingerprint": digest([label["id"], label["visibility"], current])}
+            "current_fingerprint": audience_fingerprint(label, current)}
 
 
 class Outbox:
@@ -46,7 +46,8 @@ class Outbox:
             return {"id": event_id, "state": state, "code": gap}
         return {"event": event}
 
-    def enqueue(self, delivery_id, event_id, body, origin, *, operation="comment", reason=None, reporting=1, address=None):
+    def enqueue(self, delivery_id, event_id, body, origin, *, operation="comment", reason=None, reporting=1, address=None,
+                reconsider_fingerprint=None):
         if not isinstance(body, str) or not body.strip():
             raise ValueError("nonempty_body_required")
         event, _, gap = self._source(event_id, address)
@@ -62,22 +63,37 @@ class Outbox:
                   "output_ref": delivery_id[len("output:"):] if delivery_id.startswith("output:") else None,
                   "context_fingerprint": event["message"].get("context_fingerprint")}
         with self.store.transaction() as db:
-            row = db.execute("SELECT intent,state FROM outbox WHERE id=?", (delivery_id,)).fetchone()
+            row = db.execute("SELECT intent,state,detail FROM outbox WHERE id=?", (delivery_id,)).fetchone()
             if row and address:
                 # A later task may inspect/reconsider the request without replacing its provenance.
                 intent["origin"] = json.loads(row["intent"])["origin"]
             if row and row["intent"] != dump(intent):
                 raise ValueError("request_identity_conflict")
-            if row and address and not gap and row["state"] == "needs_reconsideration":
-                # Exact replay of a legacy tool request asks for a fresh observation only.
-                db.execute("UPDATE outbox SET state='queued',due=0 WHERE id=? AND json_type(detail,'$.history_repo') IS NULL "
-                           "AND json_type(detail,'$.current_fingerprint')='text'", (delivery_id,))
+            if row and address and not gap:
+                detail = json.loads(row["detail"])
+                current = detail.get("current_fingerprint")
+                waiting = row["state"] == "needs_reconsideration"
+                if (waiting and "history_repo" not in detail and isinstance(current, str)
+                        and reconsider_fingerprint in (None, current)):
+                    # Exact replay of a legacy request only asks for a fresh observation.
+                    db.execute("UPDATE outbox SET state='queued',due=0 WHERE id=?", (delivery_id,))
+                elif reconsider_fingerprint is not None:
+                    view = self.inspect(delivery_id)
+                    if "code" in view:
+                        return view
+                    if not waiting or not current or current != reconsider_fingerprint:
+                        raise ValueError("reconsideration_observation_mismatch")
+                    # The accessible view can omit earlier evidence. Preserve the original detail.
+                    detail["approved_fingerprint"] = current
+                    db.execute("UPDATE outbox SET state='queued',due=0,detail=? WHERE id=?", (dump(detail), delivery_id))
             elif not row:
                 # A late host output may be released only once. Keep its identity while access is
                 # suspended. Sender checks the source again before contacting the host or provider.
                 if gap and not (gap == "private_repository_not_selected" and intent["output_ref"]
                                 and origin.get("kind") == "automatic"):
                     raise ValueError(gap)
+                if reconsider_fingerprint is not None:
+                    raise ValueError("reconsideration_observation_mismatch")
                 db.execute("INSERT INTO outbox(id,event_id,intent,created) VALUES(?,?,?,?)",
                            (delivery_id, event_id, dump(intent), now()))
                 for part, start in enumerate(range(0, len(body), PART_CHARS)):
@@ -96,19 +112,8 @@ class Outbox:
         if task_id:
             origin["task_id"] = task_id
         delivery_id = "tool:" + request_id
-        result = self.enqueue(delivery_id, source_event_id, body, origin, operation=operation, reason=state_reason,
-                              address=address)
-        if not reconsider_fingerprint or "code" in result:
-            return result
-        with self.store.transaction() as db:
-            # Update the stored detail, as the tool's view may omit evidence from an earlier audience.
-            row = db.execute("SELECT state,detail FROM outbox WHERE id=?", (delivery_id,)).fetchone()
-            detail = json.loads(row["detail"])
-            if row["state"] != "needs_reconsideration" or detail.get("current_fingerprint") != reconsider_fingerprint:
-                raise ValueError("reconsideration_observation_mismatch")
-            detail["approved_fingerprint"] = reconsider_fingerprint
-            db.execute("UPDATE outbox SET state='queued',due=0,detail=? WHERE id=?", (dump(detail), delivery_id))
-        return self.inspect(delivery_id)
+        return self.enqueue(delivery_id, source_event_id, body, origin, operation=operation, reason=state_reason,
+                            address=address, reconsider_fingerprint=reconsider_fingerprint)
 
     def inspect(self, delivery_id, address=None):
         row = self.store.one("SELECT id,event_id,state,due,detail FROM outbox WHERE id=?", (delivery_id,))
@@ -255,6 +260,17 @@ class Sender:
                 with self.store.transaction() as db:
                     db.execute("UPDATE outbox SET report_due=0 WHERE id=?", (row["id"],))
 
+    def confirm_part(self, row, intent, part, receipt, *, reconciled=False):
+        with self.store.transaction() as db:
+            db.execute("UPDATE parts SET state='delivered',receipt=?,report_due=1 WHERE delivery_id=? AND part=?",
+                       (dump(receipt), row["id"], part["part"]))
+            code = "reconciled_by_exact_receipt" if reconciled else "all_parts_confirmed"
+            complete = self.store.finish_comments(db, row["id"], code)
+            if not complete and not reconciled:
+                db.execute("UPDATE outbox SET state='queued' WHERE id=?", (row["id"],))
+        self.report(row, intent, part["part"], "delivered", part["body"], receipt)
+        return complete
+
     def tick(self):
         if self.store.meta("last_mutation_at", 0) + 1 > time.time():
             return False
@@ -263,6 +279,15 @@ class Sender:
         if not row:
             return False
         intent = json.loads(row["intent"])
+        parts = self.store.rows("SELECT * FROM parts WHERE delivery_id=? ORDER BY part", (row["id"],))
+        if not parts or any(p["state"] != "queued" and not (p["state"] == "delivered" and p["receipt"]) for p in parts):
+            self.hold(row, "uncertain", "explanation_or_part_unconfirmed")
+            return False
+        part = next((p for p in parts if p["state"] == "queued"), None)
+        if not part and intent["operation"] == "comment":
+            # Older senders left a confirmed comment queued until the next tick.
+            self.hold(row, "delivered", "all_parts_confirmed")
+            return True
         try:
             detail = json.loads(row["detail"])
             approved = detail.get("approved_fingerprint")
@@ -278,10 +303,6 @@ class Sender:
                 self.hold(row, "failed", "target_locked_or_archived")
                 self.report(row, intent, "status", "failed", "", {"code": "target_locked_or_archived"})
                 return False
-            parts = self.store.rows("SELECT * FROM parts WHERE delivery_id=? ORDER BY part", (row["id"],))
-            if any(p["state"] in ("uncertain", "failed", "sending") for p in parts):
-                self.hold(row, "uncertain", "explanation_or_part_unconfirmed")
-                return False
             # Exclude only our receipt-proven physical parts from the freshness comparison.
             owned_ids = {str(json.loads(p["receipt"])["provider_id"]) for p in parts if p["receipt"]}
             relevant = [r for r in history if str(r.get("databaseId", r.get("id"))) not in owned_ids]
@@ -293,13 +314,13 @@ class Sender:
             else:
                 same_audience = source_visibility == saved.get("visibility", source_visibility) == visibility
             expected = approved or intent["context_fingerprint"]
-            if not same_audience or expected != (observation["current_fingerprint"] if approved else current):
+            if not same_audience or expected != observation["current_fingerprint"]:
                 if not approved or same_audience:
                     observation["expected_fingerprint"] = expected
-                self.hold(row, "needs_reconsideration", "context_changed" if same_audience else "repository_visibility_changed",
+                code = "context_changed" if same_audience else "repository_visibility_changed"
+                self.hold(row, "needs_reconsideration", "repository_visibility_unproven" if expected == current else code,
                           observation)
                 return False
-            part = next((p for p in parts if p["state"] == "queued"), None)
             # Lookup and identity are deliberately repeated before *every* physical part.
             if part:
                 self.host.active(intent)
@@ -339,11 +360,7 @@ class Sender:
                     with self.store.transaction() as db:
                         db.execute("UPDATE parts SET state='uncertain' WHERE delivery_id=? AND part=?", (row["id"], part["part"]))
                     return False
-                with self.store.transaction() as db:
-                    db.execute("UPDATE parts SET state='delivered',receipt=? WHERE delivery_id=? AND part=?",
-                               (dump(receipt), row["id"], part["part"]))
-                    db.execute("UPDATE outbox SET state='queued' WHERE id=?", (row["id"],))
-                self.report(row, intent, part["part"], "delivered", part["body"], receipt)
+                self.confirm_part(row, intent, part, receipt)
                 return True
             if intent["operation"] == "close":
                 # An explanatory comment is already confirmed, never merely queued.
@@ -381,8 +398,6 @@ class Sender:
                     return False
                 self.hold(row, "delivered", "issue_closed", {"closure_receipt": receipt})
                 self.report(row, intent, "status", "delivered", "", receipt)
-            else:
-                self.hold(row, "delivered", "all_parts_confirmed")
             return True
         except TransportError as exc:
             self.hold(row, "held", exc.code, due=exc.retry_at or time.time() + 30)
@@ -420,10 +435,9 @@ class Sender:
                         if not exc.code.startswith(("readback_", "numeric_provider_")):
                             raise
                 if len(verified) == 1:
-                    with self.store.transaction() as db:
-                        db.execute("UPDATE parts SET state='delivered',receipt=?,report_due=1 WHERE delivery_id=? AND part=?",
-                                   (dump(verified[0]), row["id"], part["part"]))
-                    self.report(row, intent, part["part"], "delivered", part["body"], verified[0])
+                    if self.confirm_part(row, intent, part, verified[0], reconciled=True):
+                        self.store.resolve("reconciliation:" + row["id"])
+                        return
                 elif len(verified) > 1:
                     ambiguous = True
                     self.store.gap("reconciliation:" + row["id"], "multiple_exact_provider_matches")

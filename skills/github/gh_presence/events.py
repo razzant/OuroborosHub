@@ -121,6 +121,11 @@ def context_fingerprint(rows):
     return digest(sorted([comparison(r) for r in rows], key=dump))
 
 
+def audience_fingerprint(repo, context):
+    # 0.2.0 stored only the history digest and could label an internal repository public.
+    return digest([repo["id"], repo.get("visibility", "public"), context])
+
+
 def route_identity(route):
     """Repository names are labels; a rename does not change a numeric route."""
     return {**route, "repo": {"id": route["repo"]["id"]}}
@@ -727,7 +732,7 @@ def make_event(event_id, revision, old, *, account, repo, thread, kind, raw, act
                "previous_source_event_id": event_id.rsplit(":", 1)[0] + ":" + str(revision - 1) if old else None,
                "raw": raw, "original_author": actor, "reply_route": route,
                "fact_evidence": evidence, "coverage_gaps": gaps, "notification": notification,
-               "context_fingerprint": context_fingerprint(history), "observed_at": observed}
+               "context_fingerprint": audience_fingerprint(repo, context_fingerprint(history)), "observed_at": observed}
     if not change_context:
         message.update(times(kind, raw, edited))
     else:
