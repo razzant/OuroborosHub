@@ -1,7 +1,7 @@
 {
   "description": "Official Ouroboros skills catalog.",
   "name": "OuroborosHub",
-  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/8641912eda3c59af752e81d0470e705da4ba3b93",
+  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/67da98bfc7e8e1a8630099231ba9b2eebcaa2375",
   "schema_version": 1,
   "skills": [
     {
@@ -4421,8 +4421,8 @@
       "files": [
         {
           "path": "CHANGELOG.md",
-          "sha256": "73f057897d7ffdc08dc3885fbfd802422821d0d9ec670704e670ad051c68b865",
-          "size": 45403
+          "sha256": "c4ebd567cbae9de40062f24d41531ba147498d351ec63232f96f898dfe892903",
+          "size": 46571
         },
         {
           "path": "FORMATTER_PROVENANCE.md",
@@ -4436,18 +4436,18 @@
         },
         {
           "path": "README.md",
-          "sha256": "9dc98ed4448e6160143f4c944f0878c84a2464779f231f930ccbb37571beb68f",
+          "sha256": "8cf664d47581c8d20180ac7fa390a010eb5cd12ae25e927a6c5bf7e8377b5d6f",
           "size": 6033
         },
         {
           "path": "SKILL.md",
-          "sha256": "072115a81bea23c48530096de754c1c1b8c8d332aa67c73c4c350a71a19c3136",
-          "size": 100727
+          "sha256": "ed828f33ef92867f30cb2feab1d676fc1666cd4845f5f06207ea387752401b78",
+          "size": 101852
         },
         {
           "path": "plugin.py",
-          "sha256": "522d2b7b8ca72b3d0c27e390a1f16c4a714351af9355d0d531f6d3ee5ff2bb84",
-          "size": 45686
+          "sha256": "eb02d6461e785f91e280ebc59613d0397baf53d4efcc4d7b933603e0e3e5feb0",
+          "size": 47091
         },
         {
           "path": "telegram_bot/__init__.py",
@@ -4461,13 +4461,13 @@
         },
         {
           "path": "telegram_bot/custody.py",
-          "sha256": "0f47c2bad81a5de93a92170176f78812ddc2a38b0e5b1c79e51c8f6ce60f443b",
-          "size": 163044
+          "sha256": "2aef79be5abf05c1ee9a0cfba6973bfeda37b4f5640425ffac0b3a24af4da133",
+          "size": 163028
         },
         {
           "path": "telegram_bot/delivery.py",
-          "sha256": "fc2729c307bfbe01e82c30b48abd5d8a0a54306b65bfe4fcc95352331dc4a3df",
-          "size": 9382
+          "sha256": "e3c5dda63b84e1208a128e26960f892966057d734bfc3ab06d160da34235bbf9",
+          "size": 10656
         },
         {
           "path": "telegram_bot/discovery.py",
@@ -4496,8 +4496,8 @@
         },
         {
           "path": "telegram_bot/host.py",
-          "sha256": "04f48c9dca62ab9424f3803ae401de5c748b036d653f14eb96343550270a6180",
-          "size": 46440
+          "sha256": "e6c1f03724aaec91d4f0d17cd12cc514eea31ce14ece966477d5e0a97b53e76d",
+          "size": 46668
         },
         {
           "path": "telegram_bot/outbox_files.py",
@@ -4516,8 +4516,8 @@
         },
         {
           "path": "telegram_bot/runtime.py",
-          "sha256": "09946eef48a002256f22a63b69567d81581e7c5091beeda599167d506a45df39",
-          "size": 217657
+          "sha256": "e3f2aafe1c8c8d0b583ed884b267f8fd6ad726c0647df59782768c37cafea78b",
+          "size": 220025
         },
         {
           "path": "telegram_bot/senders.py",
@@ -4526,8 +4526,8 @@
         },
         {
           "path": "telegram_bot/settings.py",
-          "sha256": "fc47eaeed4cef556df7473154db51b4cbb390e9a362ed434d58f94c58b0e5cd1",
-          "size": 770
+          "sha256": "ad354b5dc478e851cf36ee6fa5d5a8fc5bd0224fe71df67853440d7872d82ef5",
+          "size": 453
         },
         {
           "path": "telegram_bot/status_summary.py",
@@ -4536,8 +4536,8 @@
         },
         {
           "path": "telegram_bot/tools.py",
-          "sha256": "78ffa92baa7e51f83482ae2bf73f81f008d2fe27f6f27591cb7264737c3d0a5c",
-          "size": 89955
+          "sha256": "7a7a4d7b6c8668e0bb5b09faa179baf6678d7806af10f08fa7fb1ee0a7785293",
+          "size": 91933
         },
         {
           "path": "telegram_bot/unheard.py",
@@ -4571,8 +4571,8 @@
         },
         {
           "path": "tests/test_caption_edit.py",
-          "sha256": "38e38199cd4f5fbec732f7e3b63bd11eee8a10e5c97d4930f63c86969c1453d9",
-          "size": 57608
+          "sha256": "4afc79b2ae27ada1d463ddb2d4c969df00b02237044ce53922cba357398dd9c6",
+          "size": 59619
         },
         {
           "path": "tests/test_context.py",
@@ -4586,8 +4586,8 @@
         },
         {
           "path": "tests/test_delivery_reports.py",
-          "sha256": "9c51486185b912dbf345a58719ea1e177e35b00ec3ade22b56d065ee8b1a4a98",
-          "size": 13123
+          "sha256": "b55089727e7fab5b0c9a0383901653a1532e605ed3b96bb04089af5852450216",
+          "size": 21184
         },
         {
           "path": "tests/test_download_outcomes.py",
@@ -4611,8 +4611,8 @@
         },
         {
           "path": "tests/test_forward.py",
-          "sha256": "ad64ab6fceff9c6101f16f0ccc153261af7aae142ea06cf2f9571445e651359c",
-          "size": 89368
+          "sha256": "84f1334ed4ed067c2cd2380efc6fd1fd303c8abd979f34f4cc291b6b1537c4bb",
+          "size": 90767
         },
         {
           "path": "tests/test_group_discovery.py",
@@ -4636,8 +4636,8 @@
         },
         {
           "path": "tests/test_kept_connection.py",
-          "sha256": "c14b67c1b07b3499ad7c7a588ee56c6accab9e68cc7b8ef116d6ef48cc4f6a63",
-          "size": 15677
+          "sha256": "e179b68bd4156c1e3bde6ee971052d451c1a5028098677ef5f1e42f492c1e2ef",
+          "size": 15685
         },
         {
           "path": "tests/test_moderation.py",
@@ -4646,8 +4646,8 @@
         },
         {
           "path": "tests/test_outbound_media.py",
-          "sha256": "741d82e3a4d148716f5a2d49b24ea7d7809074468e0200062ea8a9bff8d55631",
-          "size": 19442
+          "sha256": "25203e2e83c795ca25ec3589ce678c6054b0a3396d22bc817d88738a3c430f99",
+          "size": 25309
         },
         {
           "path": "tests/test_owner_feed_contracts.py",
@@ -4671,8 +4671,8 @@
         },
         {
           "path": "tests/test_presence_continuation.py",
-          "sha256": "b5b5ab37bfa0c4139a829f408eebfbfd260de9f0d344f2f52762f15758402d8e",
-          "size": 87224
+          "sha256": "226456cfd0121050e7d318fd31983741ccc8f5dcd1dba540043e1275b06b8a01",
+          "size": 87591
         },
         {
           "path": "tests/test_reactions.py",
@@ -4706,8 +4706,8 @@
         },
         {
           "path": "tests/test_send_outcome.py",
-          "sha256": "02ede69f4fa3e4da78d2155b75203ba618ae58345a6393b14e36ec1ffc8ae03b",
-          "size": 28567
+          "sha256": "0a655ee8abc4d9a38532946248de63101ced967b722947c4004001d071c76663",
+          "size": 37562
         },
         {
           "path": "tests/test_sender_delivery.py",
@@ -4721,8 +4721,8 @@
         },
         {
           "path": "tests/test_senders.py",
-          "sha256": "b280ca057f914a257cc25af2dc4eb435d04529de76a74e3e48887322617b3cf0",
-          "size": 37065
+          "sha256": "b50fb1ff4507a0303a64f37e79663cd065770298974bf728da872125034cbd35",
+          "size": 38695
         },
         {
           "path": "tests/test_status_card.py",
@@ -4781,15 +4781,15 @@
         },
         {
           "path": "widget.js",
-          "sha256": "675a2c1a1dbf1afb72e829f239ec1eeddcded04f126077fe785137777acaf59a",
-          "size": 76334
+          "sha256": "25319e828a02c8451ae070696bdac95f33dd475b3518fbcafd31754369c81e67",
+          "size": 78785
         }
       ],
       "icon": "ui/icon.svg",
       "name": "telegram-bot",
       "slug": "telegram-bot",
       "type": "extension",
-      "version": "0.21.1"
+      "version": "0.21.2"
     },
     {
       "connects": [

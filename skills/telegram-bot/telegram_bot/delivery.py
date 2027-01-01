@@ -1,10 +1,36 @@
 """Exact provider-send observations for the existing outbox."""
 
+import re
+import unicodedata
 from pathlib import Path
 
 from . import forwarding
 from .events import _reaction_values
 from .formatting import _telegram_html_to_plain
+
+
+BLANK_TEXT = "Nothing was sent: the rendered text is blank."
+BLANK_CAPTION = ("The rendered caption is blank. Give links a label, use markdown=false for literal text, "
+                 "or omit the caption.")
+
+
+def has_visible_text(text: str, parse_mode: str = "") -> bool:
+    """Check the label without altering the text, including controls inside emoji."""
+    if parse_mode == "HTML":
+        # The formatter emits a literal '">', even when the URL contains quotes or emphasis tags.
+        text = _telegram_html_to_plain(re.sub(r'<a href=".*?">', "", text, flags=re.DOTALL))
+    return any(not char.isspace() and unicodedata.category(char) not in {"Cc", "Cf"}
+               and not ("\u180b" <= char <= "\u180f" or "\ufe00" <= char <= "\ufe0f"
+                        or "\U000e0100" <= char <= "\U000e01ef") for char in text)
+
+
+def blank_message(chunks: list) -> bool:
+    return not any(has_visible_text(chunk.get("text", ""), chunk.get("parse_mode", "")) for chunk in chunks)
+
+
+def blank_caption(source: str, rendered: dict) -> bool:
+    """An omitted caption is fine. A supplied caption must still have words on the wire."""
+    return bool(source) and not has_visible_text(rendered.get("text", ""), rendered.get("parse_mode", ""))
 
 
 def names_message(answer):

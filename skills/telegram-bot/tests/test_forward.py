@@ -622,7 +622,8 @@ def test_caption_rules_are_checked_before_anything_is_queued(tmp_path):
     assert tool(**base, message_ids=[14], mode="copy", caption="new")["code"] == "no_caption"
     assert tool(**base, message_ids=[12, 13], mode="copy", caption="new")["code"] == "caption_per_message"
     assert tool(**base, message_ids=[11], mode="copy", caption="x" * 1025)["code"] == "caption_too_long"
-    assert tool(**base, message_ids=[11], mode="copy", caption="  ")["code"] == "caption_blank"
+    for blank in ("  ", "\u200b", "\ufe0f"):
+        assert tool(**base, message_ids=[11], mode="copy", caption=blank)["code"] == "caption_blank"
     assert tool(**base, message_ids=list(range(1, 12)))["code"] == "too_many_messages"
     assert "Nothing was queued" in tool(**base, message_ids=[11, 11])["error"]
     assert "mode" in tool(**base, message_ids=[11], mode="link")["error"]
@@ -874,6 +875,31 @@ def test_chosen_album_parts_go_in_one_call_and_a_shorter_answer_is_kept_unmatche
     wire.answer("forwardMessage", 400)
     drain(value)
     assert value.store.delivery_receipt("telegram-forward:none")["state"] == "failed"
+
+
+@pytest.mark.parametrize("state", ["queued", "delivered", "uncertain"])
+def test_repeat_of_an_old_invisible_copy_keeps_its_outcome(tmp_path, monkeypatch, state):
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    heard(value.store, video(20, 11, caption="old words"))
+    with monkeypatch.context() as old:
+        old.setattr("telegram_bot.tools.has_visible_text", lambda *_: True)
+        old.setattr("telegram_bot.runtime.has_visible_text", lambda *_: True)
+        args = queue(forward_tool(tmp_path), account_id=BOT, chat_id=DM, from_chat_id="-200", mode="copy",
+                     message_ids=[11], request_id="r", caption="\ufe0f")
+        if state != "queued":
+            if state == "uncertain":
+                wire.answer("copyMessage", TimeoutError("answer lost"))
+            drain(value)
+    tool = forward_tool(tmp_path)
+    assert tool(**args)["state"] == state
+    assert tool(**{**args, "caption": "\u200b"})["code"] == "request_id_conflict"
+    assert tool(**{**args, "request_id": "new"})["code"] == "caption_blank"
+    drain(value)
+    assert len(outbox_rows(tmp_path)) == 1 and len(wire.sent("copyMessage")) == int(state != "queued")
+    if state == "queued":
+        receipt = value.store.delivery_receipt("telegram-forward:r")
+        assert receipt["state"] == "failed" and "caption is blank" in receipt["error"]
 
 
 def test_copy_keeps_removes_or_replaces_captions_only_as_asked(tmp_path):

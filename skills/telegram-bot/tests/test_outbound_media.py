@@ -53,6 +53,105 @@ def _file(tmp_path, name, size=64):
     return str(path)
 
 
+NO_LABEL = "[](https://example.org/plan)"
+
+
+def test_blank_captions_are_refused_before_any_file_is_copied(tmp_path, monkeypatch):
+    tools, _ = _plugin(tmp_path)
+    first, second = ({"kind": "photo", "file_path": _file(tmp_path, name)} for name in ("a.jpg", "b.jpg"))
+    files = sys.modules["telegram_bot_media_test.telegram_bot.outbox_files"]
+    monkeypatch.setattr(files, "keep", lambda *_a, **_kw: pytest.fail("copied before checking every caption"))
+    for call in (
+        {**first, "caption": NO_LABEL}, {**first, "text": NO_LABEL}, {**first, "caption": "  \t"},
+        {**first, "caption": "[\u200b](https://example.org/plan)"}, {**first, "caption": "\u200b", "markdown": False},
+        {**first, "caption": "[](https://example.org/__init__.py)"}, {**first, "caption": "\ufe0f"},
+        {**first, "caption": "\x00 \n", "markdown": False},
+        {"kind": "album", "items": [first, second], "caption": NO_LABEL},
+        {"kind": "album", "items": [first, second], "text": NO_LABEL},
+        {"kind": "album", "items": [first, {**second, "caption": "\x00" + NO_LABEL}]},
+        {"kind": "album", "items": [first, {**second, "caption": "[](https://example.org/__init__.py)"}]},
+    ):
+        answer = tools["telegram_send"](chat_id=CHAT, **call)
+        assert answer["ok"] is False and answer["code"] == "text_blank"
+        assert all(hint in answer["error"] for hint in ("label", "markdown=false", "Nothing was queued"))
+    assert _runtime(tmp_path, FakeBotApi()).store.status_snapshot()["outbox_waiting"] == 0
+
+
+@pytest.mark.parametrize("album", [False, True])
+@pytest.mark.parametrize("state", ["delivered", "uncertain"])
+def test_repeat_of_a_previously_sent_blank_caption_keeps_its_outcome(tmp_path, monkeypatch, album, state):
+    send = _plugin(tmp_path)[0]["telegram_send"]
+    photo = {"kind": "photo", "file_path": _file(tmp_path, "a.jpg")}
+    call = ({"kind": "album", "items": [photo, {**photo, "caption": NO_LABEL}]} if album
+            else {**photo, "caption": NO_LABEL})
+    telegram = FakeBotApi()
+    method = "sendMediaGroup" if album else "sendPhoto"
+    if state == "uncertain":
+        telegram.answers[method] = [TimeoutError("answer lost")]
+    w = _runtime(tmp_path, telegram)
+    # 0.18.0 froze captions without checking their labels. Exercise the actual queue, upload and receipt.
+    plugin = sys.modules["telegram_bot_media_test"]
+    tools = sys.modules["telegram_bot_media_test.telegram_bot.tools"]
+    with monkeypatch.context() as old:
+        old.setattr(plugin, "send_caption", tools.frozen_caption)
+        old.setattr(tools, "send_caption", tools.frozen_caption)
+        old.setattr("telegram_bot.runtime.blank_caption", lambda *_: False)
+        assert send(chat_id=CHAT, request_id="old", **call)["state"] == "queued"
+        assert asyncio.run(w.process_one_outbox())
+    files = sys.modules["telegram_bot_media_test.telegram_bot.outbox_files"]
+    monkeypatch.setattr(files, "keep", lambda *_a, **_kw: pytest.fail("staged a repeat"))
+    again = send(chat_id=CHAT, request_id="old", **call)
+    assert (again["state"], again["ok"]) == (state, state == "delivered")
+    assert again["note"].startswith("Nothing new was queued")
+    if state == "delivered":
+        assert again["confirmed_message_ids"] == ([501, 502] if album else [501])
+    else:
+        assert "may already have reached" in again["note"]
+    conflict = send(chat_id=CHAT, topic_id="2", request_id="old", **call)
+    assert conflict["code"] == "request_id_conflict" and "state" not in conflict
+    assert send(chat_id=CHAT, request_id="new", **call)["code"] == "text_blank"
+    assert not asyncio.run(w.process_one_outbox()) and len(telegram.methods(method)) == 1
+
+
+def test_literal_and_omitted_captions_reach_the_provider(tmp_path):
+    tools, _ = _plugin(tmp_path)
+    photo = {"kind": "photo", "file_path": _file(tmp_path, "a.jpg")}
+    assert tools["telegram_send"](chat_id=CHAT, **photo, text=NO_LABEL, markdown=False)["ok"]
+    assert tools["telegram_send"](chat_id=CHAT, kind="album", items=[
+        photo, {**photo, "caption": NO_LABEL}], markdown=False)["ok"]
+    telegram = FakeBotApi()
+    w = _runtime(tmp_path, telegram)
+    assert asyncio.run(w.process_one_outbox()) and asyncio.run(w.process_one_outbox())
+    assert telegram.methods("sendPhoto")[0]["caption"] == NO_LABEL
+    first, second = json.loads(telegram.methods("sendMediaGroup")[0]["media"])
+    assert "caption" not in first and second["caption"] == NO_LABEL and "parse_mode" not in second
+
+
+@pytest.mark.parametrize("album", [False, True])
+@pytest.mark.parametrize("frozen", [False, True])
+def test_earlier_pending_captions_are_checked_before_upload(tmp_path, album, frozen):
+    telegram = FakeBotApi()
+    w = _runtime(tmp_path, telegram)
+    photo = {"kind": "photo", "file_path": _file(tmp_path, "a.jpg")}
+    entry = {**photo, "caption": NO_LABEL}
+    payload = {"kind": "album", "items": [photo, entry]} if album else entry
+    if frozen:
+        blank = {"text": "<b>\x00 </b>", "parse_mode": "HTML"}
+        if album:
+            payload["_rendered_items"] = [{**photo, "caption": {"text": "", "parse_mode": ""}},
+                                          {**entry, "caption": blank}]
+        else:
+            payload["_rendered_caption"] = blank
+    w.store.enqueue_outbox("old", {**payload, "chat_id": CHAT, "markdown": True, "_reporting": {"version": -1}})
+    assert asyncio.run(w.process_one_outbox())
+    receipt = w.store.delivery_receipt("old")
+    assert receipt["state"] == "failed" and "caption is blank" in receipt["error"]
+    [report] = [entry["payload"] for entry in receipt["history_reports"]]
+    assert (report["state"], report["text"], report["format"]) == ("failed", NO_LABEL, "markdown")
+    assert not asyncio.run(w.process_one_outbox())
+    assert not telegram.methods("sendPhoto") and not telegram.methods("sendMediaGroup")
+
+
 @pytest.mark.parametrize("kind,name,method", [
     ("video", "clip.mp4", "sendVideo"),
     ("audio", "song.mp3", "sendAudio"),

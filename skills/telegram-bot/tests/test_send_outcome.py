@@ -24,6 +24,7 @@ from telegram_bot.events import parse_telegram_update
 plugin = feed.plugin
 CustodyStore = feed.CustodyStore
 TOOLS = sys.modules[f"{plugin.__name__}.telegram_bot.tools"]
+RUNTIME = sys.modules[f"{plugin.__name__}.telegram_bot.runtime"]
 BOT, OWNER_BOT, GROUP, OTHER = "2002", "1001", "-100500", "-100600"
 WORDS = "**Hello** from [the lab](https://example.org)"
 WORK = SimpleNamespace(task_id="work-1", task_metadata={})
@@ -129,12 +130,12 @@ class Scene:
 
         return asyncio.run(run())
 
-    def work(self, runtime=None):
+    def work(self, runtime=None, *, outbox_steps=4):
         """The rest of the row's life after the tool's answer: its call, then its reports."""
         runtime = runtime or self.bot
 
         async def run():
-            for _ in range(4):
+            for _ in range(outbox_steps):
                 with sqlite3.connect(runtime.store.path) as db:
                     db.execute("UPDATE outbox SET available_at=0 WHERE state='pending'")
                 if not await runtime.process_one_outbox():
@@ -340,7 +341,9 @@ def test_an_end_that_cannot_be_read_back_is_not_called_queued(scene, monkeypatch
     assert answer == {"ok": True, "state": "saved", "note": UNREAD, **named()} and scene.marked() == [False]
 
 
-@pytest.mark.parametrize("text", ["[](https://example.org/plan)", "```\n```"], ids=["link-without-label", "empty-code"])
+@pytest.mark.parametrize("text", ["[](https://example.org/plan)", "[\u200b](https://example.org/plan)",
+                                  "[](https://example.org/__init__.py)", "```\n```"],
+                         ids=["link-without-label", "invisible-label", "emphasis-in-url", "empty-code"])
 def test_a_text_that_renders_to_nothing_is_refused_before_it_is_queued(scene, text):
     refused = scene.send(text=text)
     assert (refused["ok"], refused["code"]) == (False, "text_blank") and "Nothing was queued" in refused["error"]
@@ -349,11 +352,160 @@ def test_a_text_that_renders_to_nothing_is_refused_before_it_is_queued(scene, te
     assert spoken(scene) == [text]
 
 
+@pytest.mark.parametrize("markdown", [True, False])
+def test_format_controls_alone_are_blank_but_stay_in_visible_text(scene, markdown):
+    assert scene.send(text="") == {"ok": False, "error": "text is required for a message"}
+    for text in (" \t", " \u200b\u200d", "\ufe0f", "\U000e0100", "\u180b", "\u180c", "\u180d", "\u180f"):
+        assert scene.send(text=text, markdown=markdown)["code"] == "text_blank"
+    assert not scene.marked()
+    words = "👩\u200d💻 one\u200btwo ✈\ufe0f"
+    assert scene.send(scene.bot.process_one_outbox, text=words, markdown=markdown)["state"] == "delivered"
+    assert spoken(scene) == [words]
+
+
+def test_quotes_in_a_link_do_not_hide_its_label_or_the_following_text(scene):
+    link = '[](https://example.org/?q="a"&x=)'
+    assert scene.send(text=link)["code"] == "text_blank"
+    words = '[plan](https://example.org/?q="a"&x=) is ready for you'
+    assert scene.send(scene.bot.process_one_outbox, text=words)["state"] == "delivered"
+    assert spoken(scene) == ['<a href="https://example.org/?q="a"&amp;x=">plan</a> is ready for you']
+
+
+def test_blank_repeat_cannot_read_a_different_bot_or_conditional_send(scene):
+    scene.bot.store.record_confirmed_bot(f"{BOT}:synthetic", BOT)
+    for key, fields in [("rotated", {"_reporting": {"account_id": OWNER_BOT}}),
+                        ("direct", {"account_id": BOT, plugin.OWNER_DM: {"conversation_id": GROUP}})]:
+        scene.bot.store.enqueue_outbox("telegram-send:" + key, {"kind": "message", "chat_id": GROUP, **fields})
+        answer = scene.send(request_id=key, text="\u200b", account_id=BOT)
+        assert answer["code"] == "request_id_conflict" and "state" not in answer
+    assert scene.marked() == [False, False]
+
+
+def test_only_an_unbound_repeat_can_read_a_delivery_that_names_no_bot(scene):
+    store = scene.bot.store
+    store.record_confirmed_bot(scene.api.bot_token, BOT)
+    store.enqueue_outbox("telegram-send:r", {"kind": "message", "chat_id": GROUP, "text": "Old"})
+    lease = store.claim_outbox()
+    assert store.mark_delivered(lease.delivery_id, attempts=lease.attempts,
+                                provider_receipt={"kind": "message", "messages": [{"message_id": 12}]})
+    event = feed.parse_telegram_update({"update_id": 1, "message": {
+        "message_id": 13, "from": {"id": 55}, "chat": {"id": int(GROUP), "type": "supergroup"},
+        "text": "Hi"}}, bot_account_id=BOT, places=True)
+    store.commit_update(1, event)
+    turn = SimpleNamespace(task_id="turn", task_metadata={"presence": {"event": event.to_dict()}})
+    assert scene.api.tools["telegram_receipt"][0](request_id="r", account_id=BOT) == {"state": "not_found"}
+    for text in (WORDS, "\u200b"):
+        assert scene.send(text=text)["confirmed_message_ids"] == [12]
+        for call in ({"account_id": BOT}, {"ctx": turn}):
+            answer = scene.send(text=text, **call)
+            assert answer["code"] == "request_id_conflict" and "state" not in answer
+    assert scene.marked() == [False] and not spoken(scene)
+
+
+def test_a_held_attempt_does_not_pin_an_unnamed_send_after_a_bot_change(scene):
+    scene.host.place_states[(BOT, GROUP)] = "silent"
+    assert scene.send(scene.bot.process_one_outbox)["state"] == "held"
+    saved = scene.bot.store.outbox_payload("telegram-send:r")
+    assert saved["_reporting"]["account_id"] == BOT and not scene.bot._pinned_account(saved)
+    scene.api.bot_token = "3003:synthetic"
+    scene.bot.store.record_confirmed_bot(scene.api.bot_token, "3003")
+    scene.telegram.bot_id = 3003
+    assert scene.send(account_id="3003")["code"] == "request_id_conflict"
+    assert scene.send()["state"] == "held"
+    assert scene.bot.store.outbox_payload("telegram-send:r") == saved
+    scene.work()
+    assert not feed.owner_store_exists(scene.root)  # a missing store neither blocks the change nor gets created
+    assert scene.bot.recorded_bot() == "3003" and len(spoken(scene)) == 1
+    assert scene.host.reports[0]["account_id"] == "3003"
+    assert scene.send(account_id="3003")["state"] == "delivered"
+    assert scene.api.tools["telegram_receipt"][0](request_id="r", account_id=BOT) == {"state": "not_found"}
+
+
+@pytest.mark.parametrize("fault", [None, "stat", "read"], ids=["readable", "stat", "read"])
+def test_a_held_send_cannot_reuse_the_replacement_bots_owner_report(scene, monkeypatch, fault):
+    scene.activate_owner()
+    assert scene.send(scene.owner.process_one_outbox, account_id=OWNER_BOT)["state"] == "delivered"
+    assert scene.work(scene.owner) == [("0", "delivered", None)]
+    scene.bot.store.record_confirmed_bot(scene.api.bot_token, BOT)
+    scene.host.place_states[(BOT, GROUP)] = "silent"
+    assert scene.send(scene.bot.process_one_outbox)["state"] == "held"
+    scene.host.feed_identity = feed._v2_identity("3003")
+    scene.activate_owner()
+    scene.api.bot_token = f"{OWNER_BOT}:synthetic"
+    scene.telegram.bot_id = int(OWNER_BOT)
+    if fault:
+        threads = []
+
+        def unreadable_stat():
+            raise PermissionError("cannot inspect the other store")
+
+        def other_store(root):
+            threads.append(threading.get_ident())
+            if fault == "stat":
+                return SimpleNamespace(stat=unreadable_stat, is_file=lambda: False)
+            return feed.owner_store_path(root)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(TOOLS, "owner_store_path", other_store)
+            if fault == "read":
+                patch.setattr(scene.owner.store, "delivery_receipt", locked)
+                scene.host.place_states[(OWNER_BOT, GROUP)] = "silent"  # even another hold could save the wrong key
+            assert scene.work(outbox_steps=1) == [("0", "delivered", None)]
+            row = scene.bot.store.delivery_receipt("telegram-send:r")
+            assert (row["state"], row["attempts"], row["delivery_reporting"]["account_id"]) == ("pending", 1, BOT)
+            assert "delivery history is unavailable" in row["error"] and not spoken(scene)
+            assert threads and threading.get_ident() not in threads
+        scene.host.place_states.clear()
+    assert scene.work() == [("0", "delivered", None), ("status", "failed", True)]
+    assert [r["account_id"] for r in scene.host.reports] == [OWNER_BOT, BOT]
+    assert len(scene.host.feed_calls) == 1 and not spoken(scene)
+    receipt = scene.api.tools["telegram_receipt"][0]
+    assert receipt(request_id="r", account_id=OWNER_BOT)["state"] == "delivered"
+    assert "already used the request ID in its other role" in receipt(request_id="r", account_id=BOT)["error"]
+    assert scene.send(account_id=OWNER_BOT)["code"] == "request_id_conflict"
+
+
+def test_an_unreadable_other_role_fails_the_bot_change_and_releases_the_chat(scene, monkeypatch):
+    scene.host.place_states[(BOT, GROUP)] = "silent"
+    assert scene.send(scene.bot.process_one_outbox)["state"] == "held"
+    scene.api.bot_token = "3003:synthetic"
+    scene.telegram.bot_id = 3003
+    monkeypatch.setattr(scene.owner.store, "delivery_receipt", locked)
+    assert scene.send(request_id="next", text="Next")["state"] == "queued"
+
+    limit = RUNTIME._MAX_OUTBOX_ATTEMPTS
+    assert scene.work(outbox_steps=limit) == [("status", "failed", True)]
+    row = scene.bot.store.delivery_receipt("telegram-send:r")
+    assert (row["state"], row["attempts"], row["delivery_reporting"]["account_id"]) == ("failed", limit, BOT)
+    assert "delivery history is unavailable" in row["error"] and not spoken(scene)
+    [report] = scene.host.reports
+    assert (report["account_id"], report["delivery_id"]) == (BOT, "telegram-send:r")
+    assert report["message"]["error"] == row["error"]
+
+    assert scene.work() == [("status", "failed", True), ("0", "delivered", None)]
+    assert spoken(scene) == ["Next"]
+
+
+def test_an_old_files_sender_can_contradict_the_reporting_bot(scene):
+    scene.bot.store.record_confirmed_bot(scene.api.bot_token, BOT)
+    scene.bot.store.enqueue_outbox("telegram-send:r", {
+        "kind": "document", "chat_id": GROUP, "_reporting": {"version": 1, "account_id": BOT},
+        "_sent_media": {"message_id": 42, "from": {"id": 3003, "is_bot": True}}})
+    scene.work()
+    assert scene.send()["confirmed_message_ids"] == [42]
+    assert scene.send(account_id=BOT)["code"] == "request_id_conflict"
+    assert scene.api.tools["telegram_receipt"][0](request_id="r", account_id=BOT) == {"state": "not_found"}
+    assert not scene.telegram.calls
+
+
 def test_a_stored_success_that_sent_nothing_is_not_shown_as_delivered(scene):
     """Before 0.18.0 such a text was queued, and its row ended delivered without one message."""
     scene.bot.store.enqueue_outbox("telegram-send:r", {
         "kind": "message", "chat_id": GROUP, "text": "[](https://example.org/plan)", "_rendered_chunks": []})
-    assert asyncio.run(scene.bot.process_one_outbox())
+    lease = scene.bot.store.claim_outbox()
+    assert scene.bot.store.mark_delivered(lease.delivery_id, attempts=lease.attempts,
+                                          provider_receipt={"kind": "message", "messages": []})
+    assert scene.bot.store.status_snapshot()["outbox_delivered"] == 1  # the historical row itself stays intact
     assert scene.send() == {"ok": False, "state": "failed", "note": f"{NOTHING_NEW} {AGAIN}", **named(),
                             "error": "Nothing was sent: the rendered text is blank."}
     receipt = scene.api.tools["telegram_receipt"][0](WORK, request_id="r")
@@ -412,7 +564,7 @@ def test_a_request_id_the_same_bot_used_in_its_other_role_is_a_conflict(scene, n
                       "error": "This request ID belongs to a different saved send. No new send was queued."}
     assert scene.marked(here) == []
     # 0.17.1 queued such an ID in both stores: the message of this role is still answered as the same one.
-    here.enqueue_outbox("telegram-send:r", {**earlier, "chat_id": GROUP})
+    here.enqueue_outbox("telegram-send:r", {**earlier, "chat_id": GROUP, "_reporting": {"version": 1, "account_id": now}})
     assert scene.send(account_id=now)["note"].startswith(NOTHING_NEW)
 
 

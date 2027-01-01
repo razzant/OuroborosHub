@@ -1,14 +1,4 @@
-"""Connector-local settings shared by the form and incoming event capture."""
-import json
-from pathlib import Path
-
-
-def load_settings(state_dir):
-    try:
-        value = json.loads((Path(state_dir) / "settings.json").read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return {}
-    return value if isinstance(value, dict) else {}
+"""Normalization for the connector's Words to notice setting."""
 
 
 def normalize_words(value):

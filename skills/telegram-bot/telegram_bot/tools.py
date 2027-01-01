@@ -6,13 +6,14 @@ from dataclasses import dataclass
 import pathlib
 import re
 import sqlite3
+import stat
 import time
 from typing import Any, Callable, Optional
 
 from . import forwarding, outbox_files
 from .api import CLOUD_PHOTO_UPLOAD_LIMIT, CLOUD_UPLOAD_LIMIT, MEDIA_METHODS
 from .custody import CustodyStore
-from .delivery import names_message, tool_origin
+from .delivery import BLANK_CAPTION, blank_caption, has_visible_text, names_message, tool_origin
 from .formatting import prepare_caption
 from .senders import ANSWERS, SKILL_EVENT_ID, linked_event, normalized_chat
 from .owner_feed import (
@@ -544,6 +545,13 @@ def frozen_caption(caption: str, markdown: bool) -> dict[str, str]:
         raise SendRefused("caption_too_long", str(exc)) from exc
 
 
+def send_caption(caption: str, markdown: bool) -> dict[str, str]:
+    rendered = frozen_caption(caption.replace("\x00", ""), markdown)
+    if blank_caption(caption, rendered):
+        raise SendRefused("text_blank", BLANK_CAPTION + " Nothing was queued.")
+    return rendered
+
+
 def album_items(items: Any, caption: str, markdown: bool,
                 state_dir: Any = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """The album as queued, as it will be sent, after Telegram's composition rules (sendMediaGroup), and the copies.
@@ -568,7 +576,7 @@ def album_items(items: Any, caption: str, markdown: bool,
         raise SendRefused("album_caption", "give the album one caption, or captions on its items, not both. Not queued.")
     captions[0] = captions[0] or caption
     paths = [upload_path(kind, item.get("file_path")) for kind, item in zip(kinds, items)]
-    rendered = [frozen_caption(text, markdown) for text in captions]
+    rendered = [send_caption(text, markdown) for text in captions]
     kept: list[dict[str, Any]] = []
     if state_dir is not None:
         try:
@@ -936,6 +944,7 @@ TELEGRAM_FORWARD_SCHEMA = {
 # What makes two calls the same repost: the bot, both ends and the exact messages, the mode and its caption. Where the
 # messages are (from_topic_id) and their description follow from these.
 _FORWARD_IDENTITY = ("account_id", "chat_id", "topic_id", "from_chat_id", "message_ids", "mode", "caption")
+_BLANK_COPY = 'The caption is blank. Pass "" to remove captions or provide visible text. Nothing was queued.'
 
 
 def _numeric_chat(value: Any, name: str) -> str:
@@ -978,10 +987,7 @@ def _forward_caption(mode: str, caption: Any) -> Optional[str]:
             "copy (mode=copy, when a copy was asked for) can keep, remove or replace captions. Nothing was queued.",
         )
     if caption and not caption.strip():
-        raise SendRefused(
-            "caption_blank",
-            "caption holds only spaces; pass \"\" to remove captions, or the new caption's text. Nothing was queued.",
-        )
+        raise SendRefused("caption_blank", _BLANK_COPY)
     if caption:
         try:
             prepare_caption(caption, markdown=False)
@@ -1119,6 +1125,9 @@ def make_forward_tool(
                                      "new request_id for a new repost."}
                 return with_outcome("forward", _forward_facts(receipt, held), store, ctx, queued=False,
                                     account_id=held["account_id"], topic_id=held.get("topic_id"))
+            # Older versions admitted invisible labels. Only a new copy has to pass the stronger check.
+            if new_caption and not has_visible_text(new_caption):
+                return SendRefused("caption_blank", _BLANK_COPY).answer()
             records = store.forward_sources(account, origin_chat, ids)
         except (OSError, sqlite3.Error, ValueError):
             return {"ok": False, "code": "source_records_unavailable",
@@ -1213,27 +1222,50 @@ def make_forward_tool(
 RECEIPT_OPERATIONS = ("send", "moderate", "operation", "forward")
 
 
-def _receipt_account(receipt: dict[str, Any]) -> str:
-    """The bot a saved row names, ``""`` when it names none."""
-    reporting = receipt.get("delivery_reporting")
-    return canonical_bot_id(receipt.get("account_id")) or canonical_bot_id(
+def _report_account(record: dict[str, Any]) -> str:
+    """The bot named by a request or its report, including the key used by an older worker."""
+    reporting = record.get("delivery_reporting", record.get("_reporting"))
+    return canonical_bot_id(record.get("account_id")) or canonical_bot_id(
         reporting.get("account_id") if isinstance(reporting, dict) else "")
 
 
-def used_in_other_role(root: pathlib.Path, source: ToolSource, delivery_id: str,
-                       standalone_account: Callable[[], str]) -> bool:
+def recorded_account(record: dict[str, Any]) -> str:
+    """An unnamed send could retain a held attempt's reporting bot even after another bot sent it."""
+    bot = _report_account(record)
+    if not bot or record.get("account_id"):
+        return bot
+    receipt = record.get("provider_receipt") or {}
+    sent = (record.get("_sent_media") or record.get("_sent_messages") or record.get("confirmed_messages")
+            or receipt.get("message") or receipt.get("messages"))
+    for message in sent if isinstance(sent, list) else [sent]:
+        sender = message.get("from") if isinstance(message, dict) else None
+        if isinstance(sender, dict) and canonical_bot_id(sender.get("id")) not in ("", bot):
+            return ""  # Contradictory evidence cannot satisfy an explicit bot lookup.
+    return bot
+
+
+def used_in_other_role(root: pathlib.Path, role: str, account_id: str, delivery_id: str,
+                       standalone_account: Callable[[], str]) -> Optional[bool]:
     """Whether this skill's other store holds this ID for the same bot, which had that role before, or for one nobody
     can name. The Host knows a message by its bot and ID, whatever the role, and would refuse a second one's report. A
-    row that names no bot is sent by today's separate bot. A store that cannot be read stops no send."""
-    path = owner_store_path(root) if source.source == SOURCE_STANDALONE else root / "custody.sqlite3"
+    row that names no bot is sent by today's separate bot. An unreadable store returns None. Initial queueing proceeds.
+    When changing bots, the worker keeps the saved reporting key and retries the check within the usual attempt limit."""
+    path = owner_store_path(root) if role == SOURCE_STANDALONE else root / "custody.sqlite3"
     try:
-        receipt = CustodyStore.shared(path).delivery_receipt(delivery_id) if path.is_file() else {"state": "not_found"}
+        if not stat.S_ISREG(path.stat().st_mode):
+            return None
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    try:
+        receipt = CustodyStore.shared(path).delivery_receipt(delivery_id)
+        if receipt["state"] == "not_found":
+            return False
+        bot = _report_account(receipt) or standalone_account()
     except (OSError, sqlite3.Error, ValueError):
-        return False
-    if receipt["state"] == "not_found":
-        return False
-    bot = _receipt_account(receipt) or standalone_account()
-    return not bot or not source.account_id or bot == source.account_id
+        return None
+    return not bot or not account_id or bot == account_id
 
 
 def make_receipt_tool(api: Any):
@@ -1253,7 +1285,7 @@ def make_receipt_tool(api: Any):
                 # A retained turn in this store knows its own bot, even if the same request_id exists in B.
                 account = _turn_account_id(ctx)
                 receipt = CustodyStore.shared(owner_store_path(root)).delivery_receipt(delivery_id)
-                return receipt if account and _receipt_account(receipt) == account else {"state": "not_found"}
+                return receipt if account and recorded_account(receipt) == account else {"state": "not_found"}
             # Ordinary lookups keep the legacy standalone default, also for rows that named no bot.
             receipt = CustodyStore.shared(standalone_store).delivery_receipt(delivery_id)
             if receipt.get("state") == "not_found" and owner_store_exists(root):
@@ -1269,7 +1301,7 @@ def make_receipt_tool(api: Any):
             for path in (standalone_store, owner_store_path(root)):
                 if path.is_file():
                     receipt = CustodyStore.shared(path).delivery_receipt(delivery_id)
-                    if _receipt_account(receipt) == req:
+                    if recorded_account(receipt) == req:
                         matches.append(receipt)
         except (OSError, sqlite3.Error, ValueError):
             return {"ok": False, "code": "receipt_source_unavailable",
@@ -1390,9 +1422,12 @@ def make_operation_tool(
                 raise ValueError("request_id is required for a retryable operation")
             local_topic: int | None = _positive_id(topic_id, "topic_id") if topic_id is not None else None
             rendered = {"text": "", "parse_mode": ""} if clear_caption else frozen_caption(words.replace("\x00", ""), markdown)
-            if not clear_caption and not forwarding.caption_visible(rendered["text"], rendered["parse_mode"]).strip():
-                raise SendRefused("caption_blank", "The rendered caption is blank. To remove it pass clear_caption=true; "
-                                  "to replace it give the new caption. Nothing was queued.")
+            blank = None
+            if not clear_caption and not has_visible_text(rendered["text"], rendered["parse_mode"]):
+                blank = SendRefused("caption_blank", "The rendered caption is blank. To remove it pass clear_caption=true; "
+                                    "to replace it give the new caption. Nothing was queued.")
+                if not forwarding.caption_visible(rendered["text"], rendered["parse_mode"]).strip():
+                    raise blank  # Always invalid, even before the visibility check.
             root = pathlib.Path(api.get_state_dir())
             turn = turn_target(root, ctx, target, message_id=message)
             try:
@@ -1437,6 +1472,8 @@ def make_operation_tool(
             store = CustodyStore.shared(source.store_path)
             try:
                 saved = store.outbox_request_record(delivery_id)
+                if saved is None and blank:
+                    return blank.answer()
                 known = store.caption_edit_target(account, target, message,
                                                   original_delivery_id=original) if saved is None else None
             except (OSError, sqlite3.Error, ValueError):

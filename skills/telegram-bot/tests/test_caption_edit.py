@@ -102,7 +102,8 @@ def test_a_caption_is_removed_only_on_request_and_never_by_blank_text(tmp_path):
     for more, code in (({"text": ""}, "caption_blank"), ({"text": "  \n"}, "caption_blank"), ({}, "caption_blank"),
                        ({"text": "x", "clear_caption": True}, "caption_clear_with_text")):
         assert edit(**call(message, **more))["code"] == code
-    for blank in ("\x00", "[](https://example.com)", "```\n```", "```text\n   \n```", "**   **"):
+    for blank in ("\x00", "[](https://example.com)", "```\n```", "```text\n   \n```", "**   **",
+                  "\u200b", "\ufe0f", "[](https://example.org/__init__.py)"):
         assert edit(**call(message, text=blank))["code"] == "caption_blank"
     assert edit(**call(message, text="\x00", markdown=False))["code"] == "caption_blank"
     assert edit(**call(message, method="editMessageText", text="x", clear_caption=True))[
@@ -114,6 +115,42 @@ def test_a_caption_is_removed_only_on_request_and_never_by_blank_text(tmp_path):
     (report,) = reports(value)[-1:]
     assert (report["message"]["replacement_caption"], report["message"]["caption_cleared"]) == ("", True)
     assert value.store.delivery_receipt("telegram-operation:cap")["state"] == "delivered"
+
+
+def test_an_older_pending_edit_cannot_remove_a_caption_with_an_invisible_label(tmp_path, monkeypatch):
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    message = own_video(tmp_path, value, caption="old")
+    with monkeypatch.context() as old:
+        old.setattr("telegram_bot.tools.has_visible_text", lambda *_: True)
+        assert edit_tool(tmp_path)(**call(message, text="[](https://example.org/__init__.py)"))["ok"]
+    drain(value)
+    receipt = value.store.delivery_receipt("telegram-operation:cap")
+    assert receipt["state"] == "failed" and "caption is blank" in receipt["error"]
+    assert not wire.sent("editMessageCaption")
+
+
+@pytest.mark.parametrize("state", ["queued", "delivered", "uncertain"])
+def test_repeat_of_an_old_invisible_caption_edit_keeps_its_receipt(tmp_path, monkeypatch, state):
+    wire = Wire()
+    value = worker(tmp_path, wire)
+    args = call(own_video(tmp_path, value, caption="before"), text="\ufe0f")
+    edit = edit_tool(tmp_path)
+    with monkeypatch.context() as old:
+        old.setattr("telegram_bot.tools.has_visible_text", lambda *_: True)
+        old.setattr("telegram_bot.runtime.has_visible_text", lambda *_: True)
+        assert edit(**args)["state"] == "queued"
+        if state != "queued":
+            if state == "uncertain":
+                wire.answer("editMessageCaption", TimeoutError("answer lost"))
+            drain(value)
+    assert edit(**args)["state"] == "already_queued"
+    assert edit(**{**args, "text": "\u200b"})["code"] == "request_id_conflict"
+    assert edit(**{**args, "account_id": ""})["code"] == "canonical_account_required"
+    assert edit(**{**args, "request_id": "new"})["code"] == "caption_blank"
+    receipt = value.store.delivery_receipt("telegram-operation:cap")
+    assert receipt["state"] == ("pending" if state == "queued" else state)
+    assert len(rows(tmp_path)) == 1 and len(wire.sent("editMessageCaption")) == int(state != "queued")
 
 
 def test_literal_text_and_the_utf16_limit_follow_the_send_tools_rules(tmp_path):

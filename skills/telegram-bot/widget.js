@@ -865,44 +865,84 @@ var TransportKit = (function () {
     }
 
     /* ---------- the management group setting: one persistent node, so typing survives refreshes ---------- */
-    var form = { node: null, input: null, result: null, saved: null, busy: false };
-    /* The saved group ID while the status can't be read: GET settings/save, once (state idle|reading|read|failed). */
-    var stored = { state: 'idle', value: '' };
+    var INVALID_GROUP = {};
+    var form = { node: null, saved: null, busy: false, dirty: false, ignoreThrough: 0 };
 
-    function readStored(kit) {
-        if (stored.state !== 'idle') return;
-        stored.state = 'reading';
-        kit.request(BASE + 'settings/save', { method: 'GET', headers: { Accept: 'application/json' }, timeoutMs: 20000 })
-            .then(function (response) {
-                if (!response.ok) throw new Error('HTTP ' + response.status);
-                return response.json();
-            }).then(function (body) {
-                stored.value = String(body && body.management_group_id || '');
-                stored.state = 'read';
-            }).catch(function () {
-                stored.state = 'failed';
-            }).then(function () { kit.repaint(); });
+    function groupId(body) {
+        if (!body || body.ok === false) return null;
+        var id = body.management_group_id;
+        if (id === null && body.management_group_invalid === true) return INVALID_GROUP;
+        return typeof id === 'string' && (id === '' || /^-[0-9]+$/.test(id)) ? id : null;
     }
 
-    /* `known` false: the saved value is not read (yet), so the field neither shows nor claims one. */
-    function groupForm(kit, data, known, state) {
-        var current = String(data.management_group_id || '');
-        // A value this card saved stays until a status read that started after the save answers: older data (kept
-        // through a failed read, or a read already out) would show the previous value and a second Save would undo it.
-        if (form.confirmedAt && !(state && state.dataStartedAt > form.confirmedAt)) {
-            current = form.confirmedValue;
-            known = true;
+    function populate(value) {
+        // A new status can overtake the fallback GET. Never let that older answer replace a draft or a save.
+        if (form.pending || form.failed || form.saved !== value) {
+            if (value === INVALID_GROUP) form.show('The saved group ID is invalid. Enter a negative ID to replace it.', 'warn');
+            else form.show('');
         }
-        var note = known === false ? (stored.state === 'failed' ? ' · saved value not read' : ' · reading…')
-            : current ? ' · ' + current : ' · not set';
-        if (form.node) {
-            if (known !== false && form.saved !== current && document.activeElement !== form.input) {
-                form.input.value = current;
-                form.saved = current;
+        form.pending = null;
+        form.failed = false;
+        var display = value === INVALID_GROUP ? '' : value;
+        if (!form.dirty && form.input.value !== display) form.input.value = display;
+        form.saved = value;
+    }
+
+    function readStored(kit) {
+        // A manual retry may start while a status poll is already in flight.
+        if (kit.state.busy) form.ignoreThrough = Date.now();
+        form.show('Reading group ID…');
+        var conflict = false;
+        var pending = kit.request(BASE + 'settings/save', { method: 'GET', headers: { Accept: 'application/json' }, timeoutMs: 20000 })
+            .then(function (response) {
+                conflict = response.status === 409;
+                if (!response.ok) throw new Error('HTTP ' + response.status);
+                return response.json();
+            }).then(groupId).catch(function () { return null; }).then(function (value) {
+                if (form.pending !== pending) return;
+                if (value === null) {
+                    form.pending = null;
+                    form.failed = conflict ? 'unreadable_file' : 'unknown';
+                    form.show(conflict ? 'Can’t read settings.json. Restore a valid copy and try again.'
+                        : 'Couldn’t read the saved group ID. Try again before saving.', 'error');
+                } else populate(value);
+                kit.repaint();
+            });
+        form.pending = pending;
+    }
+
+    function saveBlocked() {
+        return form.busy || form.saved === null || !!form.pending || !!form.failed
+            || (!form.dirty && !form.input.value.trim());
+    }
+
+    function groupForm(kit, data) {
+        if (!form.node) createGroupForm(kit);
+        if (data && data !== form.status && !form.busy && kit.state.dataStartedAt > form.ignoreThrough) {
+            var current = groupId(data);
+            if (current === '' && form.saved) readStored(kit); // verify a disappearance before clearing the field
+            else if (current !== null) populate(current);
+            else if (data.management_group_id !== undefined || groupId(form.status) !== null) {
+                // The status route just read the same damaged file. Keep the error and manual retry steady.
+                if (form.pending || form.failed !== 'unreadable_file' || data.sender_filter !== 'unreadable_file') readStored(kit);
             }
-            form.summaryNote.textContent = note;
-            return form.node;
+            form.status = data;
         }
+        if (form.saved === null && !form.pending && !form.failed) readStored(kit);
+        // During a recheck keep a draft editable and focused, but never submit it until the read succeeds.
+        form.input.disabled = form.saved === null;
+        form.input.placeholder = form.input.disabled ? '' : 'e.g. -1001234567890';
+        form.save.disabled = saveBlocked();
+        if (!form.failed && document.activeElement === form.retry) form.input.focus();
+        form.retry.hidden = !form.failed;
+        form.retry.setAttribute('aria-busy', form.pending ? 'true' : 'false');
+        form.summaryNote.textContent = form.pending ? ' · reading…' : form.failed ? ' · could not be read'
+            : form.saved === INVALID_GROUP ? ' · invalid ID'
+            : form.saved ? ' · ' + form.saved : ' · not set';
+        return form.node;
+    }
+
+    function createGroupForm(kit) {
         var body = K.el('div', 'tc-form');
         var label = K.el('label', '', 'Management group ID');
         label.setAttribute('for', 'tc-mgid');
@@ -910,15 +950,24 @@ var TransportKit = (function () {
         input.id = 'tc-mgid';
         input.type = 'text';
         input.autocomplete = 'off';
-        input.placeholder = 'e.g. -1001234567890';
-        input.value = known === false ? '' : current;
         input.setAttribute('data-focus', 'mgid');
         var save = K.el('button', 'tc-btn', 'Save');
         save.type = 'button';
         save.setAttribute('data-focus', 'mgid-save');
         var result = K.el('p', 'tc-result');
+        result.id = 'tc-mgid-result';
         result.setAttribute('role', 'status');
-        var hint = K.el('p', 'tc-note', GROUP_HINT);
+        input.setAttribute('aria-describedby', result.id);
+        var retry = K.el('button', 'tc-link', 'Read group ID again');
+        retry.type = 'button';
+        retry.setAttribute('data-focus', 'mgid-retry');
+        retry.setAttribute('aria-describedby', result.id);
+        retry.addEventListener('click', function () {
+            if (!form.failed || form.pending) return;
+            readStored(kit);
+            kit.repaint();
+        });
+        var hint = K.add(K.el('p', 'tc-note'), GROUP_HINT + ' ', retry);
         K.add(body, label, K.add(K.el('div', 'tc-row'), input, save), result, hint);
 
         function show(text, tone) {
@@ -926,7 +975,7 @@ var TransportKit = (function () {
             if (tone) result.setAttribute('data-tone', tone); else result.removeAttribute('data-tone');
         }
         function submit() {
-            if (form.busy) return;
+            if (saveBlocked()) return;
             var value = input.value.trim();
             if (value && !/^-[0-9]+$/.test(value)) {
                 show('Not saved: a group ID is a negative number, like -1001234567890.', 'error');
@@ -946,13 +995,11 @@ var TransportKit = (function () {
                 });
             }).then(function () {
                 form.saved = value;
-                form.confirmedValue = value;
-                form.confirmedAt = Date.now();
-                stored.value = value;
-                stored.state = 'read';
+                form.status = kit.state.data; // kit.read retires any status request started before this save
+                form.dirty = input.value.trim() !== value;
                 // The answer is about the value sent; a newer draft typed meanwhile stays, and is said to be unsaved.
                 var saved = value ? 'Saved.' : 'Saved: no management group.';
-                if (input.value.trim() !== value) {
+                if (form.dirty) {
                     saved = 'Saved ' + (value || 'no management group') + '; the value now in the field is not saved yet.';
                 }
                 show(saved, 'ok');
@@ -963,25 +1010,29 @@ var TransportKit = (function () {
                     : 'Not saved (' + (value || 'no management group') + '): ' + reason, 'error');
             }).then(function () {
                 form.busy = false;
-                save.disabled = false;
+                kit.repaint();
             });
         }
         save.addEventListener('click', submit);
         input.addEventListener('keydown', function (event) { if (event.key === 'Enter') submit(); });
-        input.addEventListener('input', function () { show(''); });
+        input.addEventListener('input', function () {
+            form.dirty = true;
+            save.disabled = saveBlocked();
+            if (!form.pending && !form.failed) show('');
+        });
 
         var node = K.el('details', 'tc-fold tc-setting');
         var summary = K.el('summary', '', 'Management group');
-        var summaryNote = K.el('span', 'tc-sum-note', note);
+        var summaryNote = K.el('span', 'tc-sum-note');
         K.add(summary, summaryNote);
         summary.setAttribute('data-focus', 'fold:mgid');
         K.add(node, summary, body);
         form.node = node;
         form.input = input;
-        form.result = result;
+        form.save = save;
+        form.show = show;
+        form.retry = retry;
         form.summaryNote = summaryNote;
-        form.saved = known === false ? null : current;
-        return node;
     }
 
     /* The owner's own bot (the route's owner_bot) while this Ouroboros offers it, else null. */
@@ -1074,7 +1125,7 @@ var TransportKit = (function () {
             factsNote: !countsKnown ? '' : anyTraffic ? 'Totals since install; waiting, sending and held are the queue now.'
                 : hasSkipped ? 'Some stored updates were skipped by the sender filter. See Details.' : 'No messages received or sent yet.',
             // The management group marks rooms of the standalone bot only: the owner's own bot has none.
-            extra: ownerOnly ? null : groupForm(kit, data, true, state),
+            extra: ownerOnly ? null : groupForm(kit, data),
             details: { title: 'Details', groups: ownerOnly ? ownerOnlyGroups(data, now, separate) : detailGroups(data, now, owner) }
         };
     }
@@ -1225,9 +1276,8 @@ var TransportKit = (function () {
         toModel: function (data, state) { return toModel(data, state, kit); },
         // The status is unreadable, but the setting is its own route: the editor and the explanations stay.
         unread: function () {
-            readStored(kit);
             return {
-                extra: groupForm(kit, { management_group_id: stored.value }, stored.state === 'read', kit.state),
+                extra: groupForm(kit),
                 details: { title: 'Details', groups: [{ title: 'About a Telegram bot', rows: [], note: BOT_DIFFERENCES }] }
             };
         }
