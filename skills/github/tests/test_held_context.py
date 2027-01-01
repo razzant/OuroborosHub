@@ -5,7 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from test_transport import Case, CONFIG, Host, Outbox, REPO, Response, Store, event
+from test_transport import Case, Collector, CONFIG, Host, Outbox, REPO, Response, Store, event
 from gh_presence.host import wire_event
 
 
@@ -50,6 +50,71 @@ class HeldContextTests(Case):
             sent, = self.dispatch()
         self.assertEqual(sent["event"]["source_event_id"], "later")
         self.assertEqual(len(self.store.rows("SELECT id FROM inbox WHERE state='blocked'")), 4)
+
+    def test_late_output_survives_revocation_and_yields_to_a_new_reply(self):
+        config = self.outbox.config = self.sender.config = {**CONFIG, "private_repository_ids": [321]}
+        with patch("test_transport.REPO", {**REPO, "visibility": "private"}):
+            self.add_event(event("private"))
+        host = Host(None, self.store, self.outbox)
+        self.addCleanup(host.close)
+        host.accept("private", {"disposition": "retained", "work_ref": "late", "delivery_reporting_version": 1})
+        config["private_repository_ids"] = []
+        for _ in range(2):
+            host.accept("private", {"status": "completed", "output_ref": "answer", "outcome": "message",
+                                   "text": "private draft"}, ref="late")
+        self.assertEqual(self.store.rows("SELECT state FROM outputs"), [{"state": "queued"}])
+        with patch("gh_presence.outbox.time.time", return_value=100):
+            self.assertFalse(self.sender.tick())
+        self.assertEqual((self.host.lookups, self.provider.posts), (0, []))
+        self.assertNotIn("private draft", json.dumps(self.outbox.inspect("output:answer")))
+        self.send_tool()
+        with patch("gh_presence.outbox.time.time", return_value=131):
+            self.assertTrue(self.sender.tick())  # the older hold is due too
+        self.assertTrue(self.provider.posts[0].startswith("An explanation"))
+        self.provider.rows.pop()
+        config["private_repository_ids"] = [321]
+        with patch.object(self.provider, "repository", return_value={**REPO, "private": True}):
+            self.assertTrue(self.advance())
+        self.assertTrue(self.provider.posts[1].startswith("private draft"))
+        self.assertEqual(self.outbox.inspect("output:answer")["parts"][0]["receipt"]["output_ref"], "answer")
+
+    def test_only_accessible_enrichment_holds_a_later_change(self):
+        config = self.outbox.config = {**CONFIG}
+        for field in ("conversation", "route", "retry"):
+            old = event()
+            if field == "conversation":
+                old["conversation"]["visibility"] = "private"
+            elif field == "route":
+                old["message"]["reply_route"]["repo"] = {**REPO, "visibility": "internal"}
+            else:
+                self.store.set_meta("enrich:event-1", {"kwargs": {"repo": {**REPO, "visibility": "private"}}})
+            with self.store.transaction() as db:
+                db.execute("UPDATE inbox SET state='enriching',event=? WHERE id='event-1'", (json.dumps(old),))
+            change = event(field)
+            change["message"]["action"] = "edited"
+            self.add_event(change)
+            config["private_repository_ids"] = [321]
+            self.assertEqual(self.dispatch(), [])
+            config["private_repository_ids"] = []
+            sent, = self.dispatch()
+            self.assertEqual(sent["event"]["source_event_id"], field)
+            self.assertEqual(self.store.one("SELECT state FROM inbox WHERE id='event-1'")["state"], "enriching")
+
+    def test_internal_repository_keeps_its_audience_from_collection_through_send(self):
+        config = self.outbox.config = self.sender.config = {**CONFIG, "private_repository_ids": [321]}
+        self.provider.repository = lambda _: {**REPO, "private": False, "visibility": "internal"}
+        path = "/repos/example/project/issues"
+        self.provider.pages[path] = Response(200, self.provider.rows, {})
+        with self.store.transaction() as db:
+            self.store.job(db, "repo:321:issues", {"kind": "issues", "repo": REPO, "path": path})
+        self.assertTrue(Collector(self.store, self.provider, config).tick())
+        source = self.store.one("SELECT id FROM inbox WHERE id!='event-1'")["id"]
+        captured = self.store.event(source)
+        self.assertEqual(captured["conversation"]["visibility"], "internal")
+        self.assertEqual(captured["message"]["reply_route"]["repo"]["visibility"], "internal")
+        self.outbox.enqueue("tool:internal", source, "internal reply", {"kind": "tool"})
+        self.assertTrue(self.advance())
+        self.assertEqual(self.outbox.inspect("tool:internal")["parts"][0]["receipt"]["visibility"], "internal")
 
     def test_renamed_private_reply_needs_a_fresh_decision_for_each_audience(self):
         # Legacy routes may carry just the name and ID; the source still records visibility.
@@ -155,6 +220,28 @@ class HeldContextTests(Case):
         self.assertTrue(self.advance())
         self.assertEqual(len(self.provider.posts), 1)
 
+    def test_exact_replay_refreshes_legacy_hold_even_when_the_thread_reverted(self):
+        self.held()
+        self.provider.rows.pop()
+        with self.store.transaction() as db:
+            db.execute("UPDATE outbox SET detail=json_set(json_remove(detail,'$.history_repo'),"
+                       "'$.current_fingerprint','legacy')")
+        host = Host(None, self.store, self.outbox)
+        self.addCleanup(host.close)
+        self.outbox.config = {**CONFIG, "private_repository_ids": [321]}
+        frozen = host.queue_snapshot("event-1")
+        self.outbox.config = CONFIG
+        self.assertIn("Changed context", json.dumps(frozen))
+        self.assertNotIn("Changed context", json.dumps(self.send_tool(reconsider_fingerprint="legacy")))
+        self.assertFalse(self.advance())
+        fresh = self.outbox.inspect("tool:request-1")
+        self.assertEqual(fresh["state"], "needs_reconsideration")
+        self.assertEqual(fresh["detail"]["history"], self.provider.rows)
+        self.assertEqual(host.queue_gap(frozen), "private_repository_not_selected")
+        self.assertFalse(self.provider.posts)
+        self.send_tool(reconsider_fingerprint=fresh["detail"]["current_fingerprint"])
+        self.assertTrue(self.advance())
+
     def test_public_history_after_private_send_does_not_reveal_its_candidate_or_receipt(self):
         config = self.outbox.config = self.sender.config = {**CONFIG, "private_repository_ids": [321]}
         close = {"operation": "close", "state_reason": "completed"}
@@ -195,6 +282,29 @@ class HeldContextTests(Case):
         self.assertFalse(self.advance())
         self.assertEqual(self.host.lookups, 1)  # only the initial hold
         self.assertFalse(self.provider.posts)
+
+    def test_old_ready_scope_failures_stay_local_in_turns_and_held_retries(self):
+        self.held()
+        host = Host(None, self.store, self.outbox)
+        self.addCleanup(host.close)
+        frozen = host.queue_snapshot("event-1")
+        self.add_event(event("next"))
+        old = event("unchecked")
+        old["message"]["coverage_gaps"].append({"scope": "history", "code": "private_repository_not_selected"})
+        self.add_event(old)
+        with self.store.transaction() as db:
+            db.execute("UPDATE inbox SET state='ready',event=json_set(event,'$.message.coverage_gaps',json(?)) "
+                       "WHERE id='event-1'", (json.dumps([{"scope": "history", "code": "repository_identity_mismatch"}]),))
+        self.assertEqual(host.queue_gap(frozen), "retained_object_unverified")
+        sent, = self.dispatch()
+        self.assertEqual(sent["event"]["source_event_id"], "next")
+        self.assert_scoped_queue(sent["event"]["conversation"]["transport_queue"], pending=1, held=1)
+        self.assertNotIn("Changed context", json.dumps(sent))
+        with self.store.transaction() as db:
+            db.execute("UPDATE outbox SET state='queued',detail='{}'")
+        self.provider.rows.pop()
+        self.assertFalse(self.advance())
+        self.assertEqual(self.host.lookups, 1)
 
     def test_upgrade_preserves_offered_turn_and_identifies_first_offer_after_access_returns(self):
         private = event("private")

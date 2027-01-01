@@ -204,15 +204,29 @@ class PartialRecoveryTests(RereadCase):
         self.assertIsNone(self.store.meta("enrich:" + event_id))
 
     def test_a_history_author_resolved_before_a_restart_stays_resolved(self):
+        self.check_history_author_after_restart()
+
+    def test_verifying_an_old_capture_keeps_only_matching_author_numbers_and_archives_deleted_rows(self):
+        self.check_history_author_after_restart(legacy=True)
+
+    def check_history_author_after_restart(self, legacy=False):
         head = self.head(gql(OTHER))
         mine = self.reply("DC_630", {"login": "service-writer", "__typename": "User"}, created="2026-02-01T12:00:00Z")
         other = self.reply("DC_631", {"login": "contributor", "__typename": "User"}, created="2026-02-01T13:00:00Z")
         new = self.reply("DC_632", gql(OTHER), body="Any news?")
         self.provider.rows = [head, mine, other, new]
+        if legacy:
+            self.provider.rows.append(self.reply("DC_633", gql(OTHER), body="deleted words"))
         self.provider.pages["/users/service-writer"] = Response(200, {"id": 11, "login": "service-writer", "type": "User"}, {})
         self.provider.pages["/users/contributor"] = unavailable()
         waiting = self.comment_page(new)
         self.assertEqual(waiting["_state"], "enriching")  # another watched author is still unknown
+        if legacy:
+            with self.store.transaction() as db:
+                db.execute("UPDATE jobs SET spec=json_remove(spec,'$.checked_thread') WHERE stream='repo:321:enrich'")
+            self.provider.rows[-1] = self.reply("DC_633", {"login": "renamed"}, body="replacement")
+            self.provider.rows.append(self.reply("DC_634", mine["author"]))
+            self.provider.pages["/users/renamed"] = unavailable()
         self.restart()
         self.provider.pages["/users/service-writer"] = unavailable()  # after the restart neither lookup answers
         runs = 0
@@ -226,6 +240,13 @@ class PartialRecoveryTests(RereadCase):
         self.assertIn({"scope": "history", "code": "history_actor_unavailable"}, done["message"]["coverage_gaps"])
         row = next(r for r in done["conversation"]["history"]["rows"] if r["id"] == "DC_630")
         self.assertEqual(row["_actor_id"], "11")
+        if legacy:
+            self.assertNotIn("deleted words", json.dumps(done))
+            for row in done["conversation"]["history"]["rows"][-2:]:
+                self.assertNotIn("_actor_id", row)
+            old = self.store.meta("unchecked_capture:" + waiting["source_event_id"])
+            self.assertEqual(old["event"]["conversation"]["history"], waiting["conversation"]["history"])
+            self.assertEqual(done["message"]["observed_at"], waiting["message"]["observed_at"])
 
     def test_a_change_record_that_answered_stays_when_later_reads_fail(self):
         self.capable()

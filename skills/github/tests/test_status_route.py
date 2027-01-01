@@ -100,6 +100,9 @@ class StatusRouteTests(unittest.TestCase):
                                        "parts": [{"part": 0, "state": "delivered", "receipt": {"provider_id": 701}}],
                                        "detail": {"closure_receipt": {"provider_id": 101}}})
             self.assertEqual(self.call("close", **request), reduced)
+            for tool, changed in (("message", self.request), ("close", {**request, "body": "changed"}),
+                                  ("close", {**request, "state_reason": "not_planned"})):
+                self.assertEqual(self.call(tool, **changed), {"ok": False, "code": "request_identity_conflict"})
             self.assertEqual(self.call("status", **{**lookup, "conversation_id": "repo.999"})["code"],
                              "source_address_mismatch")
         write_config(self.state, config)
@@ -132,9 +135,12 @@ class StatusRouteTests(unittest.TestCase):
     def test_incomplete_sources_stay_local_even_with_private_access(self):
         store = self.source()
         write_config(self.state, {**CONFIG, "private_repository_ids": [321]})
-        for state in ("enriching", "unverified"):
+        for state, code in (("enriching", None), ("unverified", None),
+                            ("ready", "repository_identity_mismatch"), ("ready", "private_repository_not_selected")):
             with store.transaction() as db:
-                db.execute("UPDATE inbox SET state=?", (state,))
+                gaps = [{"scope": "history", "code": code}] if code else []
+                db.execute("UPDATE inbox SET state=?,event=json_set(event,'$.message.coverage_gaps',json(?))",
+                           (state, dump(gaps)))
             self.assertEqual(self.call("status", **self.address, source_event_id="event-1"),
                              {"id": "event-1", "state": state, "code": "retained_object_unverified"})
             self.assertEqual(self.call("message", **self.request)["code"], "retained_object_unverified")

@@ -15,6 +15,9 @@ from .store import digest, dump, now
 REQUIRED_HOST_VERSIONS = {"presence_main_contact_version": 1, "presence_work_output_version": 1}
 REQUIRED_FACTS = {"any_message", "from_bot", "mention", "my_thread", "reply_to_me", "new_issue",
                   "new_pull_request", "assigned", "review_requested"}
+# Project just the source evidence missing from a queued intent, without copying thread history.
+SOURCE_SCOPE = ("i.state,json_extract(i.event,'$.conversation.visibility') visibility,"
+                "json_extract(i.event,'$.message.coverage_gaps') gaps")
 
 
 def wire_event(event):
@@ -44,8 +47,11 @@ class RepositorySelection:
         self.selected = {r["id"] for r in config["repositories"]}
         self.private = set(config["private_repository_ids"])
 
-    def gap(self, repo, visibility, observation=None, *, state=None, discovery=False):
-        if state in ("enriching", "unverified"):
+    def gap(self, repo, visibility, observation=None, *, state=None, discovery=False, gaps=()):
+        # 0.2.0 could release a page from an unchecked repository with the failed check recorded as a gap.
+        if state in ("enriching", "unverified") or any(
+                g.get(key) in ("repository_identity_mismatch", "private_repository_not_selected")
+                for g in gaps for key in ("code", "error")):
             return "retained_object_unverified"
         restricted = repo.get("visibility", "public") != "public" or visibility != "public"
         if discovery and not restricted:
@@ -62,7 +68,12 @@ class RepositorySelection:
             return "private_repository_not_selected"
 
     def message_gap(self, message, visibility, *, state=None):
-        return self.gap(message["reply_route"]["repo"], visibility, state=state, discovery=message.get("discovery_only"))
+        return self.gap(message["reply_route"]["repo"], visibility, state=state, discovery=message.get("discovery_only"),
+                        gaps=message.get("coverage_gaps", ()))
+
+    def intent_gap(self, intent, source, observation):
+        return self.gap(intent["route"]["repo"], source["visibility"], observation, state=source["state"],
+                        gaps=json.loads(source["gaps"] or "[]"))
 
 
 class Host:
@@ -230,15 +241,14 @@ class Host:
         # The queue projection omits visibility and whether the source is still being verified.
         ids = [item.get("source_event_id") for item in items]
         sources = {r["id"]: r for r in self.store.rows(
-            "SELECT id,state,json_extract(event,'$.conversation.visibility') visibility FROM inbox "
+            f"SELECT id,{SOURCE_SCOPE} FROM inbox i "
             "WHERE id IN (SELECT value FROM json_each(?))", (dump(ids),))}
         for item in items:
             source = sources.get(item.get("source_event_id"))
             if not source:
                 return "unknown_source_event_id"
             if "intent" in item:
-                gap = selection.gap(item["intent"]["route"]["repo"], source["visibility"], item["observation"],
-                                    state=source["state"])
+                gap = selection.intent_gap(item["intent"], source, item["observation"])
             else:
                 gap = selection.message_gap(item["message"], source["visibility"], state=source["state"])
             if gap:
@@ -258,15 +268,26 @@ class Host:
         if available <= 0:
             return
         selection = RepositorySelection(self.outbox.config)
-        # An event still waiting for a decisive read keeps the later changes of its conversation behind it; a first
-        # observation (new words, a new object) and an outside notification's proven message or action are never
-        # held for another event's read.
-        for row in self.store.rows("SELECT * FROM inbox i WHERE state IN ('ready','blocked') AND due<=? AND ("
-                                   "IFNULL(json_extract(i.event,'$.message.action'),'')='observed' OR "
-                                   "IFNULL(json_extract(i.event,'$.message.discovery_only'),0)=1 OR NOT EXISTS ("
-                                   "SELECT 1 FROM inbox e WHERE e.state='enriching' AND e.seq<i.seq AND "
-                                   "json_extract(e.event,'$.conversation_key')=json_extract(i.event,'$.conversation_key'))) "
-                                   "ORDER BY due,seq LIMIT ?", (time.time(), available)):
+        # Only an accessible pending read holds later changes. The retry may already retain restricted
+        # data while the inbox still carries its original public capture. New words never wait.
+        rows = self.store.rows("""
+            SELECT * FROM inbox i WHERE state IN ('ready','blocked') AND due<=? AND (
+                json_extract(i.event,'$.message.action')='observed' OR
+                json_extract(i.event,'$.message.discovery_only')=1 OR NOT EXISTS (
+                    SELECT 1 FROM inbox e LEFT JOIN meta m ON m.key='enrich:'||e.id
+                    WHERE e.state='enriching' AND e.seq<i.seq AND
+                        json_extract(e.event,'$.conversation_key')=json_extract(i.event,'$.conversation_key') AND (
+                        json_extract(e.event,'$.message.reply_route.repo.id') IN (SELECT value FROM json_each(?)) OR (
+                            json_extract(e.event,'$.conversation.visibility')='public' AND
+                            ifnull(json_extract(e.event,'$.message.reply_route.repo.visibility'),'public')='public' AND
+                            ifnull(json_extract(m.value,'$.kwargs.repo.visibility'),'public')='public' AND
+                            ifnull(json_extract(m.value,'$.kwargs.route.repo.visibility'),'public')='public'
+                        )
+                    )
+                )
+            ) ORDER BY due,seq LIMIT ?
+        """, (time.time(), dump(self.outbox.config["private_repository_ids"]), available))
+        for row in rows:
             event = wire_event(json.loads(row["event"]))
             gap = selection.message_gap(event["message"], event["conversation"].get("visibility"))
             if gap:
@@ -393,12 +414,12 @@ class Host:
                 continue
             pending.append({"source_event_id": row["id"], "text": text, "text_chars": len(text),
                             "message": message, "facts": facts})
-        for row in self.store.rows("SELECT o.id,o.event_id,o.intent,o.detail,i.state,json_extract(i.event,'$.conversation.visibility') visibility "
+        for row in self.store.rows(f"SELECT o.id,o.event_id,o.intent,o.detail,{SOURCE_SCOPE} "
                                    "FROM outbox o JOIN inbox i ON i.id=o.event_id "
                                    "WHERE o.state='needs_reconsideration' AND json_extract(i.event,'$.conversation_key')=? ORDER BY o.id",
                                    (room,)):
             intent, detail = json.loads(row["intent"]), json.loads(row["detail"])
-            if selection.gap(intent["route"]["repo"], row["visibility"], detail, state=row["state"]):
+            if selection.intent_gap(intent, row, detail):
                 outside["held"] += 1
                 continue
             # A mutation response may predate this history and have a different visibility.

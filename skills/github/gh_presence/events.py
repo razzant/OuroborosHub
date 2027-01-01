@@ -189,18 +189,23 @@ def _row_kind(row):
     return "discussion_comment" if "replyTo" in row else "comment"
 
 
-def in_thread(message, rows):
-    """Prove a pre-0.2.1 capture by global node or a numeric ID in the same object family."""
+def matching_capture(message, rows):
+    """An ID can survive an edit. Check the captured provider fields, including those outside the fingerprint."""
     raw, kind = message["raw"], message["kind"]
     if kind == "review_request":  # The list borrows the PR number as its local key.
-        return False
+        return None
     node = node_id(raw)
-    if node:
-        return any(node_id(row) == node for row in rows)
     family = {"pr": "pull_request", "inline_comment": "review_comment"}.get(kind, kind)
     ident = raw.get("id")
-    return (type(ident) is int and ident > 0 and any(
-        type(row.get("id")) is int and row["id"] == ident and _row_kind(row) == family for row in rows))
+    for row in rows:
+        same = (node_id(row) == node if node else type(ident) is int and ident > 0 and
+                type(row.get("id")) is int and row["id"] == ident and _row_kind(row) == family)
+        if same:
+            # Only thread reads add _actor_id and the Discussion's repository proof.
+            fields = {k: v for k, v in row.items() if k != "_actor_id"}
+            if kind == "discussion" and "repository" not in raw:
+                fields.pop("repository", None)
+            return row if fields == raw else None
 
 
 def thread_history(history, history_gap, writer_id, waking=None, observed=None):
@@ -281,7 +286,7 @@ _KNOWN_FIELDS = {"title", "body", "state", "state_reason", "draft", "locked", "c
 
 def _can_quote(old, visibility):
     # Snapshots from older releases may have no visibility record.
-    return visibility == "private" or (old or {}).get("visibility") == "public"
+    return (old or {}).get("visibility") in ("public", visibility)
 
 
 def state_changes(kind, old, raw, *, visibility="public"):

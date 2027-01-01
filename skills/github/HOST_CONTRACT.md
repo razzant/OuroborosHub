@@ -112,13 +112,14 @@ and fingerprint. Recording preserves terminal status and output identity. An ACK
 neither wakes the author nor releases a held reply. Future work uses the existing
 followup and explicit tool path.
 
-Before sending or reconciling an uncertain outcome, the connector looks up the
-selected repository name by numeric ID and verifies the ID and visibility returned
-by GitHub. Original intents and receipts stay unchanged. Reconciliation never repeats a
-mutation. Each held history carries the verified repository ID, name and visibility
-from that read in `observation.history_repo`. Its ID must match the intent. Private
-or internal data at either capture, and older histories without a visibility
-record, require explicit private access.
+Pages, sends and reconciliation verify repository ID and visibility.
+REST checks again after reading. GraphQL verifies the parent. The conversation,
+reply route and held `observation.history_repo` distinguish public, private and
+internal. The held ID must match the intent. A change of audience requires
+reconsideration.
+Private and internal captures and older unlabelled histories require explicit
+private access. Retries retain the first restricted audience. Reconciliation
+keeps intents and receipts intact and never repeats a mutation.
 
 On both routes, `source` names the queue eligible under repository access at
 observation time in this conversation, including public discovery events.
@@ -141,25 +142,24 @@ revocation holds that retry until access returns. The connector preserves the
 original snapshot and attachment bytes, including the choice to attach nothing.
 It can rebuild a missing file. A conflicting or unwritable file holds intake.
 
-A failed attention or origin read keeps the event `enriching`, holding only
-later changes in its thread. Retries preserve prior reads and timestamps.
-After six attempts or 30 minutes (three attempts for delayed records), the
-event goes out once with gaps. These include transferred issue comments and
-missing Discussion parents. A GraphQL denial can leave a gap only when the
-object and parent match and every error is `FORBIDDEN` on edit or timeline
-fields. The connector discards that record. Denied PR history leaves a gap
-in the Issues feed.
+A failed attention or origin read keeps a verified event `enriching`, holding
+later changes in its thread. Retries preserve reads and timestamps. After six
+attempts or 30 minutes (three attempts for delayed records) it goes out once
+with gaps, including transfers and missing Discussion parents.
+Denied repository or page access and conflicting IDs, parents or visibility
+hold admission. Denied PR history leaves a gap in the Issues feed. GraphQL
+discards records with only `FORBIDDEN` errors on edit or timeline fields of a
+verified object, or on `issueOrPullRequest` for a PR verified through Issues.
 
-Denied page or parent access and conflicting repository, visibility or parent
-evidence hold admission. Unchecked pre-0.2.1 events need their node or type
-and numeric ID in the verified thread, even with lost retry metadata. Offline
-release cannot verify them. After three confirmed misses (including issue
-transfers), the job ends and later changes proceed. A reviewer list has no
-ID of its own, so its unchecked job ends on repository verification alone.
-Both keep the original locally as `unverified` with an open
-`retained_object_unverified` gap. The next verified page can report even
-identical data under a new ID. Public changes quote prior titles, assignees
-and reviewers only from public observations. An event whose form needs
+Unchecked events need a live match of the full provider row, even without
+retry metadata. Offline release cannot verify them. A match uses fresh
+context and keeps author numbers for matching nodes and logins.
+Old history stays local. Three confirmed misses (including missing or changed
+parents and unverifiable revisions) retire the original as `unverified` with a
+`retained_object_unverified` gap. An unchecked reviewer list has no ID and
+retires on repository verification alone. A verified page can report the
+object independently. Changes quote titles, assignees and reviewers only
+from public or same-audience snapshots. An event whose form needs
 a capability the host no longer advertises (a change without `any_message`, a
 declared signal) waits `blocked` with gap `host_capability_missing`, unchanged.
 

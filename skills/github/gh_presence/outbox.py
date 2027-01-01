@@ -6,7 +6,7 @@ import time
 
 from .config import connection_account
 from .events import context_fingerprint
-from .host import RepositorySelection
+from .host import SOURCE_SCOPE, RepositorySelection
 from .provider import can_close_issue, repository_label
 from .http import Effect, TransportError
 from .store import digest, dump, now
@@ -19,9 +19,6 @@ PART_CHARS = 12000
 def _observation(repo, history, current):
     """Bind reconsideration to the audience, even when the words haven't changed."""
     label = repository_label(repo)
-    # Collection groups internal and private for access. A writer must distinguish them.
-    if repo.get("visibility") == "internal":
-        label["visibility"] = "internal"
     return {"history": history, "history_repo": label,
             "current_fingerprint": digest([label["id"], label["visibility"], current])}
 
@@ -53,10 +50,6 @@ class Outbox:
         if not isinstance(body, str) or not body.strip():
             raise ValueError("nonempty_body_required")
         event, _, gap = self._source(event_id, address)
-        if gap:
-            if self.store.one("SELECT id FROM outbox WHERE id=? AND event_id=?", (delivery_id, event_id)):
-                return self.inspect(delivery_id, address)
-            raise ValueError(gap)
         if event["message"].get("discovery_only"):
             raise ValueError("notification_discovery_has_no_write_authority")
         route = event["message"]["reply_route"]
@@ -69,13 +62,22 @@ class Outbox:
                   "output_ref": delivery_id[len("output:"):] if delivery_id.startswith("output:") else None,
                   "context_fingerprint": event["message"].get("context_fingerprint")}
         with self.store.transaction() as db:
-            row = db.execute("SELECT intent FROM outbox WHERE id=?", (delivery_id,)).fetchone()
+            row = db.execute("SELECT intent,state FROM outbox WHERE id=?", (delivery_id,)).fetchone()
             if row and address:
                 # A later task may inspect/reconsider the request without replacing its provenance.
                 intent["origin"] = json.loads(row["intent"])["origin"]
             if row and row["intent"] != dump(intent):
                 raise ValueError("request_identity_conflict")
-            if not row:
+            if row and address and not gap and row["state"] == "needs_reconsideration":
+                # Exact replay of a legacy tool request asks for a fresh observation only.
+                db.execute("UPDATE outbox SET state='queued',due=0 WHERE id=? AND json_type(detail,'$.history_repo') IS NULL "
+                           "AND json_type(detail,'$.current_fingerprint')='text'", (delivery_id,))
+            elif not row:
+                # A late host output may be released only once. Keep its identity while access is
+                # suspended. Sender checks the source again before contacting the host or provider.
+                if gap and not (gap == "private_repository_not_selected" and intent["output_ref"]
+                                and origin.get("kind") == "automatic"):
+                    raise ValueError(gap)
                 db.execute("INSERT INTO outbox(id,event_id,intent,created) VALUES(?,?,?,?)",
                            (delivery_id, event_id, dump(intent), now()))
                 for part, start in enumerate(range(0, len(body), PART_CHARS)):
@@ -156,11 +158,10 @@ class Sender:
         selected = next((r for r in self.config["repositories"] if r["id"] == route["repo"]["id"]), None)
         if not selected or intent["account_id"] != connection_account(self.config):
             raise TransportError("configuration_identity_changed", retry_at=time.time() + 60)
-        source = self.store.one("SELECT state,json_extract(event,'$.conversation.visibility') visibility FROM inbox WHERE id=?",
-                                (intent["event_id"],))
+        source = self.store.one(f"SELECT {SOURCE_SCOPE} FROM inbox i WHERE id=?", (intent["event_id"],))
         if not source:
             raise TransportError("unknown_source_event_id")
-        gap = RepositorySelection(self.config).gap(route["repo"], source["visibility"], approval, state=source["state"])
+        gap = RepositorySelection(self.config).intent_gap(intent, source, approval)
         if gap:
             raise TransportError(gap)
         return {**route, "repo": selected}, source["visibility"]
@@ -257,7 +258,7 @@ class Sender:
     def tick(self):
         if self.store.meta("last_mutation_at", 0) + 1 > time.time():
             return False
-        row = self.store.one("SELECT * FROM outbox WHERE state IN ('queued','held','closing') AND due<=? ORDER BY created,id LIMIT 1",
+        row = self.store.one("SELECT * FROM outbox WHERE state IN ('queued','held','closing') AND due<=? ORDER BY due,created,id LIMIT 1",
                              (time.time(),))
         if not row:
             return False
@@ -267,7 +268,7 @@ class Sender:
             approved = detail.get("approved_fingerprint")
             audience = detail.get("history_repo") if approved else None
             saved = intent["route"]["repo"]
-            # An old approval without an audience can only trigger a fresh read. It cannot match below.
+            # A legacy reconsideration or approval lacks a verified audience. It can only trigger a read.
             route, source_visibility = self.selected_route(intent, detail if audience is not None else None)
             self.host.active(intent)
             self.provider.identity(intent["writer_id"])
@@ -287,7 +288,7 @@ class Sender:
             current = context_fingerprint(relevant)
             observation = _observation(repo, history, current)
             visibility = observation["history_repo"]["visibility"]
-            if approved:
+            if approved or "current_fingerprint" in detail:
                 same_audience = audience is not None and audience.get("visibility") == visibility
             else:
                 same_audience = source_visibility == saved.get("visibility", source_visibility) == visibility

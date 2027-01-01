@@ -6,11 +6,11 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from test_transport import CONFIG, REPO, issue
+from test_transport import CONFIG, REPO, WRITER, FakeHost, issue
 from gh_presence.collector import Collector, ENRICH_ATTEMPTS, ENRICH_RECORD_ATTEMPTS
 from gh_presence.host import Host
 from gh_presence.http import HTTP, Response, TransportError
-from gh_presence.outbox import Outbox
+from gh_presence.outbox import Outbox, Sender
 from gh_presence.provider import GitHub
 from gh_presence.store import Store, digest
 
@@ -98,6 +98,56 @@ class RetainedScope(unittest.TestCase):
         self.held("private_repository_not_selected")
         self.assertEqual([p for p, *_ in self.calls], [ROOT])
 
+    def test_internal_is_distinct_from_private_at_both_page_boundaries(self):
+        self.config["private_repository_ids"] = [321]
+        private = {**self.repo, "private": True, "visibility": "private"}
+        internal = {**private, "visibility": "internal"}
+        self.queue(PAGE)
+        self.pages[ROOT + "/issues" + QUERY] = Response(200, [], {"etag": "unverified"})
+        self.metadata = [Response(200, private, {}), Response(200, internal, {})]
+        self.held("repository_visibility_changed")
+        self.assertFalse(self.store.rows("SELECT * FROM http_cache"))
+        self.assertIsNone(self.store.meta("scan:repo:321:issues"))
+        self.metadata = [Response(200, internal, {})]
+        self.queue({"kind": "discussions", "repo": REPO})
+        project = {"databaseId": 321, "visibility": "PRIVATE", "discussions": {
+            "nodes": [], "pageInfo": {"hasNextPage": False}}}
+        self.pages["/graphql"] = Response(200, {"data": {"repository": project}}, {})
+        self.assertFalse(self.collector.tick())
+        self.assertEqual(self.store.rows("SELECT code FROM gaps WHERE resolved IS NULL"), [{"code": "repository_visibility_changed"}] * 2)
+        self.assertEqual(len(self.store.rows("SELECT * FROM jobs WHERE state='pending'")), 2)
+
+    def test_collected_internal_reply_and_private_to_internal_change(self):
+        self.config["private_repository_ids"] = [321]
+        self.pages["/user"] = Response(200, WRITER, {})
+        outbox = Outbox(self.store, self.config)
+        sender = Sender(self.store, self.provider, FakeHost(), self.config)
+        for number, visibility in enumerate(("private", "internal"), 1):
+            path = ROOT + "/issues/" + str(number)
+            item = {**issue(number), "url": BASE + path}
+            self.pages[path] = Response(200, item, {})
+            self.pages[path + "/comments?per_page=100"] = Response(200, [], {})
+            feed = ROOT + "/issues?page=" + str(number)
+            self.pages[feed] = Response(200, [item], {})
+            self.metadata = [Response(200, {**self.repo, "private": True, "visibility": visibility}, {})] * 2
+            self.queue({**PAGE, "path": feed})
+            self.assertTrue(self.collector.tick())
+            event = json.loads(self.store.one("SELECT event FROM inbox ORDER BY seq DESC LIMIT 1")["event"])
+            self.assertEqual(event["conversation"]["visibility"], visibility)
+            self.assertEqual(event["message"]["reply_route"]["repo"]["visibility"], visibility)
+            outbox.enqueue(visibility, event["source_event_id"], "reply", {})
+        self.repo["visibility"] = "internal"  # the REST private flag can also be false
+        self.assertFalse(sender.tick())
+        self.assertEqual(outbox.inspect("private")["state"], "needs_reconsideration")
+        self.assertFalse(any(p.endswith("/comments") for p, *_ in self.calls))
+        body = self.store.one("SELECT body FROM parts WHERE delivery_id='internal'")["body"]
+        comment = {"id": 44, "user": WRITER, "body": body, "issue_url": BASE + path}
+        self.pages[path + "/comments"] = Response(201, comment, {})
+        self.pages[ROOT + "/issues/comments/44"] = Response(200, comment, {})
+        self.assertTrue(sender.tick())
+        self.assertEqual(outbox.inspect("internal")["parts"][0]["receipt"]["visibility"], "internal")
+        self.assertEqual([p for p, *_ in self.calls if p.endswith("/comments")], [path + "/comments"])
+
     def test_page_and_history_share_one_final_conditional_check_before_commit(self):
         self.queue(PAGE)
         first = ROOT + "/issues" + QUERY
@@ -124,6 +174,17 @@ class RetainedScope(unittest.TestCase):
         self.assertTrue(self.retry())
         self.assertEqual(len(self.store.rows("SELECT * FROM snapshots")), 2)
         self.assertIn("restricted", str(self.store.rows("SELECT value FROM http_cache")))
+
+    def test_304_reuses_the_checked_body_and_link_without_staging_another_copy(self):
+        repo = {**self.config["repositories"][0], "visibility": "public"}
+        path = ROOT + "/issues"
+        scope = (repo, "/issues")
+        first = Response(200, [issue()], {"etag": "same", "link": f'<{path}?page=2>; rel="next"'})
+        self.pages[path] = [first, Response(304, None, {})]
+        with self.provider.rest_reads(repo):
+            self.provider.get(path, scope=scope)
+        with self.provider.rest_reads(repo), patch("gh_presence.provider.dump", side_effect=AssertionError("recopied a 304")):
+            self.assertEqual(self.provider.get(path, scope=scope), first)
 
     def test_final_check_respects_the_collection_quota_reserve(self):
         self.queue(PAGE)
@@ -333,28 +394,31 @@ class RetainedScope(unittest.TestCase):
         self.assertNotIn("secret-team", events[-1]["event"])
         self.assertIn("new-team", events[-1]["event"])
 
-    def test_mixed_page_holds_on_parent_denial_but_not_on_missing_pull_or_team_permissions(self):
+    def mixed_issues(self):
         path = ROOT + "/issues/1"
         pull = {**issue(), "pull_request": {}, "url": BASE + path, "updated_at": "2026-04-02T00:00:00Z"}
         self.pages[ROOT + "/issues" + QUERY] = Response(200, [pull, issue(2)], {})
         self.queue(PAGE)
-        self.pages[path] = Response(403, {}, {})
-        self.held("provider_http_403")
         self.pages[path] = Response(200, pull, {})
         self.pages[path + "/comments?per_page=100"] = Response(200, [{"body": "incomplete-history"}], {})
         self.pages[ROOT + "/pulls/1/comments?per_page=100"] = Response(403, {}, {})
-        denial = {"type": "FORBIDDEN", "path": ["repository", "issueOrPullRequest"]}
+        denial = {"type": "FORBIDDEN", "path": ["repository"]}
         item = {"__typename": "PullRequest", "number": 1, "pullTimeline": {"nodes": [
             {"__typename": "RenamedTitleEvent", "actor": {"login": "partial-editor", "databaseId": 91}}]}}
         project = {**DISC["repository"], "issueOrPullRequest": item}
         self.pages["/graphql"] = Response(200, {"errors": [denial], "data": {"repository": project}}, {})
+        return denial, project
+
+    def test_mixed_page_holds_on_parent_denial_but_not_on_missing_pull_or_team_permissions(self):
+        denial, project = self.mixed_issues()
+        with patch.dict(self.pages, {ROOT + "/issues/1": Response(403, {}, {})}):
+            self.held("provider_http_403")
         self.assertFalse(self.retry())
         self.assertEqual(self.store.one("SELECT code FROM gaps")["code"], "graphql_access_denied")
-        denial["path"] += ["pullTimeline", "nodes", 0, "requestedReviewer"]
-        project["issueOrPullRequest"] = None
-        self.assertFalse(self.retry())  # no proof of access to the PR itself
+        denial["path"] += ["issueOrPullRequest", "pullTimeline", "nodes", 0, "requestedReviewer"]
+        with patch.dict(project, issueOrPullRequest=None):
+            self.assertFalse(self.retry())  # a denied subfield cannot explain a missing parent
         self.assertEqual(self.store.one("SELECT code FROM gaps")["code"], "graphql_access_denied")
-        project["issueOrPullRequest"] = item
         project["databaseId"] = 999
         self.assertFalse(self.retry())
         self.assertFalse(self.store.rows("SELECT * FROM inbox"))
@@ -370,6 +434,24 @@ class RetainedScope(unittest.TestCase):
         gaps = json.loads(event)["message"]["coverage_gaps"]
         self.assertIn({"scope": "history", "code": "pull_history_access_denied"}, gaps)
         self.assertIn({"scope": "revision", "code": "edit_record_unavailable", "error": "graphql_partial_errors"}, gaps)
+
+    def test_pr_record_denial_does_not_block_the_verified_issues_feed(self):
+        denial, project = self.mixed_issues()
+        denial.update(path=["repository", "issueOrPullRequest"], message="hidden")
+        for conflict in ({"databaseId": 999}, {"visibility": "INTERNAL"},
+                         {"issueOrPullRequest": {"__typename": "PullRequest", "number": 9}}):
+            with patch.dict(project, conflict):
+                self.assertFalse(self.retry())
+                self.assertFalse(self.store.rows("SELECT * FROM inbox"))
+        project["issueOrPullRequest"] = None
+        self.assertTrue(self.retry())
+        first, second = self.store.rows("SELECT id,state FROM inbox ORDER BY seq")
+        self.assertEqual((first["state"], second["state"]), ("ready", "ready"))
+        event = self.store.event(first["id"])
+        self.assertNotRegex(json.dumps(event), "hidden|partial-editor|incomplete-history")
+        self.assertIn({"scope": "history", "code": "pull_history_access_denied"}, event["message"]["coverage_gaps"])
+        self.assertIn({"scope": "revision", "code": "edit_record_unavailable", "error": "pull_record_access_denied"},
+                      event["message"]["coverage_gaps"])
 
     def old_job(self):
         with self.store.transaction() as db:
@@ -480,6 +562,7 @@ class RetainedScope(unittest.TestCase):
         self.pages[comments] = Response(200, [{**row, "body": "edited", "issue_url": BASE + path}], {})
         self.assertTrue(self.retry())
         self.assertEqual(self.store.event(waiting["id"])["message"]["raw"], row)
+        self.assertEqual(self.store.one("SELECT state FROM inbox")["state"], "unverified")
         self.assertEqual(self.calls[-1][0], ROOT)
 
     def missing_comment(self):
@@ -531,6 +614,73 @@ class RetainedScope(unittest.TestCase):
         self.assertEqual(self.store.one("SELECT code FROM gaps")["code"], "repository_identity_mismatch")
         self.assert_unverified(old)
         self.assertFalse(any("999" in p for p, *_ in self.calls))
+
+    def test_unchecked_missing_or_changed_parent_counts_only_confirmed_repository_reads(self):
+        old, path, _ = self.missing_comment()
+        self.pages[path] = Response(404, {}, {})
+        for before, after in ((self.repo, {**self.repo, "private": True}), (self.repo, {**self.repo, "id": 999})):
+            self.metadata = [Response(200, before, {}), Response(200, after, {})]
+            self.assertFalse(self.retry())
+        self.metadata = [Response(404, {}, {})]
+        self.assertFalse(self.retry())
+        self.assertFalse(self.retry())
+        self.pages[path] = Response(200, {**issue(), "url": BASE + path, "pull_request": {}}, {})
+        self.assert_unverified(old, ENRICH_RECORD_ATTEMPTS - 1)
+
+    def test_prior_closed_audience_survives_a_public_retry(self):
+        self.config["private_repository_ids"] = [321]
+        self.metadata = [Response(200, {**self.repo, "visibility": "internal"}, {})] * 2
+        old, path, _ = self.missing_comment()
+        raw = json.loads(old["event"])["message"]["raw"]
+        self.pages[path] = Response(200, {**issue(), "url": BASE + path}, {})
+        self.pages[path + "/comments?per_page=100"] = Response(200, [dict(raw)], {})
+        self.config["private_repository_ids"] = []
+        self.assertFalse(self.retry())
+        self.assertEqual(self.calls[-1][0], ROOT)
+        self.config["private_repository_ids"] = [321]
+        self.assertTrue(self.retry())
+        value = self.store.event(old["id"])
+        self.assertEqual(value["conversation"]["visibility"], "internal")
+        self.assertEqual(value["message"]["reply_route"]["repo"]["visibility"], "internal")
+
+    def test_new_verified_page_cannot_quote_an_unchecked_title(self):
+        self.store.set_meta("host_capabilities", {"presence_change_context": 1})
+        raw = {**issue(), "node_id": "N1", "title": "hidden title", "updated_at": "2026-04-02T00:00:00Z"}
+        self.queue(PAGE)
+        self.pages[ROOT + "/issues" + QUERY] = Response(200, [raw], {})
+        self.pages["/graphql"] = Response(503, {}, {})
+        self.assertTrue(self.collector.tick())
+        old = self.old_job()
+        path = ROOT + "/issues/1"
+        new = {**raw, "title": "new title", "url": BASE + path}
+        self.pages[path] = Response(200, new, {})
+        self.pages[path + "/comments?per_page=100"] = Response(200, [], {})
+        self.assertFalse(self.retry())
+        self.pages["/graphql"] = Response(404, {}, {})
+        feed = ROOT + "/issues?new=1"
+        self.queue({**PAGE, "path": feed})
+        self.pages[feed] = Response(200, [dict(new)], {})
+        self.assertTrue(self.collector.tick())
+        fresh, = self.store.rows("SELECT event FROM inbox WHERE state='ready'")
+        self.assertNotIn("hidden title", fresh["event"])
+        self.assertIn("new title", fresh["event"])
+        self.assertIsNone(json.loads(fresh["event"])["message"]["previous_source_event_id"])
+        self.assert_unverified(old, ENRICH_RECORD_ATTEMPTS - 1)
+
+    def test_old_metadata_and_conflicting_history_cannot_be_proven_by_an_equal_id(self):
+        old, path, _ = self.missing_comment()
+        value = json.loads(old["event"])
+        self.pages[path] = Response(200, {**issue(), "url": BASE + path}, {})
+        raw = dict(value["message"]["raw"])
+        self.pages[path + "/comments?per_page=100"] = Response(200, [{**raw, "html_url": "https://fixture.invalid/new"}], {})
+        self.assertFalse(self.retry())  # identical fingerprint, different metadata
+        value["message"]["coverage_gaps"].append({"scope": "history", "code": "repository_identity_mismatch"})
+        old["event"] = json.dumps(value)
+        with self.store.transaction() as db:
+            db.execute("DELETE FROM meta WHERE key=?", ("enrich:" + old["id"],))
+            db.execute("UPDATE inbox SET event=? WHERE id=?", (old["event"], old["id"]))
+        self.pages[path + "/comments?per_page=100"] = Response(200, [raw], {})
+        self.assert_unverified(old, ENRICH_RECORD_ATTEMPTS - 1)
 
     def test_only_a_checked_capture_settles_after_an_issue_transfer(self):
         self.store.set_meta("thread_kind:321:1", "issue")
@@ -606,6 +756,9 @@ class RetainedScope(unittest.TestCase):
             # Count SQLite work, independent of machine speed and filesystem delays.
             with self.store.transaction() as db:
                 db.execute("DELETE FROM jobs")
+                db.execute("DELETE FROM inbox")
+                db.executemany("INSERT INTO inbox(id,event,state,created) VALUES(?,'{}','enriching','')",
+                               ((str(i),) for i in range(count)))
                 for i in range(count + 1):
                     page = {"cursor": str(i)} if kind == "discussions" else {"path": OLD + "/issues?page=" + str(i)}
                     self.store.job(db, "repo:321:" + kind, {"repo": REPO, "kind": kind, **page})
@@ -688,10 +841,10 @@ class RetainedScope(unittest.TestCase):
             db.execute("UPDATE jobs SET due=0 WHERE stream='repo:321:enrich'")
         return self.collector.tick()
 
-    def restored_discussion(self):
+    def restored_discussion(self, comment):
         page = {"nodes": [], "pageInfo": {"hasNextPage": False}}
         parent = {"id": "C1", "discussion": DISC, "replies": page}
-        self.pages["/graphql"] = [discussion(DISC), discussion({**DISC, "comments": {**page, "nodes": [{"id": "C1"}]}}),
+        self.pages["/graphql"] = [discussion(DISC), discussion({**DISC, "comments": {**page, "nodes": [dict(comment)]}}),
                                   Response(200, {"data": {"node": parent}}, {})]
 
     def test_discussion_author_retry_checks_parent_before_reading_user(self):
@@ -707,7 +860,7 @@ class RetainedScope(unittest.TestCase):
         self.assertFalse(self.retry_author())
         self.assertEqual(self.store.one("SELECT state FROM inbox")["state"], "enriching")
         self.assertEqual(self.store.event(event["source_event_id"]), event)
-        self.restored_discussion()
+        self.restored_discussion(event["message"]["raw"])
         self.pages["/users/visitor"] = Response(200, {"login": "visitor", "id": 33, "type": "User"}, {})
         self.assertTrue(self.retry_author())
         self.assertEqual(self.store.event(event["source_event_id"])["actor"]["platform_actor_id"], "33")
@@ -746,8 +899,10 @@ class RetainedScope(unittest.TestCase):
 
     def test_missing_retry_metadata_requires_parent_proof_and_keeps_the_original(self):
         event = self.waiting_for_author()
+        event["message"]["notification"] = [{"title": "old metadata"}]
         with self.store.transaction() as db:
             db.execute("DELETE FROM meta WHERE key=?", ("enrich:" + event["source_event_id"],))
+            db.execute("UPDATE inbox SET event=?", (json.dumps(event),))
         self.pages["/graphql"] = discussion({**DISC, "number": 8})
         self.held("discussion_moved_or_identity_mismatch")
         self.assertEqual(self.store.event(event["source_event_id"]), event)
@@ -755,11 +910,17 @@ class RetainedScope(unittest.TestCase):
         self.assertFalse(self.retry_author())
         self.pages["/graphql"] = discussion({**DISC, "comments": {"nodes": [], "pageInfo": {"hasNextPage": False}}})
         self.assertFalse(self.retry_author())  # parent restored, original comment still unverified
-        self.restored_discussion()
-        self.assertTrue(self.retry_author())
         self.assertNotIn("/users/visitor", [p for p, *_ in self.calls])
-        event["message"]["coverage_gaps"].append({"scope": "enrichment", "code": "enrichment_metadata_missing"})
-        self.assertEqual(self.store.event(event["source_event_id"]), event)
+        self.restored_discussion({"id": "C1"})  # a node alone cannot prove the words
+        self.assertFalse(self.retry_author())
+        self.restored_discussion(event["message"]["raw"])
+        self.assertTrue(self.retry_author())
+        rebuilt = self.store.event(event["source_event_id"])
+        self.assertNotIn("old metadata", json.dumps(rebuilt))
+        self.assertEqual(rebuilt["message"]["raw"], event["message"]["raw"])
+        self.assertEqual(rebuilt["message"]["observed_at"], event["message"]["observed_at"])
+        self.assertIn({"scope": "enrichment", "code": "enrichment_metadata_missing"}, rebuilt["message"]["coverage_gaps"])
+        self.assertEqual(self.store.meta("unchecked_capture:" + event["source_event_id"])["event"], event)
 
     def test_lost_retry_record_and_missing_parent_preserve_the_checked_capture_with_gaps(self):
         event = self.waiting_for_author()

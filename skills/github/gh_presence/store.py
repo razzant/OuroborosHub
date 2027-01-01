@@ -91,6 +91,7 @@ class Store:
         CREATE INDEX IF NOT EXISTS notifications_target ON notifications(repo_id,number);
         """)
         self.db.execute(f"CREATE INDEX IF NOT EXISTS jobs_page ON jobs(stream,json_extract(spec,{JOB_KEYS}),{PAGE_KEY})")
+        self.db.execute("CREATE INDEX IF NOT EXISTS jobs_waiting ON jobs(stream,json_extract(spec,'$.event_id')) WHERE state!='done'")
         if "used" not in {r["name"] for r in self.db.execute("PRAGMA table_info(http_cache)")}:
             self.db.execute("ALTER TABLE http_cache ADD COLUMN used REAL NOT NULL DEFAULT 0")
         self.db.execute("CREATE INDEX IF NOT EXISTS http_cache_used ON http_cache(used)")

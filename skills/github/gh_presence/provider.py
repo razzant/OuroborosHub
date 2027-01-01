@@ -60,7 +60,7 @@ NODE_CHANGES = ("query($id:ID!){node(id:$id){id __typename ... on Comment { " + 
 
 
 def _optional_denial(error, node, thread_kind):
-    """Only edit and timeline fields are optional. The object and its parents are not."""
+    """Only edit and timeline fields are optional for an otherwise readable object."""
     if not isinstance(error, dict) or error.get("type") != "FORBIDDEN":
         return False
     path = error.get("path")
@@ -76,9 +76,13 @@ class MovedIssueComment(TransportError):
     """The exact comment node now belongs to a different repository."""
 
 
+class DeniedPullRecord(TransportError):
+    """The repository is confirmed, but its pull request is not readable through GraphQL."""
+
+
 def repository_label(repo):
-    public = repo.get("private") is False and repo.get("visibility", "public") == "public"
-    return {"id": repo["id"], "full_name": repo["full_name"], "visibility": "public" if public else "private"}
+    visibility = repo.get("visibility", "public" if repo.get("private") is False else "private")
+    return {"id": repo["id"], "full_name": repo["full_name"], "visibility": visibility}
 
 
 def _target(value):
@@ -200,7 +204,10 @@ class GitHub:
 
     def cache_pages(self, entries):
         with self.store.transaction() as db:
-            db.executemany("INSERT OR REPLACE INTO http_cache(key,value,used) VALUES(?,?,?)", entries)
+            db.executemany("INSERT OR REPLACE INTO http_cache(key,value,used) VALUES(?,?,?)",
+                           (entry for entry in entries if entry[1] is not None))
+            db.executemany("UPDATE http_cache SET used=? WHERE key=?",
+                           ((used, key) for key, value, used in entries if value is None))
 
     def rest_page(self, spec, saved):
         number = str(spec.get("number"))
@@ -241,13 +248,16 @@ class GitHub:
                 raise TransportError("redirect_cycle")
             visited.add(target)
             response = self.request("GET", target)
+        unchanged = False
         if response.status == 304 and saved:
             response = Response(200, saved["data"], {**saved["headers"], **response.headers})
+            # A fresh validator or pagination link must survive a restart. Otherwise just touch the cached page.
+            unchanged = all(saved["headers"].get(k) == response.headers.get(k) for k in ("etag", "last-modified", "link"))
         if response.status != 200 or response.data is None:
             code = "no_longer_visible" if response.status in (404, 410) else "provider_http_" + str(response.status)
             raise TransportError(code, response, retry_at(response))
         if response.headers.get("etag") or response.headers.get("last-modified"):
-            entry = (key, dump({"data": response.data, "headers": response.headers}), time.time())
+            entry = (key, None if unchanged else dump({"data": response.data, "headers": response.headers}), time.time())
             pending = getattr(self.local, "page_cache", None) if scope else None
             if pending is None:
                 self.cache_pages([entry])
@@ -317,11 +327,11 @@ class GitHub:
                 or not isinstance(repo.get("full_name"), str)
                 or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo["full_name"])):
             raise TransportError("repository_identity_mismatch")
-        if type(repo.get("private")) is not bool or repo.get("visibility", "public") not in ("public", "private", "internal"):
+        visibility = repository_label(repo)["visibility"]
+        if type(repo.get("private")) is not bool or visibility not in ("internal", "private" if repo["private"] else "public"):
             raise TransportError("repository_visibility_unproven")
-        if repository_label(repo)["visibility"] != "public":
-            if repo.get("id") not in self.config.get("private_repository_ids", []):
-                raise TransportError("private_repository_not_selected")
+        if visibility != "public" and repo["id"] not in self.config.get("private_repository_ids", []):
+            raise TransportError("private_repository_not_selected")
         return repo
 
     def actor(self, raw, *, strict=False):
@@ -390,10 +400,10 @@ class GitHub:
             raise TransportError("repository_identity_mismatch")
         if value.get("visibility") not in ("PUBLIC", "PRIVATE", "INTERNAL"):
             raise TransportError("repository_visibility_unproven")
-        public = value["visibility"] == "PUBLIC"
-        if not public and repo["id"] not in self.config.get("private_repository_ids", []):
+        visibility = value["visibility"].lower()
+        if visibility != "public" and repo["id"] not in self.config.get("private_repository_ids", []):
             raise TransportError("private_repository_not_selected")
-        if "visibility" in repo and (repo["visibility"] == "public") != public:
+        if "visibility" in repo and repo["visibility"] != visibility:
             raise TransportError("repository_visibility_changed")
 
     def check_discussion(self, discussion, spec):
@@ -516,13 +526,19 @@ class GitHub:
         try:
             data = self.graphql(NODE_CHANGES if node else THREAD_CHANGES, variables)
         except TransportError as exc:
-            if exc.code != "graphql_access_denied" or not exc.response or not all(
-                    _optional_denial(error, node, route.get("thread_kind")) for error in exc.response.data["errors"]):
+            if exc.code != "graphql_access_denied" or not exc.response:
                 raise
             # A partial result can contradict the binding, never supply a change or an actor.
             partial = exc
             data = exc.response.data.get("data")
             if not isinstance(data, dict) or not isinstance(data.get("node" if node else "repository"), dict):
+                raise
+            errors = exc.response.data["errors"]
+            if not node and route.get("thread_kind") == "pr" and all(
+                    isinstance(e, dict) and e.get("type") == "FORBIDDEN" and e.get("path") == ["repository", "issueOrPullRequest"]
+                    for e in errors):
+                partial = DeniedPullRecord(exc.code, exc.response, exc.retry_at)
+            elif not all(_optional_denial(error, node, route.get("thread_kind")) for error in errors):
                 raise
         if node:
             item = data.get("node")
@@ -556,12 +572,14 @@ class GitHub:
             repo = data.get("repository")
             self.check_graph_repo(repo, route["repo"])
             item = repo.get("issueOrPullRequest")
-            if not isinstance(item, dict):
+            if item is None:
                 raise partial or TransportError("no_longer_visible")
-            if type(item.get("number")) is not int or item["number"] != route["number"]:
+            if not isinstance(item, dict) or type(item.get("number")) is not int or item["number"] != route["number"]:
                 raise TransportError("issue_moved_or_identity_mismatch")
             if item.get("__typename") != {"issue": "Issue", "pr": "PullRequest"}.get(route["thread_kind"]):
                 raise TransportError("thread_kind_mismatch")
+        if isinstance(partial, DeniedPullRecord):
+            raise partial
         if partial:
             raise TransportError("graphql_partial_errors", partial.response, partial.retry_at) from partial
         edits = item.get("userContentEdits") or {}
