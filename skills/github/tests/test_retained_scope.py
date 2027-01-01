@@ -371,6 +371,89 @@ class RetainedScope(unittest.TestCase):
             future.result()
         self.assertEqual(len(sent), 1)
 
+    def scan(self, rows, page, kind="issues"):
+        path = ROOT + ("/issues/comments" if kind == "comments" else "/issues") + f"?page={page}"
+        self.pages[path] = Response(200, rows, {})
+        self.queue({"kind": kind, "repo": REPO, "path": path})
+        return self.collector.tick()
+
+    def test_unoffered_comment_blocked_by_legacy_gap_gets_one_fresh_private_notice(self):
+        path = ROOT + "/issues/1"
+        self.pages[path] = Response(200, {**issue(), "url": BASE + path}, {})
+        comment = {"id": 92, "body": "Hello", "user": WRITER, "issue_url": BASE + path}
+        # 0.2.0 accepted a history scope failure as a gap on an otherwise ready event.
+        with patch.object(self.collector, "history", return_value=([], "private_repository_not_selected", False, None)):
+            self.assertTrue(self.scan([{**comment, "html_url": "https://fixture.invalid/old-only"}], 1, "comments"))
+        old = self.store.one("SELECT id,event FROM inbox")
+        snapshot = self.store.one("SELECT * FROM snapshots")
+        sent = []
+        host = Host(SimpleNamespace(request=lambda m, p, data: sent.append(data["event"]) or Response(
+            200, {"status": "completed"}, {})), self.store, Outbox(self.store, self.config))
+        self.addCleanup(host.close)
+        host.dispatch()
+        self.assertEqual(self.store.one("SELECT state FROM inbox")["state"], "blocked")
+        self.assertIsNone(self.store.meta("dispatch:" + old["id"]))
+        self.repo["private"] = True
+        self.metadata = [Response(200, self.repo, {})] * 3
+        self.pages[path + "/comments?per_page=100"] = Response(200, [comment], {})
+        self.assertFalse(self.scan([comment], 2, "comments"))
+        self.assertEqual(self.store.one("SELECT * FROM snapshots"), snapshot)
+        self.config["private_repository_ids"] = [321]
+        self.assertTrue(self.retry())
+        self.assertTrue(self.scan([comment], 3, "comments"))
+        self.assertEqual(self.store.one("SELECT id,event FROM inbox WHERE state='unverified'"), old)
+        self.assertEqual(self.store.meta("unverified_snapshot:" + old["id"]), snapshot)
+        host.dispatch()
+        host.close()
+        fresh, = sent
+        self.assertNotIn("old-only", json.dumps(fresh))
+        self.assertEqual(fresh["conversation"]["visibility"], "private")
+        self.assertEqual(fresh["message"]["reply_route"]["repo"]["visibility"], "private")
+        self.assertEqual((fresh["message"]["revision"], fresh["message"]["action"], fresh["text"]), (2, "observed", "Hello"))
+        self.assertIsNone(fresh["message"]["previous_source_event_id"])
+
+    def test_ready_legacy_conflict_recovers_first_notice_but_keeps_an_edit_a_change(self):
+        self.store.set_meta("host_capabilities", {"presence_change_context": 1})
+        self.assertTrue(self.scan([issue(2)], 1))
+        rows = [issue(), {**issue(2), "title": "Revised @service-writer"}]
+        with patch.object(self.collector, "history", return_value=([], "repository_identity_mismatch", False, None)):
+            self.assertTrue(self.scan(rows, 2))
+        with self.store.transaction() as db:
+            gap = {"scope": "revision", "code": "edit_record_unavailable", "error": "repository_identity_mismatch"}
+            db.execute("UPDATE inbox SET event=json_set(event,'$.message.coverage_gaps',json(?)) "
+                       "WHERE json_extract(event,'$.message.raw.number')=1", (json.dumps([gap]),))
+        self.store.set_meta("bootstrap:repo:321", "2026-03-01T00:00:00Z")
+        self.assertTrue(self.scan(rows, 3))
+        self.assertTrue(self.scan(rows, 4))
+        states = self.store.rows("SELECT state,event FROM inbox ORDER BY seq")
+        self.assertEqual([r["state"] for r in states], ["ready", "unverified", "unverified", "ready", "ready"])
+        first, change = [json.loads(r["event"]) for r in states[-2:]]
+        self.assertIn("new_issue", first["facts"])
+        self.assertEqual((change["facts"], change["text"]), ([], ""))
+        self.assertIn({"scope": "revision", "code": "prior_revision_unavailable"}, change["message"]["coverage_gaps"])
+
+    def test_legacy_gap_does_not_replay_an_offer_response_work_or_reply(self):
+        rows = [issue(n) for n in range(1, 6)]
+        with patch.object(self.collector, "history", return_value=([], "repository_identity_mismatch", False, None)):
+            self.assertTrue(self.scan(rows, 1))
+        frozen, answered, work, reply, racing = [r["id"] for r in self.store.rows("SELECT id FROM inbox ORDER BY seq")]
+        self.store.set_meta("dispatch:" + frozen, {})
+        with self.store.transaction() as db:
+            db.execute("UPDATE inbox SET state='blocked',response='{}' WHERE id=?", (answered,))
+            db.execute("INSERT INTO refs(ref,event_id,kind) VALUES('work',?,'work')", (work,))
+            db.execute("INSERT INTO outbox(id,event_id,intent,created) VALUES('reply',?,'{}','')", (reply,))
+        before = self.store.rows("SELECT * FROM inbox ORDER BY seq")
+        # Another lane freezes the last event while the provider read is in flight.
+        def freeze(*args, **kwargs):
+            self.store.set_meta("dispatch:" + racing, {})
+            return [], None, False, None
+        with patch.object(self.collector, "history", side_effect=freeze) as read:
+            self.assertFalse(self.scan(rows, 2))
+            read.assert_called_once()
+        self.assertTrue(self.retry())
+        self.assertEqual(self.store.rows("SELECT * FROM inbox ORDER BY seq"), before)
+        self.assertFalse(self.store.rows("SELECT key FROM meta WHERE key LIKE 'unverified_snapshot:%'"))
+
     def unavailable_comments(self):
         path = ROOT + "/issues/1"
         self.pages[path] = Response(200, {**issue(), "user": {"id": 88}, "url": BASE + path}, {})

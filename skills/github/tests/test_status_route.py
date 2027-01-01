@@ -164,9 +164,14 @@ class StatusRouteTests(unittest.TestCase):
         lookup = {**self.address, "source_event_id": "event-1"}
         self.assertEqual(self.call("status", **lookup)["code"], "repository_removed_from_selection")
         with store.transaction() as db:
-            db.execute("UPDATE inbox SET event=json_set(event,'$.message.discovery_only',json('true'))")
+            db.execute("UPDATE inbox SET event=json_set(event,'$.message.discovery_only',json('true'),"
+                       "'$.message.notification',json(?))", (dump({"repository": {**REPO, "private": False}}),))
         self.assertEqual(self.call("status", **lookup), {"event": store.event("event-1")})
         self.assertEqual(self.call("message", **self.request)["code"], "notification_discovery_has_no_write_authority")
+        with store.transaction() as db:
+            db.execute("UPDATE inbox SET event=json_set(event,'$.message.notification.repository.visibility','internal')")
+        self.assertEqual(self.call("status", **lookup), {"id": "event-1", "state": "ready",
+                                                        "code": "notification_public_visibility_unproven"})
 
     def test_failed_page_in_summary_cannot_reveal_a_former_private_path(self):
         store = self.source()

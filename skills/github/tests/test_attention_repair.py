@@ -824,10 +824,30 @@ class GraphQLShapeTests(unittest.TestCase):
             self.assertIn("... on Bot { databaseId }", text)
             self.assertEqual(text.count("{"), text.count("}"))
         self.assertIn("... on Comment", NODE_CHANGES)
-        self.assertIn("databaseId visibility issueOrPullRequest", THREAD_CHANGES)
+
+        def selections(text):
+            # Keep field and fragment names at their own depth, ignoring arguments and sibling order.
+            text = " ".join(re.sub(r"\([^)]*\)", "", text).split())
+            stack = [{}]
+            for name, opening, closing in re.findall(r"((?:\.\.\. on )?\w+)\s*(\{?)|(\})", text):
+                if closing:
+                    stack.pop()
+                else:
+                    stack[-1][name] = {}
+                    if opening:
+                        stack.append(stack[-1][name])
+            return stack[0]["query"]
+
+        repository = selections(THREAD_CHANGES)["repository"].keys()
+        for field in ("databaseId", "visibility", "issueOrPullRequest"):
+            self.assertIn(field, repository)
+        node = selections(NODE_CHANGES)["node"]
         for kind, parent in (("IssueComment", "issue"), ("PullRequestReview", "pullRequest"),
                              ("PullRequestReviewComment", "pullRequest")):
-            self.assertIn("... on " + kind + " { " + parent + " { number repository { databaseId visibility }", NODE_CHANGES)
+            scope = node["... on " + kind][parent]
+            self.assertIn("number", scope)
+            for field in ("databaseId", "visibility"):
+                self.assertIn(field, scope["repository"])
 
     def test_the_edit_record_of_an_object_edited_more_than_fifty_times_is_its_newest_window(self):
         """GitHub lists content edits newest first (one live public read, SOURCES.md): ``first: 50`` is the newest

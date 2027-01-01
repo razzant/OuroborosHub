@@ -8,6 +8,7 @@ import tempfile
 import time
 from urllib.parse import quote, urlencode
 
+from .discovery import public_repository
 from .http import TransportError
 from .identity import connector_identity
 from .store import digest, dump, now
@@ -68,12 +69,38 @@ class RepositorySelection:
             return "private_repository_not_selected"
 
     def message_gap(self, message, visibility, *, state=None):
+        if message.get("discovery_only"):
+            # 0.2.0 derived public labels from private=false even for internal repositories.
+            notification = message.get("notification")
+            if not isinstance(notification, dict) or not public_repository(notification.get("repository")):
+                return "notification_public_visibility_unproven"
         return self.gap(message["reply_route"]["repo"], visibility, state=state, discovery=message.get("discovery_only"),
                         gaps=message.get("coverage_gaps", ()))
 
     def intent_gap(self, intent, source, observation):
         return self.gap(intent["route"]["repo"], source["visibility"], observation, state=source["state"],
                         gaps=json.loads(source["gaps"] or "[]"))
+
+    def queue_gap(self, store, snapshot):
+        """Recheck an already offered snapshot without replacing its contents with today's observations."""
+        items = snapshot.get("events", []) + snapshot.get("held_intents", [])
+        if not items:
+            return
+        # The queue projection omits visibility and whether the source is still being verified.
+        ids = [item.get("source_event_id") for item in items]
+        sources = {r["id"]: r for r in store.rows(
+            f"SELECT id,{SOURCE_SCOPE} FROM inbox i "
+            "WHERE id IN (SELECT value FROM json_each(?))", (dump(ids),))}
+        for item in items:
+            source = sources.get(item.get("source_event_id"))
+            if not source:
+                return "unknown_source_event_id"
+            if "intent" in item:
+                gap = self.intent_gap(item["intent"], source, item["observation"])
+            else:
+                gap = self.message_gap(item["message"], source["visibility"], state=source["state"])
+            if gap:
+                return gap
 
 
 class Host:
@@ -233,26 +260,7 @@ class Host:
                        (state, dump(value), time.time() + (60 if state == "blocked" else retry), event_id))
 
     def queue_gap(self, snapshot):
-        """Recheck an already offered snapshot without replacing its contents with today's observations."""
-        items = snapshot.get("events", []) + snapshot.get("held_intents", [])
-        if not items:
-            return
-        selection = RepositorySelection(self.outbox.config)
-        # The queue projection omits visibility and whether the source is still being verified.
-        ids = [item.get("source_event_id") for item in items]
-        sources = {r["id"]: r for r in self.store.rows(
-            f"SELECT id,{SOURCE_SCOPE} FROM inbox i "
-            "WHERE id IN (SELECT value FROM json_each(?))", (dump(ids),))}
-        for item in items:
-            source = sources.get(item.get("source_event_id"))
-            if not source:
-                return "unknown_source_event_id"
-            if "intent" in item:
-                gap = selection.intent_gap(item["intent"], source, item["observation"])
-            else:
-                gap = selection.message_gap(item["message"], source["visibility"], state=source["state"])
-            if gap:
-                return gap
+        return RepositorySelection(self.outbox.config).queue_gap(self.store, snapshot)
 
     def dispatch(self):
         for future, event_id in list(self.inflight.items()):

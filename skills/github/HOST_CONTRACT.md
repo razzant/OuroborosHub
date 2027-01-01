@@ -152,14 +152,18 @@ conflicting IDs, parents or visibility hold admission. Denied PR history is
 a gap in Issues. GraphQL discards records with only `FORBIDDEN` errors on
 edit or timeline fields, or on a PR or its general comment verified via Issues.
 
-Unchecked events require an exact live row match even without retry metadata.
-Only author numbers for matching nodes and logins carry into fresh context.
-Three confirmed misses (missing or changed parent, denied PR history or
-unverifiable revision) retire the original as `unverified` with gap
-`retained_object_unverified`. Reviewer lists lack IDs and retire on repo
-verification. Verified pages can report afresh. A known change carries
-`prior_revision_unavailable` without new addressed facts if its prior is
-unchecked. Changes quote titles, assignees and reviewers only from public or
+Retrying an unchecked event requires an exact live match even without retry
+metadata. Only author IDs for matching nodes and logins carry over. Three
+confirmed misses (missing or changed parent, denied PR history or unverifiable
+revision) retire it as `unverified` with gap `retained_object_unverified`.
+Reviewer lists lack IDs and retire on repo verification.
+
+Verified pages can report afresh. A 0.2.0 event reporting a repo ID mismatch
+or denied private access stays local. If `ready` or `blocked` with no frozen
+turn, response, work ref or outbound intent, its snapshot is archived and
+the verified row reported once, even if unchanged. A known change with an
+unchecked prior carries `prior_revision_unavailable` and no new addressed
+facts. Changes quote titles, assignees and reviewers only from public or
 same-audience snapshots. Missing host capabilities (changes without
 `any_message`, declared signals) leave events unchanged and `blocked` with
 gap `host_capability_missing`.

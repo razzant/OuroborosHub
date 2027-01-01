@@ -4,15 +4,18 @@
 ``gh_presence/collector.py`` tick of the hub's 0.1.6 payload). It has no ``enriching`` inbox state and no ``enrich``
 job: left as they are, a waiting event is never offered and its job fails every minute. Synthetic data only.
 """
+import io
 import json
 import os
 import subprocess
 import sys
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
 from test_attention_repair import OTHER, OutsideCase, comment, issue, pull
-from test_transport import CONFIG, WRITER
+from test_audit_recovery import companion_module
+from test_transport import CONFIG, REPO, WRITER, event
 from gh_presence.collector import Collector
 from gh_presence.config import write_config
 from gh_presence.http import Response, TransportError
@@ -79,6 +82,48 @@ class ReleaseCase(OutsideCase):
 
 
 class ReleaseTests(ReleaseCase):
+    def offline_release(self, config=CONFIG):
+        write_config(self.scratch.name, config)
+        with redirect_stdout(io.StringIO()) as output:
+            code = companion_module().release(self.scratch.name)
+        return code, json.loads(output.getvalue())
+
+    def test_release_checks_all_pending_states_even_before_their_due_time(self):
+        for state in ("ready", "blocked", "submitting"):
+            self.add_event(event(state, repo={**REPO, "visibility": "internal"}))
+            with self.store.transaction() as db:
+                db.execute("UPDATE inbox SET state=?,due=1e12 WHERE id=?", (state, state))
+        before = self.states()
+        code, report = self.offline_release()
+        self.assertEqual((code, report["withheld_events"]), (1, 3))
+        self.assertEqual(self.states(), before)
+        code, report = self.offline_release({**CONFIG, "private_repository_ids": [321]})
+        self.assertEqual((code, report["withheld_events"]), (0, 0))
+
+    def test_release_rechecks_frozen_turn_and_unacknowledged_work_after_original_settled(self):
+        self.add_event(event("public"))
+        snapshot = {"held_intents": [{"source_event_id": "event-1", "intent": {"route": {"repo": REPO}},
+                                      "observation": {"history": [{"body": "legacy unlabelled history"}]}}]}
+        self.store.set_meta("dispatch:public", {"event": {"conversation": {"transport_queue": snapshot}}})
+        self.store.set_meta("queue_report:work", {"snapshot": snapshot, "acknowledged": False})
+        code, report = self.offline_release()
+        self.assertEqual((code, report["unsafe_frozen_contexts"]), (1, 2))
+        self.assertNotIn("legacy unlabelled history", json.dumps(report))
+        self.store.set_meta("queue_report:work", {"snapshot": snapshot, "acknowledged": True})
+        code, report = self.offline_release()
+        self.assertEqual((code, report["unsafe_frozen_contexts"]), (1, 1))
+        with self.store.transaction() as db:
+            db.execute("UPDATE inbox SET state='accepted' WHERE id='public'")
+        code, report = self.offline_release()
+        self.assertEqual((code, report["unsafe_frozen_contexts"]), (0, 0))
+
+    def test_release_checks_held_history_an_older_companion_would_add_to_a_new_queue(self):
+        self.send_tool()
+        with self.store.transaction() as db:
+            db.execute("UPDATE outbox SET state='needs_reconsideration',detail=json_object('history',json('[]'))")
+        code, report = self.offline_release()
+        self.assertEqual((code, report["withheld_replies"]), (1, 1))
+
     def test_without_the_release_step_an_earlier_release_cannot_read_waiting_custody(self):
         waiting = self.wait_for_three_reads()
         offered = self.offered()

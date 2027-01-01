@@ -35,10 +35,11 @@ OUTSIDE_TIMELINE_PAGES = 5
 # Rereads of a record that answered without yet showing what GitHub's notification points to (not failures).
 REREADS = ("change_record_missing", "addressed_action_not_yet_visible", "latest_comment_not_yet_visible")
 _SLACK = timedelta(seconds=1)
-SCOPE_ERRORS = ("repository_identity_mismatch", "private_repository_not_selected",
-                "repository_visibility_unproven", "repository_visibility_changed", "discussion_moved_or_identity_mismatch",
-                "issue_moved_or_identity_mismatch", "thread_kind_mismatch", "graphql_http_401", "graphql_http_403",
-                "provider_http_401", "provider_http_403", "graphql_access_denied", "issue_transferred")
+LEGACY_SCOPE_ERRORS = ("repository_identity_mismatch", "private_repository_not_selected")
+SCOPE_ERRORS = LEGACY_SCOPE_ERRORS + (
+    "repository_visibility_unproven", "repository_visibility_changed", "discussion_moved_or_identity_mismatch",
+    "issue_moved_or_identity_mismatch", "thread_kind_mismatch", "graphql_http_401", "graphql_http_403",
+    "provider_http_401", "provider_http_403", "graphql_access_denied", "issue_transferred")
 MISSING_PARENT = ("issue_transferred", "no_longer_visible", "thread_kind_mismatch")
 
 
@@ -74,9 +75,11 @@ def thread_scope(route):
 def archive_snapshot(db, key, eid):
     """Keep the exact snapshot locally. A null value reserves its revision without a prior to quote or match."""
     row = db.execute("SELECT * FROM snapshots WHERE key=?", (key,)).fetchone()
-    if row and eid == "ghobs:" + digest(key) + ":" + str(row["revision"]):
-        db.execute("INSERT INTO meta VALUES(?,?)", ("unverified_snapshot:" + eid, dump(dict(row))))
-        db.execute("UPDATE snapshots SET fingerprint='',value='null' WHERE key=?", (key,))
+    if not row or not row["fingerprint"] or eid != "ghobs:" + digest(key) + ":" + str(row["revision"]):
+        return False
+    db.execute("INSERT INTO meta VALUES(?,?)", ("unverified_snapshot:" + eid, dump(dict(row))))
+    db.execute("UPDATE snapshots SET fingerprint='',value='null' WHERE key=?", (key,))
+    return True
 
 
 class _Pending(Exception):
@@ -901,6 +904,23 @@ class Collector:
                     writer_id=self.config["expected_writer_id"], change_context=context["change"],
                     signals=context["signals"], **kwargs)
 
+    def unoffered_capture(self, eid):
+        # Since 0.2.0 every turn freezes dispatch: before its first POST. Envelopes and outputs
+        # follow that offer or a work ref. Tool replies can exist independently of either.
+        row = self.store.one("""
+            SELECT state,json_extract(event,'$.message.coverage_gaps') gaps FROM inbox i
+            WHERE id=? AND state IN ('enriching','ready','blocked') AND response IS NULL
+                AND NOT EXISTS (SELECT 1 FROM meta WHERE key='dispatch:'||i.id)
+                AND NOT EXISTS (SELECT 1 FROM refs WHERE event_id=i.id)
+                AND NOT EXISTS (SELECT 1 FROM outbox WHERE event_id=i.id)
+        """, (eid,))
+        if row:
+            if row["state"] == "enriching":
+                return "enriching"
+            if any(gap.get(field) in LEGACY_SCOPE_ERRORS for gap in json.loads(row["gaps"] or "[]")
+                   for field in ("code", "error")):
+                return "legacy"
+
     def prepare(self, spec, rows, facts=None, *, verified=None):
         facts = {} if facts is None else facts
         repo, kind = spec["repo"], spec["kind"]
@@ -911,13 +931,14 @@ class Collector:
             return [], []
         observations, children, history_cache = [], [], {}
         # Look up only this page's predecessors, even with a backlog in another repository.
-        waiting = self.store.one("SELECT 1 FROM inbox WHERE state='enriching' LIMIT 1")
+        waiting = self.store.one("SELECT 1 FROM inbox WHERE state IN ('enriching','ready','blocked') LIMIT 1")
 
-        def waiting_id(key, revision):
+        def waiting_capture(key, revision):
             if waiting:
                 eid = "ghobs:" + digest(key) + ":" + str(revision)
-                if self.store.one("SELECT 1 FROM inbox WHERE id=? AND state='enriching'", (eid,)):
-                    return eid
+                source = self.unoffered_capture(eid)
+                if source == "enriching" or (source and verified is not None):
+                    return eid, source
 
         context = self.capabilities()
         visibility = repo.get("visibility", "public")
@@ -932,7 +953,7 @@ class Collector:
                 fast_key = self.content_key(repo, fast_kind, raw)
                 existing = self.store.one("SELECT revision,fingerprint FROM snapshots WHERE key=?", (fast_key,))
                 if (existing and existing["fingerprint"] == digest(comparison(raw))
-                        and not waiting_id(fast_key, existing["revision"])):
+                        and not waiting_capture(fast_key, existing["revision"])):
                     continue
             if kind == "issues":
                 thread_kind = "pr" if "pull_request" in raw else "issue"
@@ -983,13 +1004,15 @@ class Collector:
             cmp = comparison(raw)
             existing = self.store.one("SELECT revision,fingerprint,value,observed FROM snapshots WHERE key=?", (key,))
             old = json.loads(existing["value"]) if existing else None
-            if old and (eid := waiting_id(key, existing["revision"])):
-                # A verified page can overtake an unchecked job. Never quote or deduplicate against its snapshot.
-                if not self.store.one(
+            if old and (waiting_row := waiting_capture(key, existing["revision"])):
+                # A verified page can overtake an unchecked job or a legacy scope failure.
+                # Never quote or deduplicate against its snapshot.
+                eid, source = waiting_row
+                if source == "legacy" or not self.store.one(
                         "SELECT 1 FROM jobs WHERE stream=? AND state!='done' AND json_extract(spec,'$.event_id')=? "
                         "AND json_extract(spec,'$.checked_thread')=?",
                         ("repo:" + str(repo["id"]) + ":enrich", eid, dump(thread_scope(route)))):
-                    self.unchecked[key] = eid
+                    self.unchecked[key] = waiting_row
                     old = None
             fresh = existing is not None and old is None
             lost_prior = False
@@ -1640,7 +1663,13 @@ class Collector:
                 for key, snapshot, kwargs, baseline in observations:
                     pending = self.pending.pop(key, None) if kwargs is not None else None
                     if key in self.unchecked:
-                        archive_snapshot(db, key, self.unchecked.pop(key))
+                        prior, source = self.unchecked.pop(key)
+                        # A concurrent offer or a newer snapshot invalidates the prepared observation.
+                        if self.unoffered_capture(prior) != source or not archive_snapshot(db, key, prior):
+                            raise TransportError("retained_object_unverified")
+                        if source == "legacy":
+                            db.execute("UPDATE inbox SET state='unverified' WHERE id=?", (prior,))
+                            db.execute("UPDATE gaps SET resolved=? WHERE scope=?", (now(), "intake:" + prior))
                     state = "enriching" if pending else "echo" if baseline == "echo" else None
                     eid = self.store.observe(db, key, snapshot, lambda eid, rev, old, kw=kwargs:
                                              make_event(eid, rev, old, **kw) if kw is not None else None, baseline,

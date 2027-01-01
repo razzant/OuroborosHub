@@ -213,6 +213,20 @@ class HeldContextTests(Case):
         self.assert_scoped_queue(legacy["event"]["conversation"]["transport_queue"], pending=0, held=1)
         self.assertNotIn("Changed context", json.dumps(legacy))
 
+    def test_legacy_internal_discovery_stays_out_of_turns_and_frozen_queues(self):
+        old = event("outside")
+        old["message"].update(discovery_only=True, notification={
+            "repository": {**REPO, "private": False, "visibility": "internal"}})
+        self.add_event(old)
+        host = Host(None, self.store, self.outbox)
+        self.addCleanup(host.close)
+        frozen = {"events": [{"source_event_id": "outside", "message": old["message"]}]}
+        self.assertEqual(host.queue_gap(frozen), "notification_public_visibility_unproven")
+        sent, = self.dispatch()
+        self.assert_scoped_queue(sent["event"]["conversation"]["transport_queue"], pending=1, held=0)
+        self.assertNotIn("internal", json.dumps(sent))
+        self.assertEqual(self.store.one("SELECT state FROM inbox WHERE id='outside'")["state"], "blocked")
+
     def test_legacy_public_approval_requires_a_new_read_and_an_explicit_decision(self):
         self.send_tool()
         legacy = {"history": [{"body": "old restricted history"}],

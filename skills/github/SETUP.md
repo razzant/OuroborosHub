@@ -353,6 +353,15 @@ audience and thread. A rename alone preserves a verified audience. Changed
 content or visibility (public, private or internal) requires reconsideration.
 Before 0.2.1, an internal repository could be labelled public or private.
 Replies to those older events need a fresh decision even if the labels match.
+An outside notification whose original repository metadata fails the public
+check stays local, even if 0.2.0 labelled the conversation public.
+
+After upgrading from 0.2.0, call `github_place_status` without arguments.
+If `counts.outbox.needs_reconsideration` is present, find those rows in
+`deliveries`. Pass each non-null `pagination.next_offsets.deliveries` as
+`status_offset`. For details, call the same tool with `delivery_id` (the row's
+`id`) and the repository's `account_id` and `conversation_id` from `connect`.
+A held automatic reply does not notify its author.
 
 For a `tool:` request in `needs_reconsideration`, check the parts, history
 and `history_repo` in `github_place_status`. If an older hold lacks
@@ -422,25 +431,27 @@ SQLite backup by the eventual operator; deleting the database destroys custody.
 
 ## Returning to an earlier release
 
-0.1.6 reads neither an `enriching` event nor an `enrich` job: left as they are, a
-waiting event is never offered and its job fails every minute. Before installing
-it over this state:
+0.1.6 skips `enriching` events and retries their jobs indefinitely. It can also
+send pending events and queue contents to the host without checking today's
+private access settings. Before installing it over this state, follow these steps.
 
-1. Stop the companion (disable the skill in the host); collection state stays.
-2. Run, with the host's state directory for this skill:
-   `OUROBOROS_SKILL_STATE_DIR=<state_dir> python3 scripts/companion.py --release-waiting`.
-   It takes the companion lock (and refuses while a companion runs), reads nothing
-   from GitHub, and releases verified events once. Outstanding reads are marked
-   `released_before_retries_finished`. Offline release cannot establish an
-   event's origin. It leaves unverified records local. Run the current companion
-   with the correct repository selected for any outstanding checks.
-   The command prints the IDs it released.
-3. Continue only when it exits 0 with `still_enriching: 0` and
-   `enrich_jobs_pending: 0`. If an origin cannot be verified, keep this release.
+1. Disable the skill in the host to stop the companion and preserve its state.
+2. From the current release, run
+   `OUROBOROS_SKILL_STATE_DIR=<state_dir> python3 scripts/companion.py --release-waiting`
+   with this skill's state directory. The command takes the companion lock,
+   works offline and prints the IDs it released. It completes verified events
+   once, marks unfinished reads `released_before_retries_finished` and keeps
+   unverified records local.
+3. Require exit 0 and zeroes for `still_enriching`, `enrich_jobs_pending`,
+   `withheld_events` (ready, blocked or submitting), `withheld_replies` (held
+   for reconsideration) and `unsafe_frozen_contexts` (pending turns or
+   unacknowledged work snapshots outside current access). Otherwise keep the
+   current release, resolve the outstanding checks under authorized settings
+   and repeat the check. Do not grant private access just to pass it.
 
-`undelivered_change_observations` counts events in the 0.2.0 change form that 0.1.6
-would offer to any host, without checking `presence_change_context`: let a capable
-host take them first. 0.1.6 also resumes its separate pull-request details stream,
+`undelivered_change_observations` is advisory. Even on exit 0, let a capable
+host take these events first. 0.1.6 offers them without checking
+`presence_change_context`. It also resumes its separate pull-request details stream,
 so each pull request first seen under 0.2.0 yields one details observation there.
 Per-message outside snapshots and retained thread openings are ignored by 0.1.6.
 

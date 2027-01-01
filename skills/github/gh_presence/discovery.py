@@ -6,7 +6,7 @@ import re
 from .config import connection_account
 from .events import created, make_event, provider_time, thread_history
 from .http import TransportError
-from .provider import DISCUSSION, RATE
+from .provider import DISCUSSION_SCOPE, RATE, REPO_FIELDS
 from .store import dump
 
 
@@ -31,13 +31,13 @@ def public_subject(provider, notification):
         raise TransportError("notification_subject_unavailable")
     base = provider.http.base + "/repos/" + repo["full_name"]
     if subject.get("type") in ("Issue", "PullRequest"):
-        # Use the provider's subject URL; verify its returned numeric route.
-        if not url.startswith(base + "/"):
-            raise TransportError("notification_subject_origin_mismatch")
-        target = provider.get(url).data
-        number = target["number"]
+        # A transfer can change both repository and number. Let thread_snapshot guard the first read.
         kind = "pr" if subject["type"] == "PullRequest" else "issue"
-        route = {"repo": label, "thread_kind": kind, "number": number, "kind": "comment"}
+        path = "/pulls/" if kind == "pr" else "/issues/"
+        match = re.fullmatch(re.escape(base + path) + r"([1-9][0-9]*)", url)
+        if not match:
+            raise TransportError("notification_subject_origin_mismatch")
+        route = {"repo": label, "thread_kind": kind, "number": int(match[1]), "kind": "comment"}
     elif subject.get("type") == "Discussion":
         # Notifications expose a REST-shaped Discussion URL but Discussion
         # content is GraphQL. This shape is checked, never an arbitrary URL read.
@@ -45,13 +45,17 @@ def public_subject(provider, notification):
         if not match:
             raise TransportError("notification_discussion_address_unavailable")
         owner, name = repo["full_name"].split("/")
+        number = int(match[1])
         query = ("query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){"
-                 "discussion(number:$number){" + DISCUSSION + "}} " + RATE + "}")
-        target = provider.graphql(query, {"owner": owner, "name": name, "number": int(match[1])})["repository"]["discussion"]
-        if not target:
+                 + REPO_FIELDS + " discussion(number:$number){" + DISCUSSION_SCOPE + "}} " + RATE + "}")
+        root = provider.graphql(query, {"owner": owner, "name": name, "number": number}).get("repository")
+        provider.check_graph_repo(root, label)
+        target = root.get("discussion")
+        if not isinstance(target, dict) or not target.get("id"):
             raise TransportError("notification_subject_unavailable")
-        route = {"repo": label, "thread_kind": "discussion", "number": target["number"],
+        route = {"repo": label, "thread_kind": "discussion", "number": number,
                  "kind": "discussion", "discussion_id": target["id"], "reply_to": None}
+        provider.check_discussion(target, route)
     else:
         raise TransportError("notification_subject_type_unsupported")
     current, target, history = provider.thread_snapshot(route)
