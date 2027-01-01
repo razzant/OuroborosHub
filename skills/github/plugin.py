@@ -14,6 +14,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from gh_presence.config import SECRET_KEYS, connection_account, provider_http, read_config, write_config, writer_http
+from gh_presence.host import RepositorySelection
 from gh_presence.http import TransportError
 from gh_presence.identity import connector_identity
 from gh_presence.provider import GitHub
@@ -31,6 +32,14 @@ def register(api):
             value = store.status(offset=offset)
         finally:
             store.close()
+        # A failed page's saved job can include an old private URL or an unverified notification.
+        selection = RepositorySelection(config)
+        for gap in value["gaps"]:
+            job = json.loads(gap["detail"]).get("job")
+            if job:
+                repo = job.get("repo")
+                if job.get("kind") == "enrich" or not repo or selection.gap(repo, repo.get("visibility")):
+                    gap["detail"] = dump({"event_id": job["event_id"]} if "event_id" in job else {})
         value["enabled"] = config["enabled"]
         value["host_contract_ready"] = value["metadata"].get("host_capabilities", {}).get("ready", False)
         value["account_id"] = account = connection_account(config) if config["expected_writer_id"] else None
@@ -132,20 +141,13 @@ def register(api):
     def inspect(account_id="", conversation_id="", delivery_id="", source_event_id="", status_offset=0):
         store = Store(state_dir, readonly=True)
         try:
-            if delivery_id:
-                record = store.one("SELECT event_id FROM outbox WHERE id=?", (delivery_id,))
-                if not record:
-                    raise ValueError("unknown_delivery_id")
-                event = store.event(record["event_id"])
-                result = Outbox(store, read_config(state_dir)).inspect(delivery_id)
-            elif source_event_id:
-                event = store.event(source_event_id)
-                result = {"event": event}
-            else:
+            if not delivery_id and not source_event_id:
                 return dump(status_data(offset=status_offset))
-            if account_id != event["account_id"] or conversation_id != event["conversation_id"]:
-                raise ValueError("source_address_mismatch")
-            return dump(result)
+            outbox = Outbox(store, read_config(state_dir))
+            address = {"account_id": account_id, "conversation_id": conversation_id}
+            if delivery_id:
+                return dump(outbox.inspect(delivery_id, address))
+            return dump(outbox.inspect_source(source_event_id, address))
         except (ValueError, OSError, sqlite3.Error) as exc:
             return dump({"ok": False, "code": str(exc)})
         finally:
@@ -159,7 +161,7 @@ def register(api):
     close_schema = {**schema, "properties": {**fields, "state_reason": {"type": "string", "enum": ["not_planned", "completed"]}},
                     "required": required + ["state_reason"]}
     api.register_tool("github_place_close", handler=close, description="Queue an explained issue closure. Confirms the explanation first; uncertain explanation holds closure. Requires owner authority for this change.", schema=close_schema)
-    api.register_tool("github_place_status", handler=inspect, description="Read transport status, an exact source event, or an outbox delivery with full retained evidence.",
+    api.register_tool("github_place_status", handler=inspect, description="Read transport status, a source event or delivery. Repository access limits the evidence shown.",
                       schema={"type": "object", "properties": {**{key: {"type": "string"} for key in
                               ("account_id", "conversation_id", "delivery_id", "source_event_id")},
                               "status_offset": {"type": "integer", "minimum": 0}}, "additionalProperties": False})

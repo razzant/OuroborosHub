@@ -129,7 +129,7 @@ class EfficiencyTests(Case):
         self.assertEqual(self.store.meta("bootstrap:repo:321"), boundary)
 
     def test_baseline_headers_do_not_read_whole_history(self):
-        def forbidden(*args):
+        def forbidden(*args, **kwargs):
             self.fail("old baseline must not fetch every complete thread")
         self.provider.thread_snapshot = forbidden
         collector = Collector(self.store, self.provider, CONFIG)
@@ -283,6 +283,79 @@ class DiscoveryTests(Case):
         return {"id": "N1", "reason": "mention", "updated_at": "2026-10-23T00:00:00Z",
                 "repository": {**REPO, "private": private},
                 "subject": {"type": "Issue", "url": "https://api.github.com/repos/example/project/issues/1"}}
+
+    def test_transferred_notification_stops_at_the_original_issue(self):
+        notification = self.notification()
+        base = "https://fixture.invalid/api/v3"
+        root = "/repos/example/project"
+        notification["subject"]["url"] = base + root + "/issues/1"
+        moved = base + "/repos/example/other/issues/5"
+        calls = []
+
+        def request(method, path, data):
+            if path == root:
+                return Response(200, notification["repository"], {})
+            calls.append(path)
+            if path.endswith("/issues/1"):
+                return Response(301, None, {"location": moved})
+            self.fail("read beyond transfer: " + path)
+
+        provider = GitHub(SimpleNamespace(base=base, request=request, url=lambda url: url), self.store)
+        with self.assertRaisesRegex(TransportError, "issue_transferred"):
+            public_subject(provider, notification)
+        self.assertEqual(calls, [root + "/issues/1"])
+
+    def test_already_transferred_notification_stays_local_on_dispatch_and_queue_retry(self):
+        # 0.2.0 followed project#1 to other#5, then read project#5 using the returned number.
+        repo = {**REPO, "visibility": "public"}
+        old = discovery_event("outside", 1, None, config=CONFIG, notification=self.notification(), recipient=22,
+                              repo=repo, target=issue(5), route={**route(number=5), "repo": repo}, history=[issue(5)])
+        self.add_event(old)
+        frozen = {"events": [{"source_event_id": "outside", "message": old["message"]}]}
+        self.store.set_meta("dispatch:outside", {"event": old, "staged_files": []})
+        with self.store.transaction() as db:
+            db.execute("UPDATE inbox SET state='accepted' WHERE id='event-1'")
+        host = Host(None, self.store, self.outbox)
+        self.addCleanup(host.close)
+        self.assertEqual(host.queue_gap(frozen), "notification_subject_origin_mismatch")
+        host.dispatch()
+        self.assertEqual(self.store.one("SELECT state FROM inbox WHERE id='outside'")["state"], "blocked")
+        self.assertEqual(self.store.event("outside"), old)
+
+    def test_discovery_uses_only_the_expected_numbered_subject_on_ghes(self):
+        base = self.provider.http.base = "https://fixture.invalid/api/v3"
+        self.provider.get = lambda *a, **kw: self.fail("unexpected subject lookup")
+        for kind, path, thread in (("Issue", "issues", "issue"), ("PullRequest", "pulls", "pr")):
+            url = base + "/repos/example/project/" + path + "/17"
+            notification = {**self.notification(), "subject": {"type": kind, "url": url}}
+            self.provider.rows = [issue(17)]
+            if thread == "pr":
+                self.provider.rows[0]["pull_request"] = {}
+            _, _, route, _ = public_subject(self.provider, notification)
+            self.assertEqual((route["thread_kind"], route["number"]), (thread, 17))
+            for wrong in (url + "/comments", url.replace("/17", "/0"), url.replace("project/", "other/")):
+                notification["subject"]["url"] = wrong
+                with self.assertRaisesRegex(TransportError, "notification_subject_origin_mismatch"):
+                    public_subject(self.provider, notification)
+
+    def test_discussion_discovery_verifies_the_lookup_before_reading_history(self):
+        notification = self.notification()
+        notification["subject"] = {"type": "Discussion", "url": API + "/repos/example/project/discussions/1"}
+        repo = {"databaseId": REPO["id"], "visibility": "PUBLIC"}
+        discussion = {"id": "D1", "number": 1, "repository": repo}
+        provider = GitHub(SimpleNamespace(base=API), self.store)
+        provider.repository = lambda _: notification["repository"]
+        for root, node, code in (({**repo, "databaseId": 99}, discussion, "repository_identity_mismatch"),
+                                 (repo, {**discussion, "number": 5}, "discussion_moved_or_identity_mismatch"),
+                                 (repo, {**discussion, "repository": {**repo, "visibility": "INTERNAL"}},
+                                  "private_repository_not_selected")):
+            provider.graphql = lambda query, args: {"repository": {**root, "discussion": node}}
+            with self.assertRaisesRegex(TransportError, code):
+                public_subject(provider, notification)
+        discussion["comments"] = {"nodes": [], "pageInfo": {"hasNextPage": False}}
+        provider.graphql = lambda query, args: {"repository": {**repo, "discussion": discussion}}
+        _, _, route, _ = public_subject(provider, notification)
+        self.assertEqual((route["number"], route["discussion_id"]), (1, "D1"))
 
     def test_public_discovery_keeps_two_recipient_sources_and_never_sends(self):
         config = {**CONFIG, "repositories": []}

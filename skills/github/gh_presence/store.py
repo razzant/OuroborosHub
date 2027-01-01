@@ -12,6 +12,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
+# Index stable identifiers and the cursor/query, without copying whole notifications into the index.
+JOB_KEYS = "'$.kind','$.number','$.node_id','$.notification.id'"
+_PATH = "json_extract(spec,'$.path')"
+PAGE_KEY = f"coalesce(json_extract(spec,'$.cursor'),substr({_PATH},nullif(instr({_PATH},'?'),0)+1),'')"
+
+
 def dump(value):
     return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
@@ -84,6 +90,8 @@ class Store:
         CREATE TABLE IF NOT EXISTS notifications(key TEXT PRIMARY KEY,repo_id INTEGER,number INTEGER,value TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS notifications_target ON notifications(repo_id,number);
         """)
+        self.db.execute(f"CREATE INDEX IF NOT EXISTS jobs_page ON jobs(stream,json_extract(spec,{JOB_KEYS}),{PAGE_KEY})")
+        self.db.execute("CREATE INDEX IF NOT EXISTS jobs_waiting ON jobs(stream,json_extract(spec,'$.event_id')) WHERE state!='done'")
         if "used" not in {r["name"] for r in self.db.execute("PRAGMA table_info(http_cache)")}:
             self.db.execute("ALTER TABLE http_cache ADD COLUMN used REAL NOT NULL DEFAULT 0")
         self.db.execute("CREATE INDEX IF NOT EXISTS http_cache_used ON http_cache(used)")
@@ -229,6 +237,19 @@ class Store:
     def job(self, db, stream, spec):
         db.execute("INSERT OR IGNORE INTO jobs(stream,spec) VALUES(?,?)", (stream, dump(spec)))
 
+    @staticmethod
+    def finish_comments(db, delivery_id=None, code="all_parts_confirmed"):
+        """Settle a comment with its last receipt, or repair earlier releases' interrupted settlements."""
+        scope = "state IN ('queued','held','needs_reconsideration','uncertain')" if delivery_id is None else "id=?"
+        args = () if delivery_id is None else (delivery_id,)
+        return db.execute(
+            "UPDATE outbox SET state='delivered',due=0,report_due=0,"
+            "detail=json_set(detail,'$.code',?,'$.observed_at',?) WHERE " + scope +
+            " AND json_extract(intent,'$.operation')='comment'"
+            " AND EXISTS (SELECT 1 FROM parts WHERE delivery_id=outbox.id)"
+            " AND NOT EXISTS (SELECT 1 FROM parts WHERE delivery_id=outbox.id AND (state!='delivered' OR receipt IS NULL))",
+            (code, now(), *args)).rowcount
+
     def recover(self):
         """A process death after a mutation began is unknown, never queued again."""
         with self.transaction() as db:
@@ -237,6 +258,7 @@ class Store:
             for row in db.execute("SELECT id,detail FROM outbox WHERE state='sending'").fetchall():
                 detail = {**json.loads(row["detail"]), "code": "process_interrupted_during_send"}
                 db.execute("UPDATE outbox SET state='uncertain', detail=? WHERE id=?", (dump(detail), row["id"]))
+            self.finish_comments(db)
 
     def status(self, offset=0, limit=100):
         if type(offset) is not int or offset < 0:

@@ -15,7 +15,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from gh_presence.collector import Collector
 from gh_presence.config import SECRET_KEYS, connection_account, provider_http, read_config, writer_http
-from gh_presence.host import Host
+from gh_presence.host import SOURCE_SCOPE, Host, RepositorySelection
 from gh_presence.http import HTTP, TransportError
 from gh_presence.locking import CompanionAlreadyRunning, CompanionLock
 from gh_presence.outbox import Outbox, Sender
@@ -60,21 +60,59 @@ def build(store, config, environment):
                            unverified_notifications=[config["notifications_user_id"]]), Sender(store, writer, host, config)
 
 
+def rollback_gaps(store, config):
+    """Check what 0.1.6 could offer, send or reconcile without checking the audience."""
+    selection = RepositorySelection(config)
+    withheld = frozen = 0
+    # Stream pending rows without loading every thread history into memory. A waiting event captured as
+    # public can already hold restricted data from a later retry.
+    for state, message, visibility, snapshot in store.db.execute("""
+            SELECT i.state, json_extract(i.event,'$.message'),
+                   ifnull(nullif(json_extract(e.value,'$.kwargs.repo.visibility'),'public'),
+                          json_extract(i.event,'$.conversation.visibility')),
+                   json_extract(m.value,'$.event.conversation.transport_queue')
+            FROM inbox i LEFT JOIN meta m ON m.key='dispatch:'||i.id LEFT JOIN meta e ON e.key='enrich:'||i.id
+            WHERE i.state IN ('ready','blocked','submitting','enriching')"""):
+        gap = selection.message_gap(json.loads(message), visibility)
+        # Release retires a waiting notification of unproven public origin as unverified. 0.1.6 never offers it.
+        if gap and (state, gap) != ("enriching", "notification_public_visibility_unproven"):
+            withheld += 1
+        if snapshot and selection.queue_gap(store, json.loads(snapshot)):
+            frozen += 1
+    for snapshot, in store.db.execute("""
+            SELECT json_extract(value,'$.snapshot') FROM meta WHERE key GLOB 'queue_report:*'
+            AND json_extract(value,'$.acknowledged') IS NOT 1"""):
+        if snapshot and selection.queue_gap(store, json.loads(snapshot)):
+            frozen += 1
+    held = store.db.execute(f"SELECT o.intent,o.detail,{SOURCE_SCOPE} FROM outbox o JOIN inbox i ON i.id=o.event_id "
+                            "WHERE o.state='needs_reconsideration'")
+    replies = sum(1 for row in held if selection.intent_gap(json.loads(row["intent"]), row, json.loads(row["detail"])))
+    # Even a public source can change audience before 0.1.6 acts. No history is needed for this check.
+    pending = store.one("SELECT COUNT(*) n FROM outbox WHERE state IN ('queued','held','closing','sending','uncertain')")["n"]
+    return {"withheld_events": withheld, "withheld_replies": replies, "unsafe_frozen_contexts": frozen,
+            "pending_sends": pending}
+
+
 def release(state):
     """``--release-waiting`` (SETUP.md, "Returning to an earlier release"): with the companion stopped, complete
-    every event still waiting for a retried read, without a network read, and print what was done. Exit 0 only when
-    nothing is left in a form an earlier release does not read."""
+    verified events offline if rollback is still possible. Report any remaining blockers."""
     store = Store(state)
     try:
-        released = Collector(store, None, read_config(state)).release_waiting()
+        config = read_config(state)
+        gaps = rollback_gaps(store, config)
+        released = []
+        if not any(gaps.values()):
+            released = Collector(store, None, config).release_waiting()
+            if released:
+                gaps = rollback_gaps(store, config)  # check the newly ready events too
         left = store.one("SELECT COUNT(*) n FROM inbox WHERE state='enriching'")["n"]
         jobs = store.one("SELECT COUNT(*) n FROM jobs WHERE json_extract(spec,'$.kind')='enrich' AND state!='done'")["n"]
         # Change observations an earlier release would offer to any host, capable of reading them or not.
         changes = store.one("SELECT COUNT(*) n FROM inbox i WHERE state IN ('ready','blocked','submitting') AND NOT EXISTS ("
                             "SELECT 1 FROM json_each(i.event,'$.facts') f WHERE f.value='any_message')")["n"]
         print(dump({"released": released, "still_enriching": left, "enrich_jobs_pending": jobs,
-                    "undelivered_change_observations": changes, "at": now()}))
-        return 0 if not left and not jobs else 1
+                    **gaps, "undelivered_change_observations": changes, "at": now()}))
+        return 1 if left or jobs or any(gaps.values()) else 0
     finally:
         store.close()
 

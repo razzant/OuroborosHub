@@ -62,12 +62,12 @@ class ChangeProvider(FakeProvider):
         super().__init__()
         self.users, self.records, self.record_calls, self.snapshot_errors = {}, {}, [], []
 
-    def thread_snapshot(self, route):
+    def thread_snapshot(self, route, *, verified=None):
         if self.snapshot_errors:
             error = self.snapshot_errors.pop(0)
             if error is not None:
                 raise error
-        return super().thread_snapshot(route)
+        return super().thread_snapshot(route, verified=verified)
 
     def change_record(self, route, *, since=None, node=None, before=None):
         key = ("node", node) if node else ("thread", route["number"])
@@ -825,6 +825,30 @@ class GraphQLShapeTests(unittest.TestCase):
             self.assertEqual(text.count("{"), text.count("}"))
         self.assertIn("... on Comment", NODE_CHANGES)
 
+        def selections(text):
+            # Keep field and fragment names at their own depth, ignoring arguments and sibling order.
+            text = " ".join(re.sub(r"\([^)]*\)", "", text).split())
+            stack = [{}]
+            for name, opening, closing in re.findall(r"((?:\.\.\. on )?\w+)\s*(\{?)|(\})", text):
+                if closing:
+                    stack.pop()
+                else:
+                    stack[-1][name] = {}
+                    if opening:
+                        stack.append(stack[-1][name])
+            return stack[0]["query"]
+
+        repository = selections(THREAD_CHANGES)["repository"].keys()
+        for field in ("databaseId", "visibility", "issueOrPullRequest"):
+            self.assertIn(field, repository)
+        node = selections(NODE_CHANGES)["node"]
+        for kind, parent in (("IssueComment", "issue"), ("PullRequestReview", "pullRequest"),
+                             ("PullRequestReviewComment", "pullRequest")):
+            scope = node["... on " + kind][parent]
+            self.assertIn("number", scope)
+            for field in ("databaseId", "visibility"):
+                self.assertIn(field, scope["repository"])
+
     def test_the_edit_record_of_an_object_edited_more_than_fifty_times_is_its_newest_window(self):
         """GitHub lists content edits newest first (one live public read, SOURCES.md): ``first: 50`` is the newest
         window with ``hasNextPage`` for the older rest; ``last: 50`` would be the oldest fifty, without the edit
@@ -841,9 +865,9 @@ class GraphQLShapeTests(unittest.TestCase):
             return {"pageInfo": {"hasNextPage": False, "hasPreviousPage": size < total}, "nodes": newest_first[-size:]}
 
         def dispatch(method, path, data):
-            item = {"__typename": "Issue", "lastEditedAt": newest_first[0]["editedAt"],
+            item = {"__typename": "Issue", "number": 1, "lastEditedAt": newest_first[0]["editedAt"],
                     "userContentEdits": connection(data["query"]), "issueTimeline": {"pageInfo": {}, "nodes": []}}
-            return 200, {"data": {"repository": {"issueOrPullRequest": item}}}, {}
+            return 200, {"data": {"repository": {"databaseId": 321, "visibility": "PUBLIC", "issueOrPullRequest": item}}}, {}
         server = Loopback(dispatch)
         self.addCleanup(server.close)
         import tempfile
@@ -852,7 +876,7 @@ class GraphQLShapeTests(unittest.TestCase):
         store = Store(scratch.name)
         self.addCleanup(store.close)
         provider = GitHub(HTTP(server.url, "synthetic-writer", test_loopback=True), store)
-        record = provider.change_record({"repo": REPO, "number": 1}, since="2026-03-01T00:00:00Z")
+        record = provider.change_record({"repo": REPO, "thread_kind": "issue", "number": 1}, since="2026-03-01T00:00:00Z")
         self.assertIn("userContentEdits(first: 50)", server.requests[0][2]["query"])
         self.assertEqual(len(record["edits"]), 50)
         self.assertTrue(record["edits_incomplete"])
@@ -883,11 +907,13 @@ class GraphQLShapeTests(unittest.TestCase):
 
         def dispatch(method, path, data):
             seen.append(data)
+            repo = {"databaseId": 321, "visibility": "PUBLIC"}
             if "issueOrPullRequest" in data["query"]:
-                item = {"__typename": "PullRequest", "lastEditedAt": "2026-02-02T00:00:00Z", "userContentEdits": edits,
+                item = {"__typename": "PullRequest", "number": 2, "lastEditedAt": "2026-02-02T00:00:00Z", "userContentEdits": edits,
                         "pullTimeline": {"pageInfo": {"hasPreviousPage": True}, "nodes": nodes}}
-                return 200, {"data": {"repository": {"issueOrPullRequest": item}}}, {}
-            return 200, {"data": {"node": {"__typename": "IssueComment", "userContentEdits": edits}}}, {}
+                return 200, {"data": {"repository": {**repo, "issueOrPullRequest": item}}}, {}
+            return 200, {"data": {"node": {"id": "IC_1", "__typename": "IssueComment", "userContentEdits": edits,
+                                           "issue": {"number": 2, "repository": repo}}}}, {}
         server = Loopback(dispatch)
         self.addCleanup(server.close)
         import tempfile
@@ -896,7 +922,8 @@ class GraphQLShapeTests(unittest.TestCase):
         store = Store(scratch.name)
         self.addCleanup(store.close)
         provider = GitHub(HTTP(server.url, "synthetic-writer", test_loopback=True), store)
-        record = provider.change_record({"repo": REPO, "number": 2}, since="2026-02-01T00:00:00Z")
+        route = {"repo": REPO, "thread_kind": "pr", "number": 2}
+        record = provider.change_record(route, since="2026-02-01T00:00:00Z")
         self.assertEqual(seen[0]["variables"], {"owner": "example", "name": "project", "number": 2, "since": "2026-02-01T00:00:00Z",
                                                 "before": None})
         self.assertEqual(record["typename"], "PullRequest")
@@ -906,7 +933,7 @@ class GraphQLShapeTests(unittest.TestCase):
         self.assertEqual(record["events"][0]["id"], "RRE_9")
         self.assertEqual(record["events"][1]["assignee"], {"typename": "Bot", "id": 901, "login": "helper-app"})
         self.assertEqual(provider.actor_of(record["edits"][0]["editor"])["platform_actor_id"], "11")
-        node = provider.change_record({"repo": REPO}, node="IC_1")
+        node = provider.change_record(route, node="IC_1")
         self.assertEqual(seen[1]["variables"], {"id": "IC_1"})
         self.assertEqual(node["events"], [])
         self.assertEqual(len(node["edits"]), 1)

@@ -29,7 +29,7 @@ def core_host(tmp_path, monkeypatch):
     from ouroboros.gateway import host_service
     drive = tmp_path / "host"
     drive.mkdir()
-    async def authenticated(*_):
+    async def authenticated(*_, allow_watch_sign_in=False):
         return "email-presence", {}
     monkeypatch.setattr(host_service, "_authenticated", authenticated)
     with TestClient(host_service.create_host_service_app(drive)) as http:

@@ -9,6 +9,7 @@ import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -16,7 +17,7 @@ from gh_presence.collector import Collector
 from gh_presence.config import account_id, read_config, validate
 from gh_presence.events import comparison, context_fingerprint, is_echo, make_event, mentions
 from gh_presence.host import Host, REQUIRED_HOST_VERSIONS, REQUIRED_FACTS
-from gh_presence.http import HTTP, Response, TransportError
+from gh_presence.http import HTTP, Response, TransportError, next_link
 from gh_presence.outbox import Outbox, Sender
 from gh_presence.provider import GitHub
 from gh_presence.store import Store, digest, dump, now
@@ -46,10 +47,10 @@ def route(kind="comment", number=1):
     return result
 
 
-def event(eid="event-1", target=None, history=None):
+def event(eid="event-1", target=None, history=None, *, repo=None):
     target = target or route()
     history = history or [issue()]
-    return make_event(eid, 1, None, account=account_id(11), repo=REPO,
+    return make_event(eid, 1, None, account=account_id(11), repo=repo or target["repo"],
                       thread=target["thread_kind"] + ".1", kind="issue_comment",
                       raw={"id": 555, "body": "Hello @service-writer", "user": HUMAN,
                            "created_at": "2026-01-02T00:00:00Z"},
@@ -91,8 +92,11 @@ class Loopback:
 
 class FakeProvider:
     credential_name = "writer"
+    rest_reads = GitHub.rest_reads
+
     def __init__(self):
         self.http = type("Endpoint", (), {"base": "https://api.github.com"})()
+        self.local = threading.local()
         self.rows = [issue()]
         self.posts = []
         self.closures = []
@@ -114,13 +118,13 @@ class FakeProvider:
     def repository(self, spec):
         return {**REPO, "private": False, "has_discussions": True, "permissions": {"push": True}}
 
-    def thread_snapshot(self, target):
-        return self.repository(REPO), self.rows[0], copy.deepcopy(self.rows)
+    def thread_snapshot(self, target, *, verified=None):
+        return verified or self.repository(REPO), self.rows[0], copy.deepcopy(self.rows)
 
     def send(self, target, body):
         self.posts.append(body)
         row = {"id": 700 + len(self.posts), "user": WRITER, "body": body,
-               "created_at": now(), "issue_url": self.http.base + "/repos/example/project/issues/1"}
+               "created_at": now(), "issue_url": self.http.base + "/repos/" + target["repo"]["full_name"] + "/issues/1"}
         if self.fail_post:
             if self.store_post_before_failure:
                 self.rows.append(row)
@@ -138,13 +142,20 @@ class FakeProvider:
         self.rows[0].update(state="closed", state_reason=reason)
         return self.rows[0]
 
-    def get(self, path):
+    def rest_page(self, spec, saved):
+        response = self.get(spec["path"])
+        return response, next_link(response.headers)
+
+    def get(self, path, *, scope=None):
         if path in self.pages:
             value = self.pages[path]
             if isinstance(value, Exception):
                 raise value
             return value
         return Response(200, self.rows[0], {})
+
+    def discussion_parent(self, route):
+        return self.rows[0]
 
     def discussion_page(self, spec):
         self.graph_calls.append((spec["kind"], spec.get("node_id"), spec.get("cursor")))
@@ -294,6 +305,80 @@ class IdentityTests(Case):
 
 
 class SenderTests(Case):
+    def test_legacy_public_label_cannot_release_a_reply_after_name_reuse(self):
+        # 0.2.0 used private=false for public and internal, even when both labels were present.
+        old = {**REPO, "visibility": "public"}
+        value = event("legacy", {**route(), "repo": old})
+        value["message"]["context_fingerprint"] = context_fingerprint(self.provider.rows)
+        self.add_event(value)
+        args = {key: value[key] for key in ("account_id", "conversation_id", "thread_id", "source_event_id")}
+        args.update(body="firstlast", request_id="legacy")
+        with patch("gh_presence.outbox.PART_CHARS", 5):
+            self.outbox.tool(**args)
+        with self.store.transaction() as db:
+            db.execute("UPDATE parts SET state='delivered',receipt=? WHERE part=0", (dump({"provider_id": 700}),))
+        original = self.store.one("SELECT intent FROM outbox")["intent"]
+        renamed = {**REPO, "full_name": "example/renamed"}
+        self.sender.config = self.outbox.config = {**CONFIG, "repositories": [{**REPO, "id": 999}, renamed]}
+        self.provider.repository = lambda _: {**renamed, "private": False, "visibility": "public"}
+        self.assertFalse(self.advance())
+        self.assertFalse(self.provider.posts)
+        held = self.outbox.tool(**args)
+        self.assertEqual(held["state"], "needs_reconsideration")
+        self.assertEqual(held["detail"]["history_repo"], {**renamed, "visibility": "public"})
+        self.outbox.tool(**args, reconsider_fingerprint=held["detail"]["current_fingerprint"])
+        self.assertTrue(self.advance())
+        self.assertEqual([p.split("\n")[0] for p in self.provider.posts], ["last"])
+        self.assertEqual(self.store.one("SELECT intent FROM outbox")["intent"], original)
+        self.assertEqual(self.outbox.inspect("tool:legacy")["state"], "delivered")
+
+    def test_final_comment_receipt_survives_interruption_before_reporting(self):
+        with patch("gh_presence.outbox.PART_CHARS", 10):
+            self.send_tool()
+        self.assertTrue(self.advance())
+        self.assertEqual(self.outbox.inspect("tool:request-1")["state"], "queued")
+        with patch.object(self.sender, "report", side_effect=RuntimeError("interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                self.advance()
+        self.assertEqual(self.outbox.inspect("tool:request-1")["state"], "delivered")
+        self.store.recover()
+        self.sender.repair_reports()
+        self.assertEqual(self.store.one("SELECT COUNT(*) n FROM reports")["n"], 2)
+        self.assertFalse(self.advance())
+        self.assertEqual(len(self.provider.posts), 2)
+
+    def test_already_confirmed_comment_needs_no_new_access_or_decision(self):
+        self.send_tool()
+        self.advance()
+        with self.store.transaction() as db:
+            db.execute("UPDATE outbox SET state='queued'")  # older release stopped after readback
+        self.sender.config = {**CONFIG, "repositories": []}
+        self.advance()
+        self.assertEqual(self.outbox.inspect("tool:request-1")["state"], "delivered")
+        with self.store.transaction() as db:
+            db.execute("UPDATE outbox SET state='needs_reconsideration'")  # old sender observed a later change
+        self.store.recover()
+        self.assertEqual(self.outbox.inspect("tool:request-1")["state"], "delivered")
+        self.assertEqual(len(self.provider.posts), 1)
+
+    def test_recovered_comment_receipt_and_completion_survive_lost_report(self):
+        self.provider.fail_post = self.provider.store_post_before_failure = True
+        self.send_tool()
+        self.advance()
+        self.sender.repair_reports()
+        def interrupt_delivery(row, intent, part, state, text, message):
+            if state == "delivered":
+                raise RuntimeError("interrupted")
+        with patch.object(self.sender, "report", side_effect=interrupt_delivery):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                self.sender.reconcile_uncertain()
+        self.assertEqual(self.outbox.inspect("tool:request-1")["state"], "delivered")
+        self.store.recover()
+        self.sender.repair_reports()
+        reports = self.store.rows("SELECT json_extract(value,'$.state') state FROM reports ORDER BY id")
+        self.assertEqual([r["state"] for r in reports], ["uncertain", "delivered"])
+        self.assertEqual(len(self.provider.posts), 1)
+
     def test_successful_post_with_failed_readback_never_reposts_or_closes(self):
         for status in (429, 403, 404):
             with self.subTest(status=status):
@@ -812,13 +897,16 @@ class HTTPTests(Case):
             self.assertEqual(path, "/graphql")
             seen.append(data)
             after = data["variables"].get("after")
-            nodes = [{"id": "C" + str(n)} for n in range(100)] if not after else [{"id": "C100"}]
-            return 200, {"data": {"node": {"replies": {"nodes": nodes, "pageInfo": {"hasNextPage": not bool(after), "endCursor": "cursor100"}}},
+            nodes = [{"id": "C" + str(n), "replyTo": {"id": "old-parent"}} for n in (range(100) if not after else [100])]
+            return 200, {"data": {"node": {"id": "old-parent", "discussion": {
+                "id": "D1", "number": 1, "repository": {"databaseId": 321, "visibility": "PUBLIC"}},
+                "replies": {"nodes": nodes, "pageInfo": {"hasNextPage": not bool(after), "endCursor": "cursor100"}}},
                                   "rateLimit": {"cost": 1, "remaining": 4999, "resetAt": now()}}}, {}
         server = Loopback(dispatch)
         self.addCleanup(server.close)
         provider = GitHub(HTTP(server.url, "synthetic-writer", test_loopback=True), self.store)
-        rows = list(provider.discussion_all({"kind": "discussion_replies", "node_id": "old-parent"}))
+        rows = list(provider.discussion_all({"kind": "discussion_replies", "node_id": "old-parent",
+                                            "discussion_id": "D1", "number": 1, "repo": REPO}))
         self.assertEqual(len(rows), 101)
         self.assertEqual(seen[1]["variables"]["after"], "cursor100")
         self.assertIn("... on DiscussionComment", seen[0]["query"])

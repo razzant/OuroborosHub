@@ -121,6 +121,11 @@ def context_fingerprint(rows):
     return digest(sorted([comparison(r) for r in rows], key=dump))
 
 
+def audience_fingerprint(repo, context):
+    # 0.2.0 stored only the history digest and could label an internal repository public.
+    return digest([repo["id"], repo.get("visibility", "public"), context])
+
+
 def route_identity(route):
     """Repository names are labels; a rename does not change a numeric route."""
     return {**route, "repo": {"id": route["repo"]["id"]}}
@@ -187,6 +192,25 @@ def _row_kind(row):
     if "number" in row:
         return ("pull_request" if "pull_request" in row else "issue") if "user" in row else "discussion"
     return "discussion_comment" if "replyTo" in row else "comment"
+
+
+def matching_capture(message, rows):
+    """An ID can survive an edit. Check the captured provider fields, including those outside the fingerprint."""
+    raw, kind = message["raw"], message["kind"]
+    if kind == "review_request":  # The list borrows the PR number as its local key.
+        return None
+    node = node_id(raw)
+    family = {"pr": "pull_request", "inline_comment": "review_comment"}.get(kind, kind)
+    ident = raw.get("id")
+    for row in rows:
+        same = (node_id(row) == node if node else type(ident) is int and ident > 0 and
+                type(row.get("id")) is int and row["id"] == ident and _row_kind(row) == family)
+        if same:
+            # Only thread reads add _actor_id and the Discussion's repository proof.
+            fields = {k: v for k, v in row.items() if k != "_actor_id"}
+            if kind == "discussion" and "repository" not in raw:
+                fields.pop("repository", None)
+            return row if fields == raw else None
 
 
 def thread_history(history, history_gap, writer_id, waking=None, observed=None):
@@ -265,7 +289,12 @@ _KNOWN_FIELDS = {"title", "body", "state", "state_reason", "draft", "locked", "c
                  "merged", "merged_at", "id", "node_id", "databaseId", "author_id"}
 
 
-def state_changes(kind, old, raw):
+def _can_quote(old, visibility):
+    # Snapshots from older releases may have no visibility record.
+    return (old or {}).get("visibility") in ("public", visibility)
+
+
+def state_changes(kind, old, raw, *, visibility="public"):
     """Plain factual sentences for what changed between two retained snapshots (``message.non_text``)."""
     old_raw = (old or {}).get("raw") or {}
     prev, cur = (old or {}).get("comparison") or {}, comparison(raw)
@@ -277,8 +306,10 @@ def state_changes(kind, old, raw):
         return prev.get(field) != cur.get(field)
     if kind != "review_request":
         if changed("title"):
-            lines.append("Changed the title of " + noun + " from " + json.dumps(old_raw.get("title") or "", ensure_ascii=False)
-                         + " to " + json.dumps(raw.get("title") or "", ensure_ascii=False) + ".")
+            previous = ""
+            if _can_quote(old, visibility):
+                previous = " from " + json.dumps(old_raw.get("title") or "", ensure_ascii=False)
+            lines.append("Changed the title of " + noun + previous + " to " + json.dumps(raw.get("title") or "", ensure_ascii=False) + ".")
         if changed("body"):
             lines.append("Edited the text of " + noun + ".")
         if changed("state"):
@@ -308,10 +339,10 @@ def state_changes(kind, old, raw):
                                                ("teams", "Requested a review from ", "No longer a requested reviewer: ")):
         before_ids, after_ids = set(prev.get(field) or []), set(cur.get(field) or [])
         current = {str(x.get("id")): x for x in raw.get(field) or [] if isinstance(x, dict)}
-        earlier = {str(x.get("id")): x for x in old_raw.get(field) or [] if isinstance(x, dict)}
         if after_ids - before_ids:
             lines.append(added_words + _people(field, [current.get(i, {"id": i}) for i in sorted(after_ids - before_ids)]) + ".")
-        if before_ids - after_ids:
+        if before_ids - after_ids and _can_quote(old, visibility):
+            earlier = {str(x.get("id")): x for x in old_raw.get(field) or [] if isinstance(x, dict)}
             lines.append(removed_words + _people(field, [earlier.get(i, {"id": i}) for i in sorted(before_ids - after_ids)]) + ".")
     other = sorted(field for field in set(prev) | set(cur) if field not in _KNOWN_FIELDS and changed(field))
     if other and kind != "review_request":
@@ -642,8 +673,9 @@ def make_event(event_id, revision, old, *, account, repo, thread, kind, raw, act
         addressed = sorted(added & ids)
         if addressed and not first_observed_update:
             facts.append(fact)
-            evidence[fact] = {"added_user_ids": addressed, "previous": previous.get(field, []),
-                              "current": comparison(raw).get(field, [])}
+            evidence[fact] = {"added_user_ids": addressed, "current": comparison(raw).get(field, [])}
+            if not old or _can_quote(old, repo.get("visibility", "public")):
+                evidence[fact]["previous"] = previous.get(field, [])
     if raw.get("teams"):
         gaps.append({"scope": "review_request", "code": "team_membership_not_proven",
                      "team_ids": comparison(raw)["teams"]})
@@ -662,7 +694,8 @@ def make_event(event_id, revision, old, *, account, repo, thread, kind, raw, act
             noun = "pull request" if kind in ("pr", "pr_details", "review_request") else kind.replace("_", " ")
             by_author = (attribution or {}).get("status") == "attributed" and same_account(event_actor, actor)
             mixed = mixed_words(old, attribution, actor, unsettled) if edited and by_author else None
-            non_text += [{"kind": "state_change", "description": line} for line in state_changes(kind, old, raw)] or [
+            changes = state_changes(kind, old, raw, visibility=repo.get("visibility", "public"))
+            non_text += [{"kind": "state_change", "description": line} for line in changes] or [
                 {"kind": "state_change", "description": "GitHub changed this " + noun + "."}]
             non_text.append({"kind": "change_attribution",
                              "description": attribution_words(attribution, event_actor, actor, edited, mixed)})
@@ -699,7 +732,7 @@ def make_event(event_id, revision, old, *, account, repo, thread, kind, raw, act
                "previous_source_event_id": event_id.rsplit(":", 1)[0] + ":" + str(revision - 1) if old else None,
                "raw": raw, "original_author": actor, "reply_route": route,
                "fact_evidence": evidence, "coverage_gaps": gaps, "notification": notification,
-               "context_fingerprint": context_fingerprint(history), "observed_at": observed}
+               "context_fingerprint": audience_fingerprint(repo, context_fingerprint(history)), "observed_at": observed}
     if not change_context:
         message.update(times(kind, raw, edited))
     else:

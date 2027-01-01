@@ -23,6 +23,49 @@ import tempfile
 from types import SimpleNamespace
 
 
+def connector_queue():
+    """Exercise both host readers with the connector's actual access-scoped observations."""
+    from ouroboros.presence_events import parse_event_wire
+    from ouroboros.presence_observations import validate_transport_queue
+    from test_held_context import HeldContextTests
+    from test_transport import Host, Response, event
+
+    case = HeldContextTests()
+    case.setUp()
+    try:
+        case.held()
+        case.add_event(event("fixture-event"))
+        case.add_event(event("arrival"))
+        private = event("restricted")
+        private["conversation"]["visibility"] = "private"
+        private["text"] = "withheld fixture text"
+        case.add_event(private)
+        with case.store.transaction() as db:
+            db.execute("UPDATE inbox SET state='blocked',due=1e12 WHERE id='arrival'")
+            db.execute("INSERT INTO outbox(id,event_id,intent,state,detail,created) "
+                       "SELECT 'legacy',event_id,intent,state,json_remove(detail,'$.history_repo'),created FROM outbox")
+        turn, = case.dispatch()
+        source = parse_event_wire(turn["event"], staged_files=turn["staged_files"])
+        posts = []
+        def record(method, path, payload):
+            posts.append(validate_transport_queue(payload["transport_queue"], source.conversation_key, source.source_event_id))
+            return Response(200, {"status": "recorded"}, {})
+        host = Host(SimpleNamespace(request=record), case.store, case.outbox)
+        try:
+            host.observe_queue({"ref": "fixture-work", "event_id": source.source_event_id})
+        finally:
+            host.close()
+        work, = posts
+        for queue in (source.conversation["transport_queue"], work):
+            assert queue["out_of_scope"] == {"pending": 1, "held": 1}
+            assert [row["source_event_id"] for row in queue["events"]] == ["arrival"]
+            assert [row["delivery_id"] for row in queue["held_intents"]] == ["tool:request-1"]
+            assert private["text"] not in json.dumps(queue)
+        return turn["event"], work
+    finally:
+        case.tearDown()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host-source", required=True, type=Path)
@@ -82,7 +125,6 @@ def main():
             from ouroboros.extension_plugin_api import PluginAPIImpl
             from ouroboros.extension_registry_state import _PluginAPIConfig
             from ouroboros.presence_delivery import validate_delivery
-            from ouroboros.presence_observations import validate_transport_queue
             manifest = parse_skill_manifest_text((payload / "SKILL.md").read_text())
             contributions, problems = validate_contributions(manifest, skill_dir=payload)
             assert len(contributions) == 1 and not problems, (contributions, problems)
@@ -168,25 +210,17 @@ def main():
                 assert len(load_places(root / "data")) == 1  # no per-repository enrollment
             finally:
                 case.tearDown()
-            queue_observation = {"schema_version": 1, "source": "fixture", "observed_at": "2026-10-23T00:00:00+00:00",
-                                      "conversation_key": "github:fixture-account:repo.321:issue.1", "after_source_event_id": "fixture-event",
-                                      "complete": True, "pending_count": 1, "omitted_count": 0,
-                                      "events": [{"source_event_id": "arrival", "text": "synthetic", "text_chars": 9}],
-                                      "held_intents": [{"delivery_id": "tool:fixture", "source_event_id": "fixture-event",
-                                                       "state": "needs_reconsideration", "observation": {"current_fingerprint": "fixture"}}]}
-            validate_transport_queue(queue_observation,
-                                     "github:fixture-account:repo.321:issue.1", "fixture-event")
+            source_event, queue_observation = connector_queue()
             from ouroboros.task_store import patch_document
             from ouroboros.task_results import load_task_result, stamp_task_result_schema
             from ouroboros.presence_observations import record_transport_queue, transport_queue_observation
-            source_event = {"source_event_id": "fixture-event", "conversation_key": "github:fixture-account:repo.321:issue.1", "conversation": {}}
             patch_document(root / "data", "fixture-work", lambda _: stamp_task_result_schema({
                 "task_id": "fixture-work", "status": "completed", "output_ref": "retained-output",
                 "metadata": {"presence": {"binding_id": "fixture-binding", "transport_skill": "github", "event": source_event}}}))
             assert record_transport_queue(root / "data", "fixture-work", "fixture-binding", queue_observation)["status"] == "recorded"
             assert record_transport_queue(root / "data", "fixture-work", "fixture-binding", queue_observation)["status"] == "duplicate"
             observed = transport_queue_observation(root / "data", "fixture-work", SimpleNamespace(**source_event))
-            assert observed["status"] == "available" and observed["snapshot"]["held_intents"] == queue_observation["held_intents"]
+            assert observed["status"] == "available" and observed["snapshot"] == queue_observation
             saved_work = load_task_result(root / "data", "fixture-work")
             assert saved_work["status"] == "completed" and saved_work["output_ref"] == "retained-output"
             try:

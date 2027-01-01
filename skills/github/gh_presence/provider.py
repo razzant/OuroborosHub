@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import time
+import re
 import threading
 import contextlib
 from datetime import datetime
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from .http import Effect, TransportError, classify, next_link, retry_at, transient
 from .store import digest, dump, now
@@ -17,6 +18,9 @@ ACTOR = ("login __typename ... on User { databaseId } ... on Bot { databaseId } 
 AUTHOR = "author { " + ACTOR + " }"
 DISCUSSION = "id databaseId number title body createdAt updatedAt lastEditedAt url locked closed " + AUTHOR
 COMMENT = "id databaseId body createdAt updatedAt lastEditedAt url replyTo { id } " + AUTHOR
+REPO_FIELDS = "databaseId visibility"
+PARENT_SCOPE = "number repository { " + REPO_FIELDS + " }"
+DISCUSSION_SCOPE = "id " + PARENT_SCOPE
 PAGE = "pageInfo { hasNextPage endCursor }"
 RATE = "rateLimit { cost remaining resetAt }"
 # Who changed an object: its content edits and the timeline events of its state, assignees and reviewers, each
@@ -42,12 +46,43 @@ ISSUE_EVENT_TYPES = "ASSIGNED_EVENT,UNASSIGNED_EVENT,CLOSED_EVENT,REOPENED_EVENT
 PR_EVENT_TYPES = (ISSUE_EVENT_TYPES + ",MERGED_EVENT,READY_FOR_REVIEW_EVENT,CONVERT_TO_DRAFT_EVENT,"
                   "REVIEW_REQUESTED_EVENT,REVIEW_REQUEST_REMOVED_EVENT")
 THREAD_CHANGES = ("query($owner:String!,$name:String!,$number:Int!,$since:DateTime,$before:String){repository(owner:$owner,name:$name){"
-                  "issueOrPullRequest(number:$number){__typename "
-                  "... on Issue { " + EDITS + " issueTimeline: timelineItems(since:$since,last:100,before:$before,itemTypes:["
+                  + REPO_FIELDS + " issueOrPullRequest(number:$number){__typename "
+                  "... on Issue { number " + EDITS + " issueTimeline: timelineItems(since:$since,last:100,before:$before,itemTypes:["
                   + ISSUE_EVENT_TYPES + "]) { pageInfo { hasPreviousPage startCursor } nodes { " + _ISSUE_ITEMS + " } } } "
-                  "... on PullRequest { " + EDITS + " pullTimeline: timelineItems(since:$since,last:100,before:$before,itemTypes:["
+                  "... on PullRequest { number " + EDITS + " pullTimeline: timelineItems(since:$since,last:100,before:$before,itemTypes:["
                   + PR_EVENT_TYPES + "]) { pageInfo { hasPreviousPage startCursor } nodes { " + _PR_ITEMS + " } } }}} " + RATE + "}")
-NODE_CHANGES = "query($id:ID!){node(id:$id){__typename ... on Comment { " + EDITS + " }} " + RATE + "}"
+NODE_CHANGES = ("query($id:ID!){node(id:$id){id __typename ... on Comment { " + EDITS + " } "
+                "... on IssueComment { issue { " + PARENT_SCOPE + " } } "
+                "... on PullRequestReview { pullRequest { " + PARENT_SCOPE + " } } "
+                "... on PullRequestReviewComment { pullRequest { " + PARENT_SCOPE + " } } "
+                "... on Discussion { " + PARENT_SCOPE + " } "
+                "... on DiscussionComment { discussion { " + DISCUSSION_SCOPE + " } }} " + RATE + "}")
+
+
+def _optional_denial(error, node, thread_kind):
+    """Only edit and timeline fields are optional for an otherwise readable object."""
+    if not isinstance(error, dict) or error.get("type") != "FORBIDDEN":
+        return False
+    path = error.get("path")
+    prefix = ["node"] if node else ["repository", "issueOrPullRequest"]
+    if not isinstance(path, list) or path[:len(prefix)] != prefix or len(path) <= len(prefix):
+        return False
+    field = path[len(prefix)]
+    return field in ("lastEditedAt", "userContentEdits") or (not node and
+            (thread_kind, field) in (("issue", "issueTimeline"), ("pr", "pullTimeline")))
+
+
+class MovedIssueComment(TransportError):
+    """The exact comment node now belongs to a different repository."""
+
+
+class DeniedPullRecord(TransportError):
+    """The repository is confirmed, but its pull request is not readable through GraphQL."""
+
+
+def repository_label(repo):
+    visibility = repo.get("visibility", "public" if repo.get("private") is False else "private")
+    return {"id": repo["id"], "full_name": repo["full_name"], "visibility": visibility}
 
 
 def _target(value):
@@ -95,6 +130,8 @@ class GitHub:
             resource = "graphql" if path == "/graphql" else "core"
             remaining = self.store.meta("quota_resource:" + self.credential_name + ":" + resource, {})
             reserve = self.config.get("quota_reserve", 100)
+            if resource == "core" and hasattr(self.local, "page_cache"):
+                reserve += 1  # The final repository check is required even when history is incomplete.
             if remaining.get("reset", 0) > time.time() and remaining.get("remaining", reserve + 1) <= reserve:
                 raise TransportError("provider_quota_reserve", retry_at=remaining["reset"])
         auth = getattr(self.http, "auth", None)
@@ -127,10 +164,75 @@ class GitHub:
             self.store.set_meta("auth:" + self.credential_name, {"state": "invalid", "checked_at": now()})
         return response
 
-    def get(self, path):
+    def repo_path(self, path, repo, suffix, previous=None, *, redirect=False):
+        """Keep GitHub's numeric Links. Only a saved name can be rebound after a rename."""
+        canonical = "/repos/" + repo["full_name"]
+        numeric = "/repositories/" + str(repo["id"])
+        if path.partition("?")[0] in (canonical + suffix, numeric + suffix):
+            return path
+        base = urlsplit(self.http.base).path.rstrip("/")
+        try:
+            parts = urlsplit(self.http.url(path))
+        except ValueError as exc:
+            raise TransportError("repository_identity_mismatch") from exc
+        if parts.path == base + numeric + suffix:
+            canonical = numeric
+        elif (parts.path.lower() != (base + canonical + suffix).lower() and
+              (not previous or parts.path.lower() != (base + "/repos/" + previous + suffix).lower())):
+            # An opening redirected to another repository on this GitHub server. Never follow it.
+            if redirect and re.fullmatch(r"/issues/[1-9][0-9]*", suffix):
+                target = re.fullmatch(r"(/(?:repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+|repositories/[1-9][0-9]*))"
+                                      r"/issues/[1-9][0-9]*", parts.path.removeprefix(base))
+                if target and target[1].lower() not in (canonical.lower(), numeric):
+                    raise TransportError("issue_transferred")
+            raise TransportError("repository_identity_mismatch")
+        return canonical + suffix + ("?" + parts.query if parts.query else "")
+
+    @contextlib.contextmanager
+    def rest_reads(self, repo):
+        """One final conditional check for a page and all its context, before admitting even cached rows."""
+        entries = self.local.page_cache = []
+        self.local.openings = {}
+        try:
+            yield
+        finally:
+            del self.local.page_cache, self.local.openings
+        current = repository_label(self.repository(repo))
+        if current["id"] != repo["id"] or current["full_name"] != repo["full_name"]:
+            raise TransportError("repository_identity_mismatch")
+        if current["visibility"] != repo["visibility"]:
+            raise TransportError("repository_visibility_changed")
+        if entries:
+            self.cache_pages(entries)
+
+    def cache_pages(self, entries):
+        with self.store.transaction() as db:
+            db.executemany("INSERT OR REPLACE INTO http_cache(key,value,used) VALUES(?,?,?)",
+                           (entry for entry in entries if entry[1] is not None))
+            db.executemany("UPDATE http_cache SET used=? WHERE key=?",
+                           ((used, key) for key, value, used in entries if value is None))
+
+    def rest_page(self, spec, saved):
+        number = str(spec.get("number"))
+        suffix = {"issues": "/issues", "comments": "/issues/comments", "inline": "/pulls/comments",
+                  "pull": "/pulls/" + number, "reviews": "/pulls/" + number + "/reviews",
+                  "requests": "/pulls/" + number + "/requested_reviewers"}[spec["kind"]]
+        repo = spec["repo"]
+        path = self.repo_path(spec["path"], repo, suffix, saved["full_name"])
+        response = self.get(path, scope=(repo, suffix))
+        following = next_link(response.headers)
+        return response, self.repo_path(following, repo, suffix) if following else None
+
+    def get(self, path, *, scope=None):
         # Cache is bound to the credential's principal/scope and origin. Every reuse is
         # conditional on the provider's current response, never a local TTL.
-        key = digest([getattr(self.http, "cache_identity", self.credential_name), path])
+        identity = getattr(self.http, "cache_identity", self.credential_name)
+        key = digest([identity, path, scope[0]["id"], scope[0].get("visibility")] if scope else [identity, path])
+        # Routing a comment and reading its history share one opening within this page.
+        opening = scope and re.fullmatch(r"/issues/([0-9]+)", scope[1])
+        openings = getattr(self.local, "openings", None) if opening else None
+        if openings is not None and key in openings:
+            return openings[key]
         row = self.store.one("SELECT value FROM http_cache WHERE key=?", (key,))
         import json
         saved = json.loads(row["value"]) if row else None
@@ -144,20 +246,38 @@ class GitHub:
         # Follow read redirects only inside the credential's exact origin.
         visited = set()
         while response.status in (301, 302, 307, 308) and response.headers.get("location"):
-            target = self.http.url(response.headers["location"])
+            location = response.headers["location"]
+            if scope:
+                self.repo_path(location, *scope, redirect=True)
+                if "?" not in location and "?" in path:
+                    location += "?" + path.split("?", 1)[1]
+            target = self.http.url(location)
             if target in visited:
                 raise TransportError("redirect_cycle")
             visited.add(target)
             response = self.request("GET", target)
+        unchanged = False
         if response.status == 304 and saved:
             response = Response(200, saved["data"], {**saved["headers"], **response.headers})
+            # A fresh validator or pagination link must survive a restart. Otherwise just touch the cached page.
+            unchanged = all(saved["headers"].get(k) == response.headers.get(k) for k in ("etag", "last-modified", "link"))
         if response.status != 200 or response.data is None:
             code = "no_longer_visible" if response.status in (404, 410) else "provider_http_" + str(response.status)
             raise TransportError(code, response, retry_at(response))
+        if opening:
+            item = response.data
+            if (not isinstance(item, dict) or type(item.get("number")) is not int or item["number"] != int(opening[1])
+                    or item.get("url") != self.http.base + "/repos/" + scope[0]["full_name"] + scope[1]):
+                raise TransportError("issue_moved_or_identity_mismatch")
+            if openings is not None:
+                openings[key] = response
         if response.headers.get("etag") or response.headers.get("last-modified"):
-            with self.store.transaction() as db:
-                db.execute("INSERT OR REPLACE INTO http_cache(key,value,used) VALUES(?,?,?)",
-                           (key, dump({"data": response.data, "headers": response.headers}), time.time()))
+            entry = (key, None if unchanged else dump({"data": response.data, "headers": response.headers}), time.time())
+            pending = getattr(self.local, "page_cache", None) if scope else None
+            if pending is None:
+                self.cache_pages([entry])
+            else:
+                pending.append(entry)
         if self.store.meta("cache_pruned_at", 0) + 3600 < time.time():
             # Only rebuildable HTTP cache expires. Inbox, jobs, source snapshots,
             # receipts and obligations keep their independent durable custody.
@@ -166,17 +286,19 @@ class GitHub:
             self.store.set_meta("cache_pruned_at", time.time())
         return response
 
-    def all(self, path):
+    def all(self, path, *, scope=None):
         seen = set()
         while path:
             if path in seen:
                 raise TransportError("pagination_cycle")
             seen.add(path)
-            response = self.get(path)
-            if not isinstance(response.data, list):
+            response = self.get(path, scope=scope)
+            if not isinstance(response.data, list) or any(not isinstance(row, dict) for row in response.data):
                 raise TransportError("provider_list_shape")
             yield from response.data
             path = next_link(response.headers)
+            if path and scope:
+                path = self.repo_path(path, *scope)
 
     def identity(self, expected):
         auth = getattr(self.http, "auth", None)
@@ -216,11 +338,15 @@ class GitHub:
 
     def repository(self, spec):
         repo = self.get("/repos/" + spec["full_name"]).data
-        if repo.get("id") != spec["id"]:
+        if (not isinstance(repo, dict) or type(repo.get("id")) is not int or repo["id"] != spec["id"]
+                or not isinstance(repo.get("full_name"), str)
+                or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo["full_name"])):
             raise TransportError("repository_identity_mismatch")
-        if repo.get("private") is not False or repo.get("visibility", "public") != "public":
-            if repo.get("id") not in self.config.get("private_repository_ids", []):
-                raise TransportError("private_repository_not_selected")
+        visibility = repository_label(repo)["visibility"]
+        if type(repo.get("private")) is not bool or visibility not in ("internal", "private" if repo["private"] else "public"):
+            raise TransportError("repository_visibility_unproven")
+        if visibility != "public" and repo["id"] not in self.config.get("private_repository_ids", []):
+            raise TransportError("private_repository_not_selected")
         return repo
 
     def actor(self, raw, *, strict=False):
@@ -269,84 +395,215 @@ class GitHub:
         if response.status != 200 or not isinstance(response.data, dict):
             raise TransportError("graphql_http_" + str(response.status), response, retry_at(response))
         data = response.data.get("data") or {}
-        if "rateLimit" in data:
-            self.store.set_meta("graphql_quota", {**data["rateLimit"], "observed_at": now()})
-            limit = data["rateLimit"]
-            if "remaining" in limit and "resetAt" in limit:
+        limit = data.get("rateLimit") if isinstance(data, dict) else None
+        if isinstance(limit, dict):
+            self.store.set_meta("graphql_quota", {**limit, "observed_at": now()})
+            if type(limit.get("remaining")) is int and isinstance(limit.get("resetAt"), str):
                 self.store.set_meta("quota_resource:" + self.credential_name + ":graphql",
                                     {"remaining": limit["remaining"], "reset": datetime.fromisoformat(limit["resetAt"].replace("Z", "+00:00")).timestamp()})
         if response.data.get("errors"):
-            # Partial data are retained as evidence, never mistaken for a complete page.
+            if not mutation and any(isinstance(error, dict) and error.get("type") in ("FORBIDDEN", "UNAUTHORIZED")
+                                    for error in response.data["errors"]):
+                raise TransportError("graphql_access_denied", response, time.time() + 60)
             raise TransportError("graphql_partial_errors", response, time.time() + 60)
+        if not isinstance(data, dict):
+            raise TransportError("provider_shape_invalid")
         return data
+
+    def check_graph_repo(self, value, repo):
+        if not isinstance(value, dict) or type(value.get("databaseId")) is not int or value["databaseId"] != repo["id"]:
+            raise TransportError("repository_identity_mismatch")
+        if value.get("visibility") not in ("PUBLIC", "PRIVATE", "INTERNAL"):
+            raise TransportError("repository_visibility_unproven")
+        visibility = value["visibility"].lower()
+        if visibility != "public" and repo["id"] not in self.config.get("private_repository_ids", []):
+            raise TransportError("private_repository_not_selected")
+        if "visibility" in repo and repo["visibility"] != visibility:
+            raise TransportError("repository_visibility_changed")
+
+    def check_discussion(self, discussion, spec):
+        if (not isinstance(discussion, dict) or discussion.get("id") != spec["discussion_id"]
+                or type(discussion.get("number")) is not int or discussion["number"] != spec["number"]):
+            raise TransportError("discussion_moved_or_identity_mismatch")
+        self.check_graph_repo(discussion.get("repository"), spec["repo"])
+
+    def discussion_parent(self, spec, *, page=False, opening=False):
+        """Scope discussions by repository and number. Only a reply connection requires a global node id."""
+        cursor = ",$after:String" if page else ""
+        variables = {"after": spec.get("cursor")} if page else {}
+        connection = "(first:100,after:$after){nodes{" + COMMENT + "} " + PAGE + "}"
+        if spec["kind"] == "discussion_replies":
+            query = ("query($id:ID!" + cursor + "){node(id:$id){... on DiscussionComment { id discussion { "
+                     + DISCUSSION_SCOPE + " }" + (" replies" + connection if page else "") + "}} " + RATE + "}")
+            node = self.graphql(query, {"id": spec["node_id"], **variables}).get("node")
+            if node is None:
+                raise TransportError("no_longer_visible")
+            if not isinstance(node, dict) or node.get("id") != spec["node_id"]:
+                raise TransportError("discussion_moved_or_identity_mismatch")
+            self.check_discussion(node.get("discussion"), spec)
+            return node
+        if spec.get("node_id", spec["discussion_id"]) != spec["discussion_id"]:
+            raise TransportError("discussion_moved_or_identity_mismatch")
+        owner, name = spec["repo"]["full_name"].split("/")
+        fields = DISCUSSION + " repository { " + REPO_FIELDS + " }" if opening else DISCUSSION_SCOPE
+        query = ("query($owner:String!,$name:String!,$number:Int!" + cursor + "){repository(owner:$owner,name:$name){"
+                 + REPO_FIELDS + " discussion(number:$number){" + fields
+                 + (" comments" + connection if page else "") + "}} " + RATE + "}")
+        root = self.graphql(query, {"owner": owner, "name": name, "number": spec["number"], **variables}).get("repository")
+        self.check_graph_repo(root, spec["repo"])
+        node = root["discussion"]
+        if node is None:
+            raise TransportError("no_longer_visible")
+        self.check_discussion(node, spec)
+        return node
 
     def discussion_page(self, spec):
         kind, cursor = spec["kind"], spec.get("cursor")
         if kind == "discussions":
             query = ("query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){"
-                     "discussions(first:100,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{"
+                     + REPO_FIELDS + " discussions(first:100,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{"
                      + DISCUSSION + "} " + PAGE + "}} " + RATE + "}")
             owner, name = spec["repo"]["full_name"].split("/")
             data = self.graphql(query, {"owner": owner, "name": name, "after": cursor})
-            return data["repository"]["discussions"]
-        field = "comments" if kind == "discussion_comments" else "replies"
-        node_type = "Discussion" if kind == "discussion_comments" else "DiscussionComment"
-        query = ("query($id:ID!,$after:String){node(id:$id){... on " + node_type + "{"
-                 + field + "(first:100,after:$after){nodes{" + COMMENT + "} " + PAGE + "}}} " + RATE + "}")
-        data = self.graphql(query, {"id": spec["node_id"], "after": cursor})
-        if not data.get("node"):
-            raise TransportError("no_longer_visible")
-        return data["node"][field]
+            self.check_graph_repo(data.get("repository"), spec["repo"])
+            page = data["repository"]["discussions"]
+        else:
+            field = "comments" if kind == "discussion_comments" else "replies"
+            page = self.discussion_parent(spec, page=True)[field]
+        if (not isinstance(page, dict) or not isinstance(page.get("nodes"), list)
+                or any(not isinstance(row, dict) or not row.get("id") for row in page["nodes"])
+                or not isinstance(page.get("pageInfo"), dict) or type(page["pageInfo"].get("hasNextPage")) is not bool):
+            raise TransportError("provider_shape_invalid")
+        if kind == "discussion_replies" and any(not isinstance(row.get("replyTo"), dict)
+                or row["replyTo"].get("id") != spec["node_id"] for row in page["nodes"]):
+            raise TransportError("discussion_moved_or_identity_mismatch")
+        if kind == "discussions" and any(type(row.get("number")) is not int for row in page["nodes"]):
+            raise TransportError("provider_shape_invalid")
+        return page
 
-    def thread_snapshot(self, route):
+    def thread_snapshot(self, route, *, verified=None):
         """Read the complete target conversation for a pre-send context fingerprint."""
-        repo = self.repository(route["repo"])
-        base = "/repos/" + repo["full_name"]
+        repo = verified or self.repository(route["repo"])
         if route["kind"] == "discussion":
-            query = "query($id:ID!){node(id:$id){... on Discussion{" + DISCUSSION + " repository { databaseId }}} " + RATE + "}"
-            item = self.graphql(query, {"id": route["discussion_id"]}).get("node")
-            if not item:
-                raise TransportError("no_longer_visible")
-            if (item.get("repository") or {}).get("databaseId") != repo["id"] or item.get("number") != route["number"]:
-                raise TransportError("discussion_moved_or_identity_mismatch")
+            spec = {**route, "repo": verified or repository_label(repo), "kind": "discussion_comments",
+                    "node_id": route["discussion_id"]}
+            item = self.discussion_parent(spec, opening=True)
             all_rows = [item]
-            spec = {"kind": "discussion_comments", "node_id": route["discussion_id"]}
             for row in self.discussion_all(spec):
                 all_rows.append(row)
-                all_rows.extend(self.discussion_all({"kind": "discussion_replies", "node_id": row["id"]}))
+                all_rows.extend(self.discussion_all({**spec, "kind": "discussion_replies", "node_id": row["id"]}))
             if route.get("reply_to") and not any(r.get("id") == route["reply_to"] for r in all_rows[1:]):
                 raise TransportError("reply_target_unavailable")
             return repo, item, all_rows
-        item = self.get(base + "/issues/" + str(route["number"])).data
-        if item.get("number") != route["number"] or item.get("url") != self.http.base + base + "/issues/" + str(route["number"]):
-            raise TransportError("issue_moved_or_identity_mismatch")
+        # Collector already wraps the whole page and its histories in rest_reads.
+        scope = verified or repository_label(repo)
+        with contextlib.nullcontext() if verified else self.rest_reads(scope):
+            item, all_rows = self._rest_history(route, scope)
+        return repo, item, all_rows
+
+    def _rest_history(self, route, repo):
+        base = "/repos/" + repo["full_name"]
+        issue = "/issues/" + str(route["number"])
+        pull = "/pulls/" + str(route["number"])
+        item = self.get(base + issue, scope=(repo, issue)).data
         is_pr = "pull_request" in item
         if is_pr != (route["thread_kind"] == "pr"):
             raise TransportError("thread_kind_mismatch")
-        all_rows = [item] + list(self.all(base + "/issues/" + str(route["number"]) + "/comments?per_page=100"))
+        all_rows = [item] + list(self.all(base + issue + "/comments?per_page=100", scope=(repo, issue + "/comments")))
         if is_pr:
-            inline = list(self.all(base + "/pulls/" + str(route["number"]) + "/comments?per_page=100"))
-            all_rows.extend(inline)
-            all_rows.extend(self.all(base + "/pulls/" + str(route["number"]) + "/reviews?per_page=100"))
-            all_rows.append(self.get(base + "/pulls/" + str(route["number"]) + "/requested_reviewers").data)
+            try:
+                inline = list(self.all(base + pull + "/comments?per_page=100", scope=(repo, pull + "/comments")))
+                all_rows.extend(inline)
+                all_rows.extend(self.all(base + pull + "/reviews?per_page=100", scope=(repo, pull + "/reviews")))
+                all_rows.append(self.get(base + pull + "/requested_reviewers", scope=(repo, pull + "/requested_reviewers")).data)
+            except TransportError as exc:
+                # Issues access need not include Pull requests. Never return a partial snapshot.
+                if exc.code == "provider_http_403":
+                    raise TransportError("pull_history_access_denied", exc.response, exc.retry_at) from exc
+                raise
             if route["kind"] == "inline" and not any(r.get("id") == route["root_comment_id"]
                                                        and not r.get("in_reply_to_id") for r in inline):
                 raise TransportError("reply_target_unavailable")
-        return repo, item, all_rows
+        return item, all_rows
 
     def change_record(self, route, *, since=None, node=None, before=None):
         """GitHub's own record of who changed an object: its content edits (newest 50) and, for an issue or pull
         request, its state/assignee/reviewer timeline events since ``since`` (newest 100, or the 100 before the
         ``before`` cursor of an earlier page). Read-only."""
         if node:
-            item = self.graphql(NODE_CHANGES, {"id": node}).get("node")
+            variables = {"id": node}
         else:
             owner, name = route["repo"]["full_name"].split("/")
-            item = (self.graphql(THREAD_CHANGES, {"owner": owner, "name": name, "number": route["number"], "since": since,
-                                                  "before": before})
-                    .get("repository") or {}).get("issueOrPullRequest")
-        if not isinstance(item, dict):
-            raise TransportError("no_longer_visible")
+            variables = {"owner": owner, "name": name, "number": route["number"], "since": since, "before": before}
+        partial = None
+        try:
+            data = self.graphql(NODE_CHANGES if node else THREAD_CHANGES, variables)
+        except TransportError as exc:
+            if exc.code != "graphql_access_denied" or not exc.response:
+                raise
+            # A partial result can contradict the binding, never supply a change or an actor.
+            partial = exc
+            data = exc.response.data.get("data")
+            if not isinstance(data, dict):
+                raise
+            errors = exc.response.data["errors"]
+            denied = (["node"], ["node", "issue"]) if node else (["repository", "issueOrPullRequest"],)
+            if route.get("thread_kind") == "pr" and all(
+                    isinstance(e, dict) and e.get("type") == "FORBIDDEN" and e.get("path") in denied
+                    for e in errors):
+                partial = DeniedPullRecord(exc.code, exc.response, exc.retry_at)
+                if node and "node" in data and data["node"] is None:
+                    raise partial from exc
+            elif not all(_optional_denial(error, node, route.get("thread_kind")) for error in errors):
+                raise
+            if not isinstance(data.get("node" if node else "repository"), dict):
+                raise
+            if node and isinstance(partial, DeniedPullRecord) and data["node"].get("__typename") != "IssueComment":
+                raise
+        if node:
+            item = data.get("node")
+            if not isinstance(item, dict):
+                raise TransportError("no_longer_visible")
+            if route.get("kind") == "discussion":
+                if item.get("id") != node:
+                    raise TransportError("discussion_moved_or_identity_mismatch")
+                self.check_discussion(item if node == route["discussion_id"] else item.get("discussion"), route)
+            else:
+                # IssueComment is also used for general comments on pull requests.
+                kind = item.get("__typename")
+                if kind == "IssueComment":
+                    parent = item.get("issue")
+                    if item.get("id") == node and "issue" in item and parent is None and isinstance(partial, DeniedPullRecord):
+                        raise partial
+                elif kind in ("PullRequestReview", "PullRequestReviewComment") and route["thread_kind"] == "pr":
+                    parent = item.get("pullRequest")
+                else:
+                    raise TransportError("thread_kind_mismatch")
+                if item.get("id") != node or not isinstance(parent, dict) or type(parent.get("number")) is not int:
+                    raise TransportError("issue_moved_or_identity_mismatch")
+                project = parent.get("repository")
+                if (not partial and kind == "IssueComment" and route["thread_kind"] == "issue" and parent["number"] > 0
+                        and isinstance(project, dict) and type(project.get("databaseId")) is int
+                        and project["databaseId"] > 0 and project["databaseId"] != route["repo"]["id"]
+                        and project.get("visibility") in ("PUBLIC", "PRIVATE", "INTERNAL")):
+                    raise MovedIssueComment("repository_identity_mismatch")
+                if parent["number"] != route["number"]:
+                    raise TransportError("issue_moved_or_identity_mismatch")
+                self.check_graph_repo(project, route["repo"])
+        else:
+            repo = data.get("repository")
+            self.check_graph_repo(repo, route["repo"])
+            item = repo.get("issueOrPullRequest")
+            if item is None:
+                raise partial or TransportError("no_longer_visible")
+            if not isinstance(item, dict) or type(item.get("number")) is not int or item["number"] != route["number"]:
+                raise TransportError("issue_moved_or_identity_mismatch")
+            if item.get("__typename") != {"issue": "Issue", "pr": "PullRequest"}.get(route["thread_kind"]):
+                raise TransportError("thread_kind_mismatch")
+        if isinstance(partial, DeniedPullRecord):
+            raise partial
+        if partial:
+            raise TransportError("graphql_partial_errors", partial.response, partial.retry_at) from partial
         edits = item.get("userContentEdits") or {}
         timeline = item.get("issueTimeline") or item.get("pullTimeline") or {}
         return {"typename": item.get("__typename"), "last_edited_at": item.get("lastEditedAt"),

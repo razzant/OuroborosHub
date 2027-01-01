@@ -8,6 +8,7 @@ import tempfile
 import time
 from urllib.parse import quote, urlencode
 
+from .discovery import public_repository, subject_thread
 from .http import TransportError
 from .identity import connector_identity
 from .store import digest, dump, now
@@ -15,6 +16,9 @@ from .store import digest, dump, now
 REQUIRED_HOST_VERSIONS = {"presence_main_contact_version": 1, "presence_work_output_version": 1}
 REQUIRED_FACTS = {"any_message", "from_bot", "mention", "my_thread", "reply_to_me", "new_issue",
                   "new_pull_request", "assigned", "review_requested"}
+# Project just the source evidence missing from a queued intent, without copying thread history.
+SOURCE_SCOPE = ("i.state,json_extract(i.event,'$.conversation.visibility') visibility,"
+                "json_extract(i.event,'$.message.coverage_gaps') gaps")
 
 
 def wire_event(event):
@@ -37,6 +41,78 @@ def missing_capabilities(event, host):
     if any(isinstance(fact, str) and fact.startswith("signal.") for fact in facts):
         needed.append("presence_wake_signals")
     return [name for name in needed if not (type(host.get(name)) is int and host[name] == 1)]
+
+
+class RepositorySelection:
+    def __init__(self, config):
+        self.selected = {r["id"] for r in config["repositories"]}
+        self.private = set(config["private_repository_ids"])
+
+    def gap(self, repo, visibility, observation=None, *, state=None, discovery=False, gaps=()):
+        # 0.2.0 could release a page from an unchecked repository with the failed check recorded as a gap.
+        if state in ("enriching", "unverified") or any(
+                g.get(key) in ("repository_identity_mismatch", "private_repository_not_selected")
+                for g in gaps for key in ("code", "error")):
+            return "retained_object_unverified"
+        restricted = repo.get("visibility", "public") != "public" or visibility != "public"
+        if discovery and not restricted:
+            return
+        if repo["id"] not in self.selected:
+            return "repository_removed_from_selection"
+        if observation is not None:
+            # Earlier releases checked the ID but did not record whether the later read was public.
+            history_repo = observation.get("history_repo")
+            if history_repo is not None and (not isinstance(history_repo, dict) or history_repo.get("id") != repo["id"]):
+                return "repository_identity_mismatch"
+            restricted = restricted or not history_repo or history_repo.get("visibility") != "public"
+        if restricted and repo["id"] not in self.private:
+            return "private_repository_not_selected"
+
+    def message_gap(self, message, visibility, *, state=None):
+        route = message["reply_route"]
+        repo = route["repo"]
+        if message.get("discovery_only"):
+            # 0.2.0 derived public labels from private=false even for internal repositories.
+            notification = message.get("notification")
+            original = notification.get("repository") if isinstance(notification, dict) else None
+            if not public_repository(original):
+                return "notification_public_visibility_unproven"
+            # 0.2.0 could pair the number returned after a transfer with the original repository.
+            if original.get("id") != repo["id"] or original.get("full_name") != repo["full_name"]:
+                return "repository_identity_mismatch"
+            try:
+                thread = subject_thread(notification.get("subject"), route.get("server"), repo)
+            except TransportError as exc:
+                return exc.code
+            if thread != (route.get("thread_kind"), route.get("number")):
+                return "notification_subject_origin_mismatch"
+        return self.gap(repo, visibility, state=state, discovery=message.get("discovery_only"),
+                        gaps=message.get("coverage_gaps", ()))
+
+    def intent_gap(self, intent, source, observation):
+        return self.gap(intent["route"]["repo"], source["visibility"], observation, state=source["state"],
+                        gaps=json.loads(source["gaps"] or "[]"))
+
+    def queue_gap(self, store, snapshot):
+        """Recheck an already offered snapshot without replacing its contents with today's observations."""
+        items = snapshot.get("events", []) + snapshot.get("held_intents", [])
+        if not items:
+            return
+        # The queue projection omits visibility and whether the source is still being verified.
+        ids = [item.get("source_event_id") for item in items]
+        sources = {r["id"]: r for r in store.rows(
+            f"SELECT id,{SOURCE_SCOPE} FROM inbox i "
+            "WHERE id IN (SELECT value FROM json_each(?))", (dump(ids),))}
+        for item in items:
+            source = sources.get(item.get("source_event_id"))
+            if not source:
+                return "unknown_source_event_id"
+            if "intent" in item:
+                gap = self.intent_gap(item["intent"], source, item["observation"])
+            else:
+                gap = self.message_gap(item["message"], source["visibility"], state=source["state"])
+            if gap:
+                return gap
 
 
 class Host:
@@ -195,6 +271,9 @@ class Host:
             db.execute("UPDATE inbox SET state=?,response=?,due=? WHERE id=?",
                        (state, dump(value), time.time() + (60 if state == "blocked" else retry), event_id))
 
+    def queue_gap(self, snapshot):
+        return RepositorySelection(self.outbox.config).queue_gap(self.store, snapshot)
+
     def dispatch(self):
         for future, event_id in list(self.inflight.items()):
             if not future.done():
@@ -208,23 +287,36 @@ class Host:
         available = 4 - len(self.inflight)
         if available <= 0:
             return
-        # An event still waiting for a decisive read keeps the later changes of its conversation behind it; a first
-        # observation (new words, a new object) and an outside notification's proven message or action are never
-        # held for another event's read.
-        for row in self.store.rows("SELECT * FROM inbox i WHERE state IN ('ready','blocked') AND due<=? AND ("
-                                   "IFNULL(json_extract(i.event,'$.message.action'),'')='observed' OR "
-                                   "IFNULL(json_extract(i.event,'$.message.discovery_only'),0)=1 OR NOT EXISTS ("
-                                   "SELECT 1 FROM inbox e WHERE e.state='enriching' AND e.seq<i.seq AND "
-                                   "json_extract(e.event,'$.conversation_key')=json_extract(i.event,'$.conversation_key'))) "
-                                   "ORDER BY seq LIMIT ?", (time.time(), available)):
+        selection = RepositorySelection(self.outbox.config)
+        # Only an accessible pending read holds later changes. The retry may already retain restricted
+        # data while the inbox still carries its original public capture. New words never wait.
+        rows = self.store.rows("""
+            SELECT * FROM inbox i WHERE state IN ('ready','blocked') AND due<=? AND (
+                json_extract(i.event,'$.message.action')='observed' OR
+                json_extract(i.event,'$.message.discovery_only')=1 OR NOT EXISTS (
+                    SELECT 1 FROM inbox e LEFT JOIN meta m ON m.key='enrich:'||e.id
+                    WHERE e.state='enriching' AND e.seq<i.seq AND
+                        json_extract(e.event,'$.conversation_key')=json_extract(i.event,'$.conversation_key') AND (
+                        json_extract(e.event,'$.message.reply_route.repo.id') IN (SELECT value FROM json_each(?)) OR (
+                            json_extract(e.event,'$.conversation.visibility')='public' AND
+                            ifnull(json_extract(e.event,'$.message.reply_route.repo.visibility'),'public')='public' AND
+                            ifnull(json_extract(m.value,'$.kwargs.repo.visibility'),'public')='public' AND
+                            ifnull(json_extract(m.value,'$.kwargs.route.repo.visibility'),'public')='public'
+                        )
+                    )
+                )
+            ) ORDER BY due,seq LIMIT ?
+        """, (time.time(), dump(self.outbox.config["private_repository_ids"]), available))
+        for row in rows:
             event = wire_event(json.loads(row["event"]))
-            if not event["message"].get("discovery_only") and event["message"]["reply_route"]["repo"]["id"] not in {
-                    r["id"] for r in self.outbox.config["repositories"]}:
-                self.store.gap("intake:" + row["id"], "repository_removed_from_selection")
+            gap = selection.message_gap(event["message"], event["conversation"].get("visibility"))
+            if gap:
+                self.store.gap("intake:" + row["id"], gap)
                 with self.store.transaction() as db:
                     db.execute("UPDATE inbox SET state='blocked',due=? WHERE id=?", (time.time() + 60, row["id"]))
                 continue
-            missing = missing_capabilities(event, self.store.meta("host_capabilities", {}) or {})
+            capabilities = self.store.meta("host_capabilities", {}) or {}
+            missing = missing_capabilities(event, capabilities)
             if missing:  # a host downgrade: the observation keeps its form and waits, frozen or not
                 self.store.gap("intake:" + row["id"], "host_capability_missing", {"requires": missing})
                 with self.store.transaction() as db:
@@ -243,22 +335,28 @@ class Host:
                     # A pre-upgrade response means the old raw event has already
                     # been offered. Its identity must not acquire new context.
                     snapshot = self.queue_snapshot(row["id"]) if row["response"] is None else None
-                    if snapshot and snapshot["held_intents"]:
+                    if snapshot and (snapshot["held_intents"] or "out_of_scope" in snapshot):
                         event["conversation"]["transport_queue"] = snapshot
-                        path = self.store.root.resolve() / "context" / digest(snapshot) / "github-held-intents-untrusted-context.json"
-                        payload["staged_files"] = [str(path)]
+                        if snapshot["held_intents"]:
+                            path = self.store.root.resolve() / "context" / digest(snapshot) / "github-held-intents-untrusted-context.json"
+                            payload["staged_files"] = [str(path)]
+                    # A local selection/capability block leaves this first offer eligible for identity.
+                    # A cached offer may already be at the host, even without a response.
+                    if row["response"] is None and capabilities.get("presence_identity") == 1:
+                        identity = connector_identity(self.outbox.config, {
+                            name: self.store.meta(name, {}) for name in ("auth:writer", "auth:notifications")})
+                        if identity:
+                            event["identity"] = identity
                     db.execute("INSERT INTO meta VALUES(?,?)", (key, dump(payload)))
                 db.execute("UPDATE inbox SET state='submitting' WHERE id=?", (row["id"],))
-            # Keep the first identity snapshot with the existing dispatch view,
-            # including queued views made before identity support was available.
-            if self.store.meta("host_capabilities", {}).get("presence_identity") == 1:
-                if "identity" not in payload["event"]:
-                    identity = connector_identity(self.outbox.config, {
-                        name: self.store.meta(name, {}) for name in ("auth:writer", "auth:notifications")})
-                    if identity:
-                        payload["event"]["identity"] = identity
-                        self.store.set_meta(key, payload)
-            else:
+            if saved:
+                gap = self.queue_gap(payload["event"]["conversation"].get("transport_queue", {}))
+                if gap:
+                    self.store.gap("intake:" + row["id"], gap)
+                    with self.store.transaction() as db:
+                        db.execute("UPDATE inbox SET state='blocked',due=? WHERE id=?", (time.time() + 60, row["id"]))
+                    continue
+            if capabilities.get("presence_identity") != 1:
                 # A cached modern view must still be readable by an older host.
                 payload["event"].pop("identity", None)
             try:
@@ -318,35 +416,63 @@ class Host:
                     db.execute("UPDATE refs SET due=? WHERE ref=?", (time.time() + 10, row["ref"]))
 
     def queue_snapshot(self, event_id):
-        event = self.store.event(event_id)
-        original = self.store.one("SELECT seq FROM inbox WHERE id=?", (event_id,))
-        pending = []
-        for row in self.store.rows("SELECT event FROM inbox WHERE seq>? AND state IN ('ready','blocked','submitting') ORDER BY seq", (original["seq"],)):
-            queued = json.loads(row["event"])
-            if queued["conversation_key"] == event["conversation_key"]:
-                pending.append({"source_event_id": queued["source_event_id"], "text": queued["text"],
-                                "text_chars": len(queued["text"]), "message": queued["message"], "facts": queued["facts"]})
-        held = []
-        for row in self.store.rows("SELECT o.id,o.event_id,o.intent,o.detail FROM outbox o JOIN inbox i ON i.id=o.event_id "
+        """Report the whole access-eligible queue. Count other rows without exposing their contents."""
+        selection = RepositorySelection(self.outbox.config)
+        original = self.store.one("SELECT seq,json_extract(event,'$.conversation_key') room FROM inbox WHERE id=?", (event_id,))
+        if not original:
+            raise ValueError("unknown_source_event_id")
+        room = original["room"]
+        pending, held = [], []
+        outside = {"pending": 0, "held": 0}
+        for row in self.store.rows("SELECT id,json_extract(event,'$.conversation.visibility','$.message','$.text','$.facts') fields "
+                                   "FROM inbox WHERE seq>? AND "
+                                   "state IN ('ready','blocked','submitting') AND json_extract(event,'$.conversation_key')=? "
+                                   "ORDER BY seq", (original["seq"], room)):
+            visibility, message, text, facts = json.loads(row["fields"])
+            if selection.message_gap(message, visibility):
+                outside["pending"] += 1
+                continue
+            pending.append({"source_event_id": row["id"], "text": text, "text_chars": len(text),
+                            "message": message, "facts": facts})
+        for row in self.store.rows(f"SELECT o.id,o.event_id,o.intent,o.detail,{SOURCE_SCOPE} "
+                                   "FROM outbox o JOIN inbox i ON i.id=o.event_id "
                                    "WHERE o.state='needs_reconsideration' AND json_extract(i.event,'$.conversation_key')=? ORDER BY o.id",
-                                   (event["conversation_key"],)):
-            detail = json.loads(row["detail"])
+                                   (room,)):
+            intent, detail = json.loads(row["intent"]), json.loads(row["detail"])
+            if selection.intent_gap(intent, row, detail):
+                outside["held"] += 1
+                continue
+            # A mutation response may predate this history and have a different visibility.
+            detail.pop("candidate_response", None)
+            detail.pop("candidate_visibility", None)
             held.append({"delivery_id": row["id"], "source_event_id": row["event_id"], "state": "needs_reconsideration",
-                         "intent": json.loads(row["intent"]), "observation": detail})
-        return {"schema_version": 1, "source": "github durable inbox", "observed_at": now(),
-                "conversation_key": event["conversation_key"], "after_source_event_id": event["source_event_id"],
-                "complete": True, "pending_count": len(pending), "omitted_count": 0, "events": pending,
-                "held_intents": held}
+                         "intent": intent, "observation": detail})
+        # The host's reentry note shows only source and pending_count alongside the date and event ID.
+        source = ("GitHub inbox for this conversation. All later pending events and all held replies "
+                  "allowed by repository access settings and recorded visibility (including public discovery)")
+        snapshot = {"schema_version": 1, "source": source, "observed_at": now(),
+                    "conversation_key": room, "after_source_event_id": event_id,
+                    "complete": True, "pending_count": len(pending), "omitted_count": 0,
+                    "events": pending, "held_intents": held}
+        if any(outside.values()):
+            snapshot["out_of_scope"] = outside
+            snapshot["source"] += f". Withheld {outside['pending']} pending and {outside['held']} held outside this scope."
+        return snapshot
 
     def observe_queue(self, ref):
-        snapshot = self.queue_snapshot(ref["event_id"])
         key = "queue_report:" + ref["ref"]
         previous = self.store.meta(key)
         if previous and not previous.get("acknowledged"):
             snapshot = previous["snapshot"]
-        elif previous and previous["snapshot"]["events"] == snapshot["events"] and previous["snapshot"].get("held_intents", []) == snapshot["held_intents"]:
-            return previous["snapshot"]
+            if self.queue_gap(snapshot):
+                return None
         else:
+            # As on first dispatch, read the inbox and outbox at the same point in time.
+            with self.store.transaction():
+                snapshot = self.queue_snapshot(ref["event_id"])
+            if previous and all(previous["snapshot"].get(k) == snapshot.get(k) for k in
+                                ("events", "held_intents", "source", "out_of_scope")):
+                return previous["snapshot"]
             self.store.set_meta(key, {"snapshot": snapshot, "acknowledged": False})
         response = self.http.request("POST", "/presence/work/" + quote(ref["ref"], safe=""), {"transport_queue": snapshot})
         if response.status == 200 and (response.data or {}).get("status") in ("recorded", "duplicate"):

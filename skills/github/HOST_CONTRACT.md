@@ -104,52 +104,72 @@ responsibility; schema validation alone does not qualify those flows.
 
 ## Repair-stage source-bound observations
 
-No identity version or endpoint was invented in this repair. Existing
-`POST /presence/work/{ref}` carries a complete `transport_queue` snapshot;
-`events` contains only actual pending provider observations. Additional
-`held_intents` contains dated connector custody facts with original delivery ID,
-source event ID, immutable intent, current history and fingerprint. The checked
-real `validate_transport_queue` retains this open-schema field, and
-`record_transport_queue` / `transport_queue_observation` preserve/read it on the
-same task without changing terminal status or output identity. A wrong source
-ID is rejected. Observations include all held intents in that exact conversation,
-including those from older source events.
+`POST /presence/work/{ref}` records a `transport_queue` for the source event's
+conversation. The host rejects a wrong source ID. `events` lists pending provider
+observations. The open-schema `held_intents` field includes earlier replies awaiting
+reconsideration, with their source and delivery IDs, immutable intent, dated history
+and fingerprint. Recording preserves terminal status and output identity. An ACK
+neither wakes the author nor releases a held reply. Future work uses the existing
+followup and explicit tool path.
 
-Before first dispatch of a genuine event, the connector freezes its wire payload
-separately from the immutable provider inbox. When that conversation has held
-intents, the event carries `conversation.transport_queue` and a
-`github-held-intents-untrusted-context.json` attachment under the connector's
-state directory. The focus renderer does not inline conversation JSON; its
-existing attachment renderer supplies the source's `read_file` address in the
-assembled input. The file contains the complete snapshot with unknown attribution
-and context-only provenance. Reading it supplies the original source/delivery
-IDs, intent, changed history and fingerprint without rewriting provider text.
-The initial input exposes the source; it does not prove the model read it or made
-a decision. Retries retain the same payload and attachment bytes, including an
-initial decision to attach nothing. A missing local file can be reconstructed
-from the frozen snapshot; a conflicting or unwritable file holds intake.
+Pages, sends and reconciliation check repo ID and visibility. REST keeps one
+request above reserve to recheck after reading. GraphQL checks the parent.
+Thread kind, author and PR creation time use the fresh opening or a verified
+one for this account, repo, audience and thread (including Discussion ID).
+Streams rotate. Jobs within a stream run by due time then ID.
 
-Queue recording does not wake a terminal author, and no such wake is required.
-The next genuine event provides discovery; deliberately scheduled future work
-uses the existing followup and explicit tool path. A queue ACK resolves the
-work-observation gap but leaves the intent held until an authored decision.
-No fake provider event, owner-chat injection or second model scheduler is used.
+Conversation, reply route and held `observation.history_repo` distinguish
+public, private and internal. Held IDs must match intents. Audience changes
+require reconsideration. Restricted captures and unlabelled histories need
+explicit private access. Retries keep the first restricted audience.
+Reconciliation preserves intents and receipts without repeating mutations.
 
-A new event whose attention facts or word origin depend on a transiently failed
-read (new words' author, the edit record of words first observed edited, a reply's
-thread history when its retained opening does not prove the thread, a change's
-actor) stays `enriching`: out of dispatch, with later changes of
-its conversation behind it (new words are never held), while the existing job queue
-retries that read up to six attempts or 30 minutes; a record GitHub keeps but has
-not yet returned gets three. What an attempt did read stays with the waiting event,
-under the time it was really read: only reads still open are tried again, and a
-later failure takes nothing back. It is then offered once, complete or with the
-failure as an explicit gap; an offered event is never rewritten. An event whose form needs
-a capability the host no longer advertises (a change without `any_message`, a
-declared signal) waits `blocked` with gap `host_capability_missing`, unchanged.
+On both routes, `source` names the queue eligible under repository access at
+observation time in this conversation, including public discovery events.
+`events` contains every eligible later inbox row in `ready`, `blocked` or
+`submitting`, in order and with full text. `held_intents` covers all eligible
+replies awaiting reconsideration, including those from earlier events. Within
+this scope `complete` is true, `pending_count` equals the length of `events`
+and `omitted_count` is zero. If access excludes rows, `out_of_scope.pending`
+and `out_of_scope.held` count them separately. The host's short reentry note
+shows those counts via `source`. Their contents stay local.
 
-Public outside-selected Notifications use existing place admission, with a real
-notification source, verified public subject and unknown service attribution.
+The next eligible event carries `conversation.transport_queue` when replies
+are held or rows fall outside scope. If any held replies are visible, the
+focus renderer supplies a `read_file` address for
+`github-held-intents-untrusted-context.json` in connector state. The file holds
+the same snapshot as unattributed, untrusted context. Provider text stays intact.
+
+Retries wait for access to the frozen turn or unacknowledged work snapshot,
+preserving its bytes and any attachment or its absence. Missing files can be
+rebuilt. Conflicting or unwritable files hold intake.
+
+A failed attention or origin read keeps a verified event `enriching`, holding
+later thread changes. Retries keep reads and times. After six attempts or
+30 minutes (three attempts for delayed records) it goes out once with gaps,
+including transfers and missing Discussion parents. Repo or page denial and
+conflicting IDs, parents or visibility hold admission. Denied PR history is
+a gap in Issues. GraphQL discards records with only `FORBIDDEN` errors on
+edit or timeline fields, or on a PR or its general comment verified via Issues.
+
+Retrying an unchecked event requires an exact live match even without retry
+metadata. Only author IDs for matching nodes and logins carry over. Three
+confirmed misses (missing or changed parent, denied PR history or unverifiable
+revision) retire it as `unverified` with gap `retained_object_unverified`.
+Reviewer lists lack IDs and retire on repo verification.
+
+Verified pages can report afresh. A 0.2.0 event reporting a repo ID mismatch
+or denied private access stays local. If `ready` or `blocked` with no frozen
+turn, response, work ref or outbound intent, its snapshot is archived and
+the verified row reported once, even if unchanged. A known change with an
+unchecked prior carries `prior_revision_unavailable` and no new addressed
+facts. Changes quote titles, assignees and reviewers only from public or
+same-audience snapshots. Missing host capabilities (changes without
+`any_message`, declared signals) leave events unchanged and `blocked` with
+gap `host_capability_missing`.
+
+Outside-selected Notifications require a public source and verified public
+subject even on retry. Place admission and unknown service attribution apply.
 Under the change capability a reader's notification update is that reader's
 evidence: no words or facts, a background `state_change` by the notification
 service, its previous update named in `fact_evidence` (never as
@@ -189,8 +209,11 @@ therefore retains an earlier `uncertain` report and later `delivered` report
 under the same physical part index. No nonnumeric part IDs or revised reports
 are sent. The local report queue uses distinct keys for those immutable states.
 
-Optional `/identity.presence_identity: 1` enables the same credential `identity`
-on the connector's status route and each `/presence/turn` event. The sending
+Optional `/identity.presence_identity: 1` enables credential `identity` on the
+status route and newly prepared `/presence/turn` events. A host upgrade applies
+to events still waiting for selection or host support. Already frozen turns
+keep their original identity or its absence, even after a lost response.
+Older hosts receive the turn without this optional field. The sending
 entry uses the verified numeric PAT user id (`user`) or App bot user id (`bot`),
 as a string matching incoming `platform_actor_id`; its login is the label. An
 unresolved App bot user has no sending declaration. A distinct verified Notifications

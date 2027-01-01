@@ -6,50 +6,64 @@ import re
 from .config import connection_account
 from .events import created, make_event, provider_time, thread_history
 from .http import TransportError
-from .provider import DISCUSSION, RATE
+from .provider import DISCUSSION_SCOPE, RATE, REPO_FIELDS
 from .store import dump
+
+
+def public_repository(repo):
+    # GitHub Enterprise can set private=false for an internal repository.
+    return isinstance(repo, dict) and repo.get("private") is False and repo.get("visibility", "public") == "public"
+
+
+def subject_thread(subject, server, repo):
+    """Read the original address identically for new and retained notifications."""
+    if not server or not isinstance(subject, dict) or not isinstance(subject.get("url"), str):
+        raise TransportError("notification_subject_unavailable")
+    if subject.get("type") == "Issue":
+        kind, path = "issue", "issues"
+    elif subject.get("type") == "PullRequest":
+        kind, path = "pr", "pulls"
+    elif subject.get("type") == "Discussion":
+        kind, path = "discussion", "discussions"
+    else:
+        raise TransportError("notification_subject_type_unsupported")
+    base = f"{server}/repos/{repo['full_name']}/{path}/"
+    match = re.fullmatch(re.escape(base) + r"([1-9][0-9]*)", subject["url"])
+    if not match:
+        raise TransportError("notification_discussion_address_unavailable" if kind == "discussion" else
+                             "notification_subject_origin_mismatch")
+    return kind, int(match[1])
 
 
 def public_subject(provider, notification):
     supplied = notification.get("repository") or {}
     # Do not fetch an unselected private subject even with a broad token.
-    if supplied.get("private") is not False:
+    if not public_repository(supplied):
         raise TransportError("notification_public_visibility_unproven")
     selected = {"id": supplied["id"], "full_name": supplied["full_name"]}
     repo = provider.repository(selected)
-    if repo.get("private") is not False:
+    if not public_repository(repo):
         raise TransportError("notification_public_visibility_unproven")
     label = {"id": repo["id"], "full_name": repo["full_name"], "visibility": "public"}
-    subject = notification.get("subject") or {}
-    url = subject.get("url")
-    if not isinstance(url, str):
-        raise TransportError("notification_subject_unavailable")
-    base = provider.http.base + "/repos/" + repo["full_name"]
-    if subject.get("type") in ("Issue", "PullRequest"):
-        # Use the provider's subject URL; verify its returned numeric route.
-        if not url.startswith(base + "/"):
-            raise TransportError("notification_subject_origin_mismatch")
-        target = provider.get(url).data
-        number = target["number"]
-        kind = "pr" if subject["type"] == "PullRequest" else "issue"
+    kind, number = subject_thread(notification.get("subject"), provider.http.base, repo)
+    if kind != "discussion":
+        # A transfer can change both repository and number. Let thread_snapshot guard the first read.
         route = {"repo": label, "thread_kind": kind, "number": number, "kind": "comment"}
-    elif subject.get("type") == "Discussion":
-        # Notifications expose a REST-shaped Discussion URL but Discussion
-        # content is GraphQL. This shape is checked, never an arbitrary URL read.
-        match = re.fullmatch(re.escape(base) + r"/discussions/([1-9][0-9]*)", url)
-        if not match:
-            raise TransportError("notification_discussion_address_unavailable")
+    else:
         owner, name = repo["full_name"].split("/")
         query = ("query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){"
-                 "discussion(number:$number){" + DISCUSSION + "}} " + RATE + "}")
-        target = provider.graphql(query, {"owner": owner, "name": name, "number": int(match[1])})["repository"]["discussion"]
-        if not target:
+                 + REPO_FIELDS + " discussion(number:$number){" + DISCUSSION_SCOPE + "}} " + RATE + "}")
+        root = provider.graphql(query, {"owner": owner, "name": name, "number": number}).get("repository")
+        provider.check_graph_repo(root, label)
+        target = root.get("discussion")
+        if not isinstance(target, dict) or not target.get("id"):
             raise TransportError("notification_subject_unavailable")
-        route = {"repo": label, "thread_kind": "discussion", "number": target["number"],
+        route = {"repo": label, "thread_kind": "discussion", "number": number,
                  "kind": "discussion", "discussion_id": target["id"], "reply_to": None}
-    else:
-        raise TransportError("notification_subject_type_unsupported")
-    _, target, history = provider.thread_snapshot(route)
+        provider.check_discussion(target, route)
+    current, target, history = provider.thread_snapshot(route)
+    if not public_repository(current):
+        raise TransportError("notification_public_visibility_unproven")
     for row in history:
         row["_actor_id"] = provider.actor(row).get("platform_actor_id", "")
     return label, target, route, history

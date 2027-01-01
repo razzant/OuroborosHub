@@ -1,7 +1,7 @@
 ---
 name: email-presence
 description: Multi-account Gmail API, Exchange EWS and IMAP/SMTP mail tools with optional Presence intake and durable delivery.
-version: 0.11.2
+version: 0.11.3
 type: extension
 entry: plugin.py
 plugin_api: "2.5"
@@ -734,10 +734,18 @@ Provider state and immutable report payload commit together before the history
 callback. ACK/backoff stays in the same outbox, and its worker owns a concurrent
 report attempt so unavailable history does not delay later mail. Restart and lost
 ACK reuse the original report without another SMTP send. Automatic immediate and
-deferred replies preserve the Host's echoed reporting mode. Old Hosts and migrated
-rows continue normal sending with mode 0; terminal legacy rows are not imported.
-`email_receipt` and `status` expose pending reports and reporting availability;
-queued mail is never logged as accepted speech. Existing delivery reporting grants remain unchanged; account setup is described above.
+deferred replies preserve the Host's echoed reporting mode. Old Hosts stay in
+mode 0 for this process. Legacy rows without reporting metadata stay in mode 0.
+
+If `/identity` fails at startup, Mail checks again before the next tool send,
+including a retry after a hold. A Place check or incoming turn can supply that
+answer. Until then, the account's `delivery_support.last_error` in `status` shows
+the HTTP status or exception type. If sending is allowed but reporting remains
+unavailable, `email_receipt` records `unavailable` for that letter. Mail already
+sent in mode 0 never gets a retroactive report.
+
+`email_receipt` and `status` expose pending reports. Queued mail is never logged
+as accepted speech. Existing delivery reporting grants remain unchanged.
 
 ## Incoming context and replies
 
