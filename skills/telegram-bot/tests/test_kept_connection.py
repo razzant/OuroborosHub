@@ -290,7 +290,7 @@ def test_status_and_settings_routes_do_their_reads_and_writes_beside_the_http_lo
         return result
 
     async def run():
-        status = json.loads((await served(module._status_route(None), "status")).body)
+        status = json.loads((await served(module._status_route(None), "status", "read")).body)
         assert status["title"] == "Telegram transport" and status["inbox_waiting"] == 0
         for handler, body in (
             (module._settings_save_route, {"management_group_id": "-42"}),

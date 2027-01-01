@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.21.2
+
+- The Telegram Transport card waits for the saved management group before enabling Save. It keeps drafts,
+  rechecks an apparent removal and ignores late reads. A failed read can be retried on the card.
+- Repeating a `telegram_send` request ID for a specific bot requires a matching bot on record. Unbound
+  repeats still find unnamed sends after a hold. If the separate bot changes before the first part goes
+  out, the delivery report names the new bot.
+- `telegram_send` checks for visible text and captions before copying files (`text_blank`). Caption edits
+  and copies reject invisible replacements (`caption_blank`). Empty link labels and lone variation selectors
+  count as blank. Pending messages, replies and file captions that render blank end `failed` and report
+  their original words where supported.
+  Whitespace alone on a `deferred` result queues no early reply.
+- The capacity test waits for the inbox workers to record the deferrals and the correction before advancing time.
+
 ## 0.21.1
 
 - With the separate bot, a message whose sending broke off is [tried again](SKILL.md#sending-once-0121), up to five

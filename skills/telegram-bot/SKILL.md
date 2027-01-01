@@ -2,7 +2,7 @@
 name: telegram-bot
 description: Durable Telegram transport for generic Ouroboros presences, with exact actor and conversation
   provenance, media staging, and provider receipts.
-version: 0.21.1
+version: 0.21.2
 type: extension
 plugin_api: '2.5'
 runtime: python3
@@ -275,9 +275,9 @@ and 20 three-letter cells per row took about 50 KB. Empty and multiline cells re
 
 `telegram_send` takes `kind` `message`, `photo`, `document`, `video`, `audio`, `voice` (OGG/Opus, MP3 or
 M4A), `animation` or `album`: `items` of 2 to 10 files, photos with videos, audio or documents only with their
-own kind; a top-level `caption` goes on the first item. Files and captions are checked before queueing: 10 MB
-per photo, 50 MB per other file, 1024 visible characters per caption. A refusal is typed (`code`
-`file_too_large`, `caption_too_long`, `voice_format`, `album_size`, `album_item`, `album_kind`, `album_mixed`,
+own kind. The album's `caption` (or `text`) goes on the first item. The limits are 10 MB
+per photo, 50 MB per other file and 1024 UTF-16 units per rendered caption. A refusal is typed (`code`
+`file_too_large`, `caption_too_long`, `text_blank`, `voice_format`, `album_size`, `album_item`, `album_kind`, `album_mixed`,
 `album_caption`, `file_missing`, and since 0.12.1 `file_copy_failed`) and queues nothing. An album is one outbox
 row and one `sendMediaGroup` call; each message returned gets its own receipt entry, `/presence/delivery` report
 (`part_id` 0, 1, …) and own-message record. Retries and `request_id` deduplication are the outbox's. Once
@@ -381,13 +381,19 @@ still write to the same person. Other work of Ouroboros cannot see this connecto
 turn was still to come. The chat's own turn is not told, because later messages reach it, and nothing is said before
 Telegram has confirmed which bot this is.
 
-A text that is blank once rendered, such as a link without a label, is refused with `text_blank` before it is queued.
-An earlier version queued it, sent nothing and kept the row `delivered`; such a row is now shown `failed`.
+For new sends, `telegram_send` refuses text or captions that render blank (`text_blank`) before copying files.
+Give links a visible label, use `markdown: false` for literal text, or omit the caption. Format controls and
+variation selectors alone are blank. An automatic `message` of spaces or a reply that renders blank ends
+`failed`. A `deferred` result with only whitespace has no early reply. `silent` queues nothing.
+Older receipts marked delivered with zero messages also show `failed`.
 
-A `request_id` used before queues nothing: the answer is the saved message's present state, or `request_id_conflict`
-if that message went to another chat or topic. `telegram_send` also answers `request_id_conflict` when the same bot used
-the ID in its other role, as the separate bot or as the owner's: each role keeps its own store, but Ouroboros knows a
-message by its bot and ID and would refuse the report of a second one. Two different bots may use the same ID.
+Repeating a `telegram_send` request ID returns the saved outcome, even for an older blank caption.
+A different chat or topic gives `request_id_conflict`. With an explicit `account_id` or a reply bound to the
+turn's bot, the saved request or its receipt must identify that bot. Otherwise the same conflict applies.
+An unbound call can still read an unnamed send after the separate bot changes. A held attempt does not
+pin that send. If another bot delivers the first part, its account appears in the delivery report.
+Two bots in different roles can use the same ID. One bot cannot reuse it in its other role because
+Ouroboros identifies the message by bot and ID.
 
 A file is checked before the saved message is looked up, so when the original has moved, the repeated call is refused
 with `file_missing`; `telegram_receipt` still reads that message.
@@ -1047,10 +1053,13 @@ your **Hear again**, it says so.
 
 ## Configured room and selected actions
 
-The optional `management_group_id` in the transport settings is a numeric group
-ID, not a secret. Messages in that group carry
-`conversation.configured_room="management_group"`; the place notes
-interprets this room fact. It grants no owner commands or system-settings access,
+On the Telegram Transport card, **Management group** keeps edits while it checks the saved ID
+(`management_group_id`). Saving waits for a successful read. If the ID becomes unavailable or appears to
+have been removed, the card rechecks the settings. You can also choose **Read group ID again** after a
+failed read. Replace an invalid ID with a negative number, or clear the field and save to remove a group.
+Messages in a designated group carry
+`conversation.configured_room="management_group"` for the place notes to interpret.
+The ID is not a secret. The designation grants no owner commands or system-settings access,
 and the adapter does not copy a member roster or classify message intent. For
 all human messages to reach the bot, disable bot privacy mode in BotFather or
 provide the bot with the appropriate group visibility.
@@ -1217,10 +1226,10 @@ message, `forwardMessages` for chosen parts of one album (up to 10 IDs from one 
 Separate posts are never merged: each takes its own call (`not_one_album`). Telegram already holds them, so nothing
 is downloaded or uploaded: a video above the 20 MiB a bot can download still goes. `mode: copy`, only when a copy was
 asked for, uses `copyMessage`/`copyMessages`, which repeat without the "Forwarded from" header: an omitted `caption`
-keeps captions, `""` removes them, other text replaces the caption of one copied media message as plain text
-(`copyMessages` can only keep or remove). A forward takes no caption. One mode never stands in for the other, and a
-refused forward is never tried as a copy. Leave `caption` unset when copying an article: the connector keeps
-the article intact and refuses attempts to replace or remove a caption within it.
+keeps captions, `""` removes them, and visible plain text replaces the caption of one copied media message.
+An invisible replacement gives `caption_blank`. `copyMessages` can only keep or remove. A forward takes no caption.
+The connector never switches modes on a refusal. Leave `caption` unset when copying an article. The connector
+keeps the article intact and refuses attempts to replace or remove a caption within it.
 
 **What the bot knows.** For each message the separate bot received or put into a chat itself, its custody file keeps
 the description Telegram last showed it: who posted it there (`sender`), time, words and entities, media (kind, type,
@@ -1297,8 +1306,8 @@ the recorded cause. Nothing is written back or sent again.
 audio, voice or animation message this bot put into a chat, keeping the message, its ID, its comments and its file: no
 new post, no upload, and a failed edit is never turned into one. The words go in `text` (the field the Host reads for an
 edit, up to 1024 UTF-16 units after formatting; standard Markdown by default, `markdown: false` for literal text;
-`parse_mode` is for `editMessageText` only). `clear_caption: true` removes the caption and takes no `text`; an empty or
-blank `text` alone is refused, so a caption is never removed by accident. The caption is rendered and measured when
+`parse_mode` is for `editMessageText` only). `clear_caption: true` removes the caption and takes no `text`.
+A replacement without visible text gives `caption_blank`. The caption is rendered and measured when
 queued and kept exactly in the row.
 
 ```json

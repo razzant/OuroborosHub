@@ -365,11 +365,382 @@ def test_an_unreadable_status_keeps_the_group_form_and_the_explanation(served, e
 
 
 def open_card(pw, url, engine='chromium', theme='dark', width=335):
-    browser = getattr(pw, engine).launch(headless=True)
+    browser = getattr(pw, engine).launch(headless=True, args=['--disable-audio-output', '--mute-audio']
+                                        if engine == 'chromium' else [])
     page = browser.new_page(viewport={'width': 1083 if width == 335 else 390, 'height': 1026})
     page.goto(url + f'/?theme={theme}&width={width}')
     page.wait_for_function('window.ready === true')
     return browser, page, page.frame_locator('iframe')
+
+
+@pytest.mark.parametrize('fault', ['unreadable-file', 'missing-field'])
+def test_group_waits_for_a_real_value_and_can_retry_without_status(served, fault):
+    from playwright.sync_api import sync_playwright, expect
+    from starlette.responses import JSONResponse
+    state, url = served
+    path = state['root'] / 'settings.json'
+    saved = json.dumps({'management_group_id': '-42', 'words': ['hello']})
+    path.write_text('{' if fault == 'unreadable-file' else saved)
+    if fault == 'missing-field':
+        state['status_fault'] = 503
+    route = state['api'].routes['settings/save']
+    reads, release = [], threading.Event()
+
+    async def delayed(request):
+        response = await route(request)
+        if request.method == 'GET':
+            reads.append(response.status_code)
+            if len(reads) == 1:
+                assert release.wait(15)
+                if fault == 'missing-field':
+                    return JSONResponse({'words': 'hello'})
+        return response
+
+    state['api'].routes['settings/save'] = delayed
+    with sync_playwright() as pw:
+        browser, page, frame = open_card(pw, url)
+        try:
+            summary = frame.locator('.tc-setting > summary')
+            expect(summary).to_contain_text('reading…', timeout=15000)
+            summary.click()
+            field, save = frame.locator('#tc-mgid'), frame.locator('.tc-setting .tc-btn')
+
+            def locked():
+                expect(field).to_be_disabled()
+                expect(save).to_be_disabled()
+                # Dispatch directly as well: disabled controls already suppress ordinary clicks and keystrokes.
+                save.dispatch_event('click')
+                field.dispatch_event('keydown', {'key': 'Enter'})
+
+            locked()
+            release.set()
+            expect(summary).to_contain_text('could not be read')
+            locked()
+            assert reads == [409 if fault == 'unreadable-file' else 200] and not state['posts']
+            expect(frame.locator('.tc-result')).to_contain_text('settings.json' if fault == 'unreadable-file'
+                                                                else 'saved group ID')
+            retry = frame.locator('.tc-setting .tc-note .tc-link')
+            if fault == 'unreadable-file':
+                refresh = frame.locator('.tc-fresh button')
+                refresh.evaluate('button => button.click()')
+                expect(refresh).to_have_text('Refresh')
+                expect(frame.locator('.tc-result')).to_contain_text('settings.json')
+                assert reads == [409]  # the poll itself confirmed that the file is still unreadable
+            summary.focus()
+            summary.press('Tab')
+            expect(retry).to_be_focused()
+            path.write_text(saved)
+            retry.press('Enter')
+            expect(field).to_have_value('-42')
+            expect(field).to_be_enabled()
+            expect(field).to_be_focused()
+            expect(save).to_be_enabled()
+            assert len(reads) == 2 and not state['posts']
+            field.fill('')
+            field.press('Enter')
+            expect(summary).to_contain_text('not set')
+            expect(save).to_be_disabled()
+            assert state['posts'] == [('settings/save', {'management_group_id': ''})]
+            assert json.loads(path.read_text()) == {'management_group_id': '', 'words': ['hello']}
+            dispose_card(page, state)
+        finally:
+            release.set()
+            browser.close()
+
+
+def test_late_status_cannot_undo_a_manual_group_reread(served):
+    from playwright.sync_api import sync_playwright, expect
+    state, url = served
+    path = state['root'] / 'settings.json'
+    path.write_text('{')
+    status = state['api'].routes['status']
+    entered, release = threading.Event(), threading.Event()
+
+    async def delayed(request):
+        response = await status(request)
+        entered.set()
+        assert release.wait(15)
+        return response
+
+    with sync_playwright() as pw:
+        browser, page, frame = open_card(pw, url)
+        try:
+            summary = frame.locator('.tc-setting > summary')
+            expect(summary).to_contain_text('could not be read')
+            summary.click()
+            state['api'].routes['status'] = delayed
+            path.write_text(json.dumps({'management_group_id': '-42'}))
+            refresh = frame.locator('.tc-fresh button')
+            refresh.click()
+            assert entered.wait(5)
+            path.write_text(json.dumps({'management_group_id': '-84'}))
+            frame.locator('.tc-setting .tc-link').press('Enter')
+            field = frame.locator('#tc-mgid')
+            expect(field).to_have_value('-84')
+            release.set()
+            expect(refresh).to_have_text('Refresh')
+            expect(summary).to_contain_text('-84')
+            expect(field).to_have_value('-84')
+            expect(field).to_be_focused()
+            assert not state['posts']
+            dispose_card(page, state)
+        finally:
+            release.set()
+            browser.close()
+
+
+def test_late_settings_read_cannot_replace_a_newer_status_or_draft(served):
+    from playwright.sync_api import sync_playwright, expect
+    state, url = served
+    state['status_body'] = synthetic_status()
+    del state['status_body']['management_group_id']
+    path = state['root'] / 'settings.json'
+    path.write_text(json.dumps({'management_group_id': '-42'}))
+    route = state['api'].routes['settings/save']
+    entered, release = threading.Event(), threading.Event()
+
+    async def delayed(request):
+        response = await route(request)
+        if request.method == 'GET':
+            entered.set()
+            assert release.wait(15)
+        return response
+
+    state['api'].routes['settings/save'] = delayed
+    with sync_playwright() as pw:
+        browser, page, frame = open_card(pw, url)
+        try:
+            summary = frame.locator('.tc-setting > summary')
+            summary.click()
+            field = frame.locator('#tc-mgid')
+            expect(field).to_be_disabled()
+            assert entered.wait(5)
+            del state['status_body']
+            path.write_text(json.dumps({'management_group_id': ''}))
+            frame.locator('.tc-fresh button').click()
+            expect(summary).to_contain_text('not set')
+            expect(field).to_be_enabled()
+            field.focus()  # focus without typing is not a request to clear the new ID
+            expect(frame.locator('.tc-setting .tc-btn')).to_be_disabled()
+            field.press('Enter')
+            assert not state['posts']
+            path.write_text(json.dumps({'management_group_id': '-51'}))
+            frame.locator('.tc-fresh button').evaluate('button => button.click()')
+            expect(summary).to_contain_text('-51')
+            expect(field).to_have_value('-51')
+            expect(field).to_be_focused()
+            field.fill('-123')
+            with page.expect_response(lambda response: urlsplit(response.url).path.endswith('/settings/save')) as old:
+                release.set()
+            old.value.finished()
+            expect(summary).to_contain_text('-51')
+            # A later status can update the summary, even after focus leaves the unsaved field.
+            path.write_text(json.dumps({'management_group_id': '-84'}))
+            frame.locator('.tc-fresh button').click()
+            expect(summary).to_contain_text('-84')
+            expect(field).to_have_value('-123')
+            field.fill('')
+            path.write_text(json.dumps({'management_group_id': '-85'}))
+            frame.locator('.tc-fresh button').click()
+            expect(summary).to_contain_text('-85')
+            expect(field).to_have_value('')
+            assert not state['posts']
+            field.press('Enter')
+            expect(summary).to_contain_text('not set')
+            assert state['posts'] == [('settings/save', {'management_group_id': ''})]
+            assert json.loads(path.read_text())['management_group_id'] == ''
+            dispose_card(page, state)
+        finally:
+            release.set()
+            browser.close()
+
+
+@pytest.mark.parametrize('first', ['conflict', 'late'])
+@pytest.mark.parametrize('next_id', ['', None], ids=['empty', 'null-again'])
+def test_new_group_status_supersedes_a_failed_or_pending_get(served, first, next_id):
+    from playwright.sync_api import sync_playwright, expect
+    state, url = served
+    path = state['root'] / 'settings.json'
+    path.write_text(json.dumps({'management_group_id': '-42'}))
+    route = state['api'].routes['settings/save']
+    reads, entered, release = [], threading.Event(), threading.Event()
+
+    async def delayed(request):
+        response = await route(request)
+        if request.method == 'GET':
+            reads.append((response.status_code, json.loads(response.body).get('management_group_id')))
+            if len(reads) == 1 and first == 'late':
+                entered.set()
+                assert release.wait(15)
+        return response
+
+    state['api'].routes['settings/save'] = delayed
+    with sync_playwright() as pw:
+        browser, page, frame = open_card(pw, url)
+        try:
+            summary = frame.locator('.tc-setting > summary')
+            expect(summary).to_contain_text('-42')
+            summary.click()
+            field, save = frame.locator('#tc-mgid'), frame.locator('.tc-setting .tc-btn')
+            refresh = frame.locator('.tc-fresh button')
+            if first == 'conflict':
+                path.write_text('{')
+            else:
+                field.fill('-123')
+            state['status_body'] = synthetic_status(management_group_id=None)
+            refresh.evaluate('button => button.click()')
+            if first == 'conflict':
+                expect(frame.locator('.tc-result')).to_contain_text('settings.json')
+                assert reads == [(409, None)]
+            else:
+                expect(summary).to_contain_text('reading…')
+                assert entered.wait(5)
+                assert reads == [(200, '-42')]
+                # Chromium can queue an identical GET until the first sends headers.
+                # Routing disables the HTTP cache while both reads still hit the real handler.
+                page.route('**/settings/save', lambda route: route.continue_())
+            expect(save).to_be_disabled()
+            field.press('Enter')
+            assert not state['posts']
+
+            path.write_text(json.dumps({'management_group_id': ''}))
+            state['status_body'] = synthetic_status(management_group_id=next_id)
+            with page.expect_response('**/settings/save', timeout=5000) as fresh:
+                refresh.evaluate('button => button.click()')
+            assert fresh.value.request.method == 'GET' and fresh.value.json()['management_group_id'] == ''
+            assert len(reads) == 2 and reads[1] == (200, '')
+            expect(summary).to_contain_text('not set')
+            if first == 'late':
+                # HTTP completion in the parent precedes delivery through the frame's streaming bridge.
+                html = frame.locator('html')
+                html.evaluate("""html => {
+                    const json = Response.prototype.json;
+                    Response.prototype.json = async function () {
+                        const body = await json.call(this);
+                        if (body.management_group_id === '-42') {
+                            Response.prototype.json = json;
+                            html.dataset.oldGroupRead = body.management_group_id;
+                        }
+                        return body;
+                    };
+                }""")
+                release.set()
+                expect(html).to_have_attribute('data-old-group-read', '-42', timeout=5000)
+                expect(field).to_have_value('-123')
+                expect(field).to_be_focused()
+            else:
+                expect(field).to_have_value('')
+                expect(save).to_be_disabled()
+                field.fill('-123')
+            expect(frame.locator('.tc-setting .tc-link')).to_be_hidden()
+            expect(summary).to_contain_text('not set')
+            expect(save).to_be_enabled()
+            assert len(reads) == 2 and not state['posts']
+            del state['status_body']
+            field.press('Enter')
+            expect(summary).to_contain_text('-123')
+            assert state['posts'] == [('settings/save', {'management_group_id': '-123'})]
+            assert json.loads(path.read_text()) == {'management_group_id': '-123'}
+            dispose_card(page, state)
+        finally:
+            release.set()
+            browser.close()
+
+
+def test_null_status_rechecks_after_a_fallback_and_after_a_save_without_losing_focus(served):
+    from playwright.sync_api import sync_playwright, expect
+    from starlette.responses import JSONResponse
+    state, url = served
+    path = state['root'] / 'settings.json'
+    path.write_text(json.dumps({'management_group_id': '-42'}))
+    state['status_fault'] = 503
+    route = state['api'].routes['settings/save']
+    reads, release = [], threading.Event()
+
+    async def delayed(request):
+        if request.method == 'GET':
+            reads.append(request.method)
+            if len(reads) == 2:
+                assert release.wait(15)
+            if len(reads) == 3:
+                return JSONResponse({})
+        return await route(request)
+
+    state['api'].routes['settings/save'] = delayed
+    with sync_playwright() as pw:
+        browser, page, frame = open_card(pw, url)
+        try:
+            summary = frame.locator('.tc-setting > summary')
+            expect(summary).to_contain_text('-42')
+            summary.click()
+            field, save = frame.locator('#tc-mgid'), frame.locator('.tc-setting .tc-btn')
+            field.fill('-123')
+            field.evaluate('node => node.setSelectionRange(1, 3)')
+            path.write_text(json.dumps({'management_group_id': '-43'}))
+            state['status_body'] = synthetic_status(management_group_id=None)
+            frame.locator('.tc-fresh button').evaluate('button => button.click()')
+            expect(summary).to_contain_text('reading…')
+            expect(save).to_be_disabled()
+            expect(field).to_be_focused()
+            assert field.evaluate('node => [node.selectionStart, node.selectionEnd]') == [1, 3]
+            field.press('Enter')
+            assert not state['posts']
+            release.set()
+            expect(summary).to_contain_text('-43')
+            expect(field).to_have_value('-123')
+            expect(field).to_be_focused()
+            field.press('Enter')
+            # The status after the save still reports null. The next settings GET is empty.
+            expect(summary).to_contain_text('could not be read')
+            expect(frame.locator('.tc-result')).to_contain_text('Couldn’t read the saved group ID')
+            expect(save).to_be_disabled()
+            expect(field).to_be_focused()
+            field.press('Enter')
+            assert len(reads) == 3
+            assert state['posts'] == [('settings/save', {'management_group_id': '-123'})]
+            frame.locator('.tc-setting .tc-link').press('Enter')
+            expect(summary).to_contain_text('-123')
+            expect(save).to_be_enabled()
+            expect(field).to_be_focused()
+            state['status_body'] = synthetic_status(management_group_id='')
+            with page.expect_response(lambda response: urlsplit(response.url).path.endswith('/settings/save')):
+                frame.locator('.tc-fresh button').click()
+            expect(summary).to_contain_text('-123')
+            expect(save).to_be_enabled()
+            expect(field).to_have_value('-123')
+            assert json.loads(path.read_text()) == {'management_group_id': '-123'}
+            dispose_card(page, state)
+        finally:
+            release.set()
+            browser.close()
+
+
+def test_a_damaged_group_field_can_be_replaced_without_showing_or_saving_its_contents(served):
+    from playwright.sync_api import sync_playwright, expect
+    state, url = served
+    path = state['root'] / 'settings.json'
+    path.write_text(json.dumps({'management_group_id': 'private-field', 'words': ['hello']}))
+    with sync_playwright() as pw:
+        browser, page, frame = open_card(pw, url)
+        try:
+            summary = frame.locator('.tc-setting > summary')
+            expect(summary).to_contain_text('invalid ID')
+            summary.click()
+            field, save = frame.locator('#tc-mgid'), frame.locator('.tc-setting .tc-btn')
+            expect(frame.locator('.tc-setting')).not_to_contain_text('private-field')
+            expect(frame.locator('.tc-result')).to_contain_text('Enter a negative ID')
+            expect(field).to_have_value('')
+            expect(save).to_be_disabled()
+            field.press('Enter')
+            assert not state['posts']
+            field.fill(' -42 ')
+            field.press('Enter')
+            expect(summary).to_contain_text('-42')
+            expect(field).to_have_value('-42')
+            assert json.loads(path.read_text()) == {'management_group_id': '-42', 'words': ['hello']}
+            dispose_card(page, state)
+        finally:
+            browser.close()
 
 
 def store_of(state):

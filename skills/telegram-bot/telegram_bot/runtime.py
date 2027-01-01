@@ -47,9 +47,14 @@ from .custody import (
     recorded_owner_mutation,
 )
 from .delivery import (
+    BLANK_CAPTION,
+    BLANK_TEXT,
     REACTION_HISTORY_UNAVAILABLE,
     REACTION_REPORT_UNREADABLE,
+    blank_caption,
+    blank_message,
     delivery_report,
+    has_visible_text,
     is_reaction_report,
     names_message,
     reaction_receipt,
@@ -66,6 +71,7 @@ from .host import (
     PresenceHostHTTPError,
     PresenceSubmission,
     PresenceWorkResult,
+    has_reply,
 )
 from .owner_feed import (
     HOLD_ACCOUNT_MISMATCH,
@@ -105,6 +111,7 @@ from .senders import (
     read_settings,
     unreadable_hold,
 )
+from .tools import used_in_other_role
 from .unheard import NOT_HEARD, private_update
 from .video_dimensions import video_display_size
 
@@ -301,6 +308,10 @@ class UnconfirmedSend(RuntimeError):
 
     def __init__(self, method: str):
         super().__init__(f"Telegram {method} answered ok without the message it created (no message_id)")
+
+
+class BlankSend(RuntimeError):
+    """No visible words remain in a queued message or a supplied media caption."""
 
 
 class ForwardEnded(RuntimeError):
@@ -2123,7 +2134,7 @@ class TelegramTransportRuntime:
                 self.store.complete_work(
                     lease.work_ref,
                     status=result.status,
-                    text=result.text if result.outcome in {"message", "deferred"} and not result.output_ref else "",
+                    text=result.text if not result.output_ref and has_reply(result.outcome, result.text) else "",
                     child_ref=result.child_work_ref,
                     reply_anchor=result.reply_anchor,
                 )
@@ -2294,8 +2305,17 @@ class TelegramTransportRuntime:
                 raise EditAccountUncertain("An earlier edit may have reached Telegram; the same bot cannot be "
                                            "confirmed for a retry. Nothing is sent again.")
             account = self._ensure_pinned_account(lease.payload)
-            # Resolved and stored first, so a row the list stops below ends with a report the Host can take.
-            reporting = await self._resolved_reporting(lease.payload, account if condition is not None or private_edit else "")
+            # Until a part arrives, an unnamed send may have been held under another bot. Report this attempt's
+            # bot before the sender check. Stored media answers have already settled above.
+            first_part = recorded_calls(lease.payload) and not lease.payload.get("_sent_messages")
+            previous = (lease.payload.get("_reporting") or {}).get("account_id")
+            if (first_part and previous and previous != account and not self.is_owner_bot
+                    and lease.delivery_id.startswith("telegram-send:")
+                    and used_in_other_role(self.state_dir, self.source_mode, account, lease.delivery_id, self.recorded_bot)):
+                # End under the original reporting key before checkpointing the replacement bot.
+                raise RetiredTarget("Not sent: this bot already used the request ID in its other role.")
+            reporting = await self._resolved_reporting(
+                lease.payload, account if condition is not None or private_edit or first_part else "")
             lease = replace(lease, payload={**lease.payload, "_reporting": reporting})
             calls.checkpoint(lease.payload)
             check_senders(account)
@@ -2348,7 +2368,7 @@ class TelegramTransportRuntime:
         except PlaceHeld as exc:
             self.store.hold_outbox(lease.delivery_id, str(exc), attempts=calls.fence, kind=_hold_kind(exc))
             return True
-        except (RetiredTarget, ForwardEnded) as exc:
+        except (RetiredTarget, ForwardEnded, BlankSend) as exc:
             self._end_unsent(lease.delivery_id, str(exc), attempts=calls.fence)
             return True
         except CallWithheld as exc:
@@ -2663,6 +2683,11 @@ class TelegramTransportRuntime:
             marker = payload.get(CALL_STARTED)
             method = str(marker.get("method") or "") if isinstance(marker, dict) else _send_method(payload)
             end, value = "uncertain", _error(TelegramApiError(method or "send", "send_result_unrecorded"))
+        # Automatic replies already carry the Host's reporting decision. An empty one needs no client or token.
+        if (not end and (payload.get("kind") or "message") == "message"
+                and (payload.get("_reporting") or {}).get("version") != -1
+                and payload.get("_rendered_chunks") is not None and blank_message(payload["_rendered_chunks"])):
+            end, value = "failed", BLANK_TEXT
         if not end:
             return False
         try:
@@ -3504,6 +3529,8 @@ async def _deliver(
             )
             payload = {**payload, "_rendered_chunks": chunks}
             calls.checkpoint(payload)
+        if blank_message(chunks):
+            raise BlankSend(BLANK_TEXT)
         # The sender's check again inside each POST, after the thread it waits for (api.UrllibTelegramTransport).
         text_gate = keyword_if_accepted(client.send_text_chunk, "gate", calls.gate)
         for index in range(len(messages), len(chunks)):
@@ -3645,6 +3672,8 @@ async def _deliver(
         )
         payload = {**payload, "_rendered_caption": caption}
         calls.checkpoint(payload)
+    if blank_caption(payload.get("caption", ""), caption):
+        raise BlankSend(BLANK_CAPTION)
     if before_send:
         await before_send()
     # The row's file: a copy kept when it was queued, or, for a row queued before 0.12.1, the path it named.
@@ -3701,6 +3730,9 @@ async def _deliver_album(
                  for item in payload.get("items") or []]
         payload = {**payload, "_rendered_items": items}
         calls.checkpoint(payload)
+    if any(blank_caption(source.get("caption", ""), item.get("caption") or {})
+           for source, item in zip(payload.get("items") or [], items)):
+        raise BlankSend(BLANK_CAPTION)
     if before_send:
         await before_send()
     # Do not change the queued/rendered items: dimensions belong only to this provider request.
@@ -3750,7 +3782,7 @@ def _check_caption_edit(store: CustodyStore, lease: OutboxLease, account_id: str
         raise RetiredTarget("Not sent: the owner's group-feed bot cannot edit captions")
     requested, message_id = parameters["caption"], parameters["message_id"]
     if requested or lease.payload.get("text"):
-        if not forwarding.caption_visible(requested, parameters.get("parse_mode", "")).replace("\x00", "").strip():
+        if not has_visible_text(requested, parameters.get("parse_mode", "")):
             raise RetiredTarget("Not sent: the rendered caption is blank and no clear was requested")
     original = str(lease.payload.get("original_delivery_id") or "")
     target = store.caption_edit_target(account_id, chat_id, message_id, queued=lease.delivery_id,
@@ -3845,6 +3877,9 @@ async def _deliver_forward(
     payload = lease.payload
     method = forwarding.provider_method(payload)
     fields = forwarding.provider_fields(payload)
+    if (payload.get("mode") == "copy" and (payload.get("caption") or {}).get("action") == "replace"
+            and not has_visible_text(fields["caption"])):
+        raise ForwardEnded("Not sent: the replacement caption is blank and no removal was requested")
     chat_id, topic_id = fields["chat_id"], fields.get("message_thread_id")
     if before_send:
         await before_send()

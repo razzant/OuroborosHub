@@ -10,6 +10,7 @@ from telegram_bot.api import TelegramApiError
 from telegram_bot.custody import CustodyStore
 from telegram_bot.events import parse_telegram_update
 from telegram_bot.delivery import delivery_report
+from telegram_bot.formatting import prepare_text
 from telegram_bot.tools import make_operation_tool
 from telegram_bot.host import PresenceHostClient, PresenceHostError
 from test_formatted_delivery import Provider, runtime, send_tool, ready_again
@@ -212,6 +213,139 @@ def test_automatic_and_deferred_rows_keep_original_echoed_mode(tmp_path, mode):
     store.complete_work(work.work_ref, status="completed", text="Final")
     final = store.claim_outbox()
     assert final.payload["_reporting"] == early.payload["_reporting"]
+
+
+@pytest.mark.parametrize("mode", [0, 1])
+@pytest.mark.parametrize("words", ["[](https://example.org/plan)", "[](https://example.org/__init__.py)", "\ufe0f"])
+def test_blank_replies_keep_inbox_custody_and_fail_once_with_their_original_words(tmp_path, mode, words):
+    async def run():
+        provider, host = Provider(), ReportingHost(mode)
+        w = worker(tmp_path, provider, host)
+        w.token_provider = lambda: ""  # the Host's answer and the empty render already decide the row
+        for n, outcome in enumerate(("message", "deferred"), 1):
+            event = parse_telegram_update({"update_id": n, "message": {
+                "message_id": n, "from": {"id": 3}, "chat": {"id": 4}, "text": "hi"}}, bot_account_id="9")
+            w.store.commit_update(n, event)
+            w.store.record_submission(w.store.claim_inbox().event_id, binding_id="a" * 32, turn_ref=f"turn{n}",
+                                      outcome=outcome, text=words, work_ref="work" if n == 2 else "",
+                                      output_ref="early" if n == 2 else "", delivery_reporting_version=mode)
+        w.store.complete_work(w.store.claim_work().work_ref, status="completed", text=words)
+        assert w.store.status_snapshot()["inbox_submitted"] == 2
+        for _ in range(3):  # immediate answer, early output, deferred answer
+            assert await w.process_one_outbox()
+        counts = w.store.status_snapshot()
+        assert counts["outbox_failed"] == 3 and counts["outbox_delivered"] == counts["outbox_waiting"] == 0
+        with sqlite3.connect(w.store.path) as db:
+            rows = db.execute("SELECT delivery_id, state, attempts, last_error, delivered_at FROM outbox").fetchall()
+        reason = "Nothing was sent: the rendered text is blank."
+        assert [row[1:] for row in rows] == [("failed", 1, reason, None)] * 3
+        for _ in range(3 * mode):
+            assert await w.process_one_delivery_report()
+        assert {call["delivery_id"] for call in host.calls} == ({row[0] for row in rows} if mode else set())
+        for call in host.calls:
+            assert (call["state"], call["text"], call["format"]) == ("failed", words, "markdown")
+            assert call["message"]["error"] == reason and call["message"]["confirmed_parts"] == 0
+        restarted = worker(tmp_path, provider, host)
+        assert not await restarted.process_one_outbox() and not await restarted.process_one_delivery_report()
+        assert provider.calls == []
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("named", [False, True])
+@pytest.mark.parametrize("outcome", ["message", "deferred", "silent"])
+def test_whitespace_means_the_same_on_submit_and_poll(tmp_path, named, outcome):
+    class Transport:
+        async def request_json(self, method, url, **kwargs):
+            if url.endswith("/identity"):
+                return {"ok": True, "presence_continuation_versions": [2], "presence_delivery_version": 1}
+            result = {"outcome": outcome, "text": "  \t", "delivery_reporting_version": 1}
+            if url.endswith("/presence/turn"):
+                return {**result, "status": "continuing", "turn_ref": "work", "continuation_ref": "work",
+                        "continuation_version": 2, "output_ref": "early" if named else ""}
+            assert method == "GET" and "/presence/work/work?" in url
+            return {**result, "status": "completed", "output_ref": "final" if named else ""}
+
+    async def run():
+        (tmp_path / "settings.json").write_text(json.dumps({"binding_id": "a" * 32}))
+        host = PresenceHostClient(state_dir=tmp_path, token_provider=lambda: "test",
+                                  host_base="http://127.0.0.1:8767", transport=Transport())
+        provider = Provider()
+        w = worker(tmp_path, provider, host)
+        event = parse_telegram_update({"update_id": 1, "message": {
+            "message_id": 2, "from": {"id": 3}, "chat": {"id": 4}, "text": "hi"}}, bot_account_id="9")
+        w.store.commit_update(1, event)
+        assert await w.process_one_inbox() and await w.process_one_work()
+        assert w.store.status_snapshot()["work_terminal"] == 1
+        if outcome == "message":
+            assert await w.process_one_outbox() and await w.process_one_outbox()
+        assert not await w.process_one_outbox() and not provider.calls
+        assert w.store.status_snapshot()["outbox_failed"] == (2 if outcome == "message" else 0)
+
+    asyncio.run(run())
+
+
+def test_poll_keeps_named_blank_messages_once_and_skips_silent_and_empty_deferred_outputs(tmp_path):
+    early = {"output_ref": "early", "outcome": "message", "text": "[\u200b](https://example.org)"}
+    final = {"output_ref": "final", "outcome": "message", "text": "  \t"}
+
+    class Transport:
+        async def request_json(self, method, url, **kwargs):
+            assert method == "GET" and "/presence/work/work?" in url
+            return {"status": "completed", **final, "outputs": [
+                early, {"output_ref": "silent", "outcome": "silent", "text": ""},
+                {"output_ref": "deferred", "outcome": "deferred", "text": " "}, final]}
+
+    async def run():
+        host = PresenceHostClient(state_dir=tmp_path, token_provider=lambda: "test",
+                                  host_base="http://127.0.0.1:8767", transport=Transport())
+        provider = Provider()
+        w = worker(tmp_path, provider, host)
+        w.token_provider = lambda: ""
+        event = parse_telegram_update({"update_id": 1, "message": {
+            "message_id": 2, "from": {"id": 3}, "chat": {"id": 4}, "text": "hi"}}, bot_account_id="9")
+        w.store.commit_update(1, event)
+        source = w.store.claim_inbox().event_id
+        w.store.record_submission(source, binding_id="a" * 32, turn_ref="turn", outcome="deferred",
+                                  text="", work_ref="work", delivery_reporting_version=1)
+        assert await w.process_one_work()
+        assert w.store.status_snapshot()["work_terminal"] == 1
+        for output in (early, final):
+            assert await w.process_one_outbox()
+            receipt = w.store.delivery_receipt(f'presence:{source}:output:work:{output["output_ref"]}')
+            assert receipt["state"] == "failed" and "blank" in receipt["error"]
+            [report] = receipt["history_reports"]
+            assert report["payload"]["text"] == output["text"]
+        assert not await w.process_one_outbox() and provider.calls == []
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("record, expected", [
+    ({"_sent_messages": [{"message_id": 7}]}, "delivered"),
+    ({"_call_started": {"part": 0, "method": "sendMessage"}}, "uncertain"),
+    ({}, "failed"),
+])
+def test_earlier_send_records_take_priority_over_a_blank_render(tmp_path, record, expected):
+    provider = Provider()
+    w = worker(tmp_path, provider, ReportingHost())
+    w.store.enqueue_outbox("old", {"chat_id": "4", "text": "[](https://example.org)", "markdown": True,
+                                   "_rendered_chunks": [], **record})
+    assert asyncio.run(w.process_one_outbox())
+    assert w.store.delivery_receipt("old")["state"] == expected
+    assert not asyncio.run(w.process_one_outbox()) and provider.calls == []
+
+
+@pytest.mark.parametrize("words", ["[](https://example.org)", "[](https://example.org/__init__.py)", "\ufe0f"])
+def test_old_pending_tool_send_reports_a_blank_render_without_sending(tmp_path, words):
+    provider, host = Provider(), ReportingHost()
+    w = worker(tmp_path, provider, host)
+    w.store.enqueue_outbox("old", {"chat_id": "4", "text": words, "markdown": True, "_rendered_chunks": prepare_text(words),
+                                   "_reporting": {"version": -1, "origin": {"kind": "tool"}}})
+    assert asyncio.run(w.process_one_outbox()) and asyncio.run(w.process_one_delivery_report())
+    [report] = host.calls
+    assert report["state"] == "failed" and report["text"] == words and "blank" in report["message"]["error"]
+    assert not asyncio.run(w.process_one_outbox()) and provider.calls == []
 
 
 def test_old_host_and_legacy_terminal_rows_do_not_report(tmp_path):

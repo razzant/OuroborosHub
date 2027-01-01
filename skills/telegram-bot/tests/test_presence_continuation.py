@@ -460,11 +460,11 @@ def pause_of(row):
 class LineClock:
     """The clock of the line for new turns. It moves only when a test says so, however slow this computer is."""
 
-    def __init__(self, moving=False):
-        self.shift, self.moving = 1000.0, moving
+    def __init__(self):
+        self.shift = 1000.0
 
     def __call__(self):
-        return self.shift + (time.monotonic() if self.moving else 0)
+        return self.shift
 
     def advance(self, seconds):
         self.shift = round(self.shift + seconds, 3)
@@ -666,10 +666,9 @@ def test_a_busy_wait_does_not_escalate_a_later_ordinary_retry(tmp_path, host, te
     asyncio.run(run())
 
 
-def test_more_waiting_conversations_than_workers_never_hold_back_a_correction(tmp_path, host, telegram, monkeypatch):
+def test_more_waiting_conversations_than_workers_never_hold_back_a_correction(tmp_path, host, telegram, clock):
     """Real workers, one slot, and more chats waiting for it than there are workers."""
-    clock, waiting = LineClock(moving=True), range(2, 13)
-    monkeypatch.setattr(runtime_module, "monotonic", clock)
+    waiting = range(2, 13)
 
     async def run():
         host.capacity_hint = 30  # long enough that a worker waiting it out would starve the correction
@@ -693,11 +692,21 @@ def test_more_waiting_conversations_than_workers_never_hold_back_a_correction(tm
             # The others wait for the only slot, ahead of a correction to the first.
             telegram.updates += [*(private(n, 600 + n) for n in waiting),
                                  message(13, "correction: only last week", mention=True, user=4)]
-            await until(lambda: source(13) in host.answers and all(
-                (row["state"], row["attempts"]) == ("pending", 0) for event, row in bridge.inbox_rows().items()
-                if event not in (source(1), source(13))), "the correction's answer and the others back in their places")
-            asked = len(host.posts)
-            await asyncio.sleep(0.8)
+
+            def recorded():
+                # The Host answers before the worker commits. Chats not yet tried are also pending with no attempts.
+                rows = bridge.inbox_rows()
+                with host.lock:
+                    return (rows.get(source(13), {}).get("state") == "submitted" and host.busy
+                            and all(rows[event]["last_stage"] == "deferred" for event, _ in host.busy)
+                            and all((rows[source(n)]["state"], rows[source(n)]["attempts"]) == ("pending", 0)
+                                    for n in waiting))
+
+            await until(recorded, "the submitted correction and every refusal back in the inbox")
+            asked = len(host.posted())
+            # The line, not each private chat's row, keeps the Host's delay.
+            clock.advance(host.capacity_hint - 0.1)
+            assert not await bridge.runtime.process_one_inbox()
             with host.lock:
                 # The correction reached the running author; whoever had asked for the slot was refused, once, and
                 # nobody asks again before the Host's hint has passed.
@@ -707,7 +716,7 @@ def test_more_waiting_conversations_than_workers_never_hold_back_a_correction(tm
                 assert host.authors[ref].terminal is None
             host.see(ref)
             host.finish(ref, "Totals for last week: 42.")
-            clock.advance(30)
+            clock.advance(0.1)
             bridge.due("presence_work")  # the hint and the poll interval have passed
             await until(lambda: len(telegram.accepted) == 12, "every reply")
             await until(lambda: len(host.reports) == 12, "every delivery report")
