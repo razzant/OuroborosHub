@@ -445,11 +445,11 @@ rechecking the audience. Before installing it over this state, follow these step
    Otherwise it completes verified events once, marks unfinished reads
    `released_before_retries_finished` and keeps unverified records local.
 3. Require exit 0 and zeroes for `still_enriching`, `enrich_jobs_pending`,
-   `withheld_events` (ready, blocked or submitting), `withheld_replies` (held
-   for reconsideration outside current access), `unsafe_frozen_contexts` (pending
-   turns or unacknowledged work snapshots outside current access) and
-   `pending_sends` (queued, held, closing, sending or uncertain, even for a
-   public source). Delivered and failed sends do not block rollback.
+   `withheld_events` (enriching, ready, blocked or submitting outside current
+   access), `withheld_replies` (held for reconsideration outside current access),
+   `unsafe_frozen_contexts` (pending turns or unacknowledged work snapshots outside
+   current access) and `pending_sends` (queued, held, closing, sending or uncertain,
+   even for a public source). Delivered and failed sends do not block rollback.
    If the check fails, keep the current release, resolve the outstanding items
    under authorized settings and try again. Do not grant private access just to pass it.
 

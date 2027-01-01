@@ -64,13 +64,18 @@ def rollback_gaps(store, config):
     """Check what 0.1.6 could offer, send or reconcile without checking the audience."""
     selection = RepositorySelection(config)
     withheld = frozen = 0
-    # Stream pending rows without loading every thread history into memory.
-    for message, visibility, snapshot in store.db.execute("""
-            SELECT json_extract(i.event,'$.message'), json_extract(i.event,'$.conversation.visibility'),
+    # Stream pending rows without loading every thread history into memory. A waiting event captured as
+    # public can already hold restricted data from a later retry.
+    for state, message, visibility, snapshot in store.db.execute("""
+            SELECT i.state, json_extract(i.event,'$.message'),
+                   ifnull(nullif(json_extract(e.value,'$.kwargs.repo.visibility'),'public'),
+                          json_extract(i.event,'$.conversation.visibility')),
                    json_extract(m.value,'$.event.conversation.transport_queue')
-            FROM inbox i LEFT JOIN meta m ON m.key='dispatch:'||i.id
-            WHERE i.state IN ('ready','blocked','submitting')"""):
-        if selection.message_gap(json.loads(message), visibility):
+            FROM inbox i LEFT JOIN meta m ON m.key='dispatch:'||i.id LEFT JOIN meta e ON e.key='enrich:'||i.id
+            WHERE i.state IN ('ready','blocked','submitting','enriching')"""):
+        gap = selection.message_gap(json.loads(message), visibility)
+        # Release retires a waiting notification of unproven public origin as unverified. 0.1.6 never offers it.
+        if gap and (state, gap) != ("enriching", "notification_public_visibility_unproven"):
             withheld += 1
         if snapshot and selection.queue_gap(store, json.loads(snapshot)):
             frozen += 1

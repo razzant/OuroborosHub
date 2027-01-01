@@ -12,6 +12,7 @@ import sys
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 from test_attention_repair import OTHER, OutsideCase, comment, issue, pull
 from test_audit_recovery import companion_module
@@ -102,6 +103,38 @@ class ReleaseTests(ReleaseCase):
         code, report = self.offline_release({**CONFIG, "private_repository_ids": [321]})
         self.assertEqual((code, report["withheld_events"]), (0, 0))
         self.assertEqual(len(report["released"]), 3)
+
+    def test_private_waiting_events_without_access_leave_accessible_reads_waiting(self):
+        self.wait_for_three_reads()
+        selected = self.collector.config = {**CONFIG, "private_repository_ids": [321]}
+
+        def refused(count):
+            custody = ["SELECT * FROM " + table for table in ("inbox", "jobs", "meta", "gaps")]
+            before = [self.store.rows(sql) for sql in custody]
+            code, report = self.offline_release()
+            self.assertEqual((code, report["withheld_events"], report["released"]), (1, count, []))
+            self.assertEqual([self.store.rows(sql) for sql in custody], before)
+
+        self.provider.rows = [issue(user=OTHER)]
+        with patch.object(self.provider, "repository", return_value={**REPO, "private": True}):
+            self.page("issues", [issue(id=103, node_id="I_103", number=3, user={"login": "lookup-user", "type": "User"})])
+            refused(1)
+            # A retry reads the first event's thread as private. Its inbox row keeps the public capture.
+            self.assertFalse(self.tick_only("repo:321:enrich"))
+            refused(2)
+        code, report = self.offline_release(selected)
+        self.assertEqual((code, report["withheld_events"], report["still_enriching"], report["enrich_jobs_pending"]), (0, 0, 0, 0))
+        self.assertEqual(len(report["released"]), 4)
+
+    def test_an_unproven_waiting_notification_stays_local_without_blocking_release(self):
+        words, change, notification = self.wait_for_three_reads()
+        with self.store.transaction() as db:
+            db.execute("UPDATE inbox SET event=json_set(event,'$.message.notification.repository.visibility','internal') "
+                       "WHERE id=?", (notification["source_event_id"],))
+        code, report = self.offline_release()
+        self.assertEqual((code, report["withheld_events"], report["still_enriching"], report["enrich_jobs_pending"]), (0, 0, 0, 0))
+        self.assertEqual(report["released"], [words["source_event_id"], change["source_event_id"]])
+        self.assertEqual(self.states()[notification["source_event_id"]], "unverified")
 
     def test_release_rechecks_frozen_turn_and_unacknowledged_work_after_original_settled(self):
         self.wait_for_three_reads()
