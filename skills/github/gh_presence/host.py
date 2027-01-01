@@ -44,10 +44,14 @@ class RepositorySelection:
         self.selected = {r["id"] for r in config["repositories"]}
         self.private = set(config["private_repository_ids"])
 
-    def gap(self, repo, visibility, observation=None):
+    def gap(self, repo, visibility, observation=None, *, state=None, discovery=False):
+        if state in ("enriching", "unverified"):
+            return "retained_object_unverified"
+        restricted = repo.get("visibility", "public") != "public" or visibility != "public"
+        if discovery and not restricted:
+            return
         if repo["id"] not in self.selected:
             return "repository_removed_from_selection"
-        restricted = repo.get("visibility", "public") != "public" or visibility != "public"
         if observation is not None:
             # Earlier releases checked the ID but did not record whether the later read was public.
             history_repo = observation.get("history_repo")
@@ -57,11 +61,8 @@ class RepositorySelection:
         if restricted and repo["id"] not in self.private:
             return "private_repository_not_selected"
 
-    def message_gap(self, message, visibility):
-        repo = message["reply_route"]["repo"]
-        if message.get("discovery_only") and visibility == repo.get("visibility", "public") == "public":
-            return
-        return self.gap(repo, visibility)
+    def message_gap(self, message, visibility, *, state=None):
+        return self.gap(message["reply_route"]["repo"], visibility, state=state, discovery=message.get("discovery_only"))
 
 
 class Host:
@@ -226,19 +227,20 @@ class Host:
         if not items:
             return
         selection = RepositorySelection(self.outbox.config)
-        # The queue projection omits conversation.visibility. Read only that field from immutable sources.
+        # The queue projection omits visibility and whether the source is still being verified.
         ids = [item.get("source_event_id") for item in items]
-        visibility = {r["id"]: r["visibility"] for r in self.store.rows(
-            "SELECT id,json_extract(event,'$.conversation.visibility') visibility FROM inbox "
+        sources = {r["id"]: r for r in self.store.rows(
+            "SELECT id,state,json_extract(event,'$.conversation.visibility') visibility FROM inbox "
             "WHERE id IN (SELECT value FROM json_each(?))", (dump(ids),))}
         for item in items:
-            source = item.get("source_event_id")
-            if source not in visibility:
+            source = sources.get(item.get("source_event_id"))
+            if not source:
                 return "unknown_source_event_id"
             if "intent" in item:
-                gap = selection.gap(item["intent"]["route"]["repo"], visibility[source], item["observation"])
+                gap = selection.gap(item["intent"]["route"]["repo"], source["visibility"], item["observation"],
+                                    state=source["state"])
             else:
-                gap = selection.message_gap(item["message"], visibility[source])
+                gap = selection.message_gap(item["message"], source["visibility"], state=source["state"])
             if gap:
                 return gap
 
@@ -391,16 +393,17 @@ class Host:
                 continue
             pending.append({"source_event_id": row["id"], "text": text, "text_chars": len(text),
                             "message": message, "facts": facts})
-        for row in self.store.rows("SELECT o.id,o.event_id,o.intent,o.detail,json_extract(i.event,'$.conversation.visibility') visibility "
+        for row in self.store.rows("SELECT o.id,o.event_id,o.intent,o.detail,i.state,json_extract(i.event,'$.conversation.visibility') visibility "
                                    "FROM outbox o JOIN inbox i ON i.id=o.event_id "
                                    "WHERE o.state='needs_reconsideration' AND json_extract(i.event,'$.conversation_key')=? ORDER BY o.id",
                                    (room,)):
             intent, detail = json.loads(row["intent"]), json.loads(row["detail"])
-            if selection.gap(intent["route"]["repo"], row["visibility"], detail):
+            if selection.gap(intent["route"]["repo"], row["visibility"], detail, state=row["state"]):
                 outside["held"] += 1
                 continue
             # A mutation response may predate this history and have a different visibility.
             detail.pop("candidate_response", None)
+            detail.pop("candidate_visibility", None)
             held.append({"delivery_id": row["id"], "source_event_id": row["event_id"], "state": "needs_reconsideration",
                          "intent": intent, "observation": detail})
         # The host's reentry note shows only source and pending_count alongside the date and event ID.

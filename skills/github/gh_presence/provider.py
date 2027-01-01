@@ -59,15 +59,17 @@ NODE_CHANGES = ("query($id:ID!){node(id:$id){id __typename ... on Comment { " + 
                 "... on DiscussionComment { discussion { " + DISCUSSION_SCOPE + " } }} " + RATE + "}")
 
 
-def _optional_denial(error, node):
+def _optional_denial(error, node, thread_kind):
     """Only edit and timeline fields are optional. The object and its parents are not."""
     if not isinstance(error, dict) or error.get("type") != "FORBIDDEN":
         return False
     path = error.get("path")
     prefix = ["node"] if node else ["repository", "issueOrPullRequest"]
-    fields = ("lastEditedAt", "userContentEdits") + (() if node else ("issueTimeline", "pullTimeline"))
-    return (isinstance(path, list) and path[:len(prefix)] == prefix and len(path) > len(prefix)
-            and path[len(prefix)] in fields)
+    if not isinstance(path, list) or path[:len(prefix)] != prefix or len(path) <= len(prefix):
+        return False
+    field = path[len(prefix)]
+    return field in ("lastEditedAt", "userContentEdits") or (not node and
+            (thread_kind, field) in (("issue", "issueTimeline"), ("pr", "pullTimeline")))
 
 
 class MovedIssueComment(TransportError):
@@ -515,13 +517,13 @@ class GitHub:
             data = self.graphql(NODE_CHANGES if node else THREAD_CHANGES, variables)
         except TransportError as exc:
             if exc.code != "graphql_access_denied" or not exc.response or not all(
-                    _optional_denial(error, node) for error in exc.response.data["errors"]):
+                    _optional_denial(error, node, route.get("thread_kind")) for error in exc.response.data["errors"]):
                 raise
             # A partial result can contradict the binding, never supply a change or an actor.
-            partial = TransportError("graphql_partial_errors", exc.response, exc.retry_at)
+            partial = exc
             data = exc.response.data.get("data")
-            if not isinstance(data, dict) or not data.get("node" if node else "repository"):
-                raise partial from exc
+            if not isinstance(data, dict) or not isinstance(data.get("node" if node else "repository"), dict):
+                raise
         if node:
             item = data.get("node")
             if not isinstance(item, dict):
@@ -556,12 +558,12 @@ class GitHub:
             item = repo.get("issueOrPullRequest")
             if not isinstance(item, dict):
                 raise partial or TransportError("no_longer_visible")
-            if item.get("number") != route["number"]:
+            if type(item.get("number")) is not int or item["number"] != route["number"]:
                 raise TransportError("issue_moved_or_identity_mismatch")
             if item.get("__typename") != {"issue": "Issue", "pr": "PullRequest"}.get(route["thread_kind"]):
                 raise TransportError("thread_kind_mismatch")
         if partial:
-            raise partial
+            raise TransportError("graphql_partial_errors", partial.response, partial.retry_at) from partial
         edits = item.get("userContentEdits") or {}
         timeline = item.get("issueTimeline") or item.get("pullTimeline") or {}
         return {"typename": item.get("__typename"), "last_edited_at": item.get("lastEditedAt"),

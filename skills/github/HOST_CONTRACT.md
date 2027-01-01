@@ -144,14 +144,21 @@ It can rebuild a missing file. A conflicting or unwritable file holds intake.
 A failed attention or origin read keeps the event `enriching`, holding only
 later changes in its thread. Retries preserve prior reads and timestamps.
 After six attempts or 30 minutes (three attempts for delayed records), the
-event goes out once with gaps. These include denied edit or timeline fields
-(the whole record is discarded), transferred issue comments and missing
-Discussion parents. Denied PR history leaves a gap in the Issues feed.
+event goes out once with gaps. These include transferred issue comments and
+missing Discussion parents. A GraphQL denial can leave a gap only when the
+object and parent match and every error is `FORBIDDEN` on edit or timeline
+fields. The connector discards that record. Denied PR history leaves a gap
+in the Issues feed.
 
 Denied page or parent access and conflicting repository, visibility or parent
 evidence hold admission. Unchecked pre-0.2.1 events need their node or type
 and numeric ID in the verified thread, even with lost retry metadata. Offline
-release leaves them pending. Public changes quote prior titles, assignees
+release cannot verify them. After three confirmed misses (including issue
+transfers), the job ends and later changes proceed. A reviewer list has no
+ID of its own, so its unchecked job ends on repository verification alone.
+Both keep the original locally as `unverified` with an open
+`retained_object_unverified` gap. The next verified page can report even
+identical data under a new ID. Public changes quote prior titles, assignees
 and reviewers only from public observations. An event whose form needs
 a capability the host no longer advertises (a change without `any_message`, a
 declared signal) waits `blocked` with gap `host_capability_missing`, unchanged.

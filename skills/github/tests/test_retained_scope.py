@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from test_transport import CONFIG, REPO, issue
-from gh_presence.collector import Collector, ENRICH_ATTEMPTS
+from gh_presence.collector import Collector, ENRICH_ATTEMPTS, ENRICH_RECORD_ATTEMPTS
 from gh_presence.host import Host
 from gh_presence.http import HTTP, Response, TransportError
 from gh_presence.outbox import Outbox
@@ -351,6 +351,10 @@ class RetainedScope(unittest.TestCase):
         self.assertFalse(self.retry())
         self.assertEqual(self.store.one("SELECT code FROM gaps")["code"], "graphql_access_denied")
         denial["path"] += ["pullTimeline", "nodes", 0, "requestedReviewer"]
+        project["issueOrPullRequest"] = None
+        self.assertFalse(self.retry())  # no proof of access to the PR itself
+        self.assertEqual(self.store.one("SELECT code FROM gaps")["code"], "graphql_access_denied")
+        project["issueOrPullRequest"] = item
         project["databaseId"] = 999
         self.assertFalse(self.retry())
         self.assertFalse(self.store.rows("SELECT * FROM inbox"))
@@ -367,6 +371,88 @@ class RetainedScope(unittest.TestCase):
         self.assertIn({"scope": "history", "code": "pull_history_access_denied"}, gaps)
         self.assertIn({"scope": "revision", "code": "edit_record_unavailable", "error": "graphql_partial_errors"}, gaps)
 
+    def old_job(self):
+        with self.store.transaction() as db:
+            db.execute("UPDATE jobs SET spec=json_remove(spec,'$.checked_thread') WHERE stream='repo:321:enrich'")
+        return self.store.one("SELECT id,event FROM inbox WHERE state='enriching'")
+
+    def assert_unverified(self, old, attempts=ENRICH_RECORD_ATTEMPTS):
+        for n in range(attempts):
+            self.assertEqual(self.retry(), n == attempts - 1)
+        self.assertEqual(self.store.one("SELECT id,event FROM inbox WHERE state='unverified'"), old)
+        self.assertIsNone(self.store.meta("enrich:" + old["id"]))
+        self.assertEqual(self.store.one("SELECT state FROM jobs WHERE stream='repo:321:enrich'")["state"], "done")
+        gap, = self.store.rows("SELECT code,detail FROM gaps WHERE resolved IS NULL")
+        self.assertEqual((gap["code"], json.loads(gap["detail"])["event_id"]), ("retained_object_unverified", old["id"]))
+
+    def waiting_request(self):
+        self.store.set_meta("host_capabilities", {"presence_change_context": 1})
+        path = ROOT + "/pulls/1/requested_reviewers"
+        self.pages[path] = Response(200, {"users": [{"id": 22, "login": "old-name"}], "teams": []}, {})
+        self.pages["/graphql"] = Response(503, {}, {})
+        self.queue({"kind": "requests", "repo": REPO, "number": 1, "path": path})
+        self.assertTrue(self.collector.tick())
+        self.calls.clear()
+        return path
+
+    def test_old_request_stays_local_and_an_equal_verified_list_is_observed_once(self):
+        path = self.waiting_request()
+        old = self.old_job()
+        retry = self.store.meta("enrich:" + old["id"])
+        snapshot = self.store.one("SELECT * FROM snapshots")
+        self.assertEqual(self.collector.release_waiting(), [])
+        self.assertFalse(self.calls)
+        self.metadata = [Response(200, {**self.repo, "id": 999}, {})]
+        self.assertFalse(self.retry())
+        self.assertEqual(self.store.meta("enrich:" + old["id"]), retry)
+        self.assert_unverified(old, 1)
+        self.assertEqual([p for p, *_ in self.calls], [ROOT, ROOT])
+        self.assertEqual(self.store.meta("unverified:" + old["id"]), retry)
+        self.assertEqual(self.collector.release_waiting(), [])
+        self.store.set_meta("bootstrap:repo:321", "2026-03-01T00:00:00Z")
+        self.pages["/graphql"] = Response(404, {}, {})
+        for page in ("?i=1", "?i=2"):
+            self.pages[path + page] = Response(200, {"users": [issue()["user"]], "teams": []}, {})
+            self.queue({"kind": "requests", "repo": REPO, "number": 1, "path": path + page})
+            self.assertTrue(self.collector.tick())
+        fresh, = self.store.rows("SELECT event FROM inbox WHERE state='ready'")
+        self.assertEqual(self.store.meta("unverified_snapshot:" + old["id"]), snapshot)
+        self.assertNotIn("old-name", fresh["event"])
+        event = json.loads(fresh["event"])
+        self.assertEqual(event["facts"], ["review_requested"])
+        self.assertIsNone(event["message"]["previous_source_event_id"])
+        self.assertEqual(event["message"]["revision"], 2)
+
+    def test_wrong_timeline_cannot_revoke_a_checked_request_page(self):
+        self.waiting_request()
+        key = self.store.one("SELECT key FROM meta WHERE key LIKE 'enrich:%'")["key"]
+        saved = self.store.meta(key)
+        self.store.set_meta(key, {**saved, "kwargs": {**saved["kwargs"], "repo": {**REPO, "id": 999}}})
+        self.assertEqual(self.collector.release_waiting(), [])
+        self.store.set_meta(key, saved)
+        item = {"__typename": "PullRequest", "number": 2}
+        project = {**DISC["repository"], "issueOrPullRequest": item}
+        self.pages["/graphql"] = Response(200, {"data": {"repository": project}}, {})
+        self.assertFalse(self.retry())
+        job = self.store.one("SELECT spec FROM jobs WHERE state='pending'")
+        self.assertEqual(json.loads(job["spec"])["checked_thread"], [321, "pr", 1, None])
+        item["number"] = 1
+        self.assertFalse(self.retry())  # PR confirmed, timeline record still missing
+        self.assertTrue(self.retry())
+        self.assertEqual(self.store.one("SELECT state FROM inbox")["state"], "ready")
+
+    def test_new_request_page_can_arrive_before_the_old_job(self):
+        path = self.waiting_request() + "?new=1"
+        old = self.old_job()
+        self.pages["/graphql"] = Response(404, {}, {})
+        self.pages[path] = Response(200, {"users": [{"id": 11}], "teams": []}, {})
+        self.queue({"kind": "requests", "repo": REPO, "number": 1, "path": path})
+        self.assertTrue(self.collector.tick())
+        newer = self.store.one("SELECT * FROM snapshots")
+        self.assert_unverified(old, 1)
+        self.assertEqual(self.store.one("SELECT * FROM snapshots"), newer)
+        self.assertNotIn("old-name", self.store.one("SELECT event FROM inbox WHERE state='ready'")["event"])
+
     def test_unchecked_comment_requires_its_own_id_even_after_retry_metadata_is_lost(self):
         path = ROOT + "/issues/1"
         row = {"id": 101, "body": "original", "issue_url": BASE + OLD + "/issues/1", "user": {"id": 88}}
@@ -379,8 +465,7 @@ class RetainedScope(unittest.TestCase):
         key = "enrich:" + waiting["id"]
         saved = {**self.store.meta(key), "first_at": 0}
         self.store.set_meta(key, saved)
-        with self.store.transaction() as db:
-            db.execute("UPDATE jobs SET spec=json_remove(spec,'$.checked_thread') WHERE stream='repo:321:enrich'")
+        self.old_job()
         self.assertEqual(self.collector.release_waiting(), [])
         self.pages[path] = Response(200, {**issue(), "url": BASE + path}, {})  # same number, even the same numeric ID
         comments = path + "/comments?per_page=100"
@@ -396,6 +481,56 @@ class RetainedScope(unittest.TestCase):
         self.assertTrue(self.retry())
         self.assertEqual(self.store.event(waiting["id"])["message"]["raw"], row)
         self.assertEqual(self.calls[-1][0], ROOT)
+
+    def missing_comment(self):
+        self.store.set_meta("bootstrap:repo:321", "2026-03-01T00:00:00Z")
+        self.store.set_meta("thread_kind:321:1", "issue")
+        path = ROOT + "/issues/1"
+        raw = {"id": 31, "body": "original", "issue_url": BASE + path, "created_at": "2026-04-01T00:00:00Z"}
+        later = {**raw, "id": 32, "body": "later", "created_at": "2026-01-01T00:00:00Z", "updated_at": raw["created_at"]}
+        self.pages[ROOT + "/issues/comments"] = Response(200, [raw, later], {})
+        self.pages[path] = Response(503, {}, {})
+        self.queue({"kind": "comments", "repo": REPO, "path": OLD + "/issues/comments"})
+        self.assertTrue(self.collector.tick())
+        return self.old_job(), path, later
+
+    def test_missing_old_comment_holds_changes_only_for_successful_rereads(self):
+        old, path, later = self.missing_comment()
+        sent = []
+        host = Host(SimpleNamespace(request=lambda m, p, data: sent.append(data["event"]) or Response(
+            200, {"status": "completed"}, {})), self.store, Outbox(self.store, self.config))
+        self.addCleanup(host.close)
+        host.dispatch()
+        self.assertFalse(host.inflight)
+        self.pages[path] = Response(200, {**issue(), "url": BASE + path}, {})
+        comments = path + "/comments?per_page=100"
+        for response in (Response(403, {}, {}), Response(503, {}, {}), Response(200, [], {
+                "link": f'<{BASE}{comments}>; rel="next"'})):
+            self.pages[comments] = response
+            self.assertFalse(self.retry())
+        self.pages[comments] = Response(200, [later], {})
+        self.assert_unverified(old)
+        host.dispatch()
+        host.close()
+        self.assertEqual([value["text"] for value in sent], ["later"])
+        # A late equal comment must also survive the unchanged-comment shortcut.
+        feed = ROOT + "/issues/comments?late"
+        self.queue({"kind": "comments", "repo": REPO, "path": feed})
+        self.pages[feed] = self.pages[comments] = self.pages[ROOT + "/issues/comments"]
+        self.assertTrue(self.collector.tick())
+        fresh, = self.store.rows("SELECT event FROM inbox WHERE state='ready'")
+        self.assertEqual(json.loads(fresh["event"])["text"], "original")
+
+    def test_unchecked_transfer_waits_for_the_source_check_even_with_no_retry_record(self):
+        old, path, _ = self.missing_comment()
+        with self.store.transaction() as db:
+            db.execute("DELETE FROM meta WHERE key=?", ("enrich:" + old["id"],))
+        self.pages[path] = Response(301, {}, {"location": BASE + "/repositories/999/issues/5"})
+        self.metadata = [Response(200, self.repo, {}), Response(200, {**self.repo, "id": 999}, {})]
+        self.assertFalse(self.retry())
+        self.assertEqual(self.store.one("SELECT code FROM gaps")["code"], "repository_identity_mismatch")
+        self.assert_unverified(old)
+        self.assertFalse(any("999" in p for p, *_ in self.calls))
 
     def test_only_a_checked_capture_settles_after_an_issue_transfer(self):
         self.store.set_meta("thread_kind:321:1", "issue")

@@ -230,6 +230,10 @@ If an issue moves to another repository, the connector stops at the redirect.
 When a verified event is waiting for that history or a Discussion that disappeared,
 it keeps its original text and reports the gap after the usual retries.
 A transferred issue or Discussion fails the pre-send target check.
+If the connector cannot verify the origin of an older event, the original
+stays local as `unverified` with a coverage gap. Later events can proceed.
+Neither an event under review (`enriching`) nor an `unverified` event is
+available to read or use as a reply source through the tools.
 
 Each Issues/PR, general comment, inline comment and Discussion stream has its own
 persisted work queue. A pull request is one object observed through the Issues feed;
@@ -349,12 +353,18 @@ visibility (public, private or internal) requires reconsideration. Inspect
 the history and `history_repo` in `github_place_status`. If authorized for
 that audience, reaffirm the same tool request with `current_fingerprint`
 as `reconsider_fingerprint`. It covers both audience and content.
-An older approval or an internal source recorded as private may need a
-fresh decision.
+If an earlier approval lacks `history_repo`, the sender can reread an
+accessible public thread and return `needs_reconsideration`. Review that
+fresh history before approving again. An internal source recorded as private
+may also need a fresh decision.
 
-Private or internal sources and histories require explicit private selection.
-Without that access, older held histories missing `history_repo` stay local
-even if the project is public today. Look up the delivery ID in status.
+Exact status lookups and repeated tool requests check current repository
+selection. If the source or history is out of scope, only the ID, state,
+reason code, part outcomes and confirmed numeric IDs are visible. Private
+or internal records require explicit private selection. The connector checks
+each response and receipt separately because a previous part may have had
+a different audience. A repository becoming public does not make older
+histories or responses with unknown visibility public.
 
 For eligible replies, `transport_queue` on related work retains the original
 source and delivery IDs, intent, history and fingerprint. The next real event
@@ -395,7 +405,7 @@ for technical inspection and Places. There is no GitHub card on Widgets;
 collection runs independently in the companion. No queue expires automatically.
 Routine status is read-only and paginated (100 rows
 per list); use `status_offset`/`next_offsets` to see every retained obligation.
-Exact event/delivery lookup returns the complete retained evidence. State/receipt backups must be taken as a consistent
+State/receipt backups must be taken as a consistent
 SQLite backup by the eventual operator; deleting the database destroys custody.
 
 ## Returning to an earlier release
@@ -409,9 +419,10 @@ it over this state:
    `OUROBOROS_SKILL_STATE_DIR=<state_dir> python3 scripts/companion.py --release-waiting`.
    It takes the companion lock (and refuses while a companion runs), reads nothing
    from GitHub, and releases verified events once. Outstanding reads are marked
-   `released_before_retries_finished`. Older events with unverified origins
-   stay pending: run the current companion with the correct repository selected
-   to let it verify them. The command prints the IDs it released.
+   `released_before_retries_finished`. Offline release cannot establish an
+   event's origin. It leaves unverified records local. Run the current companion
+   with the correct repository selected for any outstanding checks.
+   The command prints the IDs it released.
 3. Continue only when it exits 0 with `still_enriching: 0` and
    `enrich_jobs_pending: 0`. If an origin cannot be verified, keep this release.
 

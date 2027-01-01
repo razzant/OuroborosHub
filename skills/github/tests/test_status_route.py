@@ -1,4 +1,4 @@
-"""The status route offers Connect rows only for an account it can name."""
+"""Connect rows and access to retained data through the registered tools."""
 import asyncio
 import importlib.util
 import json
@@ -11,6 +11,9 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from gh_presence.config import connection_account, validate, write_config
+from gh_presence.outbox import Sender
+from gh_presence.store import Store, dump, now
+from test_transport import CONFIG, REPO, FakeHost, FakeProvider, event
 
 REPOSITORIES = [{"id": 303, "full_name": "example/project"}]
 
@@ -55,6 +58,113 @@ class StatusRouteTests(unittest.TestCase):
         write_config(self.state, config)
         response = asyncio.run(self.api.routes["status"](SimpleNamespace(query_params={})))
         return json.loads(response.body)
+
+    def call(self, tool, **args):
+        return json.loads(self.api.tools["github_place_" + tool]["handler"](**args))
+
+    def source(self, visibility="public"):
+        store = Store(self.state)
+        self.addCleanup(store.close)
+        value = event()
+        value["conversation"]["visibility"] = visibility  # older routes have only the name and ID
+        with store.transaction() as db:
+            db.execute("INSERT INTO inbox(id,event,created) VALUES(?,?,?)", ("event-1", dump(value), now()))
+        self.address = {key: value[key] for key in ("account_id", "conversation_id")}
+        self.request = {**self.address, "source_event_id": "event-1", "thread_id": "issue.1",
+                        "request_id": "reply", "body": "private explanation"}
+        return store
+
+    def test_exact_lookup_and_close_replay_after_access_revocation_keep_only_confirmation(self):
+        store = self.source("internal")
+        config = write_config(self.state, {**CONFIG, "private_repository_ids": [321]})
+        provider = FakeProvider()
+        provider.repository = lambda _: {**REPO, "private": False, "visibility": "internal",
+                                          "permissions": {"push": True}}
+        sender = Sender(store, provider, FakeHost(), config)
+        request = {**self.request, "state_reason": "completed"}
+        self.call("close", **request)
+        for _ in range(2):
+            store.set_meta("last_mutation_at", 0)
+            self.assertTrue(sender.tick())
+        lookup = {**self.address, "delivery_id": "tool:reply"}
+        source = {**self.address, "source_event_id": "event-1"}
+        full = self.call("status", **lookup)
+        self.assertIn("private explanation", full["detail"]["candidate_response"]["body"])
+        self.assertEqual(self.call("status", **source), {"event": store.event("event-1")})
+        for settings, code in ((CONFIG, "private_repository_not_selected"),
+                               ({**CONFIG, "enabled": False, "repositories": []}, "repository_removed_from_selection")):
+            write_config(self.state, settings)
+            self.assertEqual(self.call("status", **source), {"id": "event-1", "state": "ready", "code": code})
+            reduced = self.call("status", **lookup)
+            self.assertEqual(reduced, {"id": "tool:reply", "state": "delivered", "code": code,
+                                       "parts": [{"part": 0, "state": "delivered", "receipt": {"provider_id": 701}}],
+                                       "detail": {"closure_receipt": {"provider_id": 101}}})
+            self.assertEqual(self.call("close", **request), reduced)
+            self.assertEqual(self.call("status", **{**lookup, "conversation_id": "repo.999"})["code"],
+                             "source_address_mismatch")
+        write_config(self.state, config)
+        self.assertEqual(self.call("status", **lookup), full)
+        self.assertEqual((len(provider.posts), provider.closures), (1, ["completed"]))
+
+    def test_public_source_cannot_reveal_or_approve_restricted_history_on_replay(self):
+        store = self.source()
+        config = write_config(self.state, {**CONFIG, "private_repository_ids": [321]})
+        provider = FakeProvider()
+        provider.repository = lambda _: {**REPO, "private": True}
+        provider.rows.append({"id": 2, "body": "private change"})
+        self.call("message", **self.request)
+        self.assertFalse(Sender(store, provider, FakeHost(), config).tick())
+        lookup = {**self.address, "delivery_id": "tool:reply"}
+        full = self.call("status", **lookup)
+        fingerprint = full["detail"]["current_fingerprint"]
+        self.assertEqual(full["detail"]["history"][-1]["body"], "private change")
+        write_config(self.state, CONFIG)
+        self.assertIn("event", self.call("status", **self.address, source_event_id="event-1"))
+        reduced = self.call("status", **lookup)
+        self.assertEqual(reduced, {"id": "tool:reply", "state": "needs_reconsideration",
+                                   "code": "private_repository_not_selected",
+                                   "parts": [{"part": 0, "state": "queued", "receipt": None}]})
+        self.assertEqual(self.call("message", **self.request), reduced)
+        self.assertEqual(self.call("message", **self.request, reconsider_fingerprint=fingerprint), reduced)
+        write_config(self.state, config)
+        self.assertEqual(self.call("status", **lookup), full)
+
+    def test_incomplete_sources_stay_local_even_with_private_access(self):
+        store = self.source()
+        write_config(self.state, {**CONFIG, "private_repository_ids": [321]})
+        for state in ("enriching", "unverified"):
+            with store.transaction() as db:
+                db.execute("UPDATE inbox SET state=?", (state,))
+            self.assertEqual(self.call("status", **self.address, source_event_id="event-1"),
+                             {"id": "event-1", "state": state, "code": "retained_object_unverified"})
+            self.assertEqual(self.call("message", **self.request)["code"], "retained_object_unverified")
+            self.assertFalse(store.rows("SELECT id FROM outbox"))
+            self.assertEqual(store.event("event-1")["message"]["raw"]["id"], 555)
+
+    def test_only_public_discovery_can_be_read_outside_selection_and_never_used_to_reply(self):
+        store = self.source()
+        write_config(self.state, {**CONFIG, "enabled": False, "repositories": []})
+        lookup = {**self.address, "source_event_id": "event-1"}
+        self.assertEqual(self.call("status", **lookup)["code"], "repository_removed_from_selection")
+        with store.transaction() as db:
+            db.execute("UPDATE inbox SET event=json_set(event,'$.message.discovery_only',json('true'))")
+        self.assertEqual(self.call("status", **lookup), {"event": store.event("event-1")})
+        self.assertEqual(self.call("message", **self.request)["code"], "notification_discovery_has_no_write_authority")
+
+    def test_failed_page_in_summary_cannot_reveal_a_former_private_path(self):
+        store = self.source()
+        job = {"kind": "issues", "repo": {**REPO, "full_name": "example/old-hidden-name", "visibility": "private"},
+               "path": "/repos/example/old-hidden-name/issues"}
+        store.gap("page:1", "private_repository_not_selected", {"job": job})
+        write_config(self.state, CONFIG)
+        gap, = self.call("status")["gaps"]
+        self.assertEqual(json.loads(gap["detail"]), {})
+        self.assertEqual(gap["code"], "private_repository_not_selected")
+        write_config(self.state, {**CONFIG, "private_repository_ids": [321]})
+        self.assertEqual(json.loads(self.call("status")["gaps"][0]["detail"]), {"job": job})
+        store.gap("page:1", "retained_object_unverified",
+                  {"job": {"kind": "enrich", "repo": job["repo"], "event_id": "event-1"}})
+        self.assertEqual(json.loads(self.call("status")["gaps"][0]["detail"]), {"event_id": "event-1"})
 
     def test_diagnostics_and_companion_survive_without_a_widget(self):
         self.assertEqual(self.api.tabs, [])

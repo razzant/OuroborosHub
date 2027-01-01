@@ -56,10 +56,11 @@ class HeldContextTests(Case):
         with self.store.transaction() as db:
             db.execute("UPDATE inbox SET event=json_set(event,'$.conversation.visibility','private',"
                        "'$.conversation.full_name','example/old','$.message.reply_route.repo.full_name','example/old')")
-        config = self.sender.config = self.outbox.config = dict(CONFIG)
+        config = self.sender.config = self.outbox.config = {**CONFIG, "private_repository_ids": [321]}
         close = {"operation": "close", "state_reason": "completed"}
         with patch("gh_presence.outbox.PART_CHARS", 10):
             self.send_tool(**close)
+        config["private_repository_ids"] = []
         self.advance()
         self.assertFalse(self.provider.posts)
         config["private_repository_ids"] = [321]
@@ -126,6 +127,74 @@ class HeldContextTests(Case):
         self.assertEqual(legacy["staged_files"], [])
         self.assert_scoped_queue(legacy["event"]["conversation"]["transport_queue"], pending=0, held=1)
         self.assertNotIn("Changed context", json.dumps(legacy))
+
+    def test_legacy_public_approval_requires_a_new_read_and_an_explicit_decision(self):
+        self.send_tool()
+        legacy = {"history": [{"body": "old restricted history"}],
+                  "candidate_response": {"body": "old restricted response"},
+                  "current_fingerprint": "old approval", "approved_fingerprint": "old approval"}
+        with self.store.transaction() as db:
+            db.execute("UPDATE outbox SET detail=?", (json.dumps(legacy),))
+        prior = self.send_tool()
+        self.assertEqual(prior["code"], "private_repository_not_selected")
+        self.assertNotIn("old", json.dumps(prior))
+        self.assertFalse(self.advance())
+        self.assertFalse(self.provider.posts)
+        refreshed = self.send_tool()
+        self.assertEqual(refreshed["state"], "needs_reconsideration")
+        detail = refreshed["detail"]
+        self.assertEqual(detail["history"], self.provider.rows)
+        self.assertEqual(detail["history_repo"], {**REPO, "visibility": "public"})
+        self.assertNotIn("old", json.dumps(refreshed))
+        self.assertIn("old restricted response", self.store.one("SELECT detail FROM outbox")["detail"])
+        with self.assertRaisesRegex(ValueError, "reconsideration_observation_mismatch"):
+            self.send_tool(reconsider_fingerprint="old approval")
+        self.assertFalse(self.advance())
+        self.assertFalse(self.provider.posts)
+        self.send_tool(reconsider_fingerprint=detail["current_fingerprint"])
+        self.assertTrue(self.advance())
+        self.assertEqual(len(self.provider.posts), 1)
+
+    def test_public_history_after_private_send_does_not_reveal_its_candidate_or_receipt(self):
+        config = self.outbox.config = self.sender.config = {**CONFIG, "private_repository_ids": [321]}
+        close = {"operation": "close", "state_reason": "completed"}
+        self.send_tool(**close)
+        with patch.object(self.provider, "repository", return_value={**REPO, "private": True}):
+            self.advance()
+            pending = self.send_tool(**close)
+            self.send_tool(**close, reconsider_fingerprint=pending["detail"]["current_fingerprint"])
+            self.assertTrue(self.advance())
+        sent = self.send_tool(**close)
+        self.assertIn("candidate_response", sent["detail"])
+        self.provider.rows.pop()  # this comment isn't in today's public snapshot
+        self.advance()
+        config["private_repository_ids"] = []
+        held = self.send_tool(**close)
+        self.assertEqual(held["state"], "needs_reconsideration")
+        self.assertEqual(held["detail"]["history_repo"]["visibility"], "public")
+        self.assertNotIn("candidate_response", held["detail"])
+        self.assertEqual(held["parts"][0]["receipt"], {"provider_id": 701})
+        self.assertNotIn("An explanation", json.dumps(held))
+        self.assertEqual((len(self.provider.posts), self.provider.closures), (1, []))
+
+    def test_unverified_source_cannot_release_an_old_request_or_held_queue(self):
+        self.held()
+        host = Host(None, self.store, self.outbox)
+        self.addCleanup(host.close)
+        snapshot = host.queue_snapshot("event-1")
+        self.assertEqual(len(snapshot["held_intents"]), 1)
+        for state in ("enriching", "unverified"):
+            with self.store.transaction() as db:
+                db.execute("UPDATE inbox SET state=?", (state,))
+            self.assertEqual(host.queue_gap(snapshot), "retained_object_unverified")
+            self.assertEqual(host.queue_snapshot("event-1")["held_intents"], [])
+            self.assertEqual(self.send_tool()["code"], "retained_object_unverified")
+        with self.store.transaction() as db:
+            db.execute("UPDATE outbox SET state='queued',detail='{}'")
+        self.provider.rows.pop()
+        self.assertFalse(self.advance())
+        self.assertEqual(self.host.lookups, 1)  # only the initial hold
+        self.assertFalse(self.provider.posts)
 
     def test_upgrade_preserves_offered_turn_and_identifies_first_offer_after_access_returns(self):
         private = event("private")
@@ -208,7 +277,7 @@ class HeldContextTests(Case):
         self.send_tool(operation="close", state_reason="completed")
         original = self.store.one("SELECT intent FROM outbox")["intent"]
         renamed = {**REPO, "full_name": "example/renamed"}
-        config = self.sender.config = {**CONFIG, "repositories": [renamed]}
+        config = self.sender.config = self.outbox.config = {**CONFIG, "repositories": [renamed]}
         self.provider.fail_post = self.provider.store_post_before_failure = True
         with patch.object(self.provider, "repository", return_value={**renamed, "private": False}), \
                 patch.object(self.provider, "thread_snapshot", wraps=self.provider.thread_snapshot) as read:

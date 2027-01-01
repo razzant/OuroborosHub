@@ -68,6 +68,14 @@ def thread_scope(route):
     return [route["repo"]["id"], route["thread_kind"], route["number"], route.get("discussion_id")]
 
 
+def archive_snapshot(db, key, eid):
+    """Keep the exact snapshot locally. A null value reserves its revision without a prior to quote or match."""
+    row = db.execute("SELECT * FROM snapshots WHERE key=?", (key,)).fetchone()
+    if row and eid == "ghobs:" + digest(key) + ":" + str(row["revision"]):
+        db.execute("INSERT INTO meta VALUES(?,?)", ("unverified_snapshot:" + eid, dump(dict(row))))
+        db.execute("UPDATE snapshots SET fingerprint='',value='null' WHERE key=?", (key,))
+
+
 class _Pending(Exception):
     """A read one outside proof item depends on failed transiently or has not shown GitHub's record yet."""
 
@@ -177,7 +185,7 @@ class Collector:
         self.barred_notifications = set()
         self.seed_retry = {}
         self.account = connection_account(config)
-        self.pending, self.merged = {}, set()
+        self.pending, self.merged, self.unchecked_lists = {}, set(), {}
 
     def capabilities(self):
         """What the negotiated host accepts: change observations (``presence_change_context: 1``) and signals."""
@@ -278,7 +286,7 @@ class Collector:
                                            "path": "/notifications?" + urlencode(params)})
                 db.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", ("scan:" + stream, dump({**scan, "started_at": now()})))
 
-    def history(self, route, earlier=(), *, verified=None, checked_capture=False):
+    def history(self, route, earlier=(), *, verified=None, retained=False):
         """(rows, gap, retryable, read at): the complete thread read; a failed read is a gap, never proof of absence.
         An author lookup that failed transiently is retryable only where its login could be a watched account: only
         those decide a relation fact. ``earlier``: the rows a waiting event already holds of this thread; an author
@@ -306,8 +314,8 @@ class Collector:
                     gap = "history_actor_unavailable"
             return rows, gap, retryable, read_at
         except (TransportError, KeyError, TypeError) as exc:
-            if checked_capture and getattr(exc, "code", None) in ("issue_transferred", "no_longer_visible"):
-                # Only a verified, already retained event may settle without its vanished thread.
+            if retained and getattr(exc, "code", None) in ("issue_transferred", "no_longer_visible"):
+                # Finish the repository check even when the opening redirected elsewhere.
                 return [], exc.code, True, now()
             require_scope(exc)
             return [], getattr(exc, "code", "history_shape_unavailable"), transient(exc), now()
@@ -864,10 +872,13 @@ class Collector:
                 ids.append("ghobs:" + digest(item["key"]) + ":" + str(row["revision"]))
         return ids
 
+    def content_key(self, repo, kind, raw):
+        return f"{self.account}:{repo['id']}:{kind}:{raw['id']}"
+
     def prepare(self, spec, rows, facts=None, *, verified=None):
         facts = {} if facts is None else facts
         repo, kind = spec["repo"], spec["kind"]
-        self.pending, self.merged = {}, set()
+        self.pending, self.merged, self.unchecked_lists = {}, set(), {}
         if kind == "pull":
             # A pull request is one semantic object, observed through the Issues feed. A details page an older
             # version queued is retired without a second event for the same change.
@@ -883,7 +894,7 @@ class Collector:
             # thread fetched again for every unchanged comment.
             fast_kind = {"comments": "issue_comment", "inline": "inline_comment"}.get(kind)
             if fast_kind:
-                fast_key = self.account + ":" + str(repo["id"]) + ":" + fast_kind + ":" + str(raw["id"])
+                fast_key = self.content_key(repo, fast_kind, raw)
                 existing = self.store.one("SELECT fingerprint FROM snapshots WHERE key=?", (fast_key,))
                 if existing and existing["fingerprint"] == digest(comparison(raw)):
                     continue
@@ -942,10 +953,21 @@ class Collector:
                 elif kind == "discussion_comments":
                     children.append({"kind": "discussion_replies", "repo": repo, "number": number,
                                      "node_id": raw["id"], "discussion_id": discussion_id})
-            key = self.account + ":" + str(repo["id"]) + ":" + object_kind + ":" + str(raw["id"])
+            key = self.content_key(repo, object_kind, raw)
             cmp = comparison(raw)
             existing = self.store.one("SELECT revision,fingerprint,value,observed FROM snapshots WHERE key=?", (key,))
             old = json.loads(existing["value"]) if existing else None
+            if old and kind == "requests":
+                # A fresh page can overtake the old job. Never quote or deduplicate against that list.
+                eid = "ghobs:" + digest(key) + ":" + str(existing["revision"])
+                if self.store.one("SELECT 1 FROM inbox WHERE id=?1 AND state='enriching' AND NOT EXISTS "
+                                  "(SELECT 1 FROM jobs WHERE state='pending' AND json_extract(spec,'$.event_id')=?1 "
+                                  "AND json_extract(spec,'$.checked_thread')=?2)", (eid, dump(thread_scope(route)))):
+                    self.unchecked_lists[key] = eid
+                    old = None
+            fresh = existing is not None and old is None
+            if fresh:
+                existing = None
             if existing and existing["fingerprint"] == digest(cmp):
                 if not (object_kind == "pr" and merged_since(old, raw)):
                     snapshot = {"comparison": cmp}
@@ -968,7 +990,7 @@ class Collector:
             # An old object may be edited while its first scan is in progress.
             # Preserve that observation as live, without inventing its prior text
             # or attributing the edit to the original author.
-            older = bool(bootstrap) and (not created(raw) or before(created(raw), bootstrap))
+            older = not fresh and bool(bootstrap) and (not created(raw) or before(created(raw), bootstrap))
             updated = raw.get("updated_at") or raw.get("updatedAt")
             first_observed_update = not existing and older and bool(updated) and not before(updated, bootstrap)
             baseline = older and not first_observed_update
@@ -1076,6 +1098,29 @@ class Collector:
                 raise
             return exc.code
 
+    def unverified(self, job, spec, message, reason):
+        """Count only conclusive reads, even if the original retry record or its deadline is gone."""
+        eid = spec["event_id"]
+        misses = spec.get("misses", 0) + 1
+        page = "page:" + str(job["id"])
+        detail = {"event_id": eid, "reason": reason, "misses": misses}
+        if message["kind"] != "review_request" and misses < ENRICH_RECORD_ATTEMPTS:
+            with self.store.transaction() as db:
+                db.execute("UPDATE jobs SET spec=json_set(spec,'$.misses',?),due=? WHERE id=?",
+                           (misses, time.time() + 60, job["id"]))
+            self.store.gap(page, "retained_object_unverified", detail)
+            return False
+        key = self.content_key(spec["repo"], message["kind"], message["raw"])
+        with self.store.transaction() as db:
+            db.execute("UPDATE inbox SET state='unverified' WHERE id=? AND state='enriching'", (eid,))
+            db.execute("UPDATE meta SET key=? WHERE key=?", ("unverified:" + eid, "enrich:" + eid))
+            archive_snapshot(db, key, eid)
+            db.execute("UPDATE jobs SET state='done' WHERE id=?", (job["id"],))
+            db.execute("UPDATE gaps SET resolved=? WHERE scope=?", (now(), page))
+            db.execute("INSERT INTO gaps VALUES(?,?,?,?,NULL)",
+                       ("unverified:" + eid, "retained_object_unverified", dump(detail), now()))
+        return True
+
     def enrich(self, job, spec, release=False):
         """Retry the reads a waiting event still lacks; complete it once, or go out with the failure as an explicit
         gap. What an attempt did read stays with the event: only the reads still open are tried again, so a later
@@ -1097,25 +1142,30 @@ class Collector:
         needs = {need["need"]: need.get("code") for need in saved["needs"]} if saved else {}
         failed = dict(needs) if release else {}
         route = message["reply_route"]
+        labels = [route["repo"]] + ([kwargs["repo"], kwargs["route"]["repo"]] if saved else [])
+        repo_id = (spec.get("repo") or {}).get("id")
+        same_repo = event["conversation"].get("repository_id") == repo_id and all(label["id"] == repo_id for label in labels)
         checked = spec.get("checked_thread") == thread_scope(route)
-        if release and not checked and not message.get("discovery_only"):
+        same_object = not saved or (kwargs["kind"] == message["kind"] and kwargs["raw"] == message["raw"])
+        same_thread = not saved or thread_scope(kwargs["route"]) == thread_scope(route)
+        if release and not message.get("discovery_only") and not (checked and same_repo and same_object and same_thread):
             self.store.gap("page:" + str(job["id"]), "retained_object_unverified", {"event_id": event_id})
             return False
         if not release and not message.get("discovery_only"):
             repo = spec["repo"]
-            labels = [route["repo"]]
-            if saved:
-                labels.extend((kwargs["repo"], kwargs["route"]["repo"]))
-                if kwargs["kind"] != message["kind"] or kwargs["raw"] != message["raw"]:
-                    raise TransportError("retained_object_unverified")
-                if thread_scope(kwargs["route"]) != thread_scope(route):
-                    raise TransportError("discussion_moved_or_identity_mismatch" if route["kind"] == "discussion"
-                                         else "issue_moved_or_identity_mismatch")
-            if event["conversation"]["repository_id"] != repo["id"] or any(label["id"] != repo["id"] for label in labels):
+            if not same_object:
+                raise TransportError("retained_object_unverified")
+            if not same_thread:
+                raise TransportError("discussion_moved_or_identity_mismatch" if route["kind"] == "discussion"
+                                     else "issue_moved_or_identity_mismatch")
+            if not same_repo:
                 raise TransportError("repository_identity_mismatch")
             was_private = any(label.get("visibility", "public") != "public" for label in labels + [event["conversation"]])
             if was_private and repo["id"] not in self.config["private_repository_ids"]:
                 raise TransportError("private_repository_not_selected")
+            if not checked and message["kind"] == "review_request":
+                # A list has no GitHub ID. Even an identical list today cannot identify the old capture.
+                return self.unverified(job, spec, message, "review_request_has_no_id")
             route = {**route, "repo": repo}
             kwargs.update(repo=repo, route=route)
             discussion = route["kind"] == "discussion"
@@ -1124,9 +1174,11 @@ class Collector:
                 # even at the deadline or when only its original inbox event survived.
                 earlier = kwargs.get("history") if checked else None
                 with nullcontext() if discussion else self.provider.rest_reads(repo):
-                    rows, gap, retryable, read_at = self.history(route, earlier or (), verified=repo, checked_capture=checked)
+                    rows, gap, retryable, read_at = self.history(route, earlier or (), verified=repo, retained=True)
                 checked = checked or in_thread(message, rows)
                 if not checked:
+                    if (rows and not retryable) or gap in ("issue_transferred", "reply_target_unavailable"):
+                        return self.unverified(job, spec, message, "object_missing" if rows else gap)
                     raise TransportError(gap if not rows and gap else "retained_object_unverified")
                 kwargs["history_gap"] = gap
                 if not rows and (gap == "issue_transferred" or (discussion and ("author" in needs or gap == "no_longer_visible"))):
@@ -1205,7 +1257,7 @@ class Collector:
         title_read = bool((kwargs.get("attribution") or {}).get("title_origin"))
         with self.store.transaction() as db:
             db.execute("UPDATE inbox SET event=?,state=?,due=0 WHERE id=? AND state='enriching'", (dump(value), state, event_id))
-            current = (db.execute("SELECT value FROM snapshots WHERE key=?", (saved.get("key") or "",)).fetchone()
+            current = (db.execute("SELECT value FROM snapshots WHERE key=? AND fingerprint!=''", (saved.get("key") or "",)).fetchone()
                        if marks or title_read else None)
             if current:
                 snapshot = json.loads(current["value"])
@@ -1496,9 +1548,12 @@ class Collector:
                     self.store.notification(db, key, value)
                 for key, snapshot, kwargs, baseline in observations:
                     pending = self.pending.pop(key, None) if kwargs is not None else None
+                    if key in self.unchecked_lists:
+                        archive_snapshot(db, key, self.unchecked_lists.pop(key))
+                    state = "enriching" if pending else "echo" if baseline == "echo" else None
                     eid = self.store.observe(db, key, snapshot, lambda eid, rev, old, kw=kwargs:
                                              make_event(eid, rev, old, **kw) if kw is not None else None, baseline,
-                                             state="enriching" if pending else None, changed=key in self.merged)
+                                             state=state, changed=key in self.merged)
                     if not eid and "visibility" in snapshot:
                         # Fingerprints contain IDs only. Relabel the names actually seen at this visibility.
                         db.execute("UPDATE snapshots SET value=json_set(value,'$.visibility',?,'$.raw',json(?)) WHERE key=?",
@@ -1566,7 +1621,10 @@ class Collector:
             with self.store.transaction() as db:
                 if spec.get("kind") == "enrich" and getattr(exc, "code", None) in (
                         "discussion_moved_or_identity_mismatch", "issue_moved_or_identity_mismatch"):
-                    db.execute("UPDATE jobs SET spec=json_remove(spec,'$.checked_thread') WHERE id=?", (job["id"],))
+                    # A mismatched attribution timeline cannot invalidate a verified reviewer list.
+                    db.execute("UPDATE jobs SET spec=json_remove(spec,'$.checked_thread') WHERE id=? AND "
+                               "(SELECT json_extract(event,'$.message.kind') FROM inbox WHERE id=?)!='review_request'",
+                               (job["id"], spec["event_id"]))
                 db.execute("UPDATE jobs SET due=? WHERE id=?", (getattr(exc, "retry_at", 0) or time.time() + 60, job["id"]))
             self.store.gap(scope, getattr(exc, "code", "provider_shape_invalid"), detail)
             return False
