@@ -163,13 +163,26 @@ class StatusRouteTests(unittest.TestCase):
         write_config(self.state, {**CONFIG, "enabled": False, "repositories": []})
         lookup = {**self.address, "source_event_id": "event-1"}
         self.assertEqual(self.call("status", **lookup)["code"], "repository_removed_from_selection")
+        server = CONFIG["api_base_url"]
+        notification = {"repository": {**REPO, "private": False},
+                        "subject": {"type": "Issue", "url": server + "/repos/example/project/issues/1"}}
         with store.transaction() as db:
             db.execute("UPDATE inbox SET event=json_set(event,'$.message.discovery_only',json('true'),"
-                       "'$.message.notification',json(?))", (dump({"repository": {**REPO, "private": False}}),))
+                       "'$.message.reply_route.server',?,'$.message.notification',json(?))", (server, dump(notification)))
         self.assertEqual(self.call("status", **lookup), {"event": store.event("event-1")})
         self.assertEqual(self.call("message", **self.request)["code"], "notification_discovery_has_no_write_authority")
+        original = store.event("event-1")
+        for field, value, code in (("reply_route.number", 5, "notification_subject_origin_mismatch"),
+                                   ("reply_route.thread_kind", "pr", "notification_subject_origin_mismatch"),
+                                   ("notification.repository.id", 999, "repository_identity_mismatch"),
+                                   ("notification.repository.full_name", "example/other", "repository_identity_mismatch")):
+            with self.subTest(field=field):
+                with store.transaction() as db:
+                    db.execute("UPDATE inbox SET event=json_set(?,?,?)", (dump(original), "$.message." + field, value))
+                self.assertEqual(self.call("status", **lookup), {"id": "event-1", "state": "ready", "code": code})
         with store.transaction() as db:
-            db.execute("UPDATE inbox SET event=json_set(event,'$.message.notification.repository.visibility','internal')")
+            db.execute("UPDATE inbox SET event=json_set(?,'$.message.notification.repository.visibility','internal')",
+                       (dump(original),))
         self.assertEqual(self.call("status", **lookup), {"id": "event-1", "state": "ready",
                                                         "code": "notification_public_visibility_unproven"})
 

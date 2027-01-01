@@ -305,6 +305,23 @@ class DiscoveryTests(Case):
             public_subject(provider, notification)
         self.assertEqual(calls, [root + "/issues/1"])
 
+    def test_already_transferred_notification_stays_local_on_dispatch_and_queue_retry(self):
+        # 0.2.0 followed project#1 to other#5, then read project#5 using the returned number.
+        repo = {**REPO, "visibility": "public"}
+        old = discovery_event("outside", 1, None, config=CONFIG, notification=self.notification(), recipient=22,
+                              repo=repo, target=issue(5), route={**route(number=5), "repo": repo}, history=[issue(5)])
+        self.add_event(old)
+        frozen = {"events": [{"source_event_id": "outside", "message": old["message"]}]}
+        self.store.set_meta("dispatch:outside", {"event": old, "staged_files": []})
+        with self.store.transaction() as db:
+            db.execute("UPDATE inbox SET state='accepted' WHERE id='event-1'")
+        host = Host(None, self.store, self.outbox)
+        self.addCleanup(host.close)
+        self.assertEqual(host.queue_gap(frozen), "notification_subject_origin_mismatch")
+        host.dispatch()
+        self.assertEqual(self.store.one("SELECT state FROM inbox WHERE id='outside'")["state"], "blocked")
+        self.assertEqual(self.store.event("outside"), old)
+
     def test_discovery_uses_only_the_expected_numbered_subject_on_ghes(self):
         base = self.provider.http.base = "https://fixture.invalid/api/v3"
         self.provider.get = lambda *a, **kw: self.fail("unexpected subject lookup")

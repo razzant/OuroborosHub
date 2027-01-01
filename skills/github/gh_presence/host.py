@@ -8,7 +8,7 @@ import tempfile
 import time
 from urllib.parse import quote, urlencode
 
-from .discovery import public_repository
+from .discovery import public_repository, subject_thread
 from .http import TransportError
 from .identity import connector_identity
 from .store import digest, dump, now
@@ -69,12 +69,24 @@ class RepositorySelection:
             return "private_repository_not_selected"
 
     def message_gap(self, message, visibility, *, state=None):
+        route = message["reply_route"]
+        repo = route["repo"]
         if message.get("discovery_only"):
             # 0.2.0 derived public labels from private=false even for internal repositories.
             notification = message.get("notification")
-            if not isinstance(notification, dict) or not public_repository(notification.get("repository")):
+            original = notification.get("repository") if isinstance(notification, dict) else None
+            if not public_repository(original):
                 return "notification_public_visibility_unproven"
-        return self.gap(message["reply_route"]["repo"], visibility, state=state, discovery=message.get("discovery_only"),
+            # 0.2.0 could pair the number returned after a transfer with the original repository.
+            if original.get("id") != repo["id"] or original.get("full_name") != repo["full_name"]:
+                return "repository_identity_mismatch"
+            try:
+                thread = subject_thread(notification.get("subject"), route.get("server"), repo)
+            except TransportError as exc:
+                return exc.code
+            if thread != (route.get("thread_kind"), route.get("number")):
+                return "notification_subject_origin_mismatch"
+        return self.gap(repo, visibility, state=state, discovery=message.get("discovery_only"),
                         gaps=message.get("coverage_gaps", ()))
 
     def intent_gap(self, intent, source, observation):

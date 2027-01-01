@@ -89,6 +89,7 @@ class ReleaseTests(ReleaseCase):
         return code, json.loads(output.getvalue())
 
     def test_release_checks_all_pending_states_even_before_their_due_time(self):
+        self.wait_for_three_reads()
         for state in ("ready", "blocked", "submitting"):
             self.add_event(event(state, repo={**REPO, "visibility": "internal"}))
             with self.store.transaction() as db:
@@ -96,11 +97,14 @@ class ReleaseTests(ReleaseCase):
         before = self.states()
         code, report = self.offline_release()
         self.assertEqual((code, report["withheld_events"]), (1, 3))
+        self.assertEqual(report["released"], [])
         self.assertEqual(self.states(), before)
         code, report = self.offline_release({**CONFIG, "private_repository_ids": [321]})
         self.assertEqual((code, report["withheld_events"]), (0, 0))
+        self.assertEqual(len(report["released"]), 3)
 
     def test_release_rechecks_frozen_turn_and_unacknowledged_work_after_original_settled(self):
+        self.wait_for_three_reads()
         self.add_event(event("public"))
         snapshot = {"held_intents": [{"source_event_id": "event-1", "intent": {"route": {"repo": REPO}},
                                       "observation": {"history": [{"body": "legacy unlabelled history"}]}}]}
@@ -108,6 +112,7 @@ class ReleaseTests(ReleaseCase):
         self.store.set_meta("queue_report:work", {"snapshot": snapshot, "acknowledged": False})
         code, report = self.offline_release()
         self.assertEqual((code, report["unsafe_frozen_contexts"]), (1, 2))
+        self.assertEqual(report["released"], [])
         self.assertNotIn("legacy unlabelled history", json.dumps(report))
         self.store.set_meta("queue_report:work", {"snapshot": snapshot, "acknowledged": True})
         code, report = self.offline_release()
@@ -116,6 +121,34 @@ class ReleaseTests(ReleaseCase):
             db.execute("UPDATE inbox SET state='accepted' WHERE id='public'")
         code, report = self.offline_release()
         self.assertEqual((code, report["unsafe_frozen_contexts"]), (0, 0))
+        self.assertEqual(len(report["released"]), 3)
+
+    def test_pending_sends_block_release_before_unrelated_reads_are_completed(self):
+        self.wait_for_three_reads()
+        # The source was already accepted when private access was withdrawn.
+        with self.store.transaction() as db:
+            db.execute("UPDATE inbox SET event=json_set(event,'$.conversation.visibility','private') WHERE id='event-1'")
+        self.outbox.config = {**CONFIG, "private_repository_ids": [321]}
+        self.send_tool(operation="close", state_reason="completed")
+        before = self.pending_jobs()
+        for state in ("queued", "held", "closing", "sending", "uncertain"):
+            with self.subTest(state=state):
+                with self.store.transaction() as db:
+                    db.execute("UPDATE outbox SET state=?,due=1e12", (state,))
+                code, report = self.offline_release()
+                self.assertEqual((code, report["pending_sends"], report["withheld_events"]), (1, 1, 0))
+                self.assertEqual((report["released"], report["still_enriching"]), ([], 3))
+                self.assertEqual(self.pending_jobs(), before)
+        for state in ("delivered", "failed"):
+            with self.store.transaction() as db:
+                db.execute("UPDATE outbox SET state=?", (state,))
+            code, report = self.offline_release()
+            self.assertEqual((code, report["pending_sends"]), (0, 0))
+
+    def test_public_request_with_no_history_is_pending_even_before_an_access_change(self):
+        self.send_tool()
+        code, report = self.offline_release()
+        self.assertEqual((code, report["pending_sends"], report["withheld_replies"]), (1, 1, 0))
 
     def test_release_checks_held_history_an_older_companion_would_add_to_a_new_queue(self):
         self.send_tool()

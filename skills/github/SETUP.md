@@ -353,8 +353,9 @@ audience and thread. A rename alone preserves a verified audience. Changed
 content or visibility (public, private or internal) requires reconsideration.
 Before 0.2.1, an internal repository could be labelled public or private.
 Replies to those older events need a fresh decision even if the labels match.
-An outside notification whose original repository metadata fails the public
-check stays local, even if 0.2.0 labelled the conversation public.
+An outside notification stays local unless the original repository is public
+and its ID, name, subject URL, thread type and number match the saved route.
+This also applies to frozen queues and status lookups after an upgrade.
 
 After upgrading from 0.2.0, call `github_place_status` without arguments.
 If `counts.outbox.needs_reconsideration` is present, find those rows in
@@ -432,22 +433,25 @@ SQLite backup by the eventual operator; deleting the database destroys custody.
 ## Returning to an earlier release
 
 0.1.6 skips `enriching` events and retries their jobs indefinitely. It can also
-send pending events and queue contents to the host without checking today's
-private access settings. Before installing it over this state, follow these steps.
+forward queue contents without checking current access and resume sends without
+rechecking the audience. Before installing it over this state, follow these steps.
 
 1. Disable the skill in the host to stop the companion and preserve its state.
 2. From the current release, run
    `OUROBOROS_SKILL_STATE_DIR=<state_dir> python3 scripts/companion.py --release-waiting`
    with this skill's state directory. The command takes the companion lock,
-   works offline and prints the IDs it released. It completes verified events
-   once, marks unfinished reads `released_before_retries_finished` and keeps
-   unverified records local.
+   works offline and prints the IDs it released. If access, a frozen queue or
+   pending sends already prevent rollback, it leaves waiting reads intact.
+   Otherwise it completes verified events once, marks unfinished reads
+   `released_before_retries_finished` and keeps unverified records local.
 3. Require exit 0 and zeroes for `still_enriching`, `enrich_jobs_pending`,
    `withheld_events` (ready, blocked or submitting), `withheld_replies` (held
-   for reconsideration) and `unsafe_frozen_contexts` (pending turns or
-   unacknowledged work snapshots outside current access). Otherwise keep the
-   current release, resolve the outstanding checks under authorized settings
-   and repeat the check. Do not grant private access just to pass it.
+   for reconsideration outside current access), `unsafe_frozen_contexts` (pending
+   turns or unacknowledged work snapshots outside current access) and
+   `pending_sends` (queued, held, closing, sending or uncertain, even for a
+   public source). Delivered and failed sends do not block rollback.
+   If the check fails, keep the current release, resolve the outstanding items
+   under authorized settings and try again. Do not grant private access just to pass it.
 
 `undelivered_change_observations` is advisory. Even on exit 0, let a capable
 host take these events first. 0.1.6 offers them without checking

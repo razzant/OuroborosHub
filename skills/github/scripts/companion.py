@@ -61,7 +61,7 @@ def build(store, config, environment):
 
 
 def rollback_gaps(store, config):
-    """0.1.6 can offer a pending event, rebuild a queue with every held reply, or retry a frozen queue."""
+    """Check what 0.1.6 could offer, send or reconcile without checking the audience."""
     selection = RepositorySelection(config)
     withheld = frozen = 0
     # Stream pending rows without loading every thread history into memory.
@@ -82,18 +82,24 @@ def rollback_gaps(store, config):
     held = store.db.execute(f"SELECT o.intent,o.detail,{SOURCE_SCOPE} FROM outbox o JOIN inbox i ON i.id=o.event_id "
                             "WHERE o.state='needs_reconsideration'")
     replies = sum(1 for row in held if selection.intent_gap(json.loads(row["intent"]), row, json.loads(row["detail"])))
-    return {"withheld_events": withheld, "withheld_replies": replies, "unsafe_frozen_contexts": frozen}
+    # Even a public source can change audience before 0.1.6 acts. No history is needed for this check.
+    pending = store.one("SELECT COUNT(*) n FROM outbox WHERE state IN ('queued','held','closing','sending','uncertain')")["n"]
+    return {"withheld_events": withheld, "withheld_replies": replies, "unsafe_frozen_contexts": frozen,
+            "pending_sends": pending}
 
 
 def release(state):
     """``--release-waiting`` (SETUP.md, "Returning to an earlier release"): with the companion stopped, complete
-    every event still waiting for a retried read, without a network read, and print what was done. Exit 0 only when
-    no pending read or repository access gap prevents rollback."""
+    verified events offline if rollback is still possible. Report any remaining blockers."""
     store = Store(state)
     try:
         config = read_config(state)
-        released = Collector(store, None, config).release_waiting()
         gaps = rollback_gaps(store, config)
+        released = []
+        if not any(gaps.values()):
+            released = Collector(store, None, config).release_waiting()
+            if released:
+                gaps = rollback_gaps(store, config)  # check the newly ready events too
         left = store.one("SELECT COUNT(*) n FROM inbox WHERE state='enriching'")["n"]
         jobs = store.one("SELECT COUNT(*) n FROM jobs WHERE json_extract(spec,'$.kind')='enrich' AND state!='done'")["n"]
         # Change observations an earlier release would offer to any host, capable of reading them or not.
