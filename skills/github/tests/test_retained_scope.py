@@ -248,9 +248,6 @@ class RetainedScope(unittest.TestCase):
                     self.store, Outbox(self.store, self.config))
         self.addCleanup(host.close)
         self.config["private_repository_ids"] = []
-        event = json.loads(self.store.one("SELECT event FROM inbox")["event"])
-        with patch.object(host, "queue_snapshot", return_value={"events": [{"message": event["message"]}]}):
-            self.assertIsNone(host.observe_queue({"ref": "work", "event_id": "older"}))
         host.dispatch()
         self.assertEqual(self.store.one("SELECT state FROM inbox")["state"], "blocked")
         self.assertFalse(sent)
@@ -301,22 +298,104 @@ class RetainedScope(unittest.TestCase):
         self.assertEqual(self.store.event(waiting["id"])["message"]["raw"], row)
         self.assertEqual(self.store.event(waiting["id"])["conversation"]["visibility"], "private")
 
-    def test_public_revision_never_repeats_a_formerly_private_title(self):
+    def test_public_revision_never_repeats_a_formerly_private_title_or_assignee(self):
         self.store.set_meta("host_capabilities", {"presence_change_context": 1})
         self.config["private_repository_ids"] = [321]
         self.metadata = [Response(200, {**self.repo, "private": True}, {})] * 2
-        self.pages[ROOT + "/issues" + QUERY] = Response(200, [{**issue(), "title": "restricted"}], {})
+        private = {**issue(), "title": "restricted", "assignees": [{"id": 99901, "login": "secret-assignee"}]}
+        self.pages[ROOT + "/issues" + QUERY] = Response(200, [private], {})
         self.queue(PAGE)
         self.assertTrue(self.collector.tick())
         self.assertEqual(json.loads(self.store.one("SELECT value FROM snapshots")["value"])["visibility"], "private")
         self.config["private_repository_ids"] = []
-        self.pages[ROOT + "/issues?page=3"] = Response(200, [issue()], {})
+        self.pages[ROOT + "/issues?page=3"] = Response(200, [{**issue(), "assignees": [issue()["user"]]}], {})
         self.queue({**PAGE, "path": ROOT + "/issues?page=3"})
         self.assertTrue(self.collector.tick())
         event = json.loads(self.store.one("SELECT event FROM inbox ORDER BY seq DESC LIMIT 1")["event"])
         self.assertEqual(event["conversation"]["visibility"], "public")
-        self.assertNotIn("restricted", json.dumps(event))
-        self.assertEqual(event["message"]["non_text"][0]["description"], 'Changed the title of the issue to "Question".')
+        self.assertNotRegex(json.dumps(event), 'restricted|secret-assignee|"99901"')
+        self.assertIn("assigned", event["facts"])
+        self.assertTrue(any(item["kind"] == "state_change" and issue()["title"] in item["description"]
+                            for item in event["message"]["non_text"]))
+
+    def test_public_reviewer_changes_use_only_public_names_even_when_the_ids_stayed_the_same(self):
+        self.store.set_meta("host_capabilities", {"presence_change_context": 1})
+        self.config["private_repository_ids"] = [321]
+        self.metadata = [Response(200, {**self.repo, "private": True}, {})] * 2
+        for i, teams in enumerate(([{"id": 91, "slug": "secret-team"}], [{"id": 91, "slug": "new-team"}], [])):
+            path = ROOT + "/pulls/1/requested_reviewers?page=" + str(i)
+            self.queue({"kind": "requests", "repo": REPO, "number": 1, "path": path})
+            self.pages[path] = Response(200, {"users": [], "teams": teams}, {})
+            self.assertTrue(self.collector.tick())
+            self.config["private_repository_ids"] = []
+        events = self.store.rows("SELECT event FROM inbox ORDER BY seq")
+        self.assertEqual(len(events), 2)
+        self.assertNotIn("secret-team", events[-1]["event"])
+        self.assertIn("new-team", events[-1]["event"])
+
+    def test_mixed_page_holds_on_parent_denial_but_not_on_missing_pull_or_team_permissions(self):
+        path = ROOT + "/issues/1"
+        pull = {**issue(), "pull_request": {}, "url": BASE + path, "updated_at": "2026-04-02T00:00:00Z"}
+        self.pages[ROOT + "/issues" + QUERY] = Response(200, [pull, issue(2)], {})
+        self.queue(PAGE)
+        self.pages[path] = Response(403, {}, {})
+        self.held("provider_http_403")
+        self.pages[path] = Response(200, pull, {})
+        self.pages[path + "/comments?per_page=100"] = Response(200, [{"body": "incomplete-history"}], {})
+        self.pages[ROOT + "/pulls/1/comments?per_page=100"] = Response(403, {}, {})
+        denial = {"type": "FORBIDDEN", "path": ["repository", "issueOrPullRequest"]}
+        item = {"__typename": "PullRequest", "number": 1, "pullTimeline": {"nodes": [
+            {"__typename": "RenamedTitleEvent", "actor": {"login": "partial-editor", "databaseId": 91}}]}}
+        project = {**DISC["repository"], "issueOrPullRequest": item}
+        self.pages["/graphql"] = Response(200, {"errors": [denial], "data": {"repository": project}}, {})
+        self.assertFalse(self.retry())
+        self.assertEqual(self.store.one("SELECT code FROM gaps")["code"], "graphql_access_denied")
+        denial["path"] += ["pullTimeline", "nodes", 0, "requestedReviewer"]
+        project["databaseId"] = 999
+        self.assertFalse(self.retry())
+        self.assertFalse(self.store.rows("SELECT * FROM inbox"))
+        project["databaseId"] = 321
+        self.assertTrue(self.retry())
+        self.assertEqual(self.store.rows("SELECT state FROM inbox ORDER BY seq"), [{"state": "enriching"}, {"state": "ready"}])
+        with self.store.transaction() as db:
+            db.execute("UPDATE jobs SET due=9999999999 WHERE stream LIKE '%:children'")
+        for attempt in range(2, ENRICH_ATTEMPTS + 1):
+            self.assertEqual(self.retry_author(), attempt == ENRICH_ATTEMPTS)
+        event = self.store.one("SELECT event FROM inbox ORDER BY seq LIMIT 1")["event"]
+        self.assertNotRegex(event, "partial-editor|incomplete-history")
+        gaps = json.loads(event)["message"]["coverage_gaps"]
+        self.assertIn({"scope": "history", "code": "pull_history_access_denied"}, gaps)
+        self.assertIn({"scope": "revision", "code": "edit_record_unavailable", "error": "graphql_partial_errors"}, gaps)
+
+    def test_unchecked_comment_requires_its_own_id_even_after_retry_metadata_is_lost(self):
+        path = ROOT + "/issues/1"
+        row = {"id": 101, "body": "original", "issue_url": BASE + OLD + "/issues/1", "user": {"id": 88}}
+        self.store.set_meta("thread_kind:321:1", "issue")
+        self.pages[ROOT + "/issues/comments"] = Response(200, [row], {})
+        self.pages[path] = Response(503, {}, {})
+        self.queue({"kind": "comments", "repo": REPO, "path": OLD + "/issues/comments"})
+        self.assertTrue(self.collector.tick())
+        waiting = self.store.one("SELECT * FROM inbox")
+        key = "enrich:" + waiting["id"]
+        saved = {**self.store.meta(key), "first_at": 0}
+        self.store.set_meta(key, saved)
+        with self.store.transaction() as db:
+            db.execute("UPDATE jobs SET spec=json_remove(spec,'$.checked_thread') WHERE stream='repo:321:enrich'")
+        self.assertEqual(self.collector.release_waiting(), [])
+        self.pages[path] = Response(200, {**issue(), "url": BASE + path}, {})  # same number, even the same numeric ID
+        comments = path + "/comments?per_page=100"
+        self.pages[comments] = Response(200, [{**row, "id": 102}], {})
+        self.assertFalse(self.retry())
+        self.assertEqual(self.store.meta(key), saved)
+        self.assertEqual(self.store.one("SELECT code FROM gaps")["code"], "retained_object_unverified")
+        with self.store.transaction() as db:
+            db.execute("DELETE FROM meta WHERE key=?", (key,))
+        self.assertFalse(self.retry())
+        self.assertEqual(self.store.one("SELECT * FROM inbox"), waiting)
+        self.pages[comments] = Response(200, [{**row, "body": "edited", "issue_url": BASE + path}], {})
+        self.assertTrue(self.retry())
+        self.assertEqual(self.store.event(waiting["id"])["message"]["raw"], row)
+        self.assertEqual(self.calls[-1][0], ROOT)
 
     def test_only_a_checked_capture_settles_after_an_issue_transfer(self):
         self.store.set_meta("thread_kind:321:1", "issue")
@@ -346,6 +425,33 @@ class RetainedScope(unittest.TestCase):
         self.assertEqual(value["message"]["raw"], row)
         self.assertIn({"scope": "history", "code": "issue_transferred"}, value["message"]["coverage_gaps"])
         self.assertFalse(self.store.rows("SELECT key FROM meta WHERE key LIKE 'enrich:%'"))
+
+    def test_only_a_checked_comment_can_settle_without_a_transferred_edit_record(self):
+        self.store.set_meta("host_capabilities", {"presence_change_context": 1})
+        self.store.set_meta("thread_kind:321:1", "issue")
+        row = {"id": 22, "node_id": "IC22", "user": {"id": 88}, "issue_url": BASE + ROOT + "/issues/1",
+               "created_at": "2026-04-02T00:00:00Z", "updated_at": "2026-04-03T00:00:00Z"}
+        moved = {"id": "IC22", "__typename": "IssueComment",
+                 "issue": {"number": 8, "repository": {"databaseId": 999, "visibility": "PRIVATE"}},
+                 "userContentEdits": {"nodes": [{"editor": {"databaseId": 44, "login": "other-project"}}]}}
+        self.pages["/graphql"] = Response(200, {"data": {"node": moved}}, {})
+        route = {"repo": self.repo, "number": 1, "thread_kind": "issue", "kind": "comment"}
+        with self.assertRaisesRegex(TransportError, "repository_identity_mismatch"):
+            self.collector.first_origin(route, "issue_comment", row, {"platform_actor_id": "88"})
+        for need in ("origin", "attribution"):
+            path = ROOT + "/issues/comments?attempt=" + need
+            self.pages[path] = Response(200, [{**row, "body": need}], {})
+            self.queue({"kind": "comments", "repo": REPO, "path": path})
+            self.assertTrue(self.collector.tick())
+            key = "enrich:" + self.store.one("SELECT id FROM inbox WHERE state='enriching'")["id"]
+            saved = self.store.meta(key)
+            self.assertIn({"need": need, "code": "issue_transferred"}, saved["needs"])
+            self.store.set_meta(key, {**saved, "first_at": 0})
+            self.assertTrue(self.retry())
+            event = self.store.event(key.removeprefix("enrich:"))
+            self.assertEqual(event["text"], need)
+            self.assertIn("issue_transferred", str(event["message"]["coverage_gaps"]))
+            self.assertNotIn("other-project", json.dumps(event))
 
     def test_cycle_after_rename_rolls_back_only_the_new_page(self):
         self.queue(PAGE)
@@ -447,6 +553,12 @@ class RetainedScope(unittest.TestCase):
             db.execute("UPDATE jobs SET due=0 WHERE stream='repo:321:enrich'")
         return self.collector.tick()
 
+    def restored_discussion(self):
+        page = {"nodes": [], "pageInfo": {"hasNextPage": False}}
+        parent = {"id": "C1", "discussion": DISC, "replies": page}
+        self.pages["/graphql"] = [discussion(DISC), discussion({**DISC, "comments": {**page, "nodes": [{"id": "C1"}]}}),
+                                  Response(200, {"data": {"node": parent}}, {})]
+
     def test_discussion_author_retry_checks_parent_before_reading_user(self):
         event = self.waiting_for_author()
         key = "enrich:" + event["source_event_id"]
@@ -460,7 +572,7 @@ class RetainedScope(unittest.TestCase):
         self.assertFalse(self.retry_author())
         self.assertEqual(self.store.one("SELECT state FROM inbox")["state"], "enriching")
         self.assertEqual(self.store.event(event["source_event_id"]), event)
-        self.pages["/graphql"] = discussion(DISC)
+        self.restored_discussion()
         self.pages["/users/visitor"] = Response(200, {"login": "visitor", "id": 33, "type": "User"}, {})
         self.assertTrue(self.retry_author())
         self.assertEqual(self.store.event(event["source_event_id"])["actor"]["platform_actor_id"], "33")
@@ -506,7 +618,9 @@ class RetainedScope(unittest.TestCase):
         self.assertEqual(self.store.event(event["source_event_id"]), event)
         self.pages["/graphql"] = Response(503, {}, {})
         self.assertFalse(self.retry_author())
-        self.pages["/graphql"] = discussion(DISC)
+        self.pages["/graphql"] = discussion({**DISC, "comments": {"nodes": [], "pageInfo": {"hasNextPage": False}}})
+        self.assertFalse(self.retry_author())  # parent restored, original comment still unverified
+        self.restored_discussion()
         self.assertTrue(self.retry_author())
         self.assertNotIn("/users/visitor", [p for p, *_ in self.calls])
         event["message"]["coverage_gaps"].append({"scope": "enrichment", "code": "enrichment_metadata_missing"})

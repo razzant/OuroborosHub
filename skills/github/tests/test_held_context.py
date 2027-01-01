@@ -36,6 +36,50 @@ class HeldContextTests(Case):
         host.close()
         return seen
 
+    def test_overdue_private_retries_leave_room_for_another_repository(self):
+        self.dispatch()  # settle the fixture event
+        other = {"id": 432, "full_name": "example/other"}
+        self.outbox.config = {**CONFIG, "repositories": [REPO, other]}
+        with patch("test_transport.REPO", {**other, "visibility": "private"}):
+            for i in range(4):
+                self.add_event(event(f"private-{i}"))
+        self.add_event(event("later"))
+        with patch("gh_presence.host.time.time", return_value=100):
+            self.assertEqual(self.dispatch(), [])
+        with patch("gh_presence.host.time.time", return_value=161):
+            sent, = self.dispatch()
+        self.assertEqual(sent["event"]["source_event_id"], "later")
+        self.assertEqual(len(self.store.rows("SELECT id FROM inbox WHERE state='blocked'")), 4)
+
+    def test_renamed_private_reply_needs_a_fresh_decision_for_each_audience(self):
+        # Legacy routes may carry just the name and ID; the source still records visibility.
+        with self.store.transaction() as db:
+            db.execute("UPDATE inbox SET event=json_set(event,'$.conversation.visibility','private',"
+                       "'$.conversation.full_name','example/old','$.message.reply_route.repo.full_name','example/old')")
+        config = self.sender.config = self.outbox.config = dict(CONFIG)
+        close = {"operation": "close", "state_reason": "completed"}
+        with patch("gh_presence.outbox.PART_CHARS", 10):
+            self.send_tool(**close)
+        self.advance()
+        self.assertFalse(self.provider.posts)
+        config["private_repository_ids"] = [321]
+        repo = self.provider.repository(REPO)
+        previous = self.store.event("event-1")["message"]["context_fingerprint"]
+        with patch.object(self.provider, "repository", return_value=repo):
+            for parts, visibility in enumerate(("public", "private", "internal")):
+                repo.update(visibility=visibility, private=visibility == "private")
+                self.advance()
+                held = self.outbox.inspect("tool:request-1")
+                self.assertEqual((len(self.provider.posts), self.provider.closures), (parts, []))
+                self.assertEqual(held["state"], "needs_reconsideration")
+                self.assertEqual(held["detail"]["history_repo"]["visibility"], visibility)
+                with self.assertRaisesRegex(ValueError, "reconsideration_observation_mismatch"):
+                    self.send_tool(**close, reconsider_fingerprint=previous)
+                previous = held["detail"]["current_fingerprint"]
+                self.send_tool(**close, reconsider_fingerprint=previous)
+                self.assertTrue(self.advance())
+        self.assertEqual((len(self.provider.posts), self.provider.closures), (2, ["completed"]))
+
     def test_public_turn_and_work_omit_restricted_history_read_after_public_event(self):
         config = self.outbox.config = self.sender.config = {**CONFIG, "private_repository_ids": [321]}
         with patch.object(self.provider, "repository", return_value={**REPO, "private": True}):

@@ -59,6 +59,21 @@ NODE_CHANGES = ("query($id:ID!){node(id:$id){id __typename ... on Comment { " + 
                 "... on DiscussionComment { discussion { " + DISCUSSION_SCOPE + " } }} " + RATE + "}")
 
 
+def _optional_denial(error, node):
+    """Only edit and timeline fields are optional. The object and its parents are not."""
+    if not isinstance(error, dict) or error.get("type") != "FORBIDDEN":
+        return False
+    path = error.get("path")
+    prefix = ["node"] if node else ["repository", "issueOrPullRequest"]
+    fields = ("lastEditedAt", "userContentEdits") + (() if node else ("issueTimeline", "pullTimeline"))
+    return (isinstance(path, list) and path[:len(prefix)] == prefix and len(path) > len(prefix)
+            and path[len(prefix)] in fields)
+
+
+class MovedIssueComment(TransportError):
+    """The exact comment node now belongs to a different repository."""
+
+
 def repository_label(repo):
     public = repo.get("private") is False and repo.get("visibility", "public") == "public"
     return {"id": repo["id"], "full_name": repo["full_name"], "visibility": "public" if public else "private"}
@@ -471,10 +486,16 @@ class GitHub:
             raise TransportError("thread_kind_mismatch")
         all_rows = [item] + list(self.all(base + issue + "/comments?per_page=100", scope=(repo, issue + "/comments")))
         if is_pr:
-            inline = list(self.all(base + pull + "/comments?per_page=100", scope=(repo, pull + "/comments")))
-            all_rows.extend(inline)
-            all_rows.extend(self.all(base + pull + "/reviews?per_page=100", scope=(repo, pull + "/reviews")))
-            all_rows.append(self.get(base + pull + "/requested_reviewers", scope=(repo, pull + "/requested_reviewers")).data)
+            try:
+                inline = list(self.all(base + pull + "/comments?per_page=100", scope=(repo, pull + "/comments")))
+                all_rows.extend(inline)
+                all_rows.extend(self.all(base + pull + "/reviews?per_page=100", scope=(repo, pull + "/reviews")))
+                all_rows.append(self.get(base + pull + "/requested_reviewers", scope=(repo, pull + "/requested_reviewers")).data)
+            except TransportError as exc:
+                # Issues access need not include Pull requests. Never return a partial snapshot.
+                if exc.code == "provider_http_403":
+                    raise TransportError("pull_history_access_denied", exc.response, exc.retry_at) from exc
+                raise
             if route["kind"] == "inline" and not any(r.get("id") == route["root_comment_id"]
                                                        and not r.get("in_reply_to_id") for r in inline):
                 raise TransportError("reply_target_unavailable")
@@ -485,7 +506,24 @@ class GitHub:
         request, its state/assignee/reviewer timeline events since ``since`` (newest 100, or the 100 before the
         ``before`` cursor of an earlier page). Read-only."""
         if node:
-            item = self.graphql(NODE_CHANGES, {"id": node}).get("node")
+            variables = {"id": node}
+        else:
+            owner, name = route["repo"]["full_name"].split("/")
+            variables = {"owner": owner, "name": name, "number": route["number"], "since": since, "before": before}
+        partial = None
+        try:
+            data = self.graphql(NODE_CHANGES if node else THREAD_CHANGES, variables)
+        except TransportError as exc:
+            if exc.code != "graphql_access_denied" or not exc.response or not all(
+                    _optional_denial(error, node) for error in exc.response.data["errors"]):
+                raise
+            # A partial result can contradict the binding, never supply a change or an actor.
+            partial = TransportError("graphql_partial_errors", exc.response, exc.retry_at)
+            data = exc.response.data.get("data")
+            if not isinstance(data, dict) or not data.get("node" if node else "repository"):
+                raise partial from exc
+        if node:
+            item = data.get("node")
             if not isinstance(item, dict):
                 raise TransportError("no_longer_visible")
             if route.get("kind") == "discussion":
@@ -501,21 +539,29 @@ class GitHub:
                     parent = item.get("pullRequest")
                 else:
                     raise TransportError("thread_kind_mismatch")
-                if item.get("id") != node or not isinstance(parent, dict) or parent.get("number") != route["number"]:
+                if item.get("id") != node or not isinstance(parent, dict) or type(parent.get("number")) is not int:
                     raise TransportError("issue_moved_or_identity_mismatch")
-                self.check_graph_repo(parent.get("repository"), route["repo"])
+                project = parent.get("repository")
+                if (not partial and kind == "IssueComment" and route["thread_kind"] == "issue" and parent["number"] > 0
+                        and isinstance(project, dict) and type(project.get("databaseId")) is int
+                        and project["databaseId"] > 0 and project["databaseId"] != route["repo"]["id"]
+                        and project.get("visibility") in ("PUBLIC", "PRIVATE", "INTERNAL")):
+                    raise MovedIssueComment("repository_identity_mismatch")
+                if parent["number"] != route["number"]:
+                    raise TransportError("issue_moved_or_identity_mismatch")
+                self.check_graph_repo(project, route["repo"])
         else:
-            owner, name = route["repo"]["full_name"].split("/")
-            repo = self.graphql(THREAD_CHANGES, {"owner": owner, "name": name, "number": route["number"],
-                                                 "since": since, "before": before}).get("repository")
+            repo = data.get("repository")
             self.check_graph_repo(repo, route["repo"])
             item = repo.get("issueOrPullRequest")
             if not isinstance(item, dict):
-                raise TransportError("no_longer_visible")
+                raise partial or TransportError("no_longer_visible")
             if item.get("number") != route["number"]:
                 raise TransportError("issue_moved_or_identity_mismatch")
             if item.get("__typename") != {"issue": "Issue", "pr": "PullRequest"}.get(route["thread_kind"]):
                 raise TransportError("thread_kind_mismatch")
+        if partial:
+            raise partial
         edits = item.get("userContentEdits") or {}
         timeline = item.get("issueTimeline") or item.get("pullTimeline") or {}
         return {"typename": item.get("__typename"), "last_edited_at": item.get("lastEditedAt"),

@@ -189,6 +189,20 @@ def _row_kind(row):
     return "discussion_comment" if "replyTo" in row else "comment"
 
 
+def in_thread(message, rows):
+    """Prove a pre-0.2.1 capture by global node or a numeric ID in the same object family."""
+    raw, kind = message["raw"], message["kind"]
+    if kind == "review_request":  # The list borrows the PR number as its local key.
+        return False
+    node = node_id(raw)
+    if node:
+        return any(node_id(row) == node for row in rows)
+    family = {"pr": "pull_request", "inline_comment": "review_comment"}.get(kind, kind)
+    ident = raw.get("id")
+    return (type(ident) is int and ident > 0 and any(
+        type(row.get("id")) is int and row["id"] == ident and _row_kind(row) == family for row in rows))
+
+
 def thread_history(history, history_gap, writer_id, waking=None, observed=None):
     """``conversation.thread_history`` (the host's documented thread snapshot): normalized messages with their
     author's numeric id, login, provider time and exact words, an author directory and an honest status. The
@@ -265,6 +279,11 @@ _KNOWN_FIELDS = {"title", "body", "state", "state_reason", "draft", "locked", "c
                  "merged", "merged_at", "id", "node_id", "databaseId", "author_id"}
 
 
+def _can_quote(old, visibility):
+    # Snapshots from older releases may have no visibility record.
+    return visibility == "private" or (old or {}).get("visibility") == "public"
+
+
 def state_changes(kind, old, raw, *, visibility="public"):
     """Plain factual sentences for what changed between two retained snapshots (``message.non_text``)."""
     old_raw = (old or {}).get("raw") or {}
@@ -277,9 +296,8 @@ def state_changes(kind, old, raw, *, visibility="public"):
         return prev.get(field) != cur.get(field)
     if kind != "review_request":
         if changed("title"):
-            # An older snapshot may predate visibility tracking. Only quote known public titles in public events.
             previous = ""
-            if visibility == "private" or (old or {}).get("visibility") == "public":
+            if _can_quote(old, visibility):
                 previous = " from " + json.dumps(old_raw.get("title") or "", ensure_ascii=False)
             lines.append("Changed the title of " + noun + previous + " to " + json.dumps(raw.get("title") or "", ensure_ascii=False) + ".")
         if changed("body"):
@@ -311,10 +329,10 @@ def state_changes(kind, old, raw, *, visibility="public"):
                                                ("teams", "Requested a review from ", "No longer a requested reviewer: ")):
         before_ids, after_ids = set(prev.get(field) or []), set(cur.get(field) or [])
         current = {str(x.get("id")): x for x in raw.get(field) or [] if isinstance(x, dict)}
-        earlier = {str(x.get("id")): x for x in old_raw.get(field) or [] if isinstance(x, dict)}
         if after_ids - before_ids:
             lines.append(added_words + _people(field, [current.get(i, {"id": i}) for i in sorted(after_ids - before_ids)]) + ".")
-        if before_ids - after_ids:
+        if before_ids - after_ids and _can_quote(old, visibility):
+            earlier = {str(x.get("id")): x for x in old_raw.get(field) or [] if isinstance(x, dict)}
             lines.append(removed_words + _people(field, [earlier.get(i, {"id": i}) for i in sorted(before_ids - after_ids)]) + ".")
     other = sorted(field for field in set(prev) | set(cur) if field not in _KNOWN_FIELDS and changed(field))
     if other and kind != "review_request":
@@ -645,8 +663,9 @@ def make_event(event_id, revision, old, *, account, repo, thread, kind, raw, act
         addressed = sorted(added & ids)
         if addressed and not first_observed_update:
             facts.append(fact)
-            evidence[fact] = {"added_user_ids": addressed, "previous": previous.get(field, []),
-                              "current": comparison(raw).get(field, [])}
+            evidence[fact] = {"added_user_ids": addressed, "current": comparison(raw).get(field, [])}
+            if not old or _can_quote(old, repo.get("visibility", "public")):
+                evidence[fact]["previous"] = previous.get(field, [])
     if raw.get("teams"):
         gaps.append({"scope": "review_request", "code": "team_membership_not_proven",
                      "team_ids": comparison(raw)["teams"]})

@@ -141,17 +141,18 @@ revocation holds that retry until access returns. The connector preserves the
 original snapshot and attachment bytes, including the choice to attach nothing.
 It can rebuild a missing file. A conflicting or unwritable file holds intake.
 
-A new event whose attention facts or word origin depend on a transiently failed
-read (new words' author, the edit record of words first observed edited, a reply's
-thread history when its retained opening does not prove the thread, a change's
-actor) stays `enriching`: out of dispatch, with later changes of
-its conversation behind it (new words are never held), while the existing job queue
-retries that read up to six attempts or 30 minutes; a record GitHub keeps but has
-not yet returned gets three. For a verified Discussion, an absent parent or a
-transient failure checking it before author lookup counts toward the six attempts.
-A repository, visibility or parent mismatch holds admission until verified again.
-Retries keep earlier reads and their timestamps and repeat only outstanding reads.
-The event is offered once with any remaining gaps and never rewritten. An event whose form needs
+A failed attention or origin read keeps the event `enriching`, holding only
+later changes in its thread. Retries preserve prior reads and timestamps.
+After six attempts or 30 minutes (three attempts for delayed records), the
+event goes out once with gaps. These include denied edit or timeline fields
+(the whole record is discarded), transferred issue comments and missing
+Discussion parents. Denied PR history leaves a gap in the Issues feed.
+
+Denied page or parent access and conflicting repository, visibility or parent
+evidence hold admission. Unchecked pre-0.2.1 events need their node or type
+and numeric ID in the verified thread, even with lost retry metadata. Offline
+release leaves them pending. Public changes quote prior titles, assignees
+and reviewers only from public observations. An event whose form needs
 a capability the host no longer advertises (a change without `any_message`, a
 declared signal) waits `blocked` with gap `host_capability_missing`, unchanged.
 

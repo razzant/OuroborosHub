@@ -6,7 +6,7 @@
     "GitHub"
   ],
   "description": "GitHub places for issues, pull requests, reviews and Discussions, with separate Notifications readers, owner questions in Main and durable reply receipts.",
-  "digest": "73e79dd5eb8426acac1801ffe829b0ee8905cdbfbdce68c89ea7fadb239079c8",
+  "digest": "44b0aeafc9f436aec3a04980a12a8288eaef7dcbb3f3fe169bb3c0daf9afc813",
   "icon": "ui/icon.svg",
   "install_specs": [
     "PyJWT[crypto]>=2.13,<3"

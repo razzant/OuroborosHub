@@ -39,7 +39,7 @@ def missing_capabilities(event, host):
     return [name for name in needed if not (type(host.get(name)) is int and host[name] == 1)]
 
 
-class _Selection:
+class RepositorySelection:
     def __init__(self, config):
         self.selected = {r["id"] for r in config["repositories"]}
         self.private = set(config["private_repository_ids"])
@@ -225,7 +225,7 @@ class Host:
         items = snapshot.get("events", []) + snapshot.get("held_intents", [])
         if not items:
             return
-        selection = _Selection(self.outbox.config)
+        selection = RepositorySelection(self.outbox.config)
         # The queue projection omits conversation.visibility. Read only that field from immutable sources.
         ids = [item.get("source_event_id") for item in items]
         visibility = {r["id"]: r["visibility"] for r in self.store.rows(
@@ -255,7 +255,7 @@ class Host:
         available = 4 - len(self.inflight)
         if available <= 0:
             return
-        selection = _Selection(self.outbox.config)
+        selection = RepositorySelection(self.outbox.config)
         # An event still waiting for a decisive read keeps the later changes of its conversation behind it; a first
         # observation (new words, a new object) and an outside notification's proven message or action are never
         # held for another event's read.
@@ -264,7 +264,7 @@ class Host:
                                    "IFNULL(json_extract(i.event,'$.message.discovery_only'),0)=1 OR NOT EXISTS ("
                                    "SELECT 1 FROM inbox e WHERE e.state='enriching' AND e.seq<i.seq AND "
                                    "json_extract(e.event,'$.conversation_key')=json_extract(i.event,'$.conversation_key'))) "
-                                   "ORDER BY seq LIMIT ?", (time.time(), available)):
+                                   "ORDER BY due,seq LIMIT ?", (time.time(), available)):
             event = wire_event(json.loads(row["event"]))
             gap = selection.message_gap(event["message"], event["conversation"].get("visibility"))
             if gap:
@@ -374,7 +374,7 @@ class Host:
 
     def queue_snapshot(self, event_id):
         """Report the whole access-eligible queue. Count other rows without exposing their contents."""
-        selection = _Selection(self.outbox.config)
+        selection = RepositorySelection(self.outbox.config)
         original = self.store.one("SELECT seq,json_extract(event,'$.conversation_key') room FROM inbox WHERE id=?", (event_id,))
         if not original:
             raise ValueError("unknown_source_event_id")
@@ -426,8 +426,6 @@ class Host:
             # As on first dispatch, read the inbox and outbox at the same point in time.
             with self.store.transaction():
                 snapshot = self.queue_snapshot(ref["event_id"])
-            if snapshot.get("after_source_event_id") != ref["event_id"]:
-                return None
             if previous and all(previous["snapshot"].get(k) == snapshot.get(k) for k in
                                 ("events", "held_intents", "source", "out_of_scope")):
                 return previous["snapshot"]

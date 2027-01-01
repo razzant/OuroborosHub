@@ -6,6 +6,7 @@ import time
 
 from .config import connection_account
 from .events import context_fingerprint
+from .host import RepositorySelection
 from .provider import can_close_issue, repository_label
 from .http import Effect, TransportError
 from .store import digest, dump, now
@@ -13,6 +14,16 @@ from .store import digest, dump, now
 # A conservative per-comment size, not a content cap. Every character is retained
 # in deterministic physical parts; validation failures remain visible.
 PART_CHARS = 12000
+
+
+def _observation(repo, history, current):
+    """Bind reconsideration to the audience, even when the words haven't changed."""
+    label = repository_label(repo)
+    # Collection groups internal and private for access. A writer must distinguish them.
+    if repo.get("visibility") == "internal":
+        label["visibility"] = "internal"
+    return {"history": history, "history_repo": label,
+            "current_fingerprint": digest([label["id"], label["visibility"], current])}
 
 
 class Outbox:
@@ -190,13 +201,21 @@ class Sender:
     def tick(self):
         if self.store.meta("last_mutation_at", 0) + 1 > time.time():
             return False
-        row = self.store.one("SELECT * FROM outbox WHERE state IN ('queued','held','closing') AND due<=? ORDER BY created,id LIMIT 1",
+        row = self.store.one("SELECT o.*,json_extract(i.event,'$.conversation.visibility') source_visibility "
+                             "FROM outbox o JOIN inbox i ON i.id=o.event_id "
+                             "WHERE o.state IN ('queued','held','closing') AND o.due<=? ORDER BY o.created,o.id LIMIT 1",
                              (time.time(),))
         if not row:
             return False
         intent = json.loads(row["intent"])
         try:
             route = self.selected_route(intent)
+            detail = json.loads(row["detail"])
+            approved = detail.get("approved_fingerprint")
+            saved = intent["route"]["repo"]
+            gap = RepositorySelection(self.config).gap(saved, row["source_visibility"], detail if approved else None)
+            if gap:
+                raise TransportError(gap)
             self.host.active(intent)
             self.provider.identity(intent["writer_id"])
             repo, target, history = self.provider.thread_snapshot(route)
@@ -213,12 +232,16 @@ class Sender:
             owned_ids = {str(json.loads(p["receipt"])["provider_id"]) for p in parts if p["receipt"]}
             relevant = [r for r in history if str(r.get("databaseId", r.get("id"))) not in owned_ids]
             current = context_fingerprint(relevant)
-            detail = json.loads(row["detail"])
-            expected = detail.get("approved_fingerprint") or intent["context_fingerprint"]
-            if not expected or expected != current:
-                self.hold(row, "needs_reconsideration", "context_changed",
-                          {"current_fingerprint": current, "history": history, "history_repo": repository_label(repo),
-                           "expected_fingerprint": expected})
+            observation = _observation(repo, history, current)
+            visibility = observation["history_repo"]["visibility"]
+            if approved:
+                same_audience = (detail.get("history_repo") or {}).get("visibility") == visibility
+            else:
+                same_audience = row["source_visibility"] == saved.get("visibility", row["source_visibility"]) == visibility
+            expected = approved or intent["context_fingerprint"]
+            if not same_audience or expected != (observation["current_fingerprint"] if approved else current):
+                self.hold(row, "needs_reconsideration", "context_changed" if same_audience else "repository_visibility_changed",
+                          {**observation, "expected_fingerprint": expected})
                 return False
             part = next((p for p in parts if p["state"] == "queued"), None)
             # Lookup and identity are deliberately repeated before *every* physical part.
@@ -365,4 +388,4 @@ class Sender:
                 own = {str(json.loads(p["receipt"])["provider_id"]) for p in parts if p["receipt"]}
                 current = context_fingerprint([r for r in history if str(r.get("databaseId", r.get("id"))) not in own])
                 self.hold(row, "needs_reconsideration", "recovered_part_confirm_next_effect",
-                          {"current_fingerprint": current, "history": history, "history_repo": repository_label(repo)})
+                          _observation(repo, history, current))
