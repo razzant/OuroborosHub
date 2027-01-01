@@ -24,6 +24,7 @@ from telegram_bot.events import parse_telegram_update
 plugin = feed.plugin
 CustodyStore = feed.CustodyStore
 TOOLS = sys.modules[f"{plugin.__name__}.telegram_bot.tools"]
+RUNTIME = sys.modules[f"{plugin.__name__}.telegram_bot.runtime"]
 BOT, OWNER_BOT, GROUP, OTHER = "2002", "1001", "-100500", "-100600"
 WORDS = "**Hello** from [the lab](https://example.org)"
 WORK = SimpleNamespace(task_id="work-1", task_metadata={})
@@ -129,12 +130,12 @@ class Scene:
 
         return asyncio.run(run())
 
-    def work(self, runtime=None):
+    def work(self, runtime=None, *, outbox_steps=4):
         """The rest of the row's life after the tool's answer: its call, then its reports."""
         runtime = runtime or self.bot
 
         async def run():
-            for _ in range(4):
+            for _ in range(outbox_steps):
                 with sqlite3.connect(runtime.store.path) as db:
                     db.execute("UPDATE outbox SET available_at=0 WHERE state='pending'")
                 if not await runtime.process_one_outbox():
@@ -449,9 +450,10 @@ def test_a_held_send_cannot_reuse_the_replacement_bots_owner_report(scene, monke
             if fault == "read":
                 patch.setattr(scene.owner.store, "delivery_receipt", locked)
                 scene.host.place_states[(OWNER_BOT, GROUP)] = "silent"  # even another hold could save the wrong key
-            assert scene.work() == [("0", "delivered", None)]
+            assert scene.work(outbox_steps=1) == [("0", "delivered", None)]
             row = scene.bot.store.delivery_receipt("telegram-send:r")
-            assert (row["state"], row["attempts"], row["delivery_reporting"]["account_id"]) == ("held", 0, BOT)
+            assert (row["state"], row["attempts"], row["delivery_reporting"]["account_id"]) == ("pending", 1, BOT)
+            assert "delivery history is unavailable" in row["error"] and not spoken(scene)
             assert threads and threading.get_ident() not in threads
         scene.host.place_states.clear()
     assert scene.work() == [("0", "delivered", None), ("status", "failed", True)]
@@ -459,8 +461,29 @@ def test_a_held_send_cannot_reuse_the_replacement_bots_owner_report(scene, monke
     assert len(scene.host.feed_calls) == 1 and not spoken(scene)
     receipt = scene.api.tools["telegram_receipt"][0]
     assert receipt(request_id="r", account_id=OWNER_BOT)["state"] == "delivered"
-    assert "other role" in receipt(request_id="r", account_id=BOT)["error"]
+    assert "already used the request ID in its other role" in receipt(request_id="r", account_id=BOT)["error"]
     assert scene.send(account_id=OWNER_BOT)["code"] == "request_id_conflict"
+
+
+def test_an_unreadable_other_role_fails_the_bot_change_and_releases_the_chat(scene, monkeypatch):
+    scene.host.place_states[(BOT, GROUP)] = "silent"
+    assert scene.send(scene.bot.process_one_outbox)["state"] == "held"
+    scene.api.bot_token = "3003:synthetic"
+    scene.telegram.bot_id = 3003
+    monkeypatch.setattr(scene.owner.store, "delivery_receipt", locked)
+    assert scene.send(request_id="next", text="Next")["state"] == "queued"
+
+    limit = RUNTIME._MAX_OUTBOX_ATTEMPTS
+    assert scene.work(outbox_steps=limit) == [("status", "failed", True)]
+    row = scene.bot.store.delivery_receipt("telegram-send:r")
+    assert (row["state"], row["attempts"], row["delivery_reporting"]["account_id"]) == ("failed", limit, BOT)
+    assert "delivery history is unavailable" in row["error"] and not spoken(scene)
+    [report] = scene.host.reports
+    assert (report["account_id"], report["delivery_id"]) == (BOT, "telegram-send:r")
+    assert report["message"]["error"] == row["error"]
+
+    assert scene.work() == [("status", "failed", True), ("0", "delivered", None)]
+    assert spoken(scene) == ["Next"]
 
 
 def test_an_old_files_sender_can_contradict_the_reporting_bot(scene):

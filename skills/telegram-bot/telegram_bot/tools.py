@@ -1248,8 +1248,8 @@ def used_in_other_role(root: pathlib.Path, role: str, account_id: str, delivery_
                        standalone_account: Callable[[], str]) -> Optional[bool]:
     """Whether this skill's other store holds this ID for the same bot, which had that role before, or for one nobody
     can name. The Host knows a message by its bot and ID, whatever the role, and would refuse a second one's report. A
-    row that names no bot is sent by today's separate bot. An unreadable store returns None: initial queueing proceeds,
-    but replacing a saved reporting key waits for a definite answer."""
+    row that names no bot is sent by today's separate bot. An unreadable store returns None. Initial queueing proceeds.
+    When changing bots, the worker keeps the saved reporting key and retries the check within the usual attempt limit."""
     path = owner_store_path(root) if role == SOURCE_STANDALONE else root / "custody.sqlite3"
     try:
         if not stat.S_ISREG(path.stat().st_mode):

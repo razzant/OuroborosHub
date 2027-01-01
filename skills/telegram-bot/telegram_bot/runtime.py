@@ -2315,7 +2315,8 @@ class TelegramTransportRuntime:
                 used = await asyncio.to_thread(
                     used_in_other_role, self.state_dir, self.source_mode, account, lease.delivery_id, self.recorded_bot)
                 if used is None:
-                    raise PlaceHeld("Held: cannot check this bot's request ID in its other role yet.")
+                    raise RuntimeError("Cannot check this bot's request ID in its other role. "
+                                       "That delivery history is unavailable.")
                 if used:
                     raise RetiredTarget("Not sent: this bot already used the request ID in its other role.")
             reporting = await self._resolved_reporting(

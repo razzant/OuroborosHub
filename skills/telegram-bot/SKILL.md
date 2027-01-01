@@ -392,8 +392,11 @@ A different chat or topic gives `request_id_conflict`. With an explicit `account
 turn's bot, the saved request or its receipt must identify that bot. Otherwise the same conflict applies.
 An unbound call can still read an unnamed send after the separate bot changes. A held attempt does not
 pin that send. If another bot delivers the first part, its account appears in the delivery report.
-Two bots in different roles can use the same ID. One bot cannot reuse it in its other role because
-Ouroboros identifies the message by bot and ID.
+Ouroboros identifies a message by bot and ID. Two bots in different roles can use the same ID,
+but a match for the same bot in its other role blocks reuse. An unreadable history in that role
+still allows a new request to queue. Before changing the bot on a saved report, the worker retries
+the check without sending. If the history stays unreadable through the usual attempt limit, the
+worker reports `failed` under the original bot and ID and moves on to the next message in that chat.
 
 A file is checked before the saved message is looked up, so when the original has moved, the repeated call is refused
 with `file_missing`; `telegram_receipt` still reads that message.
