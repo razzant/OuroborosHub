@@ -1,7 +1,7 @@
 {
   "description": "Official Ouroboros skills catalog.",
   "name": "OuroborosHub",
-  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/67da98bfc7e8e1a8630099231ba9b2eebcaa2375",
+  "raw_base_url": "https://raw.githubusercontent.com/razzant/OuroborosHub/c2ec8bb775f687e9caa8afb28e7a85f5f0eca15b",
   "schema_version": 1,
   "skills": [
     {
@@ -1825,18 +1825,18 @@
       "files": [
         {
           "path": "CHANGELOG.md",
-          "sha256": "b2c5706a3dd117b0f7b6f07b49c6934ab4f538dd870169e8a43f359bee2af09c",
-          "size": 36922
+          "sha256": "c125a4d2d4d7bcdaa9f5f4d17b5a6026c16b93f4ef1faa97295536c82ed78c68",
+          "size": 37156
         },
         {
           "path": "README.md",
-          "sha256": "007039e4c1de2ce1d4a526a1d504d93c6ed6336866b4aa79671495abc299fd1c",
+          "sha256": "603ad65f331e7b9446d2e6f636f76382c9fcf53e63d9f330b2bc75b7e2c70d34",
           "size": 2936
         },
         {
           "path": "SKILL.md",
-          "sha256": "35472f38de334800541b021e5719479cd5f1fed14a6df7d03dd277dc94419452",
-          "size": 62085
+          "sha256": "ae650fad1e04bafb6d9725f742963c0d1d127cb16c0d2da983465b8c52643e1c",
+          "size": 62467
         },
         {
           "path": "lib/accounts.py",
@@ -1890,8 +1890,8 @@
         },
         {
           "path": "lib/host_adapter.py",
-          "sha256": "9bcf21539cddea66a660617b2b508257594af0f0d8a01c1bd6cabd17c23008bf",
-          "size": 54509
+          "sha256": "4412ac8167e578a0c3b495be7105e189c18afccf422b7c9890eaaaf3408ccebd",
+          "size": 57186
         },
         {
           "path": "lib/mime.py",
@@ -1910,13 +1910,13 @@
         },
         {
           "path": "lib/runtime.py",
-          "sha256": "3ddf0ee7c05ec544caec59cd2de99402ee75f52c64d0bd1037e579b4d826b6f8",
-          "size": 45792
+          "sha256": "b7879188703cb5650d722f423d7541cc78bda198cf9b71874d110af88f0dd0a5",
+          "size": 46574
         },
         {
           "path": "lib/service.py",
-          "sha256": "625aca25eab37c57148a6756c1160de5b2dc8f045b1f118f31dcfb7f3f5c1655",
-          "size": 75603
+          "sha256": "d69281df45a08c83c3eba5e22f538954e77deedce282120672ffa54c171dfd02",
+          "size": 74931
         },
         {
           "path": "lib/settings.py",
@@ -1990,8 +1990,8 @@
         },
         {
           "path": "tests/test_binding_core.py",
-          "sha256": "9ce7246d82bd32e1e718106583dcd7a88746bc1aa81c153917145e310167c661",
-          "size": 17479
+          "sha256": "d37a2af3eb071774f12a5bf952b34a93255acd44d1329298d66c47092f5553e6",
+          "size": 17506
         },
         {
           "path": "tests/test_capabilities.py",
@@ -2037,6 +2037,11 @@
           "path": "tests/test_delivery_custody_contracts.py",
           "sha256": "f52785a96b7ed5df5e44bce683f9801583c4f9b00d778c81c0b845b1b13e4865",
           "size": 10282
+        },
+        {
+          "path": "tests/test_delivery_discovery.py",
+          "sha256": "9eac74cda3293daa1fdd4ca7116f5c9bd5c0961a3fd9077a29ab99de1f7c9877",
+          "size": 18414
         },
         {
           "path": "tests/test_delivery_reports.py",
@@ -2105,7 +2110,7 @@
         },
         {
           "path": "tests/test_foundation.py",
-          "sha256": "003d2010dcb2d9a4e7c2e2814fada5f6110f405ad4c20eacdd9a351437ed7cb6",
+          "sha256": "7a34e49579dfd6a6489869d2c3640adfe703c5f56086faa0d132938d05429a3f",
           "size": 15131
         },
         {
@@ -2380,7 +2385,7 @@
       "name": "email-presence",
       "slug": "email-presence",
       "type": "extension",
-      "version": "0.11.2",
+      "version": "0.11.3",
       "when_to_use": "User wants to read, compose, organize or configure mailboxes, or receive and reply to incoming mail through a Place."
     },
     {
@@ -2585,17 +2590,17 @@
       "files": [
         {
           "path": "HOST_CONTRACT.md",
-          "sha256": "2350bdcbca035d154f417b2404aad96c18e2ccfc8fde52398149db3404d27a75",
-          "size": 14210
+          "sha256": "661d239720add674c351d4e690a5017acce85d5fbbb54454c810a44e37a0628e",
+          "size": 15363
         },
         {
           "path": "SETUP.md",
-          "sha256": "d0c25b025907d97bb1cc59d21160f62ca438c00f416fdc40c7b9505bc0d5d8f6",
-          "size": 27631
+          "sha256": "5ab3446304115121e2b048ba5ec9edddc58f51ac013cefa6323b66d5bfd197d5",
+          "size": 31131
         },
         {
           "path": "SKILL.md",
-          "sha256": "c7546e848738146aca55a592428cc071f225b23e40e44bb94572afa4752faef5",
+          "sha256": "d2b1089e44e9e8079812e81ea05c0783d26f21d4a4c2a385d09eec0b32574b5e",
           "size": 7343
         },
         {
@@ -2615,8 +2620,8 @@
         },
         {
           "path": "gh_presence/collector.py",
-          "sha256": "835b9854456e6ab5e676d08913b523b7129c8ed91dc35a92b35e468433fc3ccd",
-          "size": 101048
+          "sha256": "c8b33dd8743b7d9ed734540c60912c506e52144dca3abd12e4f19cf1dca77b09",
+          "size": 122650
         },
         {
           "path": "gh_presence/config.py",
@@ -2625,23 +2630,23 @@
         },
         {
           "path": "gh_presence/discovery.py",
-          "sha256": "bb62b7e50c92540d4f6e234d9d7d3d8f2b00693276adfc0f883a789f6c9c98c3",
-          "size": 10825
+          "sha256": "74fa26c9da319cabb396b3325f4136227ab998bb78bf3f44ec5248a196d74183",
+          "size": 11457
         },
         {
           "path": "gh_presence/events.py",
-          "sha256": "c6d61eda20103146fdcec921dbcc4460c5c9e2f98aec54069cf4648cf60c8974",
-          "size": 43419
+          "sha256": "71d0a864338bf9ff21837a015c315015b9f7177ef50af24ee1f51fa16fb03dac",
+          "size": 45103
         },
         {
           "path": "gh_presence/host.py",
-          "sha256": "9c2b5aca9a12105722be3e46779d94c34a6c77aa8346c4a20ad1775736ce9d31",
-          "size": 24938
+          "sha256": "02a6a68c5d3780965e0815105bd8ee09bfa9069ea0242c4a254af4d0524008b3",
+          "size": 32165
         },
         {
           "path": "gh_presence/http.py",
-          "sha256": "d0f86b5c4ad7c0a8e9fdee2563b124b4486efac6720103bc594d6b977e7fdca1",
-          "size": 8426
+          "sha256": "9b50ed6966f0cf36ed2814e50266ef55437f99f1e134d052344963b693992306",
+          "size": 8625
         },
         {
           "path": "gh_presence/identity.py",
@@ -2655,28 +2660,28 @@
         },
         {
           "path": "gh_presence/outbox.py",
-          "sha256": "305dae7992300ffe3406b432b7e23bff2732111e78ee6e11ca1405c7969a3566",
-          "size": 24851
+          "sha256": "f98166be2b2a932f3771ff4aea5984888af301fcaeebe6ca7f55babd8345f9ca",
+          "size": 30768
         },
         {
           "path": "gh_presence/provider.py",
-          "sha256": "1ef8285b7c49e3394b523098f99941c3bbd8cc40f5731b289f8c518f0f4d1eb1",
-          "size": 25668
+          "sha256": "2050d7c817b5c890e53e36a1ca3f557394bc5a2f0cfd2081f841ed2942cce9db",
+          "size": 41161
         },
         {
           "path": "gh_presence/store.py",
-          "sha256": "3c0ac2ff3a7b6b178c09b636ee22c915620ce5cae80f083ade9892dfb1077215",
-          "size": 15914
+          "sha256": "06423ca0e68782ab0700e1b06d16416cf37c99fcf83fabde5a0b7d93d1f80be4",
+          "size": 17385
         },
         {
           "path": "plugin.py",
-          "sha256": "3900cbbc15e4334e2aa2b95e1c77d7c8dd40207c1f5c7885dba292b6f603d177",
-          "size": 11416
+          "sha256": "d800fe19420a0c0303655dc27e00fe1102f88171396d9f170829ebc046a97695",
+          "size": 11645
         },
         {
           "path": "scripts/companion.py",
-          "sha256": "bb04997c6b9b6eb9e2f6b703be6828e241fef9c619f57067b49a09679feeaae2",
-          "size": 8015
+          "sha256": "aade282ac50c87009b5b6ea692d0333e39881ae96d5af870282fe7b7fc23b539",
+          "size": 10540
         },
         {
           "path": "tests/check_host_consumers.py",
@@ -2685,8 +2690,8 @@
         },
         {
           "path": "tests/check_host_contract.py",
-          "sha256": "818d5f97e81c91da338d3b91df6ac5b30614410bca96cf6665ad71ec647c0a02",
-          "size": 14510
+          "sha256": "39853d84a407f09bd8cd94af28767aca3c7269d559178b2352fdc04b89e4adb2",
+          "size": 15520
         },
         {
           "path": "tests/run_checks.py",
@@ -2700,13 +2705,13 @@
         },
         {
           "path": "tests/test_app_integration.py",
-          "sha256": "8811789957be2b67f522a5c876571100f586716365797250986bfc68b17ecdb6",
-          "size": 20668
+          "sha256": "72fc3f0d36707c525a476702e4d73db2a190abe2d6b89fbf27fa92dd0132bab8",
+          "size": 21336
         },
         {
           "path": "tests/test_attention_repair.py",
-          "sha256": "c7017c09a37486bdaa66e3fece51f17be6a0353c411a30237499933437ae97a8",
-          "size": 58902
+          "sha256": "f04356b3888029710e53f5de059b9a9b9014becb284921c25601539c5b5f2b18",
+          "size": 60420
         },
         {
           "path": "tests/test_audit_recovery.py",
@@ -2720,8 +2725,8 @@
         },
         {
           "path": "tests/test_held_context.py",
-          "sha256": "c940b8d22f1b45449883d8f1985ea3e9781aa18e675c1a5466fb0f4f534cd703",
-          "size": 7367
+          "sha256": "827666734bfb2052b694691a698703bca6c47aa16f9015be3ca9f14a66677055",
+          "size": 33217
         },
         {
           "path": "tests/test_identity.py",
@@ -2740,13 +2745,18 @@
         },
         {
           "path": "tests/test_repairs.py",
-          "sha256": "58597543705148b7cd98889247ba0c7f2fd52cf356345902f53cc9cd58c95dd6",
-          "size": 22376
+          "sha256": "00cd4302a3e4a3c89ae4d14e5bb45d66b9c6545ddaa05e01a9605cc7e3ce723a",
+          "size": 27054
+        },
+        {
+          "path": "tests/test_retained_scope.py",
+          "sha256": "8d3605f497f4e57c7faf793ed1444e9963a86ee76bd72ef800e07aaed402a04c",
+          "size": 73707
         },
         {
           "path": "tests/test_rollback.py",
-          "sha256": "93fb12385386ed2dc4cd426656ffa420df26e46080a9c8955b86c6a4246dadad",
-          "size": 11043
+          "sha256": "3384a09b48413125e35c3ec0ed38eb1ed2d673ef4f8e607c9ce6479df2fbb159",
+          "size": 17806
         },
         {
           "path": "tests/test_semantic_identity.py",
@@ -2760,18 +2770,18 @@
         },
         {
           "path": "tests/test_status_route.py",
-          "sha256": "9e6ad14172ab3674fc217cd06a132620b5c4662efde59e2be94f228d6ba408ca",
-          "size": 4028
+          "sha256": "6badc42bb996bc3110fdc8066f956030ce637d586ca25aa208eb857054239b5f",
+          "size": 14113
         },
         {
           "path": "tests/test_thread_order_and_rereads.py",
-          "sha256": "ec6e2791cc0aa2714a40f0935d945b1ec13d6861e3b6208c6b4b53e6a73d2760",
-          "size": 20650
+          "sha256": "47e17713cf3f58f7058add3b774f8b6bf8f64c9bb9e3ad36d13b669a50bcc9fd",
+          "size": 28521
         },
         {
           "path": "tests/test_transport.py",
-          "sha256": "550b136fc9b43925317ebc6050e6925074cf9a25bdd8febf1d9cffa7b1ba2b6a",
-          "size": 46725
+          "sha256": "bb9756feb0d219e768dc8b198be52f73f3ae54371c96b3f2f6459cea4eb8a872",
+          "size": 51840
         },
         {
           "path": "ui/icon.svg",
@@ -2786,7 +2796,7 @@
       "name": "github",
       "slug": "github",
       "type": "extension",
-      "version": "0.2.0"
+      "version": "0.2.1"
     },
     {
       "description": "Universal Google Workspace integration for Google Sheets, Docs, Drive, Slides and Calendar via explicit OAuth or Service Account authentication.",
