@@ -16,7 +16,7 @@ from typing import Any, Callable, Dict, Optional
 from starlette.responses import JSONResponse
 
 from .telegram_bot.custody import CustodyStore
-from .telegram_bot.delivery import tool_origin
+from .telegram_bot.delivery import blank_message, tool_origin
 from .telegram_bot.formatting import prepare_text
 from .telegram_bot.hearing import (
     HEAR_AGAIN_SCHEMA,
@@ -46,7 +46,7 @@ from .telegram_bot.senders import (
     policy_state,
     read_settings,
 )
-from .telegram_bot.settings import load_settings, normalize_words
+from .telegram_bot.settings import normalize_words
 from .telegram_bot.status_summary import card_summary, link_state, summarize as summarize_status, summarize_owner
 from .telegram_bot.tools import (
     ACCOUNT_ID_SCHEMA,
@@ -55,7 +55,6 @@ from .telegram_bot.tools import (
     discard_files,
     discard_unqueued,
     enforce_source_chat_policy,
-    frozen_caption,
     make_forward_tool,
     make_moderation_tool,
     make_operation_tool,
@@ -64,7 +63,9 @@ from .telegram_bot.tools import (
     make_typing_tool,
     mark_answered,
     queue_file,
+    recorded_account,
     resolve_tool_source,
+    send_caption,
     turn_place_or_bind,
     turn_target,
     upload_path,
@@ -95,6 +96,24 @@ _WIDGET_RENDER: Dict[str, Any] = {
 }
 
 
+def _group_id(value: Any) -> Optional[str]:
+    """Read the same trimmed ID as the runtime. Only an empty string means no group."""
+    if type(value) is int:
+        value = str(value)
+    if isinstance(value, str):
+        value = value.strip()
+        if not value or re.fullmatch(r"-[0-9]+", value):
+            return value
+    return None
+
+
+def _group_fields(settings: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Only a readable file with a bad field can be repaired from the group form."""
+    value = _group_id(settings.get("management_group_id", "")) if settings is not None else None
+    return {"management_group_id": value,
+            **({"management_group_invalid": True} if settings is not None and value is None else {})}
+
+
 def _status_payload() -> Dict[str, Any]:
     observed = time.time()
     counts: Dict[str, Any] = {}
@@ -104,7 +123,11 @@ def _status_payload() -> Dict[str, Any]:
         # Totals and the card's facts from one read transaction: never a send counted twice or not at all.
         counts, card = store.read_status(observed)
     runtime = _RUNTIME.status_snapshot(counts) if _RUNTIME is not None else {}
-    binding_id = str(_load_local_settings().get("binding_id") or "").strip()
+    try:
+        settings = read_settings(_STATE_DIR) if _STATE_DIR is not None else None
+    except PolicyUnreadable:
+        settings = None
+    binding_id = str((settings or {}).get("binding_id") or "").strip()
     # Connect offers only the observed chats of the bot getMe confirmed for the current token.
     # null, never [], while that bot or its chats cannot be read.
     # The account comes from the same runtime read as the bot's name and poll result (status_snapshot), so the
@@ -131,9 +154,7 @@ def _status_payload() -> Dict[str, Any]:
         "reaction_context": runtime.get("reaction_context", "update_required"),
         "reaction_history": runtime.get("reaction_history", "update_required"),
         "has_presence_binding": bool(binding_id),
-        "management_group_id": str(
-            _load_local_settings().get("management_group_id") or ""
-        ),
+        **_group_fields(settings),
         "binding_state": "configured" if binding_id else "missing",
         # The owner's list of senders as saved now (senders.policy_state): a list or a settings file that holds
         # everything back shows while nothing arrives. Absent while the connector has no folder.
@@ -236,10 +257,6 @@ async def _owner_bot_status_route(request: Any) -> JSONResponse:
     return JSONResponse(payload)
 
 
-def _load_local_settings() -> Dict[str, Any]:
-    return load_settings(_STATE_DIR) if _STATE_DIR is not None else {}
-
-
 def _make_telegram_send(
     api: Any,
     *,
@@ -340,33 +357,40 @@ def _make_telegram_send(
                                               "nothing was queued"}
             payload[OWNER_DM] = dict(owner_dm)
         state_dir = source.state_dir
+        blank = None
         try:
             if selected_kind == "message":
-                if not str(text or "").strip():
+                if not text:
                     return {"ok": False, "error": "text is required for a message"}
                 payload["text"] = str(text)
                 payload["_rendered_chunks"] = prepare_text(str(text), markdown=markdown)
-                if not payload["_rendered_chunks"]:
-                    raise SendRefused("text_blank", "The rendered text is blank: a link shows only its label. Give it "
-                                      "one, or pass markdown=false to send the text as written. Nothing was queued.")
+                if blank_message(payload["_rendered_chunks"]):
+                    raise SendRefused("text_blank", "The rendered text is blank. Include visible text, give links a "
+                                      "label or use markdown=false for literal text. Nothing was queued.")
             elif selected_kind == "album":
                 payload["items"], payload["_rendered_items"], payload["_frozen"] = album_items(
                     items, str(caption or text or ""), markdown, state_dir)
             else:
                 source_file = upload_path(selected_kind, file_path)
                 payload["caption"] = str(caption or text or "")
-                payload["_rendered_caption"] = frozen_caption(payload["caption"], markdown)
+                payload["_rendered_caption"] = send_caption(payload["caption"], markdown)
                 # The bytes the row sends are fixed now: a copy, sent under the file's own name.
                 kept = queue_file(selected_kind, source_file, state_dir)
                 payload["file_path"], payload["_frozen"] = kept["path"], [kept]
         except SendRefused as refusal:
-            return refusal.answer()
+            if refusal.code != "text_blank" or not request_id:
+                return refusal.answer()
+            # An earlier version could send this file or album. Look up the ID through the ordinary
+            # repeat path, without staging the files or allowing a new row.
+            blank = refusal.answer()
         receipt = str(request_id or uuid.uuid4().hex).strip()
         delivery_id, store = f"telegram-send:{receipt}", None
         try:
             store = CustodyStore.shared(source.store_path, owner_bot=source.source == SOURCE_OWNER_BOT)
-            elsewhere = bool(request_id) and used_in_other_role(root, source, delivery_id, standalone_account)
-            inserted = not elsewhere and store.enqueue_outbox(delivery_id, payload, conditional=owner_dm is not None)
+            elsewhere = bool(request_id) and used_in_other_role(
+                root, source.source, source.account_id, delivery_id, standalone_account)
+            inserted = blank is None and not elsewhere and store.enqueue_outbox(
+                delivery_id, payload, conditional=owner_dm is not None)
         except BaseException:
             # The row may be committed already: a copy goes only when no row is known to name it.
             discard_unqueued(payload.get("_frozen") or [], state_dir, store, delivery_id)
@@ -376,6 +400,8 @@ def _make_telegram_send(
             discard_files(payload.get("_frozen") or [], state_dir)
             try:
                 record = store.outbox_request_record(delivery_id)
+                if record is None and not elsewhere and blank is not None:
+                    return blank
             except (OSError, sqlite3.Error, ValueError):
                 record = None
             if elsewhere and record is None:
@@ -385,6 +411,11 @@ def _make_telegram_send(
                         "error": "Could not verify the saved request. No new send was queued."}
             saved, direct_open = record
             same = all(str(saved.get(key) or "") == str(payload.get(key) or "") for key in ("chat_id", "topic_id"))
+            if source.pin_account:
+                same = same and recorded_account(saved) == source.account_id
+            elif saved.get("account_id") and source.account_id:
+                # An unnamed standalone send may report a previous held attempt through a different bot.
+                same = same and str(saved["account_id"]) == source.account_id
             if owner_dm is not None or direct_open or OWNER_DM in saved:
                 same = same and owner_dm is not None and saved.get(OWNER_DM) == payload[OWNER_DM] and all(
                     saved.get(key) == payload.get(key) for key in (
@@ -422,14 +453,19 @@ def _save_local_settings(changes: Dict[str, Any]) -> None:
 
 async def _settings_save_route(request: Any) -> JSONResponse:
     # The settings file is read and written beside the Host's HTTP loop, never on it.
+    if _STATE_DIR is None:
+        return JSONResponse(
+            {"ok": False, "error": "Telegram transport state is unavailable"},
+            status_code=503,
+        )
     if request.method == "GET":
         try:
-            settings = await asyncio.to_thread(read_settings, _STATE_DIR) if _STATE_DIR is not None else {}
+            settings = await asyncio.to_thread(read_settings, _STATE_DIR)
         except PolicyUnreadable as exc:
             # A file that cannot be read is said so, never shown as empty settings that a save would then write.
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=409)
         return JSONResponse({
-            "management_group_id": settings.get("management_group_id") or "",
+            **_group_fields(settings),
             "words": "\n".join(settings.get("words", [])),
         })
     try:
@@ -453,11 +489,6 @@ async def _settings_save_route(request: Any) -> JSONResponse:
             {"ok": False, "error": "binding_id must be 32 lowercase hex characters"},
             status_code=400,
         )
-    if _STATE_DIR is None:
-        return JSONResponse(
-            {"ok": False, "error": "Telegram transport state is unavailable"},
-            status_code=503,
-        )
     changes: Dict[str, Any] = {}
     if "words" in body:
         try:
@@ -465,8 +496,8 @@ async def _settings_save_route(request: Any) -> JSONResponse:
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
     if "management_group_id" in body:
-        group_id = str(body.get("management_group_id") or "").strip()
-        if group_id and re.fullmatch(r"-[0-9]+", group_id) is None:
+        group_id = _group_id(body["management_group_id"])
+        if group_id is None:
             return JSONResponse(
                 {
                     "ok": False,

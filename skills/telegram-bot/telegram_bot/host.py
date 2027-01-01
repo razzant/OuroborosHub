@@ -826,6 +826,11 @@ def load_binding_id(state_dir: pathlib.Path) -> str:
     return binding_id.strip()
 
 
+def has_reply(outcome: str, text: str) -> bool:
+    """Whitespace alone is no early reply on a handoff. A selected message still needs a delivery result."""
+    return bool(text) if outcome == "message" else outcome == "deferred" and bool(text.strip())
+
+
 def _selected_outputs(response: Dict[str, Any]) -> tuple[Dict[str, Any], ...]:
     """Already selected speech keeps its identity even while the author is unresolved."""
     outputs = list(response.get("outputs") or [])
@@ -835,7 +840,7 @@ def _selected_outputs(response: Dict[str, Any]) -> tuple[Dict[str, Any], ...]:
     for output in outputs:
         if not isinstance(output, dict) or not output.get("output_ref") or output.get("outcome") not in _OUTCOMES:
             raise PresenceHostError("invalid released presence output")
-        if output["outcome"] in {"message", "deferred"} and str(output.get("text") or "").strip():
+        if has_reply(output["outcome"], str(output.get("text") or "")):
             selected.append({**output, "reply_anchor": _reply_anchor(output.get("reply_anchor"))})
     return tuple(selected)
 

@@ -17,9 +17,10 @@ from types import SimpleNamespace
 from typing import Sequence, Any, Dict, Iterator, List, Optional, Tuple
 
 from . import discovery, forwarding, outbox_files, unheard
-from .delivery import delivery_report, stored_answers
+from .delivery import BLANK_TEXT, delivery_report, stored_answers
 from .events import ALBUM_POSITION_KEY, TelegramEvent
 from .formatting import prepare_text
+from .host import has_reply
 from .owner_feed import OWNER_BOT_SUBDIR, canonical_bot_id
 from .senders import ANCHOR, SENDER_FILTERED, normalized_chat
 
@@ -1645,7 +1646,7 @@ class CustodyStore:
                 "origin": {"kind": "automatic", "task_id": turn_ref,
                            "source_event_id": event.get("source_event_id", "")},
             }
-            if text and outcome in {"message", "deferred"}:
+            if has_reply(outcome, text):
                 if output_ref:
                     self._enqueue_output(conn, event_id, turn_ref, event, {
                         "output_ref": output_ref, "text": text, "reply_anchor": reply_anchor}, now)
@@ -2326,7 +2327,7 @@ class CustodyStore:
         error = str(row["last_error"])
         delivered_at = row["delivered_at"]
         if state == "delivered" and provider_receipt.get("messages") == []:  # a text 0.18.0 refuses (text_blank)
-            state, error, delivered_at = "failed", "Nothing was sent: the rendered text is blank.", None
+            state, error, delivered_at = "failed", BLANK_TEXT, None
         note = ""
         if payload.get("kind") == forwarding.FORWARD_KIND:
             if state == "failed" and payload.get("_terminal_outcome") != "uncertain":

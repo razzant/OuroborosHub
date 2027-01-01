@@ -270,12 +270,42 @@ def test_invalid_saved_fields_are_visible_before_traffic_and_repairable(connecto
 def test_settings_routes_cannot_erase_an_unreadable_existing_file(connector):
     connector.path.write_bytes(b'{"sender_filter_mode":"allowlist",')
     before = connector.path.read_bytes()
-    for path, body in [("settings/save", {"words": "fresh"}), ("settings/senders", {MODE: "all", IDS: ""})]:
+    for path, body in [("settings/save", {"words": "fresh"}), ("settings/save", {"management_group_id": ""}),
+                       ("settings/senders", {MODE: "all", IDS: ""})]:
         assert asyncio.run(connector.request(path, "POST", body)).status_code == 409
         assert connector.path.read_bytes() == before
     for path in ("settings/save", "settings/senders"):
         assert asyncio.run(connector.request(path)).status_code == 409
-    assert json.loads(asyncio.run(connector.request("status")).body)["sender_filter"] == "unreadable_file"
+    status = asyncio.run(connector.request("status"))
+    facts = json.loads(status.body)
+    assert status.status_code == 200 and facts["sender_filter"] == "unreadable_file"
+    assert facts["management_group_id"] is None and facts["outbox_failed"] == 0
+    assert "management_group_invalid" not in facts
+
+
+def test_both_routes_distinguish_an_unknown_group_from_no_group(connector):
+    def check(expected):
+        for path in ("status", "settings/save"):
+            response = asyncio.run(connector.request(path))
+            assert response.status_code == 200
+            facts = json.loads(response.body)
+            assert facts["management_group_id"] == expected
+            assert facts.get("management_group_invalid", False) is (expected is None)
+            assert b"private-field" not in response.body
+
+    check("")  # before the first save
+    for invalid in (None, False, [], "private-field"):
+        connector.policy({**ALLOW, "management_group_id": invalid})
+        check(None)
+        response = asyncio.run(connector.request("settings/save", "POST", {"management_group_id": invalid}))
+        assert response.status_code == 400
+    assert asyncio.run(connector.request("settings/save", "POST", {"management_group_id": " -42 "})).status_code == 200
+    assert json.loads(connector.path.read_text()) == {**ALLOW, "management_group_id": "-42"}
+    connector.policy({**ALLOW, "management_group_id": "\t -42 \n"})
+    check("-42")
+    assert asyncio.run(connector.request("settings/save", "POST", {"management_group_id": ""})).status_code == 200
+    check("")
+    assert json.loads(connector.path.read_text()) == {**ALLOW, "management_group_id": ""}
 
 
 @pytest.mark.parametrize("lane", ACCOUNT)
