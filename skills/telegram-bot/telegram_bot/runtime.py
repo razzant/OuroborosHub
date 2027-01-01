@@ -2310,10 +2310,14 @@ class TelegramTransportRuntime:
             first_part = recorded_calls(lease.payload) and not lease.payload.get("_sent_messages")
             previous = (lease.payload.get("_reporting") or {}).get("account_id")
             if (first_part and previous and previous != account and not self.is_owner_bot
-                    and lease.delivery_id.startswith("telegram-send:")
-                    and used_in_other_role(self.state_dir, self.source_mode, account, lease.delivery_id, self.recorded_bot)):
-                # End under the original reporting key before checkpointing the replacement bot.
-                raise RetiredTarget("Not sent: this bot already used the request ID in its other role.")
+                    and lease.delivery_id.startswith("telegram-send:")):
+                # Even a held attempt checkpoints the new key below. Keep the old one until this check succeeds.
+                used = await asyncio.to_thread(
+                    used_in_other_role, self.state_dir, self.source_mode, account, lease.delivery_id, self.recorded_bot)
+                if used is None:
+                    raise PlaceHeld("Held: cannot check this bot's request ID in its other role yet.")
+                if used:
+                    raise RetiredTarget("Not sent: this bot already used the request ID in its other role.")
             reporting = await self._resolved_reporting(
                 lease.payload, account if condition is not None or private_edit or first_part else "")
             lease = replace(lease, payload={**lease.payload, "_reporting": reporting})

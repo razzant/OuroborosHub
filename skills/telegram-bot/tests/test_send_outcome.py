@@ -413,13 +413,15 @@ def test_a_held_attempt_does_not_pin_an_unnamed_send_after_a_bot_change(scene):
     assert scene.send()["state"] == "held"
     assert scene.bot.store.outbox_payload("telegram-send:r") == saved
     scene.work()
+    assert not feed.owner_store_exists(scene.root)  # a missing store neither blocks the change nor gets created
     assert scene.bot.recorded_bot() == "3003" and len(spoken(scene)) == 1
     assert scene.host.reports[0]["account_id"] == "3003"
     assert scene.send(account_id="3003")["state"] == "delivered"
     assert scene.api.tools["telegram_receipt"][0](request_id="r", account_id=BOT) == {"state": "not_found"}
 
 
-def test_a_held_send_cannot_reuse_the_replacement_bots_owner_report(scene):
+@pytest.mark.parametrize("fault", [None, "stat", "read"], ids=["readable", "stat", "read"])
+def test_a_held_send_cannot_reuse_the_replacement_bots_owner_report(scene, monkeypatch, fault):
     scene.activate_owner()
     assert scene.send(scene.owner.process_one_outbox, account_id=OWNER_BOT)["state"] == "delivered"
     assert scene.work(scene.owner) == [("0", "delivered", None)]
@@ -430,6 +432,28 @@ def test_a_held_send_cannot_reuse_the_replacement_bots_owner_report(scene):
     scene.activate_owner()
     scene.api.bot_token = f"{OWNER_BOT}:synthetic"
     scene.telegram.bot_id = int(OWNER_BOT)
+    if fault:
+        threads = []
+
+        def unreadable_stat():
+            raise PermissionError("cannot inspect the other store")
+
+        def other_store(root):
+            threads.append(threading.get_ident())
+            if fault == "stat":
+                return SimpleNamespace(stat=unreadable_stat, is_file=lambda: False)
+            return feed.owner_store_path(root)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(TOOLS, "owner_store_path", other_store)
+            if fault == "read":
+                patch.setattr(scene.owner.store, "delivery_receipt", locked)
+                scene.host.place_states[(OWNER_BOT, GROUP)] = "silent"  # even another hold could save the wrong key
+            assert scene.work() == [("0", "delivered", None)]
+            row = scene.bot.store.delivery_receipt("telegram-send:r")
+            assert (row["state"], row["attempts"], row["delivery_reporting"]["account_id"]) == ("held", 0, BOT)
+            assert threads and threading.get_ident() not in threads
+        scene.host.place_states.clear()
     assert scene.work() == [("0", "delivered", None), ("status", "failed", True)]
     assert [r["account_id"] for r in scene.host.reports] == [OWNER_BOT, BOT]
     assert len(scene.host.feed_calls) == 1 and not spoken(scene)

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import pathlib
 import re
 import sqlite3
+import stat
 import time
 from typing import Any, Callable, Optional
 
@@ -1244,18 +1245,26 @@ def recorded_account(record: dict[str, Any]) -> str:
 
 
 def used_in_other_role(root: pathlib.Path, role: str, account_id: str, delivery_id: str,
-                       standalone_account: Callable[[], str]) -> bool:
+                       standalone_account: Callable[[], str]) -> Optional[bool]:
     """Whether this skill's other store holds this ID for the same bot, which had that role before, or for one nobody
     can name. The Host knows a message by its bot and ID, whatever the role, and would refuse a second one's report. A
-    row that names no bot is sent by today's separate bot. A store that cannot be read stops no send."""
+    row that names no bot is sent by today's separate bot. An unreadable store returns None: initial queueing proceeds,
+    but replacing a saved reporting key waits for a definite answer."""
     path = owner_store_path(root) if role == SOURCE_STANDALONE else root / "custody.sqlite3"
     try:
-        receipt = CustodyStore.shared(path).delivery_receipt(delivery_id) if path.is_file() else {"state": "not_found"}
+        if not stat.S_ISREG(path.stat().st_mode):
+            return None
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    try:
+        receipt = CustodyStore.shared(path).delivery_receipt(delivery_id)
+        if receipt["state"] == "not_found":
+            return False
+        bot = _report_account(receipt) or standalone_account()
     except (OSError, sqlite3.Error, ValueError):
-        return False
-    if receipt["state"] == "not_found":
-        return False
-    bot = _report_account(receipt) or standalone_account()
+        return None
     return not bot or not account_id or bot == account_id
 
 
